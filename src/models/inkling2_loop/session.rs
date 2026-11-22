@@ -415,3 +415,153 @@ const _: fn() = || {
     send_sync::<MiniModel>();
     send::<MiniSession>();
 };
+
+/// DIAGNOSTIC ONLY (scratch branch patun/mini-parity-localize-20261122, not
+/// for main): every visit's output and routing, for localising a divergence
+/// from an upstream per-visit capture.
+pub mod diag {
+    use super::*;
+    use crate::models::inkling2_loop::messages::read_messages;
+    use crate::models::inkling2_loop::sliding::Taps;
+
+    /// One visit, on the host.
+    pub struct VisitRecord {
+        pub id: CacheId,
+        /// `[t, H]`
+        pub out: Vec<f32>,
+        /// `[t, experts]`
+        pub router_logits: Vec<f32>,
+        pub routing: Vec<(Vec<usize>, Vec<f32>)>,
+        pub bias: Vec<f32>,
+    }
+
+    fn host(v: &Tensor<Bk, 2>) -> Vec<f32> {
+        v.clone().into_data().convert::<f32>().to_vec().expect("f32")
+    }
+
+    fn record(id: CacheId, out: &Tensor<Bk, 2>, taps: Taps, bias: &[f32]) -> VisitRecord {
+        VisitRecord { id, out: host(out), router_logits: taps.router_logits, routing: taps.routing, bias: bias.to_vec() }
+    }
+
+    impl Outer {
+        fn bias(&self) -> &[f32] {
+            match self {
+                Outer::Sliding(l) => l.router_bias(),
+                Outer::Full(l) => l.router_bias(),
+            }
+        }
+
+        fn forward_taps(&self, x: Tensor<Bk, 2>, blocks: &mut Vec<Tensor<Bk, 2>>, state: &mut State, act: ExpertAct) -> (Tensor<Bk, 2>, Taps) {
+            match self {
+                Outer::Sliding(l) => l.forward(x, blocks, state, act),
+                Outer::Full(l) => {
+                    let (o, t) = l.forward_at(x, blocks, state, act, 0);
+                    (o, t.rest)
+                }
+            }
+        }
+    }
+
+    impl MiniModel {
+        /// The session's whole forward of `ids` from position 0 (the same
+        /// composition as `MiniModel::forward`), recording all 48 visits, and
+        /// every row's logits.
+        pub fn diag_chain(&self, ids: &[u32]) -> (Vec<VisitRecord>, Logits) {
+            let t = self.config();
+            let (n, h) = (ids.len(), t.hidden_size);
+            let act = self.opts.experts;
+            let mut caches = self.fresh();
+            let mut recs = Vec::new();
+            let mut x = self.embed(ids);
+            let mut blocks: Vec<Tensor<Bk, 2>> = Vec::new();
+            for (layer, st) in self.pre.iter().zip(caches.pre.iter_mut()) {
+                let (o, taps) = layer.forward_taps(x, &mut blocks, st, act);
+                recs.push(record(CacheId { layer: layer.layer(), pass: 0 }, &o, taps, layer.bias()));
+                x = o;
+            }
+            let core = &self.core;
+            let mut hook = |id: CacheId, out: &Tensor<Bk, 2>, taps: Taps, _m: Option<&[f32]>| {
+                let bias = core.layers[id.layer - core.layers[0].layer()].router_bias();
+                recs.push(record(id, out, taps, bias));
+            };
+            let mut passes = core.forward(x, &blocks, &mut caches.core, act, 0, None, Some(&mut hook));
+            let last = passes.pop().expect("one pass");
+            let (mut x, mut blocks) = (last.hidden, last.blocks);
+            for (layer, st) in self.post.iter().zip(caches.post.iter_mut()) {
+                let (o, taps) = layer.forward_taps(x, &mut blocks, st, act);
+                recs.push(record(CacheId { layer: layer.layer(), pass: 0 }, &o, taps, layer.bias()));
+                x = o;
+            }
+            let nb = blocks.len();
+            let host_blocks: Vec<Vec<f32>> = blocks.iter().map(host).collect();
+            let partial = host(&x);
+            let mut stacked = Vec::with_capacity(n * nb * h);
+            for r in 0..n {
+                for b in &host_blocks {
+                    stacked.extend_from_slice(&b[r * h..(r + 1) * h]);
+                }
+            }
+            let head = Head::from_root(t, &self.root).expect("head");
+            let out = head.forward(&stacked, nb, &partial);
+            (recs, Logits { rows: n, vocab: head.vocab(), values: out.logits })
+        }
+
+        /// Each of the 48 visits alone, on a fresh state, fed the inputs an
+        /// upstream run gave it: `refv[v]` is that run's visit-`v` output
+        /// `[t, H]`. The embedding block is Mary's own (the same bf16 table and
+        /// norm). Messages are read from the reference's previous pass.
+        pub fn diag_alone(&self, ids: &[u32], refv: &[Vec<f32>]) -> Vec<VisitRecord> {
+            let t = self.config();
+            let (n, h) = (ids.len(), t.hidden_size);
+            assert_eq!(refv.len(), 48);
+            let act = self.opts.experts;
+            let dev = &self.dev;
+            let up = |v: &[f32]| Tensor::<Bk, 2>::from_data(TensorData::new(v.to_vec(), [n, h]), dev);
+            let emb = self.embed(ids);
+            let mut recs = Vec::new();
+            for (i, layer) in self.pre.iter().enumerate() {
+                let x = if i == 0 { emb.clone() } else { up(&refv[i - 1]) };
+                let mut blocks = if i == 0 { vec![] } else { vec![emb.clone()] };
+                let mut st = layer.new_state(dev);
+                let (o, taps) = layer.forward_taps(x, &mut blocks, &mut st, act);
+                recs.push(record(CacheId { layer: layer.layer(), pass: 0 }, &o, taps, layer.bias()));
+            }
+            let core = &self.core;
+            let nc = core.layers.len();
+            let pre_h = up(&refv[5]);
+            for pass in 0..core.passes {
+                let base = 6 + pass * nc;
+                // layer 12 (i = 6) appends its input: this pass's layer-11 output
+                let l11 = up(&refv[base + 5]);
+                let prev = (pass > 0).then(|| (refv[base - nc + 5].clone(), refv[base - 1].clone()));
+                for (i, layer) in core.layers.iter().enumerate() {
+                    let x = if i == 0 { pre_h.clone() } else { up(&refv[base + i - 1]) };
+                    let mut blocks = vec![emb.clone()];
+                    if i > 0 {
+                        blocks.push(pre_h.clone());
+                    }
+                    if i > 6 {
+                        blocks.push(l11.clone());
+                    }
+                    let messages = prev.as_ref().map(|(pb, pp)| read_messages(core.queries.layer(i), pb, pp, n, 1, h));
+                    let mut st = layer.new_state(dev);
+                    let (o, taps) = layer.visit(x, &mut blocks, &mut st, act, 0, messages.as_deref());
+                    recs.push(record(CacheId { layer: layer.layer(), pass }, &o, taps, layer.router_bias()));
+                }
+            }
+            let l11 = up(&refv[6 + 2 * nc + 5]);
+            for (i, layer) in self.post.iter().enumerate() {
+                let v = 6 + 3 * nc + i;
+                let x = up(&refv[v - 1]);
+                let mut blocks = vec![emb.clone(), pre_h.clone(), l11.clone()];
+                if i > 0 {
+                    blocks.push(up(&refv[6 + 3 * nc - 1]));
+                }
+                let mut st = layer.new_state(dev);
+                let (o, taps) = layer.forward_taps(x, &mut blocks, &mut st, act);
+                recs.push(record(CacheId { layer: layer.layer(), pass: 0 }, &o, taps, layer.bias()));
+            }
+            recs
+        }
+    }
+}

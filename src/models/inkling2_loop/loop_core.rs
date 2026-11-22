@@ -51,14 +51,22 @@ impl CoreLayer {
         }
     }
 
-    fn new_state(&self, dev: &Dev) -> State {
+    pub fn new_state(&self, dev: &Dev) -> State {
         match self {
             CoreLayer::Sliding(l) => State::new(&l.dims, dev),
             CoreLayer::Full(l) => State::new(&l.dims, dev),
         }
     }
 
-    fn visit(
+    /// DIAGNOSTIC: the router's selection bias.
+    pub fn router_bias(&self) -> &[f32] {
+        match self {
+            CoreLayer::Sliding(l) => l.router_bias(),
+            CoreLayer::Full(l) => l.router_bias(),
+        }
+    }
+
+    pub fn visit(
         &self,
         x: Tensor<Bk, 2>,
         blocks: &mut Vec<Tensor<Bk, 2>>,
