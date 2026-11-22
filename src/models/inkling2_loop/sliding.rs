@@ -306,6 +306,11 @@ pub struct Taps {
 }
 
 impl SlidingLayer {
+    /// DIAGNOSTIC: the router's selection bias.
+    pub fn router_bias(&self) -> &[f32] {
+        &self.router_bias
+    }
+
     /// Bind layer `layer` from `w`. Only NVFP4 expert layers bind.
     pub fn bind(
         w: &dyn Weights,

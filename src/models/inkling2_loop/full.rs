@@ -202,6 +202,11 @@ impl FullLayer {
         })
     }
 
+    /// DIAGNOSTIC: the router's selection bias.
+    pub fn router_bias(&self) -> &[f32] {
+        &self.router_bias
+    }
+
     /// Whether this layer has message gates (a core layer).
     pub fn reads_messages(&self) -> bool {
         self.gates.is_some()

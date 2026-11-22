@@ -527,6 +527,11 @@ required-features = ["inkling-cuda", "inkling2-head-check"]
 # The whole Mini text forward as a session (models::inkling2_loop::session), on
 # the release's weights in a pile: cached decode against full replay, two
 # interleaved sessions, reset and replay, and optionally upstream's logits.
+# DIAGNOSTIC ONLY (scratch branch): every visit of the Mini forward, chained and alone.
+[[bin]]
+name = "inkling2_parity_taps"
+required-features = ["inkling2-session"]
+
 [[bin]]
 name = "inkling2_session_check"
 required-features = ["inkling2-session"]
