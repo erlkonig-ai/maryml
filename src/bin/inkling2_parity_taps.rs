@@ -5,7 +5,15 @@
 //! (`alone.<run>.*`, for each run named). Outputs, router logits, selection
 //! bias, chosen experts and their weights. Comparison is done elsewhere.
 //!
-//! usage: inkling2_parity_taps <pile> <collection> <root> <ids,comma> <reference.safetensors> <out.safetensors> [run ...]
+//! With `--force <tag>=<file.json>` (a list of `[call, row, [experts]]`, the
+//! call index counting routed visits in execution order), also records a
+//! chained run with those rows' experts forced (`forced.<tag>.*`); with
+//! `--force-alone <run>:<tag>=<file.json>`, an alone run on `<run>`'s inputs so
+//! forced (`aloneforced.<run>.<tag>.*`). Weights always come from Mary's own
+//! router logits by the same rule.
+//!
+//! usage: inkling2_parity_taps <pile> <collection> <root> <ids,comma> <reference.safetensors> <out.safetensors>
+//!        [run ...] [--force tag=file.json ...] [--force-alone run:tag=file.json ...]
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -39,7 +47,30 @@ fn main() -> anyhow::Result<()> {
     let coll = parse_collection_handle(&a[2]).map_err(|e| anyhow::anyhow!("{e}"))?;
     let root = Id::from_hex(&a[3]).ok_or_else(|| anyhow::anyhow!("root id"))?;
     let ids: Vec<u32> = a[4].split(',').map(|s| s.parse()).collect::<Result<_, _>>()?;
-    let runs: Vec<String> = a[7..].to_vec();
+    let mut runs: Vec<String> = Vec::new();
+    let mut forces: Vec<(String, String)> = Vec::new();
+    let mut forces_alone: Vec<(String, String, String)> = Vec::new();
+    let mut it = a[7..].iter();
+    while let Some(x) = it.next() {
+        match x.as_str() {
+            "--force" => {
+                let v = it.next().expect("--force tag=file");
+                let (t, f) = v.split_once('=').expect("tag=file");
+                forces.push((t.into(), f.into()));
+            }
+            "--force-alone" => {
+                let v = it.next().expect("--force-alone run:tag=file");
+                let (rt, f) = v.split_once('=').expect("run:tag=file");
+                let (r, t) = rt.split_once(':').expect("run:tag");
+                forces_alone.push((r.into(), t.into(), f.into()));
+            }
+            r => runs.push(r.into()),
+        }
+    }
+    let read_force = |f: &str| -> anyhow::Result<HashMap<(usize, usize), Vec<usize>>> {
+        let v: Vec<(usize, usize, Vec<usize>)> = serde_json::from_str(&std::fs::read_to_string(f)?)?;
+        Ok(v.into_iter().map(|(c, r, e)| ((c, r), e)).collect())
+    };
     let bytes = std::fs::read(&a[5])?;
     let st = safetensors::SafeTensors::deserialize(&bytes)?;
     let refids: Vec<i32> = st.tensor("ids")?.data().chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
@@ -59,7 +90,40 @@ fn main() -> anyhow::Result<()> {
     }
     out.push(("chain.logits".into(), Dtype::F32, vec![logits.rows, logits.vocab], f32_bytes(&logits.values)));
 
+    for (tag, f) in &forces {
+        let m = read_force(f)?;
+        let n = m.len();
+        mary::models::inkling2_loop::sliding::diag_force::set(Some(m));
+        let (recs, logits) = model.diag_chain(&ids);
+        mary::models::inkling2_loop::sliding::diag_force::set(None);
+        eprintln!("forced chain {tag}: {n} rows forced");
+        for (i, r) in recs.iter().enumerate() {
+            put(&mut out, &format!("forced.{tag}"), i, r, t, h);
+        }
+        out.push((format!("forced.{tag}.logits"), Dtype::F32, vec![logits.rows, logits.vocab], f32_bytes(&logits.values)));
+    }
     let names: Vec<String> = st.names().into_iter().cloned().collect();
+    let refvisits = |run: &str| -> anyhow::Result<Vec<Vec<f32>>> {
+        let mut refv = Vec::with_capacity(48);
+        for v in 0..48 {
+            let pre = format!("{run}.visit.{v:02}.");
+            let name = names.iter().find(|n| n.starts_with(&pre) && n.ends_with(".out")).ok_or_else(|| anyhow::anyhow!("no {pre}*"))?;
+            let tv = st.tensor(name)?;
+            anyhow::ensure!(tv.dtype() == safetensors::Dtype::F32 && tv.shape() == [t, h], "{name}");
+            refv.push(tv.data().chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>());
+        }
+        Ok(refv)
+    };
+    for (run, tag, f) in &forces_alone {
+        let refv = refvisits(run)?;
+        mary::models::inkling2_loop::sliding::diag_force::set(Some(read_force(f)?));
+        let recs = model.diag_alone(&ids, &refv);
+        mary::models::inkling2_loop::sliding::diag_force::set(None);
+        eprintln!("forced alone on {run} {tag}");
+        for (i, r) in recs.iter().enumerate() {
+            put(&mut out, &format!("aloneforced.{run}.{tag}"), i, r, t, h);
+        }
+    }
     for run in &runs {
         let mut refv = Vec::with_capacity(48);
         for v in 0..48 {

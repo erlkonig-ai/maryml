@@ -312,7 +312,8 @@ impl FullLayer {
             .into_data()
             .to_vec()
             .expect("router logits are f32");
-        let routes = route_from_logits(&router_logits, &self.router_bias, 1.0, d.route_scale, t, d.experts, 0, d.top_k);
+        let mut routes = route_from_logits(&router_logits, &self.router_bias, 1.0, d.route_scale, t, d.experts, 0, d.top_k);
+        crate::models::inkling2_loop::sliding::diag_force::apply(&mut routes, &router_logits, &self.router_bias, d.route_scale, t, d.experts, d.top_k);
         let mut by_expert: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
         for (row, r) in routes.iter().enumerate() {
             for (&e, &g) in r.experts.iter().zip(&r.weights) {
