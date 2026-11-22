@@ -305,6 +305,45 @@ pub struct Taps {
     pub gates: Option<[Vec<f32>; 4]>,
 }
 
+/// DIAGNOSTIC ONLY (scratch branch): a per-thread route override for the
+/// visits of one forward, keyed by `(routing call index, row)`, the call index
+/// counting every routed visit in execution order from 0. Unset, routing is
+/// untouched.
+pub mod diag_force {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use crate::models::inkling::block::{Routing, route_from_logits};
+
+    thread_local! {
+        static FORCE: RefCell<Option<(usize, HashMap<(usize, usize), Vec<usize>>)>> = const { RefCell::new(None) };
+    }
+
+    pub fn set(map: Option<HashMap<(usize, usize), Vec<usize>>>) {
+        FORCE.with(|f| *f.borrow_mut() = map.map(|m| (0, m)));
+    }
+
+    /// Replace the forced rows' experts, with weights from the same rule over
+    /// this visit's own logits. Advances the call index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply(routes: &mut [Routing], logits: &[f32], bias: &[f32], route_scale: f32, t: usize, n: usize, top_k: usize) {
+        FORCE.with(|f| {
+            let mut f = f.borrow_mut();
+            let Some((call, map)) = f.as_mut() else { return };
+            for row in 0..t {
+                if let Some(want) = map.get(&(*call, row)) {
+                    assert_eq!(want.len(), top_k);
+                    let fake: Vec<f32> = (0..n).map(|e| if want.contains(&e) { 1e3 } else { -1e3 }).collect();
+                    let _ = bias;
+                    let r = route_from_logits(&logits[row * n..(row + 1) * n], &fake, 1.0, route_scale, 1, n, 0, top_k);
+                    routes[row] = r.into_iter().next().unwrap();
+                }
+            }
+            *call += 1;
+        });
+    }
+}
+
 impl SlidingLayer {
     /// DIAGNOSTIC: the router's selection bias.
     pub fn router_bias(&self) -> &[f32] {
@@ -477,7 +516,7 @@ impl SlidingLayer {
             .into_data()
             .to_vec()
             .expect("router logits are f32");
-        let routes = route_from_logits(
+        let mut routes = route_from_logits(
             &router_logits,
             &self.router_bias,
             1.0,
@@ -487,6 +526,7 @@ impl SlidingLayer {
             0,
             d.top_k,
         );
+        diag_force::apply(&mut routes, &router_logits, &self.router_bias, d.route_scale, t, d.experts, d.top_k);
         let mut by_expert: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
         for (row, r) in routes.iter().enumerate() {
             for (&e, &g) in r.experts.iter().zip(&r.weights) {
