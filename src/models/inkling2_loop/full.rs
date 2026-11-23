@@ -60,6 +60,7 @@ use crate::models::inkling::bf16gemm::Bf16W;
 use crate::models::inkling::block::route_from_logits;
 use crate::models::inkling::burn::{linear_bf16, rms_norm};
 use crate::models::inkling::seam::{Bk, client_of};
+use crate::models::inkling2_loop::prof;
 use crate::models::inkling2_loop::attend::{AttnShape, QUERY_TILE, attend};
 use crate::models::inkling2_loop::config::{AttnKind, Inkling2LoopTextConfig};
 use crate::models::inkling2_loop::layout::{AttnPart, ConvPart, Dtype, LayerPart, Slot};
@@ -259,7 +260,7 @@ impl FullLayer {
         let dev = x.device();
         let block_residual = x.clone();
         let inputs = match &self.attention_input {
-            Some(qs) => qs.clone().map(|q| block_attention(q, blocks, x.clone())),
+            Some(qs) => prof::span("block_attn", &dev, || qs.clone().map(|q| block_attention(q, blocks, x.clone()))),
             None => [x.clone(), x.clone(), x.clone()],
         };
         let gated = messages.map(|m| {
@@ -273,18 +274,18 @@ impl FullLayer {
             None => inputs.clone(),
             Some((g, m)) => {
                 let out = [0, 1, 2].map(|j| {
-                    let hh: Vec<f32> = inputs[j].clone().into_data().convert::<f32>().to_vec().expect("f32");
-                    g[j].apply(&hh, &message_of(m, STREAMS[j], t, d.hidden), t)
+                    let hh: Vec<f32> = prof::span("msg_download", &dev, || inputs[j].clone().into_data().convert::<f32>().to_vec().expect("f32"));
+                    prof::span("msg_gate_host", &dev, || g[j].apply(&hh, &message_of(m, STREAMS[j], t, d.hidden), t))
                 });
-                let up = out.clone().map(upload);
+                let up = prof::span("msg_upload_norm", &dev, || out.clone().map(upload));
                 let [q, k, v] = out;
                 gate_out = Some([q, k, v, Vec::new()]);
                 up
             }
         };
-        let normed = [0, 1, 2].map(|i| rms_norm(streams[i].clone(), self.in_norm[i].clone(), d.eps));
-        let attn = self.attention(normed, state, origin);
-        let attn_conv = conv_step(&mut state.conv[2], attn.clone(), &self.attn_sconv, d.conv_scale());
+        let normed = prof::span("norm", &dev, || [0, 1, 2].map(|i| rms_norm(streams[i].clone(), self.in_norm[i].clone(), d.eps)));
+        let attn = prof::span("attention", &dev, || self.attention(normed, state, origin));
+        let attn_conv = prof::span("conv_resid", &dev, || conv_step(&mut state.conv[2], attn.clone(), &self.attn_sconv, d.conv_scale()));
 
         let residual = if self.is_block_boundary() {
             blocks.push(block_residual);
@@ -292,21 +293,21 @@ impl FullLayer {
         } else {
             block_residual + attn_conv.clone()
         };
-        let mlp_input = block_attention(self.mlp_input.clone(), blocks, residual.clone());
+        let mlp_input = prof::span("block_attn", &dev, || block_attention(self.mlp_input.clone(), blocks, residual.clone()));
         let mlp_in = match (gated, gate_out.as_mut()) {
             (Some((g, m)), Some(out)) => {
-                let hh: Vec<f32> = mlp_input.clone().into_data().convert::<f32>().to_vec().expect("f32");
-                out[3] = g[3].apply(&hh, &message_of(m, STREAMS[3], t, d.hidden), t);
-                upload(out[3].clone())
+                let hh: Vec<f32> = prof::span("msg_download", &dev, || mlp_input.clone().into_data().convert::<f32>().to_vec().expect("f32"));
+                out[3] = prof::span("msg_gate_host", &dev, || g[3].apply(&hh, &message_of(m, STREAMS[3], t, d.hidden), t));
+                prof::span("msg_upload_norm", &dev, || upload(out[3].clone()))
             }
             _ => mlp_input.clone(),
         };
-        let mn = rms_norm(mlp_in, self.mlp_norm.clone(), d.eps);
+        let mn = prof::span("norm", &dev, || rms_norm(mlp_in, self.mlp_norm.clone(), d.eps));
 
-        let router_logits: Vec<f32> = linear_bf16(mn.clone(), &self.router)
-            .into_data()
-            .to_vec()
-            .expect("router logits are f32");
+        let router_logits: Vec<f32> = prof::span("router_gpu_download", &dev, || {
+            linear_bf16(mn.clone(), &self.router).into_data().to_vec().expect("router logits are f32")
+        });
+        let route_t0 = prof::enabled().then(std::time::Instant::now);
         let routes = route_from_logits(&router_logits, &self.router_bias, 1.0, d.route_scale, t, d.experts, 0, d.top_k);
         let mut by_expert: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
         for (row, r) in routes.iter().enumerate() {
@@ -314,18 +315,25 @@ impl FullLayer {
                 by_expert.entry(e).or_default().push((row, g));
             }
         }
-        let mut acc: Tensor<Bk, 2> = Tensor::zeros([t, d.hidden], &dev);
-        for (&e, rows) in &by_expert {
-            let idx: Vec<i64> = rows.iter().map(|&(r, _)| r as i64).collect();
-            let gw: Vec<f32> = rows.iter().map(|&(_, g)| g).collect();
-            let n = idx.len();
-            let idx = Tensor::<Bk, 1, Int>::from_data(TensorData::new(idx, [n]), &dev);
-            let gw = Tensor::<Bk, 2>::from_data(TensorData::new(gw, [n, 1]), &dev);
-            let xs = mn.clone().select(0, idx.clone());
-            let y = expert(&self.experts[e], &d, xs, act) * gw;
-            acc = acc.select_assign(0, idx, y, burn::tensor::IndexingUpdateOp::Add);
+        if let Some(t0) = route_t0 {
+            prof::add("route_host", t0.elapsed().as_secs_f64());
         }
-        let mlp_conv = conv_step(&mut state.conv[3], acc.clone(), &self.mlp_sconv, d.conv_scale());
+        let acc = prof::span("experts", &dev, || {
+            let mut acc: Tensor<Bk, 2> = Tensor::zeros([t, d.hidden], &dev);
+            for (&e, rows) in &by_expert {
+                let idx: Vec<i64> = rows.iter().map(|&(r, _)| r as i64).collect();
+                let gw: Vec<f32> = rows.iter().map(|&(_, g)| g).collect();
+                let n = idx.len();
+                let idx = Tensor::<Bk, 1, Int>::from_data(TensorData::new(idx, [n]), &dev);
+                let gw = Tensor::<Bk, 2>::from_data(TensorData::new(gw, [n, 1]), &dev);
+                let xs = mn.clone().select(0, idx.clone());
+                let y = expert(&self.experts[e], &d, xs, act) * gw;
+                acc = acc.select_assign(0, idx, y, burn::tensor::IndexingUpdateOp::Add);
+            }
+            acc
+        });
+        prof::count("experts_active", by_expert.len());
+        let mlp_conv = prof::span("conv_resid", &dev, || conv_step(&mut state.conv[3], acc.clone(), &self.mlp_sconv, d.conv_scale()));
         state.pos += t;
         let out = residual + mlp_conv.clone();
         let rest = Taps {

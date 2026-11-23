@@ -30,6 +30,7 @@ use std::collections::BTreeMap;
 use burn::prelude::*;
 
 use crate::models::inkling::seam::Bk;
+use crate::models::inkling2_loop::prof;
 use crate::models::inkling2_loop::config::{AttnKind, Inkling2LoopTextConfig};
 use crate::models::inkling2_loop::full::FullLayer;
 use crate::models::inkling2_loop::layout::{Dtype, Slot};
@@ -180,10 +181,12 @@ impl Core {
             };
             for (i, layer) in self.layers.iter().enumerate() {
                 let q = if plant == Some(Plant::SharedQuery) { 0 } else { i };
-                let messages = prev
-                    .as_ref()
-                    .map(|(pb, n, pp)| read_messages(self.queries.layer(q), pb, pp, t, *n, h));
                 let id = CacheId { layer: layer.layer(), pass };
+                prof::at(id.layer, pass);
+                let dev = x.device();
+                let messages = prof::span("msg_read_host", &dev, || {
+                    prev.as_ref().map(|(pb, n, pp)| read_messages(self.queries.layer(q), pb, pp, t, *n, h))
+                });
                 let st = state.visits.get_mut(&id).unwrap_or_else(|| panic!("no state for {id:?}"));
                 let (out, taps) = layer.visit(hs, &mut bs, st, act, origin, messages.as_deref());
                 if let Some(f) = hook.as_mut() {
@@ -192,6 +195,8 @@ impl Core {
                 hs = out;
             }
             // upstream: previous_block_states = block_states[..., num_pre_loop_blocks + 1:, :]
+            prof::at(usize::MAX, pass);
+            let prev_t0 = prof::enabled().then(std::time::Instant::now);
             let keep = &bs[(n_pre + 1).min(bs.len())..];
             let n = keep.len();
             let mut pb = vec![0f32; t * n * h];
@@ -202,6 +207,9 @@ impl Core {
                 }
             }
             let pp: Vec<f32> = hs.clone().into_data().convert::<f32>().to_vec().expect("f32");
+            if let Some(t0) = prev_t0 {
+                prof::add("pass_download", t0.elapsed().as_secs_f64());
+            }
             prev = Some((pb, n, pp));
             passes.push(PassOut { hidden: hs, blocks: bs });
         }

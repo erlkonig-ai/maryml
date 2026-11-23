@@ -74,6 +74,7 @@ use crate::models::inkling::burn::{
     PackedW, linear_bf16, linear_fp4, linear_w4a16, rms_norm, short_conv_window,
 };
 use crate::models::inkling::seam::{Bk, client_of};
+use crate::models::inkling2_loop::prof;
 use crate::models::inkling2_loop::attend::{AttnShape, KEY_TILE, Kv, QUERY_TILE, attend};
 use crate::models::inkling2_loop::config::Inkling2LoopTextConfig;
 use crate::models::inkling2_loop::experts::nvfp4_scale2;
@@ -424,7 +425,7 @@ impl SlidingLayer {
         let dev = x.device();
         let block_residual = x.clone();
         let h = match &self.attention_input {
-            Some(q) => block_attention(q.clone(), blocks, x.clone()),
+            Some(q) => prof::span("block_attn", &dev, || block_attention(q.clone(), blocks, x.clone())),
             None => x.clone(),
         };
         let gated = messages.map(|m| {
@@ -444,15 +445,15 @@ impl SlidingLayer {
                 [hn.clone(), hn.clone(), hn]
             }
             Some((g, m)) => {
-                let hh: Vec<f32> = h.into_data().convert::<f32>().to_vec().expect("f32");
-                let [q, k, v] = [0, 1, 2].map(|j| g[j].apply(&hh, &message(m, STREAMS[j]), t));
-                let qkv = [norm(upload(q.clone())), norm(upload(k.clone())), norm(upload(v.clone()))];
+                let hh: Vec<f32> = prof::span("msg_download", &dev, || h.into_data().convert::<f32>().to_vec().expect("f32"));
+                let [q, k, v] = prof::span("msg_gate_host", &dev, || [0, 1, 2].map(|j| g[j].apply(&hh, &message(m, STREAMS[j]), t)));
+                let qkv = prof::span("msg_upload_norm", &dev, || [norm(upload(q.clone())), norm(upload(k.clone())), norm(upload(v.clone()))]);
                 gate_out = Some([q, k, v, Vec::new()]);
                 qkv
             }
         };
-        let attn = self.attention(qkv, state);
-        let attn_conv = conv_step(&mut state.conv[2], attn.clone(), &self.attn_sconv, d.conv_scale());
+        let attn = prof::span("attention", &dev, || self.attention(qkv, state));
+        let attn_conv = prof::span("conv_resid", &dev, || conv_step(&mut state.conv[2], attn.clone(), &self.attn_sconv, d.conv_scale()));
 
         let residual = if self.is_block_boundary() {
             blocks.push(block_residual);
@@ -460,21 +461,21 @@ impl SlidingLayer {
         } else {
             block_residual + attn_conv.clone()
         };
-        let mlp_input = block_attention(self.mlp_input.clone(), blocks, residual.clone());
+        let mlp_input = prof::span("block_attn", &dev, || block_attention(self.mlp_input.clone(), blocks, residual.clone()));
         let mlp_in = match (gated, gate_out.as_mut()) {
             (Some((g, m)), Some(out)) => {
-                let hh: Vec<f32> = mlp_input.clone().into_data().convert::<f32>().to_vec().expect("f32");
-                out[3] = g[3].apply(&hh, &message(m, Stream::Mlp), t);
-                upload(out[3].clone())
+                let hh: Vec<f32> = prof::span("msg_download", &dev, || mlp_input.clone().into_data().convert::<f32>().to_vec().expect("f32"));
+                out[3] = prof::span("msg_gate_host", &dev, || g[3].apply(&hh, &message(m, Stream::Mlp), t));
+                prof::span("msg_upload_norm", &dev, || upload(out[3].clone()))
             }
             _ => mlp_input.clone(),
         };
-        let mn = rms_norm(mlp_in, self.mlp_norm.clone(), d.eps);
+        let mn = prof::span("norm", &dev, || rms_norm(mlp_in, self.mlp_norm.clone(), d.eps));
 
-        let router_logits: Vec<f32> = linear_bf16(mn.clone(), &self.router)
-            .into_data()
-            .to_vec()
-            .expect("router logits are f32");
+        let router_logits: Vec<f32> = prof::span("router_gpu_download", &dev, || {
+            linear_bf16(mn.clone(), &self.router).into_data().to_vec().expect("router logits are f32")
+        });
+        let route_t0 = prof::enabled().then(std::time::Instant::now);
         let routes = route_from_logits(
             &router_logits,
             &self.router_bias,
@@ -491,18 +492,25 @@ impl SlidingLayer {
                 by_expert.entry(e).or_default().push((row, g));
             }
         }
-        let mut acc: Tensor<Bk, 2> = Tensor::zeros([t, d.hidden], &dev);
-        for (&e, rows) in &by_expert {
-            let idx: Vec<i64> = rows.iter().map(|&(r, _)| r as i64).collect();
-            let gw: Vec<f32> = rows.iter().map(|&(_, g)| g).collect();
-            let n = idx.len();
-            let idx = Tensor::<Bk, 1, Int>::from_data(TensorData::new(idx, [n]), &dev);
-            let gw = Tensor::<Bk, 2>::from_data(TensorData::new(gw, [n, 1]), &dev);
-            let xs = mn.clone().select(0, idx.clone());
-            let y = self.expert(e, xs, act) * gw;
-            acc = acc.select_assign(0, idx, y, burn::tensor::IndexingUpdateOp::Add);
+        if let Some(t0) = route_t0 {
+            prof::add("route_host", t0.elapsed().as_secs_f64());
         }
-        let mlp_conv = conv_step(&mut state.conv[3], acc.clone(), &self.mlp_sconv, d.conv_scale());
+        let acc = prof::span("experts", &dev, || {
+            let mut acc: Tensor<Bk, 2> = Tensor::zeros([t, d.hidden], &dev);
+            for (&e, rows) in &by_expert {
+                let idx: Vec<i64> = rows.iter().map(|&(r, _)| r as i64).collect();
+                let gw: Vec<f32> = rows.iter().map(|&(_, g)| g).collect();
+                let n = idx.len();
+                let idx = Tensor::<Bk, 1, Int>::from_data(TensorData::new(idx, [n]), &dev);
+                let gw = Tensor::<Bk, 2>::from_data(TensorData::new(gw, [n, 1]), &dev);
+                let xs = mn.clone().select(0, idx.clone());
+                let y = self.expert(e, xs, act) * gw;
+                acc = acc.select_assign(0, idx, y, burn::tensor::IndexingUpdateOp::Add);
+            }
+            acc
+        });
+        prof::count("experts_active", by_expert.len());
+        let mlp_conv = prof::span("conv_resid", &dev, || conv_step(&mut state.conv[3], acc.clone(), &self.mlp_sconv, d.conv_scale()));
         state.pos += t;
         let out = residual + mlp_conv.clone();
         let taps = Taps {
