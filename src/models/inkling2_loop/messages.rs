@@ -473,3 +473,40 @@ mod tests {
         assert!(MessageGate::new(vec![0.0; 7], vec![0.0; 4], vec![0.0; 4], 2, 2, 1e-6, DownPrecision::F32).is_err());
     }
 }
+
+/// Host cost of the core's message work at Mini's shapes (H 2304, rank 64), for
+/// profiling only: `cargo test --release --lib -- --ignored host_message_cost --nocapture`.
+#[cfg(test)]
+mod cost {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore]
+    fn host_message_cost() {
+        let (h, r, t, nb) = (2304, 64, 512, 2);
+        let v = |n: usize, s: u32| (0..n).map(|i| ((i as u32).wrapping_mul(2654435761).wrapping_add(s) % 2001) as f32 / 1000.0 - 1.0).collect::<Vec<f32>>();
+        let gate = MessageGate::new(v(r * 2 * h, 1), v(h * r, 2), v(h * r, 3), h, r, 1e-6, DownPrecision::Bf16).unwrap();
+        let (hs, ms) = (v(t * h, 4), v(t * h, 5));
+        let t0 = Instant::now();
+        let out = gate.apply(&hs, &ms, t);
+        let g = t0.elapsed().as_secs_f64();
+        let q = v(4 * h, 6);
+        let (blocks, partial) = (v(t * nb * h, 7), v(t * h, 8));
+        let t1 = Instant::now();
+        let m = read_messages(&q, &blocks, &partial, t, nb, h);
+        let rd = t1.elapsed().as_secs_f64();
+        eprintln!(
+            "HOSTCOST gate.apply {t} tokens {g:.3} s ({:.2} ms/token); read_messages {t} tokens {rd:.3} s ({:.3} ms/token); checksum {}",
+            1e3 * g / t as f64,
+            1e3 * rd / t as f64,
+            out[7] + m[11]
+        );
+        // per 4096-token chunk: 4 gates x 12 core layers x 2 gated passes, read 12 x 2
+        eprintln!(
+            "HOSTCOST projected per 4096-token chunk: gates {:.1} s, reads {:.1} s",
+            g / t as f64 * 4096.0 * 4.0 * 24.0,
+            rd / t as f64 * 4096.0 * 24.0
+        );
+    }
+}
