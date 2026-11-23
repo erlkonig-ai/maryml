@@ -212,7 +212,7 @@ pub fn attend(
     let kern = probe::get(probe::KERNEL);
     assert_eq!(heads, a.heads, "q carries the shape's heads");
     assert_eq!(kv.end(), first + t, "the cache holds exactly the keys up to the call's last query");
-    if t > FUSED_MAX_QUERIES && kern == 0 && attend_mma::applies(heads, a.kv_heads, hd) {
+    if (t > FUSED_MAX_QUERIES || kern == 3) && (kern == 0 || kern == 3) && attend_mma::applies(heads, a.kv_heads, hd) {
         return attend_blocks(a, q, rel, rel_proj, sinks, kv, first, query_tile);
     }
     if t <= FUSED_MAX_QUERIES {
