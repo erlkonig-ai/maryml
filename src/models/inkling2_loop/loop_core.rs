@@ -187,6 +187,7 @@ impl Core {
                 let q = if plant == Some(Plant::SharedQuery) { 0 } else { i };
                 let id = CacheId { layer: layer.layer(), pass };
                 prof::at(id.layer, pass);
+                crate::models::inkling2_loop::moe::force::at(id.layer, pass);
                 let dev = hs.device();
                 let messages = prof::span("msg_read", &dev, || prev.as_ref().map(|src| src.read(self.device_queries.layer(q))));
                 let st = state.visits.get_mut(&id).unwrap_or_else(|| panic!("no state for {id:?}"));

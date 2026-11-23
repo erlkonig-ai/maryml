@@ -202,6 +202,58 @@ pub fn lane(act: super::sliding::ExpertAct) -> Lane {
     if forced || act == super::sliding::ExpertAct::Nvfp4 { Lane::Loop } else { Lane::Grouped }
 }
 
+#[cube(launch_unchecked)]
+fn copy_f32(src: &Array<f32>, dst: &mut Array<f32>, n: u32) {
+    let p = ABSOLUTE_POS as u32;
+    if p < n {
+        dst[p as usize] = src[p as usize];
+    }
+}
+
+/// A causal control for reference checks, off unless a caller installs a
+/// table: forced expert sets for chosen rows of chosen visits. A visit is
+/// `(layer, pass)` as the looped core marks it ([`at`]); a forced row's picks
+/// are its set and its weights the router's own for that set
+/// ([`Bank::route`]). With no table installed the only cost is one atomic load
+/// per visit.
+pub mod force {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// `(layer, pass)` to the rows forced there and each row's set.
+    pub type Table = BTreeMap<(usize, usize), Vec<(usize, Vec<usize>)>>;
+
+    static ON: AtomicBool = AtomicBool::new(false);
+    static TABLE: Mutex<Table> = Mutex::new(BTreeMap::new());
+    static AT: Mutex<(usize, usize)> = Mutex::new((usize::MAX, 0));
+
+    /// Install `t` for the visits that follow (an empty table turns it off).
+    pub fn install(t: Table) {
+        ON.store(!t.is_empty(), Ordering::SeqCst);
+        *TABLE.lock().unwrap() = t;
+    }
+
+    pub fn clear() {
+        install(BTreeMap::new());
+    }
+
+    /// The visit the next routing belongs to.
+    pub fn at(layer: usize, pass: usize) {
+        if ON.load(Ordering::Relaxed) {
+            *AT.lock().unwrap() = (layer, pass);
+        }
+    }
+
+    pub(super) fn current() -> Option<Vec<(usize, Vec<usize>)>> {
+        if !ON.load(Ordering::Relaxed) {
+            return None;
+        }
+        let at = *AT.lock().unwrap();
+        TABLE.lock().unwrap().get(&at).cloned()
+    }
+}
+
 /// The device plan of one visit. `m_max = 16 * max_tiles` stacked rows.
 pub struct Plan {
     pub row_src: Handle,
@@ -606,7 +658,45 @@ impl Bank {
         let lrows = crate::models::inkling::bf16gemm::rows_for(self.router.align, rows);
         let logits = tensor_of(client.clone(), dev, lh.clone(), lrows, stride).slice([0..rows, 0..self.experts]);
         let topk = router_topk_launch(&client, &lh, &self.bias, rows, stride, self.experts, 0, self.top_k, self.route_scale);
+        if let Some(forced) = force::current() {
+            for (row, set) in forced {
+                self.force_row(&client, &lh, &topk, rows, lrows, stride, row, &set);
+            }
+        }
         Route { logits, topk, rows, top_k: self.top_k }
+    }
+
+    /// Row `row` of `topk` replaced by the device top-k of the same logits
+    /// with `set`'s selection bias raised past every other expert's score: the
+    /// picks are `set`, and their weights are the kernel's own normalised
+    /// sigmoid of those picks (the bias takes no part in the weights). A
+    /// [`force`] control only; the routing rule itself is unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn force_row(&self, client: &Client, lh: &Handle, topk: &Handle, rows: usize, lrows: usize, stride: usize, row: usize, set: &[usize]) {
+        assert!(row < rows, "forced row {row} of a {rows}-row visit");
+        assert_eq!(set.len(), self.top_k, "a forced set names top_k experts");
+        let peak = self.bias_host.iter().fold(0f32, |m, b| m.max(b.abs()));
+        let mut bias = self.bias_host.clone();
+        for &e in set {
+            assert!(e < self.experts, "forced expert {e} of {}", self.experts);
+            bias[e] += 2.0 + 2.0 * peak;
+        }
+        let bias = client.create_from_slice(f32::as_bytes(&bias));
+        let f = 4u64;
+        let line = lh.clone().offset_start((row * stride) as u64 * f).offset_end(((lrows - 1 - row) * stride) as u64 * f);
+        let one = router_topk_launch(client, &line, &bias, 1, stride, self.experts, 0, self.top_k, self.route_scale);
+        let w = 2 * self.top_k + 1;
+        let dst = topk.clone().offset_start((row * w) as u64 * f).offset_end(((rows - 1 - row) * w) as u64 * f);
+        unsafe {
+            copy_f32::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                client,
+                CubeCount::new_1d(1),
+                CubeDim::new_1d(CUBE),
+                ArrayArg::from_raw_parts(one, w),
+                ArrayArg::from_raw_parts(dst, w),
+                w as u32,
+            );
+        }
     }
 
     /// The device plan for `route` (see the module doc). `fault` (one u32)
@@ -959,6 +1049,61 @@ mod tests {
         }
         eprintln!("MOE routing: {same} of {rows} rows identical sets, {near_ties} near ties, worst weight rel diff {worst_w:.3e}");
         assert!(worst_w < 1e-4, "weights differ by {worst_w}");
+    }
+
+    /// One row alone (a decode step's shape) against the same row inside a
+    /// 27-row batch (a replay's), its routing forced to the batch's picks so
+    /// only the shape differs: the router's logits and weights, the grouped
+    /// lane's output and the loop's, per row, bit for bit. Reports; fails only
+    /// if a forced row did not take its set.
+    #[test]
+    fn rows_alone_against_rows_in_a_batch() {
+        let d = dims(2304, 1152, 128, 8);
+        let h = d.hidden;
+        for nvfp4 in [false, true] {
+            let b = bank(&d, nvfp4, 0xba7c + nvfp4 as u64);
+            let rows = 27;
+            let xs = x(rows, h, 0x5eed);
+            let route = b.route(&xs);
+            let (picks, logits) = (route.picks(), route.logits());
+            let batch_g = host(b.experts_grouped(&xs, &route));
+            let batch_l = host(experts_loop(&b, &d, &xs, &picks, ExpertAct::Bf16));
+            let diff = |a: &[f32], c: &[f32]| -> (f32, usize) {
+                a.iter().zip(c).fold((0f32, 0), |(m, n), (p, q)| (m.max((p - q).abs()), n + (p.to_bits() != q.to_bits()) as usize))
+            };
+            let (mut lg, mut nat_flip, mut wd, mut gd, mut gn, mut ld, mut ln, mut grows, mut lrows) = (0f32, 0, 0f32, 0f32, 0, 0f32, 0, 0, 0);
+            for r in 0..rows {
+                let xr = xs.clone().slice([r..r + 1, 0..h]);
+                let alone = b.route(&xr);
+                lg = lg.max(diff(&alone.logits(), &logits[r * d.experts..(r + 1) * d.experts]).0);
+                let set = |p: &(Vec<usize>, Vec<f32>)| p.0.iter().copied().collect::<std::collections::BTreeSet<_>>();
+                nat_flip += (set(&alone.picks()[0]) != set(&picks[r])) as usize;
+                force::install([((usize::MAX - 1, 0), vec![(0, picks[r].0.clone())])].into_iter().collect());
+                force::at(usize::MAX - 1, 0);
+                let forced = b.route(&xr);
+                force::clear();
+                let fp = forced.picks();
+                assert_eq!(set(&fp[0]), set(&picks[r]), "row {r}: the forced route did not take its set");
+                for (j, e) in fp[0].0.iter().enumerate() {
+                    let bj = picks[r].0.iter().position(|x| x == e).unwrap();
+                    wd = wd.max((fp[0].1[j] - picks[r].1[bj]).abs());
+                }
+                let rr = r * h..(r + 1) * h;
+                let (m, n) = diff(&host(b.experts_grouped(&xr, &forced)), &batch_g[rr.clone()]);
+                gd = gd.max(m);
+                gn += n;
+                grows += (n > 0) as usize;
+                let (m, n) = diff(&host(experts_loop(&b, &d, &xr, &[picks[r].clone()], ExpertAct::Bf16)), &batch_l[rr]);
+                ld = ld.max(m);
+                ln += n;
+                lrows += (n > 0) as usize;
+            }
+            eprintln!(
+                "MOE batch {} rows {rows}: router logits alone vs batch max |d| {lg:.3e}, natural set flips {nat_flip}; forced weights max |d| {wd:.3e}; \
+                 grouped alone vs batch max |d| {gd:.3e}, {gn} elements in {grows} rows differ; loop alone vs batch max |d| {ld:.3e}, {ln} elements in {lrows} rows differ",
+                if nvfp4 { "nvfp4" } else { "bf16" }
+            );
+        }
     }
 
     #[test]
