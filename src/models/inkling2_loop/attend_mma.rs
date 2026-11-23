@@ -94,6 +94,7 @@ fn attend_mma_kernel<N: Size>(
     #[comptime] heads: usize,
     #[comptime] kv_heads: usize,
     #[comptime] head_dim: usize,
+    #[comptime] split: bool,
 ) {
     let def = cmma::MmaDefinition::<bf16, bf16, f32>::new(16usize, 8usize, 16usize);
     let groups = comptime!(heads / kv_heads);
@@ -399,10 +400,17 @@ fn attend_mma_kernel<N: Size>(
                     c[i] = of[dt * vc_c + i];
                 }
                 let d = def.execute(&ph, &b, &c);
-                let d2 = def.execute(&pl, &b, &d);
-                #[unroll]
-                for i in 0..vc_c {
-                    of[dt * vc_c + i] = d2[i];
+                if split {
+                    let d2 = def.execute(&pl, &b, &d);
+                    #[unroll]
+                    for i in 0..vc_c {
+                        of[dt * vc_c + i] = d2[i];
+                    }
+                } else {
+                    #[unroll]
+                    for i in 0..vc_c {
+                        of[dt * vc_c + i] = d[i];
+                    }
                 }
             }
         }
@@ -491,6 +499,7 @@ pub fn attend_mma_launch<R: Runtime>(
                 heads,
                 kv_heads,
                 head_dim,
+                crate::models::inkling2_loop::probe::get(crate::models::inkling2_loop::probe::P) == 0,
             )
         };
     }

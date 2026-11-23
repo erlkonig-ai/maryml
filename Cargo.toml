@@ -528,6 +528,10 @@ required-features = ["inkling-cuda", "inkling2-head-check"]
 # the release's weights in a pile: cached decode against full replay, two
 # interleaved sessions, reset and replay, and optionally upstream's logits.
 [[bin]]
+name = "inkling2_probe"
+required-features = ["inkling2-session"]
+
+[[bin]]
 name = "inkling2_session_check"
 required-features = ["inkling2-session"]
 

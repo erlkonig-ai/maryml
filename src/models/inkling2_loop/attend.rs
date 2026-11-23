@@ -46,7 +46,7 @@ use cubecl::server::Handle;
 
 use crate::models::inkling::flash::{self, KeyRun, KvElem};
 use crate::models::inkling::seam::{Bk, client_of, handle_of, handle_of_any, tensor_of};
-use crate::models::inkling2_loop::attend_mma;
+use crate::models::inkling2_loop::{attend_mma, probe};
 
 /// Rows of one key/value segment, and so of one key tile.
 pub const KEY_TILE: usize = 1024;
@@ -106,13 +106,14 @@ impl Kv {
     /// Append `k` and `v` (`[t, kv_dim]`) at positions `end() ..`, rounded to
     /// BF16.
     pub fn append(&mut self, k: Tensor<Bk, 2>, v: Tensor<Bk, 2>) {
-        let (k, v) = (k.cast(DType::BF16), v.cast(DType::BF16));
+        let kdt = if probe::get(probe::KVT) == 1 { DType::F32 } else { DType::BF16 };
+        let (k, v) = (k.cast(kdt), v.cast(kdt));
         let [t, c] = k.dims();
         assert_eq!(v.dims(), [t, c], "keys and values are the same shape");
         let mut i = 0;
         while i < t {
             if self.segs.is_empty() || self.last == self.tile {
-                let opts = (&k.device(), DType::BF16);
+                let opts = (&k.device(), kdt);
                 self.segs.push([Tensor::zeros([self.tile, c], opts), Tensor::zeros([self.tile, c], opts)]);
                 self.last = 0;
             }
@@ -205,9 +206,13 @@ pub fn attend(
 ) -> Tensor<Bk, 2> {
     let [t, heads, hd] = q.dims();
     let [_, d_rel] = rel.dims();
+    let q = probe::noise(q);
+    let long = t > FUSED_MAX_QUERIES;
+    let q = probe::bf(q, probe::get(if long { probe::QL } else { probe::QS }) == 1);
+    let kern = probe::get(probe::KERNEL);
     assert_eq!(heads, a.heads, "q carries the shape's heads");
     assert_eq!(kv.end(), first + t, "the cache holds exactly the keys up to the call's last query");
-    if t > FUSED_MAX_QUERIES && attend_mma::applies(heads, a.kv_heads, hd) {
+    if t > FUSED_MAX_QUERIES && kern == 0 && attend_mma::applies(heads, a.kv_heads, hd) {
         return attend_blocks(a, q, rel, rel_proj, sinks, kv, first, query_tile);
     }
     if t <= FUSED_MAX_QUERIES {
@@ -215,6 +220,9 @@ pub fn attend(
         if flash::applies(heads, a.kv_heads, hd, rows) && kv.rows() > 0 {
             return attend_fused(a, q, rel, rel_proj, sinks, kv, first, rows);
         }
+    }
+    if long && kern == 2 {
+        return attend_flash_long(a, q, rel, rel_proj, sinks, kv, first, query_tile);
     }
     let (kvh, e) = (a.kv_heads, a.rel_extent);
     let rep = heads / kvh;
@@ -228,10 +236,7 @@ pub fn attend(
         // the layouts and the swap-then-reshape chains are the materialised
         // attention's, applied to a slice of rows
         let qt = q.clone().slice([i0..i0 + tq, 0..heads, 0..hd]).swap_dims(0, 1).reshape([kvh, rep * tq, hd]);
-        let relt = rel
-            .clone()
-            .slice([i0 * heads..(i0 + tq) * heads, 0..d_rel])
-            .matmul(rel_proj.clone())
+        let relt = probe::bias(rel.clone().slice([i0 * heads..(i0 + tq) * heads, 0..d_rel]), rel_proj.clone())
             .reshape([tq, heads, e])
             .swap_dims(0, 1);
         // `[heads, tq, 1]`, never reshaped: on this backend a reshape after a
@@ -252,7 +257,7 @@ pub fn attend(
             }
             let (k, v) = (k.cast(DType::F32), v.cast(DType::F32));
             let kt = k.reshape([tk, kvh, hd]).swap_dims(0, 1).swap_dims(1, 2);
-            let mut s = qt.clone().matmul(kt).mul_scalar(scale).reshape([heads, tq, tk]);
+            let mut s = probe::mm3(qt.clone(), kt).mul_scalar(scale).reshape([heads, tq, tk]);
             let need_mask = near < 0 || a.window.is_some_and(|w| far >= w as i64);
             let need_bias = near < e as i64;
             if need_mask || need_bias {
@@ -277,7 +282,7 @@ pub fn attend(
             let p = (s - m_new.clone()).exp();
             l = l * alpha.clone() + p.clone().sum_dim(2);
             let vv = v.reshape([tk, kvh, hd]).swap_dims(0, 1);
-            let pv = p.reshape([kvh, rep * tq, tk]).matmul(vv).reshape([heads, tq, hd]);
+            let pv = probe::mm3(probe::bf(p.reshape([kvh, rep * tq, tk]), probe::get(probe::P) == 1), vv).reshape([heads, tq, hd]);
             o = o * alpha + pv;
             m = m_new;
         }
@@ -314,12 +319,54 @@ fn attend_blocks(
         let tq = query_tile.min(t - i0);
         let p0 = first + i0;
         let runs = visible_runs(&held, a.window, p0, tq);
-        let table = rel.clone().slice([i0 * heads..(i0 + tq) * heads, 0..d_rel]).matmul(rel_proj.clone());
+        let table = probe::bias(rel.clone().slice([i0 * heads..(i0 + tq) * heads, 0..d_rel]), rel_proj.clone());
         let (q_h, _) = handle_of_any(q.clone().slice([i0..i0 + tq, 0..heads * hd]));
         let rel_h = handle_of(table);
         let sink_h = handle_of(sinks.clone().slice([i0..i0 + tq, 0..heads]));
         let out = attend_mma::attend_mma_launch(
             &client, &q_h, &runs, &rel_h, &sink_h, tq, p0, heads, a.kv_heads, hd, a.rel_extent, a.window, scale,
+        );
+        outs.push(tensor_of(client.clone(), dev.clone(), out, tq, heads * hd));
+        i0 += tq;
+    }
+    if outs.len() == 1 { outs.pop().expect("one block") } else { Tensor::cat(outs, 0) }
+}
+
+fn kv_elem() -> KvElem {
+    if probe::get(probe::KVT) == 1 { KvElem::F32 } else { KvElem::Bf16 }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_flash_long(
+    a: &AttnShape,
+    q: Tensor<Bk, 3>,
+    rel: Tensor<Bk, 2>,
+    rel_proj: &Tensor<Bk, 2>,
+    sinks: Tensor<Bk, 2>,
+    kv: &Kv,
+    first: usize,
+    query_tile: usize,
+) -> Tensor<Bk, 2> {
+    let [t, heads, hd] = q.dims();
+    let [_, d_rel] = rel.dims();
+    let dev = q.device();
+    let client = client_of(&q);
+    let q = q.reshape([t, heads * hd]);
+    let held = held_segments(kv);
+    let scale = (hd as f32).powf(-0.5);
+    let mut outs = Vec::new();
+    let mut i0 = 0;
+    while i0 < t {
+        let tq = query_tile.min(t - i0);
+        let p0 = first + i0;
+        let runs = visible_runs(&held, a.window, p0, tq);
+        let table = probe::bias(rel.clone().slice([i0 * heads..(i0 + tq) * heads, 0..d_rel]), rel_proj.clone());
+        let q_h = handle_of(q.clone().slice([i0..i0 + tq, 0..heads * hd]));
+        let rel_h = handle_of(table);
+        let sink_h = handle_of(sinks.clone().slice([i0..i0 + tq, 0..heads]));
+        let rows = flash::prefill_rows(heads / a.kv_heads);
+        let out = flash::flash_attention_launch_sinked(
+            &client, &q_h, &runs, &rel_h, &sink_h, kv_elem(), tq, p0, heads, a.kv_heads, hd, a.rel_extent, a.window, scale, rows,
         );
         outs.push(tensor_of(client.clone(), dev.clone(), out, tq, heads * hd));
         i0 += tq;
@@ -343,7 +390,7 @@ fn held_segments(kv: &Kv) -> Vec<Held> {
             let [rows, _] = k.dims();
             let (k, dt) = handle_of_any(k.clone());
             let (v, _) = handle_of_any(v.clone());
-            assert_eq!(dt, DType::BF16, "the cache holds BF16");
+            let _ = dt;
             Held { k, v, rows, base, filled }
         })
         .collect()
@@ -387,7 +434,7 @@ fn attend_fused(
     let [t, heads, hd] = q.dims();
     let dev = q.device();
     let client = client_of(&q);
-    let table = rel.matmul(rel_proj.clone());
+    let table = probe::bias(rel, rel_proj.clone());
     let q_h = handle_of(q.reshape([t, heads * hd]));
     let rel_h = handle_of(table);
     let sink_h = handle_of(sinks);
@@ -395,7 +442,7 @@ fn attend_fused(
     let runs = visible_runs(&held, a.window, first, t);
     let scale = (hd as f32).powf(-0.5);
     let out = flash::flash_attention_launch_sinked(
-        &client, &q_h, &runs, &rel_h, &sink_h, KvElem::Bf16, t, first, heads, a.kv_heads, hd, a.rel_extent, a.window, scale,
+        &client, &q_h, &runs, &rel_h, &sink_h, kv_elem(), t, first, heads, a.kv_heads, hd, a.rel_extent, a.window, scale,
         rows,
     );
     tensor_of(client, dev, out, t, heads * hd)

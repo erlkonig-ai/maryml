@@ -65,6 +65,8 @@ pub mod release;
 pub mod import;
 pub mod schedule;
 #[cfg(feature = "inkling-cuda")]
+pub mod probe;
+#[cfg(feature = "inkling-cuda")]
 pub mod attend;
 #[cfg(feature = "inkling-cuda")]
 mod attend_mma;
