@@ -538,6 +538,12 @@ required-features = ["inkling2-session"]
 name = "inkling2_attention_check"
 required-features = ["inkling2-session", "inkling2-head-check"]
 
+# Teacher-forced NLL of fixed conversations under a Mini session, in the decode
+# and the batched shape; also scores inkling2_attention_check rows on the same calls.
+[[bin]]
+name = "inkling2_score"
+required-features = ["inkling2-session", "inkling2-head-check"]
+
 # Inkling 2 Mini from the embedding through layer 5, chained, from a pile root,
 # against transformers' own run of the same layers (golden/capture_inkling2_chain5.py).
 [[bin]]
