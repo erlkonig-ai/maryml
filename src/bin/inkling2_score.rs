@@ -45,7 +45,7 @@ use mary::model_collection::parse_collection_handle;
 use mary::models::inkling::seam::{Bk, client_of, pool_reserved};
 use mary::models::inkling2_loop::chat::{ChatCodec, Effort, History, Marker, Message, Tools};
 use mary::models::inkling2_loop::pile::MiniRoot;
-use mary::models::inkling2_loop::session::{MAX_LOGIT_ROWS, MiniModel, MiniOptions, MiniSession, Rows};
+use mary::models::inkling2_loop::session::{MAX_LOGIT_ROWS, MiniModel, MiniSession, Rows};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use triblespace::prelude::Id;
@@ -212,7 +212,7 @@ fn run(args: &[String]) {
     let root = Id::from_hex(root).expect("root must be a 32-hex id");
     let lane = std::env::var("MINI_MOE").unwrap_or_else(|_| "grouped".into());
     let t0 = Instant::now();
-    let model = Arc::new(MiniModel::open(pile.as_ref(), collection, root, MiniOptions::default()).expect("open the model"));
+    let model = Arc::new(MiniModel::open(pile.as_ref(), collection, root).expect("open the model"));
     let bind_s = t0.elapsed().as_secs_f64();
     let client = client_of(&Tensor::<Bk, 1>::zeros([1], &Default::default()));
     let (gpu_bound, pool_bound) = (gpu_mib(), pool_reserved(&client));
@@ -305,6 +305,7 @@ fn rows(args: &[String]) {
 }
 
 fn main() {
+    mary::models::inkling::pool::choose_memory_config();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("render") if args.len() >= 7 => render(&args[2..]),
