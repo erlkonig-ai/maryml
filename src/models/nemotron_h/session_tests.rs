@@ -62,7 +62,11 @@ fn full_config(capacity: usize) -> TextConfig {
 }
 
 fn full_limits(capacity: usize) -> Limits {
-    Limits { capacity, max_resident_bytes: 96 << 30, max_chunk_bytes: 6 << 30 }
+    Limits {
+        capacity,
+        max_resident_bytes: 96 << 30,
+        max_chunk_bytes: 6 << 30,
+    }
 }
 
 #[test]
@@ -70,33 +74,66 @@ fn session_host_prefix_admission_counts_shared_boundary_and_only_private_suffix(
     let c = full_config(1 << 20);
     // The exact minimum resident allowance at 1M: the whole model, bank included,
     // with 8 layers of NVFP4 K/V at 288 bytes per token each.
-    let l = Limits { capacity: 1 << 20, max_resident_bytes: 74_119_106_880, max_chunk_bytes: usize::MAX };
-    assert!(prefix_admission(&c, Limits { max_resident_bytes: l.max_resident_bytes - 1, ..l },
-        786_432 + 17, 786_432).is_err());
+    let l = Limits {
+        capacity: 1 << 20,
+        max_resident_bytes: 74_119_106_880,
+        max_chunk_bytes: usize::MAX,
+    };
+    assert!(
+        prefix_admission(
+            &c,
+            Limits {
+                max_resident_bytes: l.max_resident_bytes - 1,
+                ..l
+            },
+            786_432 + 17,
+            786_432
+        )
+        .is_err()
+    );
     let p = prefix_admission(&c, l, 786_432 + 17, 786_432).unwrap();
     assert_eq!(p.after_advance.shared_kv_bytes, 786_432 * 8 * 288);
     assert_eq!(p.after_advance.private_kv_bytes, 262_144 * 8 * 288);
     assert_eq!(p.after_advance.shared_mamba_bytes, 171_048_960);
     assert_eq!(p.after_advance.private_mamba_bytes, 171_048_960);
-    assert_eq!(resident_ownership(&c, l).unwrap().expert_bank_bytes, 63_417_876_480);
-    assert_eq!(p.suffix.unwrap().device_working_bytes,
-        planned_prefix_chunk_bytes(&c, l, 786_432, 17, 786_432).unwrap());
+    assert_eq!(
+        resident_ownership(&c, l).unwrap().expert_bank_bytes,
+        63_417_876_480
+    );
+    assert_eq!(
+        p.suffix.unwrap().device_working_bytes,
+        planned_prefix_chunk_bytes(&c, l, 786_432, 17, 786_432).unwrap()
+    );
     // Diagnostic from the actual planner, not a measured allocation.
     // Reset retains the prefix while replacing private buffers; 2C bounds KV
     // overlap including an old tensor during replacement, before pool overhead.
-    println!("PREFIX_ALLOCATION {}", json!({
-        "scope": "synthetic_full_geometry_logical_payload_not_physical_peak",
-        "capacity": l.capacity, "prefix_tokens": p.after_advance.prefix_tokens,
-        "seed_tokens": p.seed.tokens, "seed_working_bytes": p.seed.device_working_bytes,
-        "suffix_tokens": p.suffix.unwrap().tokens,
-        "suffix_working_bytes": p.suffix.unwrap().device_working_bytes,
-        "shared_kv_bytes": p.after_advance.shared_kv_bytes,
-        "private_kv_bytes": p.after_advance.private_kv_bytes,
-        "extra_retained_mamba_bytes": p.after_advance.shared_mamba_bytes,
-        "cold_miss_kv_overlap_conservative_bytes": 2 * (p.after_advance.shared_kv_bytes + p.after_advance.private_kv_bytes),
-    }));
-    assert_eq!(prefix_admission(&c, l, l.capacity, l.capacity).unwrap().after_advance.private_kv_bytes, 0);
-    assert!(prefix_admission(&c, l, l.capacity, l.capacity).unwrap().suffix.is_none());
+    println!(
+        "PREFIX_ALLOCATION {}",
+        json!({
+            "scope": "synthetic_full_geometry_logical_payload_not_physical_peak",
+            "capacity": l.capacity, "prefix_tokens": p.after_advance.prefix_tokens,
+            "seed_tokens": p.seed.tokens, "seed_working_bytes": p.seed.device_working_bytes,
+            "suffix_tokens": p.suffix.unwrap().tokens,
+            "suffix_working_bytes": p.suffix.unwrap().device_working_bytes,
+            "shared_kv_bytes": p.after_advance.shared_kv_bytes,
+            "private_kv_bytes": p.after_advance.private_kv_bytes,
+            "extra_retained_mamba_bytes": p.after_advance.shared_mamba_bytes,
+            "cold_miss_kv_overlap_conservative_bytes": 2 * (p.after_advance.shared_kv_bytes + p.after_advance.private_kv_bytes),
+        })
+    );
+    assert_eq!(
+        prefix_admission(&c, l, l.capacity, l.capacity)
+            .unwrap()
+            .after_advance
+            .private_kv_bytes,
+        0
+    );
+    assert!(
+        prefix_admission(&c, l, l.capacity, l.capacity)
+            .unwrap()
+            .suffix
+            .is_none()
+    );
     for (prompt, prefix) in [(0, 0), (1, 0), (2, 3), (l.capacity + 1, 1), (1, usize::MAX)] {
         assert!(prefix_admission(&c, l, prompt, prefix).is_err());
     }
@@ -108,33 +145,85 @@ fn session_host_prefix_admission_counts_shared_boundary_and_only_private_suffix(
 #[test]
 fn session_host_prefill_full_window_pages_and_allocation_inventory() {
     let c = full_config(1 << 20);
-    let l = Limits { capacity: 1 << 20, max_resident_bytes: 74_119_106_880,
-        max_chunk_bytes: usize::MAX };
+    let l = Limits {
+        capacity: 1 << 20,
+        max_resident_bytes: 74_119_106_880,
+        max_chunk_bytes: usize::MAX,
+    };
     // No pending expert pair: each total is 3_096_584 below its cached-era
     // figure. The B4 attention tile (57_933_824 at T256) no longer sets the
     // tile workspace: 8_391_680 outer + 60_047_360, a Mamba/MoE tile's.
     for (tokens, pages, hidden, latent, accumulator, total) in [
-        (785_039, 3, 6_431_039_488, 1_607_759_872, 3_215_519_744, 11_322_758_144),
-        (1_048_576, 4, 8_589_934_592, 2_147_483_648, 4_294_967_296, 15_100_824_576),
+        (
+            785_039,
+            3,
+            6_431_039_488,
+            1_607_759_872,
+            3_215_519_744,
+            11_322_758_144,
+        ),
+        (
+            1_048_576,
+            4,
+            8_589_934_592,
+            2_147_483_648,
+            4_294_967_296,
+            15_100_824_576,
+        ),
     ] {
         let a = prefill_admission(&c, l, 0, tokens).unwrap();
         assert!(a.layer_major);
-        assert_eq!((a.hidden_pages, a.hidden_bytes, a.latent_bytes, a.accumulator_bytes),
-            (pages, hidden, latent, accumulator));
+        assert_eq!(
+            (
+                a.hidden_pages,
+                a.hidden_bytes,
+                a.latent_bytes,
+                a.accumulator_bytes
+            ),
+            (pages, hidden, latent, accumulator)
+        );
         assert_eq!(a.largest_hidden_page_bytes, 1 << 31);
         assert_eq!(a.tile_workspace_bytes, 68_439_040);
         assert_eq!(a.pending_expert_bytes, 0);
         assert_eq!(a.device_working_bytes, total);
-        assert_eq!(a.host_routing_bytes, tokens * 272 + tokens.div_ceil(64) * 512 * 8);
-        assert!(prefill_admission(&c, Limits { max_chunk_bytes: total, ..l }, 0, tokens).is_ok());
-        assert!(prefill_admission(&c, Limits { max_chunk_bytes: total - 1, ..l }, 0, tokens).is_err());
+        assert_eq!(
+            a.host_routing_bytes,
+            tokens * 272 + tokens.div_ceil(64) * 512 * 8
+        );
+        assert!(
+            prefill_admission(
+                &c,
+                Limits {
+                    max_chunk_bytes: total,
+                    ..l
+                },
+                0,
+                tokens
+            )
+            .is_ok()
+        );
+        assert!(
+            prefill_admission(
+                &c,
+                Limits {
+                    max_chunk_bytes: total - 1,
+                    ..l
+                },
+                0,
+                tokens
+            )
+            .is_err()
+        );
     }
     let tail = prefill_admission(&c, l, 7, prefill::PAGE_ROWS + 1).unwrap();
     assert_eq!(tail.hidden_pages, 2);
     assert_eq!(tail.hidden_bytes, (prefill::PAGE_ROWS + 1) * H * 2);
     let short = prefill_admission(&c, l, 17, 256).unwrap();
     assert!(!short.layer_major);
-    assert_eq!(short.device_working_bytes, planned_chunk_bytes(&c, l, 17, 256).unwrap());
+    assert_eq!(
+        short.device_working_bytes,
+        planned_chunk_bytes(&c, l, 17, 256).unwrap()
+    );
     for (start, tokens) in [(0, 0), (l.capacity, 1), (usize::MAX, 2), (1, l.capacity)] {
         assert!(prefill_admission(&c, l, start, tokens).is_err());
     }
@@ -146,13 +235,19 @@ fn session_host_full_tile_chunk_and_span_budgets() {
     // cannot hide stale native split accounting in the aggregate planners.
     let mut c = full_config(1 << 20);
     c.layers_block_type = vec![LayerKind::Attention];
-    let l = Limits { max_chunk_bytes: usize::MAX, ..full_limits(1 << 20) };
+    let l = Limits {
+        max_chunk_bytes: usize::MAX,
+        ..full_limits(1 << 20)
+    };
     // B4 at every T: 8 key splits at T256 here, 8 + 1 over the prefix.
     for (prefix, chunk_bytes, span_bytes, tile_bytes) in [
         (0, 69_219_328, 68_430_848, 66_325_504),
         (524_032, 73_479_168, 72_690_688, 70_585_344),
     ] {
-        assert_eq!(planned_prefix_chunk_bytes(&c, l, 524_032, 256, prefix).unwrap(), chunk_bytes);
+        assert_eq!(
+            planned_prefix_chunk_bytes(&c, l, 524_032, 256, prefix).unwrap(),
+            chunk_bytes
+        );
         let short = prefill::admission_with_prefix(&c, l, 524_032, 256, prefix).unwrap();
         assert!(!short.layer_major);
         assert_eq!(short.device_working_bytes, chunk_bytes);
@@ -162,10 +257,32 @@ fn session_host_full_tile_chunk_and_span_budgets() {
         assert_eq!(span.device_working_bytes, span_bytes);
         assert_eq!(span.hidden_bytes, 257 * H * 2);
         for (tokens, exact) in [(256, chunk_bytes), (257, span_bytes)] {
-            assert!(prefill::admission_with_prefix(&c,
-                Limits { max_chunk_bytes: exact, ..l }, 524_032, tokens, prefix).is_ok());
-            assert!(prefill::admission_with_prefix(&c,
-                Limits { max_chunk_bytes: exact - 1, ..l }, 524_032, tokens, prefix).is_err());
+            assert!(
+                prefill::admission_with_prefix(
+                    &c,
+                    Limits {
+                        max_chunk_bytes: exact,
+                        ..l
+                    },
+                    524_032,
+                    tokens,
+                    prefix
+                )
+                .is_ok()
+            );
+            assert!(
+                prefill::admission_with_prefix(
+                    &c,
+                    Limits {
+                        max_chunk_bytes: exact - 1,
+                        ..l
+                    },
+                    524_032,
+                    tokens,
+                    prefix
+                )
+                .is_err()
+            );
         }
     }
 }
@@ -176,22 +293,50 @@ fn session_host_prefill_covers_actual_prefix_tile_peak() {
     // 8192-row prefix: 9 partial slots, against at most 8 at capacity 65536.
     let mut c = full_config(65536);
     c.layers_block_type = vec![LayerKind::Attention];
-    let l = Limits { max_chunk_bytes: usize::MAX, ..full_limits(65536) };
-    let earlier = layer_prefix_working_bytes(&c, l, 8192, 256, &LayerKind::Attention, 8192).unwrap();
-    let final_width_peak = (1..=256).map(|t| layer_prefix_working_bytes(&c, l,
-        65536 - t, t, &LayerKind::Attention, 8192).unwrap()).max().unwrap();
-    assert!(earlier > final_width_peak, "actual earlier tile must not be hidden by final-width scan");
+    let l = Limits {
+        max_chunk_bytes: usize::MAX,
+        ..full_limits(65536)
+    };
+    let earlier =
+        layer_prefix_working_bytes(&c, l, 8192, 256, &LayerKind::Attention, 8192).unwrap();
+    let final_width_peak = (1..=256)
+        .map(|t| {
+            layer_prefix_working_bytes(&c, l, 65536 - t, t, &LayerKind::Attention, 8192).unwrap()
+        })
+        .max()
+        .unwrap();
+    assert!(
+        earlier > final_width_peak,
+        "actual earlier tile must not be hidden by final-width scan"
+    );
     let a = prefill::admission_with_prefix(&c, l, 8192, 65536 - 8192, 8192).unwrap();
     let outer = bytes(&[MAX_CHUNK, H], 8).unwrap() + bytes(&[MAX_CHUNK], 12).unwrap();
     assert!(a.tile_workspace_bytes >= outer + earlier);
-    assert!(prefill::admission_with_prefix(&c,
-        Limits { max_chunk_bytes: a.device_working_bytes - 1, ..l },
-        8192, 65536 - 8192, 8192).is_err());
+    assert!(
+        prefill::admission_with_prefix(
+            &c,
+            Limits {
+                max_chunk_bytes: a.device_working_bytes - 1,
+                ..l
+            },
+            8192,
+            65536 - 8192,
+            8192
+        )
+        .is_err()
+    );
     let whole = prefix_admission(&c, l, 65536, 8192).unwrap();
-    assert_eq!(whole.suffix.unwrap().device_working_bytes, a.device_working_bytes);
+    assert_eq!(
+        whole.suffix.unwrap().device_working_bytes,
+        a.device_working_bytes
+    );
     let cold = admission(&c, l, 4096).unwrap();
-    assert_eq!(cold.prefill.device_working_bytes,
-        prefill_admission(&c, l, 0, 4096).unwrap().device_working_bytes);
+    assert_eq!(
+        cold.prefill.device_working_bytes,
+        prefill_admission(&c, l, 0, 4096)
+            .unwrap()
+            .device_working_bytes
+    );
 }
 
 #[test]
@@ -212,23 +357,35 @@ fn session_host_shared_ownership_counts_the_bank_once() {
         let admitted = admission(&c, full_limits(capacity), 1).unwrap();
         assert_eq!(admitted.expert_cache_pairs_per_moe, moe::EXPERTS);
         assert_eq!(admitted.expert_cache_bytes, ownership.expert_bank_bytes);
-        assert_eq!(ownership.fixed_model_bytes - ownership.expert_bank_bytes
-            + ownership.private_state_bytes, admitted.base_resident_bytes);
-        assert_eq!(ownership.fixed_model_bytes + ownership.private_state_bytes,
-            admitted.resident_bytes);
+        assert_eq!(
+            ownership.fixed_model_bytes - ownership.expert_bank_bytes
+                + ownership.private_state_bytes,
+            admitted.base_resident_bytes
+        );
+        assert_eq!(
+            ownership.fixed_model_bytes + ownership.private_state_bytes,
+            admitted.resident_bytes
+        );
     }
     // Two Sessions of unequal context share the fixed operands and the bank.
     let combined = small.fixed_model_bytes + small.private_state_bytes + large.private_state_bytes;
     assert_eq!(combined, 72_482_935_104);
     let base = resident_bytes(&c, full_limits(2048)).unwrap();
     assert_eq!(base, 71_707_906_368);
-    let rejected = Limits { max_resident_bytes: base - 1, ..full_limits(2048) };
-    assert_eq!(resident_ownership(&c, rejected).unwrap_err(),
-        admission(&c, rejected, 1).unwrap_err());
+    let rejected = Limits {
+        max_resident_bytes: base - 1,
+        ..full_limits(2048)
+    };
+    assert_eq!(
+        resident_ownership(&c, rejected).unwrap_err(),
+        admission(&c, rejected, 1).unwrap_err()
+    );
     let mut invalid = c;
     invalid.vocab_size = usize::MAX - 7;
-    assert_eq!(resident_ownership(&invalid, full_limits(2048)).unwrap_err(),
-        admission(&invalid, full_limits(2048), 1).unwrap_err());
+    assert_eq!(
+        resident_ownership(&invalid, full_limits(2048)).unwrap_err(),
+        admission(&invalid, full_limits(2048), 1).unwrap_err()
+    );
 }
 
 #[test]
@@ -238,6 +395,7 @@ fn session_host_real_owners_satisfy_thread_bounds() {
     type Store = triblespace::core::repo::pile::PileSnapshot;
     shared::<DeviceModel<Store>>();
     shared::<Prefix<Store>>();
+    shared::<super::super::vision::NemotronVisionTower>();
     send::<Session<Store>>();
     #[cfg(feature = "tokenizer")]
     send::<super::super::generation::Generator<Store>>();
@@ -251,10 +409,13 @@ fn session_host_execution_stream_scope_restores_after_return_and_unwind() {
     assert_ne!(owner, caller);
     owner.executes(|| assert_eq!(StreamId::current(), owner));
     assert_eq!(StreamId::current(), caller);
-    assert!(std::panic::catch_unwind(|| owner.executes(|| {
-        assert_eq!(StreamId::current(), owner);
-        panic!("synthetic session unwind");
-    })).is_err());
+    assert!(
+        std::panic::catch_unwind(|| owner.executes(|| {
+            assert_eq!(StreamId::current(), owner);
+            panic!("synthetic session unwind");
+        }))
+        .is_err()
+    );
     assert_eq!(StreamId::current(), caller);
 }
 
@@ -272,20 +433,34 @@ fn session_host_upload_fault_is_a_checked_descriptor_rejection() {
     assert_eq!(shape.len(), strides.len());
     assert_eq!(shape.iter().product::<usize>(), 4);
     // This is a defined false return, not the validator's malformed-rank panic.
-    assert!(!cubecl::zspace::striding::has_pitched_row_major_strides(&shape, &strides));
+    assert!(!cubecl::zspace::striding::has_pitched_row_major_strides(
+        &shape, &strides
+    ));
 }
 
 pub(super) fn enqueue_rejected_upload(device: &CudaDevice, handle: cubecl::server::Handle) {
-    use cubecl::{device::Device, device_handle::DeviceHandle, server::{ComputeServer, CopyDescriptor}};
+    use cubecl::{
+        device::Device,
+        device_handle::DeviceHandle,
+        server::{ComputeServer, CopyDescriptor},
+    };
     assert!(handle.size() >= 4);
     let stream = StreamId::current();
     assert_eq!(handle.stream, stream);
     let (shape, strides) = rejected_upload_layout();
     let descriptor = CopyDescriptor::new(handle.binding(), shape, strides, 1);
     let service = DeviceHandle::<<CudaRuntime as Runtime>::Server>::new(device.to_id());
-    service.submit_blocking(move |server| {
-        server.write(vec![(descriptor, cubecl::bytes::Bytes::from_bytes_vec(vec![1, 2, 3, 4]))], stream);
-    }).unwrap();
+    service
+        .submit_blocking(move |server| {
+            server.write(
+                vec![(
+                    descriptor,
+                    cubecl::bytes::Bytes::from_bytes_vec(vec![1, 2, 3, 4]),
+                )],
+                stream,
+            );
+        })
+        .unwrap();
 }
 
 #[path = "session_prefix_tests.rs"]
@@ -320,10 +495,23 @@ fn session_host_geometry_and_aggregate_admission() {
 fn session_host_bank_full_geometry_minimum_resident_limit() {
     for (capacity, minimum) in [(2048, 71_707_906_368), (1 << 20, 74_119_106_880)] {
         let c = full_config(capacity);
-        let l = Limits { capacity, max_resident_bytes: minimum, max_chunk_bytes: 6 << 30 };
+        let l = Limits {
+            capacity,
+            max_resident_bytes: minimum,
+            max_chunk_bytes: 6 << 30,
+        };
         validate_config(&c, l).unwrap();
         assert_eq!(resident_bytes(&c, l).unwrap(), minimum);
-        assert!(resident_bytes(&c, Limits { max_resident_bytes: minimum - 1, ..l }).is_err());
+        assert!(
+            resident_bytes(
+                &c,
+                Limits {
+                    max_resident_bytes: minimum - 1,
+                    ..l
+                }
+            )
+            .is_err()
+        );
     }
 }
 
@@ -372,7 +560,10 @@ fn session_host_admission_partial_last_chunk_and_attention_split_boundaries() {
         (512, 4_956_075_008),
         (513, 4_956_075_008),
     ] {
-        assert_eq!(admission(&c, l, tokens).unwrap().max_prompt_chunk_bytes, expected);
+        assert_eq!(
+            admission(&c, l, tokens).unwrap().max_prompt_chunk_bytes,
+            expected
+        );
     }
     // Max-capacity accounting considers decode too, at its latest start.
     assert_eq!(planned_chunk_bytes(&c, l, 2047, 1).unwrap(), 216_709_508);
@@ -403,13 +594,35 @@ fn session_host_admission_budget_boundaries_precede_any_session() {
     let span = admission(&c, l, 511).unwrap();
     assert!(span.max_prompt_chunk_bytes > l.max_chunk_bytes);
     assert!(span.prefill.device_working_bytes < l.max_chunk_bytes);
-    let span_exact = Limits { max_chunk_bytes: span.prefill.device_working_bytes, ..l };
+    let span_exact = Limits {
+        max_chunk_bytes: span.prefill.device_working_bytes,
+        ..l
+    };
     assert!(admission(&c, span_exact, 511).is_ok());
-    assert!(admission(&c, Limits { max_chunk_bytes: span_exact.max_chunk_bytes - 1, ..l }, 511).is_err());
+    assert!(
+        admission(
+            &c,
+            Limits {
+                max_chunk_bytes: span_exact.max_chunk_bytes - 1,
+                ..l
+            },
+            511
+        )
+        .is_err()
+    );
     l.max_chunk_bytes -= 1;
     assert!(admission(&c, l, 256).is_err());
-    assert!(admission(&full_config(1048576), Limits { max_resident_bytes: 74_119_106_879,
-        ..full_limits(1048576) }, 1).is_err());
+    assert!(
+        admission(
+            &full_config(1048576),
+            Limits {
+                max_resident_bytes: 74_119_106_879,
+                ..full_limits(1048576)
+            },
+            1
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -508,7 +721,10 @@ fn session_host_complete_typed_expert_survives_merged_alternatives() {
     assert!(pile::nvfp4_expert_minimum(&snapshot, *layer, 8).is_none());
     // The bank loader's provider holds its attributes across lookups; compare
     // its selected operands with the standalone fresh-attribute path.
-    let binding = moe::SourceBinding { model_root: *layer, layer: *layer };
+    let binding = moe::SourceBinding {
+        model_root: *layer,
+        layer: *layer,
+    };
     let provider = source::NativeExperts::new(&snapshot, binding);
     for _ in 0..2 {
         moe::ExpertProvider::with_expert(&provider, 7, |pair| {
@@ -516,10 +732,14 @@ fn session_host_complete_typed_expert_survives_merged_alternatives() {
             for (selected, original) in [(&pair.up, &up), (&pair.down, &down)] {
                 assert_eq!(selected.operation, original.operation);
                 assert_eq!(selected.payload, &original.weight.payload()[..]);
-                assert_eq!(&selected.input_scale.to_le_bytes()[..], &original.input_scale.payload()[..]);
+                assert_eq!(
+                    &selected.input_scale.to_le_bytes()[..],
+                    &original.input_scale.payload()[..]
+                );
             }
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
     }
     assert!(moe::ExpertProvider::with_expert(&provider, 8, |_| Ok(())).is_err());
 
@@ -558,7 +778,10 @@ fn session_host_complete_typed_expert_survives_merged_alternatives() {
     );
     let provider = source::NativeExperts::new(&snapshot, binding);
     let reused_error = moe::ExpertProvider::with_expert(&provider, 8, |_| Ok(())).unwrap_err();
-    let fresh_error = pile::nvfp4_expert_minimum(&snapshot, *layer, 8).unwrap().err().unwrap();
+    let fresh_error = pile::nvfp4_expert_minimum(&snapshot, *layer, 8)
+        .unwrap()
+        .err()
+        .unwrap();
     assert_eq!(reused_error, fresh_error.to_string());
 }
 
@@ -627,18 +850,43 @@ fn sparse_bf(n: usize, k: usize) -> Vec<u8> {
     }
     v
 }
-pub(in crate::models::nemotron_h) fn fixture() -> (Arc<ModelSnapshot<impl BlobStoreGet + Send + Sync>>, Source, Vec<Id>) {
+pub(in crate::models::nemotron_h) fn fixture() -> (
+    Arc<ModelSnapshot<impl BlobStoreGet + Send + Sync>>,
+    Source,
+    Vec<Id>,
+) {
     fixture_capacity(8)
 }
-pub(in crate::models::nemotron_h) fn fixture_capacity(capacity: usize) -> (Arc<ModelSnapshot<impl BlobStoreGet + Send + Sync>>, Source, Vec<Id>) {
+pub(in crate::models::nemotron_h) fn fixture_capacity(
+    capacity: usize,
+) -> (
+    Arc<ModelSnapshot<impl BlobStoreGet + Send + Sync>>,
+    Source,
+    Vec<Id>,
+) {
     fixture_experts(capacity, 512)
 }
 /// `experts` below 512 leaves the bank incomplete, so loading must refuse.
-fn fixture_experts(capacity: usize, experts: u64) -> (Arc<ModelSnapshot<impl BlobStoreGet + Send + Sync>>, Source, Vec<Id>) {
+fn fixture_experts(
+    capacity: usize,
+    experts: u64,
+) -> (
+    Arc<ModelSnapshot<impl BlobStoreGet + Send + Sync>>,
+    Source,
+    Vec<Id>,
+) {
     fixture_layers(capacity, experts, None)
 }
 /// The synthetic hybrid with an explicit layer list (e.g. a MoE in the middle).
-fn fixture_layers(capacity: usize, experts: u64, kinds: Option<&[&str]>) -> (Arc<ModelSnapshot<impl BlobStoreGet + Send + Sync>>, Source, Vec<Id>) {
+fn fixture_layers(
+    capacity: usize,
+    experts: u64,
+    kinds: Option<&[&str]>,
+) -> (
+    Arc<ModelSnapshot<impl BlobStoreGet + Send + Sync>>,
+    Source,
+    Vec<Id>,
+) {
     let mut repo = MemoryRepo::default();
     let key = SigningKey::generate(&mut rand::rngs::OsRng);
     let policy = CollectionPolicy::new(
@@ -753,8 +1001,7 @@ fn fixture_layers(capacity: usize, experts: u64, kinds: Option<&[&str]>) -> (Arc
     members += operation::<BF16, 1>(&mut repo, "final-norm", [H as u64], bf(1.0, H));
     members += dense(&mut repo, "lm-head", 32, H);
     let mut facts = Fragment::empty();
-    let config =
-        jsonfacts::save_json(&json!({"text":value}), &mut repo, &mut facts).unwrap();
+    let config = jsonfacts::save_json(&json!({"text":value}), &mut repo, &mut facts).unwrap();
     members += entity! {attrs::kind:"nemotron-h-config",attrs::member:config};
     // A source-binding fixture only; this milestone does not rebuild a codec.
     let base = *genid();
@@ -871,17 +1118,26 @@ fn session_gpu_three_kind_native_chain() {
 #[ignore = "reserved CUDA: synthetic layer-major equivalence/cancellation/poison/reset, not model acceptance"]
 fn session_gpu_layer_major_prefill_publication_and_failure_owners() {
     let (snapshot, source, layers) = fixture_capacity(260);
-    let limits = Limits { capacity: 260, max_chunk_bytes: 256 << 20, ..limits() };
-    let mut session = Session::from_snapshot(snapshot, source, &layers,
-        CudaDevice { index: 0 }, limits).unwrap();
+    let limits = Limits {
+        capacity: 260,
+        max_chunk_bytes: 256 << 20,
+        ..limits()
+    };
+    let mut session =
+        Session::from_snapshot(snapshot, source, &layers, CudaDevice { index: 0 }, limits).unwrap();
     let prompt: Vec<_> = (0..257).map(|i| [1, 5, 7][i % 3]).collect();
     session.append_ids(&[9]).unwrap();
-    for tile in prompt.chunks(MAX_CHUNK) { session.append_ids(tile).unwrap(); }
+    for tile in prompt.chunks(MAX_CHUNK) {
+        session.append_ids(tile).unwrap();
+    }
     let expected = session.last_logits().unwrap().values.to_vec();
     let expected_state = state_bytes(&session);
     session.reset().unwrap();
     session.append_ids(&[9]).unwrap();
-    assert_eq!(session.prefill_ids(&prompt, &mut || false).unwrap(), PrefillOutcome::Completed);
+    assert_eq!(
+        session.prefill_ids(&prompt, &mut || false).unwrap(),
+        PrefillOutcome::Completed
+    );
     assert_eq!(session.committed_ids(), [vec![9], prompt.clone()].concat());
     assert!(session.span_pending.is_none() && session.pending.is_empty());
     assert_eq!(state_bytes(&session), expected_state);
@@ -894,7 +1150,10 @@ fn session_gpu_layer_major_prefill_publication_and_failure_owners() {
     session.reset().unwrap();
     session.append_ids(&[9]).unwrap();
     let old_state = state_bytes(&session);
-    assert_eq!(session.prefill_ids(&prompt, &mut || true).unwrap(), PrefillOutcome::Cancelled);
+    assert_eq!(
+        session.prefill_ids(&prompt, &mut || true).unwrap(),
+        PrefillOutcome::Cancelled
+    );
     assert_eq!(session.status(), Status::Ready);
     assert_eq!(session.committed_ids(), [9]);
     assert_eq!(state_bytes(&session), old_state);
@@ -902,8 +1161,15 @@ fn session_gpu_layer_major_prefill_publication_and_failure_owners() {
     // It retains owners and cannot expose
     // the diagnostic old prefix as a reusable context.
     let mut polls = 0;
-    assert_eq!(session.prefill_ids(&prompt, &mut || { polls += 1; polls == 7 }).unwrap(),
-        PrefillOutcome::Cancelled);
+    assert_eq!(
+        session
+            .prefill_ids(&prompt, &mut || {
+                polls += 1;
+                polls == 7
+            })
+            .unwrap(),
+        PrefillOutcome::Cancelled
+    );
     match &session.layers[0].mixer {
         Mixer::Mamba(m) => assert_eq!(m.committed.as_ref().unwrap().attended(), 257),
         _ => panic!("fixture begins with Mamba"),
@@ -915,8 +1181,9 @@ fn session_gpu_layer_major_prefill_publication_and_failure_owners() {
     session.reset().unwrap();
     for fault in [Fault::AfterLayer(1), Fault::PanicAfterLayer(1)] {
         session.fault = Some(fault);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
-            session.prefill_ids(&prompt, &mut || false)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session.prefill_ids(&prompt, &mut || false)
+        }));
         match fault {
             Fault::PanicAfterLayer(_) => assert!(result.is_err()),
             _ => assert!(result.unwrap().is_err()),
@@ -926,7 +1193,10 @@ fn session_gpu_layer_major_prefill_publication_and_failure_owners() {
         assert!(session.span_pending.is_some());
         session.fault = Some(Fault::Reset);
         assert!(session.reset().is_err());
-        assert!(session.span_pending.is_some(), "uncertain reset retains span owners");
+        assert!(
+            session.span_pending.is_some(),
+            "uncertain reset retains span owners"
+        );
         session.fault = None;
         session.reset().unwrap();
         assert!(session.span_pending.is_none());
@@ -941,7 +1211,13 @@ pub(super) fn state_bytes<S: BlobStoreGet>(session: &Session<S>) -> Vec<Vec<u8>>
                 Mixer::Mamba(m) => {
                     if let Some(state) = &m.committed {
                         for tensor in [state.conv(), state.recurrent()] {
-                            result.push(tensor.client.read_one(tensor.handle.clone()).unwrap().to_vec());
+                            result.push(
+                                tensor
+                                    .client
+                                    .read_one(tensor.handle.clone())
+                                    .unwrap()
+                                    .to_vec(),
+                            );
                         }
                     }
                 }
@@ -960,39 +1236,63 @@ fn session_gpu_shared_model_rejects_origin_upload_error() {
     let ownership = resident_ownership(&config(), limits()).unwrap();
     // One constructor only, no append/expert load or second context. Include
     // the logical committed state although Mamba state is still unallocated.
-    assert_eq!(ownership.fixed_model_bytes + ownership.private_state_bytes, 1_718_020_952);
+    assert_eq!(
+        ownership.fixed_model_bytes + ownership.private_state_bytes,
+        1_718_020_952
+    );
     let caller = StreamId::current();
     let origin = std::thread::spawn(StreamId::current).join().unwrap();
     assert_ne!(caller, origin);
     let device = CudaDevice { index: 0 };
-    let error = origin.executes(|| source::load(
-        snapshot, source, &ids, device.clone(), limits(), None,
-        |client, device, embedding| {
-            assert_eq!(StreamId::current(), origin);
-            // A real ordinary CUDA-server write Err, on a real fixed operand's
-            // origin stream. The checked rejection performs no invalid copy.
-            enqueue_rejected_upload(device, embedding.handle.clone());
-            caller.executes(|| {
-                // Exercise the precise trap: an actual cross-stream handle
-                // dependency waits for its origin event, yet reports no origin
-                // error. Reading this VALID prior upload is safe; the rejected
-                // replacement never touched it. The model must still refuse.
-                let bytes = client.read_one(embedding.handle.clone()).unwrap();
-                assert_eq!(bytes.len(), 32 * H * 2);
-                assert_eq!(&bytes[..2], &bf16::from_f32(-14.0 / 16.0).to_bits().to_le_bytes());
-                assert_eq!(&bytes[2..4], &bf16::from_f32(-7.0 / 16.0).to_bits().to_le_bytes());
-                cubecl::future::block_on(client.sync()).unwrap();
-            });
-            assert_eq!(StreamId::current(), origin);
-        },
-    )).err().expect("an origin upload error must not publish a Session/DeviceModel");
+    let error = origin
+        .executes(|| {
+            source::load(
+                snapshot,
+                source,
+                &ids,
+                device.clone(),
+                limits(),
+                None,
+                |client, device, embedding| {
+                    assert_eq!(StreamId::current(), origin);
+                    // A real ordinary CUDA-server write Err, on a real fixed operand's
+                    // origin stream. The checked rejection performs no invalid copy.
+                    enqueue_rejected_upload(device, embedding.handle.clone());
+                    caller.executes(|| {
+                        // Exercise the precise trap: an actual cross-stream handle
+                        // dependency waits for its origin event, yet reports no origin
+                        // error. Reading this VALID prior upload is safe; the rejected
+                        // replacement never touched it. The model must still refuse.
+                        let bytes = client.read_one(embedding.handle.clone()).unwrap();
+                        assert_eq!(bytes.len(), 32 * H * 2);
+                        assert_eq!(
+                            &bytes[..2],
+                            &bf16::from_f32(-14.0 / 16.0).to_bits().to_le_bytes()
+                        );
+                        assert_eq!(
+                            &bytes[2..4],
+                            &bf16::from_f32(-7.0 / 16.0).to_bits().to_le_bytes()
+                        );
+                        cubecl::future::block_on(client.sync()).unwrap();
+                    });
+                    assert_eq!(StreamId::current(), origin);
+                },
+            )
+        })
+        .err()
+        .expect("an origin upload error must not publish a Session/DeviceModel");
     assert!(error.starts_with("session CUDA completion:"), "{error}");
     // CubeCL IoError's Debug delegates to Display, including this checked rejection.
-    assert!(error.contains("the provided strides are not supported for this operation"), "{error}");
+    assert!(
+        error.contains("the provided strides are not supported for this operation"),
+        "{error}"
+    );
     assert_eq!(StreamId::current(), caller);
     // Test teardown only: the error-returning fence was NOT a drain. Observe a
     // separate successful completion after refusal; never retry construction.
-    origin.executes(|| cubecl::future::block_on(CudaRuntime::client(&device).sync())).unwrap();
+    origin
+        .executes(|| cubecl::future::block_on(CudaRuntime::client(&device).sync()))
+        .unwrap();
 }
 
 #[test]
@@ -1006,9 +1306,12 @@ fn session_gpu_shared_model_private_state_and_streams() {
     assert_eq!(ownership.fixed_model_bytes, 1_717_930_808);
     assert_eq!(ownership.expert_bank_bytes, 1_585_446_912);
     assert_eq!(ownership.private_state_bytes, 90_144);
-    assert_eq!(ownership.fixed_model_bytes + 2 * ownership.private_state_bytes
-        + limits().max_chunk_bytes, 1_852_328_824);
-    let mut a = Session::from_snapshot(snapshot, source, &ids, CudaDevice { index: 0 }, limits()).unwrap();
+    assert_eq!(
+        ownership.fixed_model_bytes + 2 * ownership.private_state_bytes + limits().max_chunk_bytes,
+        1_852_328_824
+    );
+    let mut a =
+        Session::from_snapshot(snapshot, source, &ids, CudaDevice { index: 0 }, limits()).unwrap();
     let model = a.device_model().clone();
     assert_eq!(model.layer_ids().collect::<Vec<_>>(), ids);
     assert_eq!(model.source().root, source.root);
@@ -1017,15 +1320,18 @@ fn session_gpu_shared_model_private_state_and_streams() {
     let other_model = model.clone();
     // Construct B on another stream, then MOVE its owner back. append/reset
     // must still use B's stream; fixed weights resolve from their origin stream.
-    let mut b = std::thread::spawn(move || {
-        Session::from_device_model(other_model, limits()).unwrap()
-    }).join().unwrap();
+    let mut b =
+        std::thread::spawn(move || Session::from_device_model(other_model, limits()).unwrap())
+            .join()
+            .unwrap();
     assert_ne!(a.stream, b.stream);
     assert!(Arc::ptr_eq(a.device_model(), b.device_model()));
     for (left, right) in a.layers.iter().zip(&b.layers) {
         match (&left.mixer, &right.mixer) {
             (Mixer::Mamba(x), Mixer::Mamba(y)) => assert!(Arc::ptr_eq(&x.weights, &y.weights)),
-            (Mixer::Attention(x), Mixer::Attention(y)) => assert!(Arc::ptr_eq(&x.weights, &y.weights)),
+            (Mixer::Attention(x), Mixer::Attention(y)) => {
+                assert!(Arc::ptr_eq(&x.weights, &y.weights))
+            }
             // One expert bank, in the shared weights, for both Sessions.
             (Mixer::Moe(x), Mixer::Moe(y)) => assert!(Arc::ptr_eq(&x.weights, &y.weights)),
             _ => panic!("shared model changed layer kind"),
@@ -1077,18 +1383,27 @@ fn session_gpu_shared_model_private_state_and_streams() {
         let caller = StreamId::current();
         assert_ne!(caller, a.stream);
         a.fault = Some(Fault::PanicAfterLayer(1));
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = a.append_ids(&[1]);
-        })).is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = a.append_ids(&[1]);
+            }))
+            .is_err()
+        );
         assert_eq!(StreamId::current(), caller);
         assert_eq!(a.status(), Status::Poisoned);
         assert!(!a.pending.is_empty());
-        assert!(a.pending.iter().all(|tensor| tensor.handle.stream == a.stream));
+        assert!(
+            a.pending
+                .iter()
+                .all(|tensor| tensor.handle.stream == a.stream)
+        );
         a.fault = None;
         a.reset().unwrap();
         assert_eq!(StreamId::current(), caller);
         a
-    }).join().unwrap();
+    })
+    .join()
+    .unwrap();
     assert_eq!(state_bytes(&b), b_state);
     a.append_ids(&[1, 5]).unwrap();
     assert_eq!(a.append_ids(&[7]).unwrap().values, expected_a3);
@@ -1105,7 +1420,10 @@ fn session_gpu_shared_model_private_state_and_streams() {
 
 fn meminfo_kib(field: &str) -> usize {
     let info = std::fs::read_to_string("/proc/meminfo").unwrap();
-    let line = info.lines().find(|l| l.starts_with(field) && l[field.len()..].starts_with(':')).unwrap();
+    let line = info
+        .lines()
+        .find(|l| l.starts_with(field) && l[field.len()..].starts_with(':'))
+        .unwrap();
     line.split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 
@@ -1137,8 +1455,11 @@ fn session_gpu_preflight_free_memory_measurement() {
     // SAFETY: valid device; the primary context is retained for this test and
     // every allocation is freed before it is released.
     let (integrated, probe) = unsafe {
-        let integrated = result::device::get_attribute(handle,
-            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED).unwrap();
+        let integrated = result::device::get_attribute(
+            handle,
+            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED,
+        )
+        .unwrap();
         let context = result::primary_ctx::retain(handle).unwrap();
         result::ctx::set_current(context).unwrap();
         // Allocate 4 GiB past the driver's free figure, one GiB at a time,
@@ -1153,7 +1474,10 @@ fn session_gpu_preflight_free_memory_measurement() {
             while held.len() << 30 < target {
                 match result::malloc_sync(1 << 30) {
                     Ok(ptr) => held.push(ptr),
-                    Err(e) => { error = Some(e.to_string()); break; }
+                    Err(e) => {
+                        error = Some(e.to_string());
+                        break;
+                    }
                 }
             }
             let during = snapshot();
@@ -1166,8 +1490,11 @@ fn session_gpu_preflight_free_memory_measurement() {
         result::primary_ctx::release(handle).unwrap();
         (integrated, probe)
     };
-    println!("PREFLIGHT {}", json!({"integrated": integrated, "before": before,
-        "probe": probe, "after": snapshot()}));
+    println!(
+        "PREFLIGHT {}",
+        json!({"integrated": integrated, "before": before,
+        "probe": probe, "after": snapshot()})
+    );
     // What the preflight relies on: on an integrated device, allocation
     // succeeds past the driver's free figure, up to what the host can reclaim.
     if integrated != 0 && probe["attempted"] == true {
@@ -1179,17 +1506,27 @@ fn session_gpu_preflight_free_memory_measurement() {
 #[test]
 fn session_host_preflight_refuses_past_allocatable_with_its_source() {
     source::fits(80_293_122_368, (80_293_122_368, "x")).unwrap();
-    let error = source::fits(80_293_122_368, (80_293_122_367, "host MemAvailable (integrated GPU)")).unwrap_err();
+    let error = source::fits(
+        80_293_122_368,
+        (80_293_122_367, "host MemAvailable (integrated GPU)"),
+    )
+    .unwrap_err();
     assert!(error.contains("needs 80293122368 bytes"), "{error}");
-    assert!(error.contains("only 80293122367 bytes are allocatable, per host MemAvailable"), "{error}");
+    assert!(
+        error.contains("only 80293122367 bytes are allocatable, per host MemAvailable"),
+        "{error}"
+    );
 }
 
 #[test]
 fn session_host_physical_requirement_at_1m() {
     // full_config is 40 Mamba, then 40 MoE, then 8 attention layers.
     let c = full_config(1 << 20);
-    let l = Limits { capacity: 1 << 20, max_resident_bytes: 74_119_106_880,
-        max_chunk_bytes: 15_100_824_576 };
+    let l = Limits {
+        capacity: 1 << 20,
+        max_resident_bytes: 74_119_106_880,
+        max_chunk_bytes: 15_100_824_576,
+    };
     // Largest upload window: embedding, head and final norm 1_610_620_928,
     // 40 x (norm 8_192 + Mamba weights 109_696_512), then the first MoE layer
     // (norm 8_192 + fixed 45_746_184 + bank 1_585_446_912).
@@ -1202,12 +1539,18 @@ fn session_host_physical_requirement_at_1m() {
     // A further Session: NVFP4 KV 2_415_919_104 + Mamba 171_048_960 + span.
     assert_eq!(session_requirement(&c, l, false).unwrap(), 17_687_792_640);
     // A smaller allowance caps the working set it admits.
-    let small = Limits { max_chunk_bytes: 6 << 30, ..l };
+    let small = Limits {
+        max_chunk_bytes: 6 << 30,
+        ..l
+    };
     assert_eq!(transient_bytes(&c, small, false).unwrap(), 6 << 30);
     // A seeded suffix reads two key runs: a one-token prefix with the
     // C-1 suffix after it needs 2_131_968 bytes more than the cold span
     // (Astra's witness), so an allowance that admits it is priced for it.
-    let open = Limits { max_chunk_bytes: usize::MAX, ..l };
+    let open = Limits {
+        max_chunk_bytes: usize::MAX,
+        ..l
+    };
     assert_eq!(transient_bytes(&c, open, false).unwrap(), 15_100_824_576);
     assert_eq!(transient_bytes(&c, open, true).unwrap(), 15_102_956_544);
     assert_eq!(transient_bytes(&c, l, true).unwrap(), 15_100_824_576);
@@ -1216,7 +1559,12 @@ fn session_host_physical_requirement_at_1m() {
 fn rss_anon_bytes() -> usize {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let line = status.lines().find(|l| l.starts_with("RssAnon:")).unwrap();
-    line.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() * 1024
+    line.split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<usize>()
+        .unwrap()
+        * 1024
 }
 
 #[test]
@@ -1227,24 +1575,50 @@ fn session_gpu_refused_load_releases_memory() {
     cubecl::future::block_on(client.sync()).unwrap();
     // Built before the baseline: the source itself is not what is measured.
     let (snapshot, source, ids) = fixture_experts(8, 511);
-    let (reserved, rss) = (client.memory_usage().unwrap().bytes_reserved, rss_anon_bytes());
+    let (reserved, rss) = (
+        client.memory_usage().unwrap().bytes_reserved,
+        rss_anon_bytes(),
+    );
     let error = Session::from_snapshot(snapshot, source, &ids, device.clone(), limits())
-        .err().expect("an incomplete bank must refuse the load");
-    assert!(error.contains("missing complete native expert 511"), "{error}");
-    let after = (client.memory_usage().unwrap().bytes_reserved, rss_anon_bytes());
+        .err()
+        .expect("an incomplete bank must refuse the load");
+    assert!(
+        error.contains("missing complete native expert 511"),
+        "{error}"
+    );
+    let after = (
+        client.memory_usage().unwrap().bytes_reserved,
+        rss_anon_bytes(),
+    );
     // Contrast: a dropped exact buffer stays reserved until a cleanup.
-    drop(crate::nn::exact_alloc::exact(&client, || client.empty(64 << 20)));
+    drop(crate::nn::exact_alloc::exact(&client, || {
+        client.empty(64 << 20)
+    }));
     let dropped = client.memory_usage().unwrap().bytes_reserved;
     client.memory_cleanup();
     let cleaned = client.memory_usage().unwrap().bytes_reserved;
-    println!("REFUSED_LOAD {}", json!({"error": error,
+    println!(
+        "REFUSED_LOAD {}",
+        json!({"error": error,
         "device_reserved_before": reserved, "device_reserved_after": after.0,
         "rss_anon_before": rss, "rss_anon_after": after.1,
-        "contrast_64MiB_dropped_reserved": dropped, "contrast_after_cleanup": cleaned}));
-    assert!(dropped >= reserved + (64 << 20) && cleaned <= reserved, "{dropped} {cleaned}");
+        "contrast_64MiB_dropped_reserved": dropped, "contrast_after_cleanup": cleaned})
+    );
+    assert!(
+        dropped >= reserved + (64 << 20) && cleaned <= reserved,
+        "{dropped} {cleaned}"
+    );
     // 1.7 GB had been uploaded when the 512th expert was found missing.
-    assert!(after.0 <= reserved + (64 << 20), "device pages kept: {reserved} -> {}", after.0);
-    assert!(after.1 <= rss + (256 << 20), "host copies kept: {rss} -> {}", after.1);
+    assert!(
+        after.0 <= reserved + (64 << 20),
+        "device pages kept: {reserved} -> {}",
+        after.0
+    );
+    assert!(
+        after.1 <= rss + (256 << 20),
+        "host copies kept: {rss} -> {}",
+        after.1
+    );
 }
 
 #[test]
@@ -1257,13 +1631,19 @@ fn session_gpu_physical_matches_logical() {
         std::thread::spawn(move || {
             let client = CudaRuntime::client(&device);
             let base = client.memory_usage().unwrap().bytes_reserved;
-            let handle = if exact { crate::nn::exact_alloc::exact(&client, || client.empty(bytes)) } else { client.empty(bytes) };
+            let handle = if exact {
+                crate::nn::exact_alloc::exact(&client, || client.empty(bytes))
+            } else {
+                client.empty(bytes)
+            };
             let grown = client.memory_usage().unwrap().bytes_reserved - base;
             drop(handle);
             client.memory_cleanup();
             cubecl::future::block_on(client.sync()).unwrap();
             grown
-        }).join().unwrap()
+        })
+        .join()
+        .unwrap()
     };
     // A 600 MiB buffer, the size class of a 1M KV plane or the embedding.
     let pooled = reserve(false, 600 << 20);
@@ -1275,16 +1655,24 @@ fn session_gpu_physical_matches_logical() {
         let logical = resident_bytes(&config(), limits()).unwrap();
         drop(session);
         (logical, usage)
-    }).join().unwrap();
-    println!("PHYSICAL {}", json!({
-        "memory_config": std::env::var("CUBECL_MEMORY_CONFIG").ok(),
-        "buffer_600MiB": {"logical": 600usize << 20, "default_pool_reserved": pooled, "exact_reserved": exact},
-        "synthetic_model": {"logical_resident": logical, "reserved": physical.bytes_reserved,
-            "in_use": physical.bytes_in_use, "padding": physical.bytes_padding,
-            "allocations": physical.number_allocs},
-    }));
+    })
+    .join()
+    .unwrap();
+    println!(
+        "PHYSICAL {}",
+        json!({
+            "memory_config": std::env::var("CUBECL_MEMORY_CONFIG").ok(),
+            "buffer_600MiB": {"logical": 600usize << 20, "default_pool_reserved": pooled, "exact_reserved": exact},
+            "synthetic_model": {"logical_resident": logical, "reserved": physical.bytes_reserved,
+                "in_use": physical.bytes_in_use, "padding": physical.bytes_padding,
+                "allocations": physical.number_allocs},
+        })
+    );
     assert!(exact < (600 << 20) + (1 << 20), "{exact}");
-    assert!(physical.bytes_reserved < logical as u64 + (logical as u64) / 50, "{physical:?} vs {logical}");
+    assert!(
+        physical.bytes_reserved < logical as u64 + (logical as u64) / 50,
+        "{physical:?} vs {logical}"
+    );
 }
 
 #[test]
@@ -1306,22 +1694,23 @@ fn session_gpu_kv_rows_reserve_exactly() {
         // Inside a caller's exact scope (from_state): the inner scope must
         // not end the outer one, so the buffer after it is exact too.
         let base = reserved();
-        let (kv, nested, buffer, after_inner, after_unwind) = crate::nn::exact_alloc::exact(&client, || {
-            let kv = attention::Rows::reserve(&client, rows);
-            let nested = reserved() - base;
-            let buffer = client.empty(600 << 20);
-            let after_inner = reserved() - base - nested;
-            // An inner scope that unwinds must leave the outer one exact.
-            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::nn::exact_alloc::exact(&client, || panic!("inner scope unwinds"))
-            }));
-            assert!(unwound.is_err());
-            let before = reserved();
-            let second = client.empty(600 << 20);
-            let after_unwind = reserved() - before;
-            drop(second);
-            (kv, nested, buffer, after_inner, after_unwind)
-        });
+        let (kv, nested, buffer, after_inner, after_unwind) =
+            crate::nn::exact_alloc::exact(&client, || {
+                let kv = attention::Rows::reserve(&client, rows);
+                let nested = reserved() - base;
+                let buffer = client.empty(600 << 20);
+                let after_inner = reserved() - base - nested;
+                // An inner scope that unwinds must leave the outer one exact.
+                let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::nn::exact_alloc::exact(&client, || panic!("inner scope unwinds"))
+                }));
+                assert!(unwound.is_err());
+                let before = reserved();
+                let second = client.empty(600 << 20);
+                let after_unwind = reserved() - before;
+                drop(second);
+                (kv, nested, buffer, after_inner, after_unwind)
+            });
         drop((kv, buffer));
         client.memory_cleanup();
         // Leaving the outermost scope restores the default pool.
@@ -1332,13 +1721,25 @@ fn session_gpu_kv_rows_reserve_exactly() {
         client.memory_cleanup();
         cubecl::future::block_on(client.sync()).unwrap();
         (bare, nested, after_inner, after_unwind, outside)
-    }).join().unwrap();
-    println!("KV_ROWS {}", json!({"logical": logical, "bare": bare, "nested": nested,
+    })
+    .join()
+    .unwrap();
+    println!(
+        "KV_ROWS {}",
+        json!({"logical": logical, "bare": bare, "nested": nested,
         "buffer_after_inner_scope": after_inner, "buffer_after_inner_unwind": after_unwind,
-        "buffer_outside_any_scope": outside}));
-    for grown in [bare, nested] { assert!(grown < logical + (1 << 20), "{grown} vs {logical}"); }
-    for grown in [after_inner, after_unwind] { assert!(grown < (600 << 20) + (1 << 20), "{grown}"); }
-    assert!(outside > (600 << 20) + (1 << 20), "the default pool should be back: {outside}");
+        "buffer_outside_any_scope": outside})
+    );
+    for grown in [bare, nested] {
+        assert!(grown < logical + (1 << 20), "{grown} vs {logical}");
+    }
+    for grown in [after_inner, after_unwind] {
+        assert!(grown < (600 << 20) + (1 << 20), "{grown}");
+    }
+    assert!(
+        outside > (600 << 20) + (1 << 20),
+        "the default pool should be back: {outside}"
+    );
 }
 
 /// A middle MoE (layer 1) and a last MoE (layer 3), so a planted fault sits
@@ -1346,21 +1747,35 @@ fn session_gpu_kv_rows_reserve_exactly() {
 const MIDDLE_MOE: [&str; 4] = ["mamba", "moe", "attention", "moe"];
 /// Room for the second MoE layer's expert bank.
 fn middle_limits() -> Limits {
-    Limits { max_resident_bytes: limits().max_resident_bytes + (4 << 30), ..limits() }
+    Limits {
+        max_resident_bytes: limits().max_resident_bytes + (4 << 30),
+        ..limits()
+    }
 }
 
 fn moe_poisoned(session: &Session<impl BlobStoreGet>) -> Vec<bool> {
-    session.layers.iter().filter_map(|l| match &l.mixer {
-        Mixer::Moe(m) => Some(m.is_poisoned()),
-        _ => None,
-    }).collect()
+    session
+        .layers
+        .iter()
+        .filter_map(|l| match &l.mixer {
+            Mixer::Moe(m) => Some(m.is_poisoned()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
 #[ignore = "reserved CUDA: deferred one-token MoE decode versus the per-layer path, byte for byte"]
 fn session_gpu_deferred_decode_matches_per_layer_bytes() {
     let (snapshot, source, ids) = fixture_layers(8, 512, Some(&MIDDLE_MOE));
-    let mut session = Session::from_snapshot(snapshot, source, &ids, CudaDevice { index: 0 }, middle_limits()).unwrap();
+    let mut session = Session::from_snapshot(
+        snapshot,
+        source,
+        &ids,
+        CudaDevice { index: 0 },
+        middle_limits(),
+    )
+    .unwrap();
     let mut run = |deferred: bool| {
         session.reset().unwrap();
         session.deferred_decode = deferred;
@@ -1368,14 +1783,20 @@ fn session_gpu_deferred_decode_matches_per_layer_bytes() {
         let mut out = Vec::new();
         for id in [7, 3, 9] {
             out.push(session.append_ids(&[id]).unwrap().values.to_vec());
-            assert!(moe_poisoned(&session).iter().all(|p| !p), "deferred owners released after the fence");
+            assert!(
+                moe_poisoned(&session).iter().all(|p| !p),
+                "deferred owners released after the fence"
+            );
         }
         out
     };
     let deferred = run(true); // the new path first
     let per_layer = run(false);
     for (step, (a, b)) in deferred.iter().zip(&per_layer).enumerate() {
-        assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "decode step {step} logits differ");
+        assert!(
+            a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "decode step {step} logits differ"
+        );
         assert!(a.iter().any(|&v| v != 0.0));
     }
 }
@@ -1384,41 +1805,83 @@ fn session_gpu_deferred_decode_matches_per_layer_bytes() {
 #[ignore = "reserved CUDA: a NaN residual before the middle MoE rejects and poisons the token, deferred"]
 fn session_gpu_deferred_decode_rejects_nonfinite_middle_layer() {
     let (snapshot, source, ids) = fixture_layers(8, 512, Some(&MIDDLE_MOE));
-    let mut session = Session::from_snapshot(snapshot, source, &ids, CudaDevice { index: 0 }, middle_limits()).unwrap();
+    let mut session = Session::from_snapshot(
+        snapshot,
+        source,
+        &ids,
+        CudaDevice { index: 0 },
+        middle_limits(),
+    )
+    .unwrap();
     session.append_ids(&[1, 5]).unwrap();
     let before = session.append_ids(&[7]).unwrap().values.to_vec();
     session.reset().unwrap();
     session.append_ids(&[1, 5]).unwrap();
     session.fault = Some(Fault::NanBefore(1));
-    let error = session.append_ids(&[7]).err().expect("NaN token must be refused");
+    let error = session
+        .append_ids(&[7])
+        .err()
+        .expect("NaN token must be refused");
     assert!(error.contains("MoE layer 0 of this token"), "{error}");
     assert_eq!(session.status(), Status::Poisoned);
-    assert_eq!(session.committed_ids(), &[1, 5], "refused token not committed");
+    assert_eq!(
+        session.committed_ids(),
+        &[1, 5],
+        "refused token not committed"
+    );
     assert!(session.last_logits().is_none());
     assert!(moe_poisoned(&session).iter().all(|&p| p));
-    assert!(session.append_ids(&[7]).is_err(), "poisoned session refuses further appends");
+    assert!(
+        session.append_ids(&[7]).is_err(),
+        "poisoned session refuses further appends"
+    );
     session.fault = None;
     session.reset().unwrap();
     session.append_ids(&[1, 5]).unwrap();
     let after = session.append_ids(&[7]).unwrap().values.to_vec();
-    assert!(before.iter().zip(&after).all(|(x, y)| x.to_bits() == y.to_bits()), "recovered session differs");
+    assert!(
+        before
+            .iter()
+            .zip(&after)
+            .all(|(x, y)| x.to_bits() == y.to_bits()),
+        "recovered session differs"
+    );
 }
 
 #[test]
 #[ignore = "reserved CUDA: NaN/Inf router logits on the middle MoE: safe device schedule, token rejected"]
 fn session_gpu_deferred_decode_rejects_nonfinite_router_middle_layer() {
     let (snapshot, source, ids) = fixture_layers(8, 512, Some(&MIDDLE_MOE));
-    let mut session = Session::from_snapshot(snapshot, source, &ids, CudaDevice { index: 0 }, middle_limits()).unwrap();
+    let mut session = Session::from_snapshot(
+        snapshot,
+        source,
+        &ids,
+        CudaDevice { index: 0 },
+        middle_limits(),
+    )
+    .unwrap();
     for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         session.reset().unwrap();
         session.append_ids(&[1, 5]).unwrap();
-        if let Mixer::Moe(m) = &mut session.layers[1].mixer { m.set_router_override(Some(value)) } else { panic!("layer 1 is MoE") }
-        let error = session.append_ids(&[7]).err().expect("nonfinite router token must be refused");
-        assert!(error.contains("MoE layer 0 of this token") && error.contains("route flag"), "{value}: {error}");
+        if let Mixer::Moe(m) = &mut session.layers[1].mixer {
+            m.set_router_override(Some(value))
+        } else {
+            panic!("layer 1 is MoE")
+        }
+        let error = session
+            .append_ids(&[7])
+            .err()
+            .expect("nonfinite router token must be refused");
+        assert!(
+            error.contains("MoE layer 0 of this token") && error.contains("route flag"),
+            "{value}: {error}"
+        );
         assert_eq!(session.status(), Status::Poisoned);
         assert_eq!(session.committed_ids(), &[1, 5]);
         assert!(session.last_logits().is_none());
-        if let Mixer::Moe(m) = &mut session.layers[1].mixer { m.set_router_override(None) }
+        if let Mixer::Moe(m) = &mut session.layers[1].mixer {
+            m.set_router_override(None)
+        }
         // No device fault: the reset's fence succeeds and the session runs again,
         // on a fresh per-token slot buffer that may reuse the rejected one's memory.
         session.reset().unwrap();
@@ -1432,39 +1895,75 @@ fn session_gpu_deferred_decode_rejects_nonfinite_router_middle_layer() {
 #[ignore = "reserved CUDA: an error after deferred MoE launches settles them, keeps poison, recovers"]
 fn session_gpu_deferred_decode_error_after_launches_keeps_poison() {
     let (snapshot, source, ids) = fixture_layers(8, 512, Some(&MIDDLE_MOE));
-    let mut session = Session::from_snapshot(snapshot, source, &ids, CudaDevice { index: 0 }, middle_limits()).unwrap();
+    let mut session = Session::from_snapshot(
+        snapshot,
+        source,
+        &ids,
+        CudaDevice { index: 0 },
+        middle_limits(),
+    )
+    .unwrap();
     session.append_ids(&[1, 5]).unwrap();
     let clean = session.append_ids(&[7]).unwrap().values.to_vec();
     // Unwind after the middle MoE's deferred launches: poison stays, reset settles.
     session.reset().unwrap();
     session.append_ids(&[1, 5]).unwrap();
     session.fault = Some(Fault::PanicAfterLayer(2));
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = session.append_ids(&[7]);
-    })).is_err());
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = session.append_ids(&[7]);
+        }))
+        .is_err()
+    );
     assert_eq!(session.status(), Status::Poisoned);
     assert_eq!(session.committed_ids(), &[1, 5]);
-    assert_eq!(moe_poisoned(&session)[0], true, "the enqueued deferred MoE stays poisoned");
+    assert_eq!(
+        moe_poisoned(&session)[0],
+        true,
+        "the enqueued deferred MoE stays poisoned"
+    );
     assert!(session.append_ids(&[7]).is_err());
     session.fault = None;
     session.reset().unwrap();
     session.append_ids(&[1, 5]).unwrap();
     let again = session.append_ids(&[7]).unwrap().values.to_vec();
-    assert!(clean.iter().zip(&again).all(|(x, y)| x.to_bits() == y.to_bits()), "after unwind");
-    for fault in [Fault::AfterLayer(2), Fault::AfterLayer(3), Fault::AfterCommit(2)] {
+    assert!(
+        clean
+            .iter()
+            .zip(&again)
+            .all(|(x, y)| x.to_bits() == y.to_bits()),
+        "after unwind"
+    );
+    for fault in [
+        Fault::AfterLayer(2),
+        Fault::AfterLayer(3),
+        Fault::AfterCommit(2),
+    ] {
         session.reset().unwrap();
         session.append_ids(&[1, 5]).unwrap();
         session.fault = Some(fault);
         assert!(session.append_ids(&[7]).is_err(), "{fault:?}");
         assert_eq!(session.status(), Status::Poisoned, "{fault:?}");
         assert_eq!(session.committed_ids(), &[1, 5], "{fault:?}");
-        assert!(moe_poisoned(&session).iter().all(|&p| p), "{fault:?}: every MoE owner stays poisoned");
-        assert!(!session.pending.is_empty(), "{fault:?}: intermediates retained until reset");
+        assert!(
+            moe_poisoned(&session).iter().all(|&p| p),
+            "{fault:?}: every MoE owner stays poisoned"
+        );
+        assert!(
+            !session.pending.is_empty(),
+            "{fault:?}: intermediates retained until reset"
+        );
         session.fault = None;
         session.reset().unwrap();
         session.append_ids(&[1, 5]).unwrap();
         let again = session.append_ids(&[7]).unwrap().values.to_vec();
-        assert!(clean.iter().zip(&again).all(|(x, y)| x.to_bits() == y.to_bits()), "{fault:?}");
+        assert!(
+            clean
+                .iter()
+                .zip(&again)
+                .all(|(x, y)| x.to_bits() == y.to_bits()),
+            "{fault:?}"
+        );
     }
 }
 
@@ -1472,26 +1971,57 @@ fn session_gpu_deferred_decode_error_after_launches_keeps_poison() {
 #[ignore = "reserved CUDA: an error between the grouped expert launches keeps poison and recovers bit-equal"]
 fn session_gpu_deferred_decode_error_between_grouped_launches() {
     let (snapshot, source, ids) = fixture_layers(8, 512, Some(&MIDDLE_MOE));
-    let mut session = Session::from_snapshot(snapshot, source, &ids, CudaDevice { index: 0 }, middle_limits()).unwrap();
+    let mut session = Session::from_snapshot(
+        snapshot,
+        source,
+        &ids,
+        CudaDevice { index: 0 },
+        middle_limits(),
+    )
+    .unwrap();
     session.append_ids(&[1, 5]).unwrap();
     let clean = session.append_ids(&[7]).unwrap().values.to_vec();
     session.reset().unwrap();
     session.append_ids(&[1, 5]).unwrap();
     let held_before = session.pending.len();
-    if let Mixer::Moe(m) = &mut session.layers[1].mixer { m.fail_between_grouped = true } else { panic!("layer 1 is MoE") }
-    let error = session.append_ids(&[7]).err().expect("injected failure must refuse the token");
-    assert!(error.contains("between the grouped expert launches"), "{error}");
+    if let Mixer::Moe(m) = &mut session.layers[1].mixer {
+        m.fail_between_grouped = true
+    } else {
+        panic!("layer 1 is MoE")
+    }
+    let error = session
+        .append_ids(&[7])
+        .err()
+        .expect("injected failure must refuse the token");
+    assert!(
+        error.contains("between the grouped expert launches"),
+        "{error}"
+    );
     assert_eq!(session.status(), Status::Poisoned);
     assert_eq!(session.committed_ids(), &[1, 5]);
     assert!(session.last_logits().is_none());
-    assert!(moe_poisoned(&session)[0], "the failed deferred MoE stays poisoned");
+    assert!(
+        moe_poisoned(&session)[0],
+        "the failed deferred MoE stays poisoned"
+    );
     // The up launch's activation planes, output and ReLU2 were retained at creation.
-    assert!(session.pending.len() > held_before + 4, "intermediates of the failed layer retained");
-    if let Mixer::Moe(m) = &mut session.layers[1].mixer { m.fail_between_grouped = false }
+    assert!(
+        session.pending.len() > held_before + 4,
+        "intermediates of the failed layer retained"
+    );
+    if let Mixer::Moe(m) = &mut session.layers[1].mixer {
+        m.fail_between_grouped = false
+    }
     session.reset().unwrap();
     session.append_ids(&[1, 5]).unwrap();
     let again = session.append_ids(&[7]).unwrap().values.to_vec();
-    assert!(clean.iter().zip(&again).all(|(x, y)| x.to_bits() == y.to_bits()), "recovery differs");
+    assert!(
+        clean
+            .iter()
+            .zip(&again)
+            .all(|(x, y)| x.to_bits() == y.to_bits()),
+        "recovery differs"
+    );
 }
 
 #[test]
@@ -1499,14 +2029,27 @@ fn session_gpu_deferred_decode_error_between_grouped_launches() {
 fn session_gpu_drop_settles_queued_work() {
     use std::sync::atomic::Ordering::Relaxed;
     let (snapshot, source, ids) = fixture_layers(8, 512, Some(&MIDDLE_MOE));
-    let open = || Session::from_snapshot(snapshot.clone(), source, &ids, CudaDevice { index: 0 }, middle_limits()).unwrap();
+    let open = || {
+        Session::from_snapshot(
+            snapshot.clone(),
+            source,
+            &ids,
+            CudaDevice { index: 0 },
+            middle_limits(),
+        )
+        .unwrap()
+    };
     let clean = {
         let mut s = open();
         s.append_ids(&[1, 5]).unwrap();
         s.append_ids(&[7]).unwrap().values.to_vec()
     };
     let start = DROP_DRAINS.load(Relaxed);
-    assert_eq!(start, DROP_DRAINS.load(Relaxed), "a clean, ready session drops without a drain");
+    assert_eq!(
+        start,
+        DROP_DRAINS.load(Relaxed),
+        "a clean, ready session drops without a drain"
+    );
     {
         let mut s = open();
         s.append_ids(&[1, 5]).unwrap();
@@ -1519,15 +2062,573 @@ fn session_gpu_drop_settles_queued_work() {
         let mut s = open();
         s.append_ids(&[1, 5]).unwrap();
         s.fault = Some(Fault::PanicAfterLayer(2));
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _ = s.append_ids(&[7]); })).is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = s.append_ids(&[7]);
+            }))
+            .is_err()
+        );
         assert_eq!(s.status(), Status::Poisoned);
     } // dropped after an unwind mid-token
-    assert_eq!(DROP_DRAINS.load(Relaxed), start + 2, "drop after unwind drains");
+    assert_eq!(
+        DROP_DRAINS.load(Relaxed),
+        start + 2,
+        "drop after unwind drains"
+    );
     // The device is healthy: a new session gives the clean result bit for bit.
     let mut s = open();
     s.append_ids(&[1, 5]).unwrap();
     let again = s.append_ids(&[7]).unwrap().values.to_vec();
-    assert!(clean.iter().zip(&again).all(|(x, y)| x.to_bits() == y.to_bits()));
+    assert!(
+        clean
+            .iter()
+            .zip(&again)
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+    );
     drop(s);
-    assert_eq!(DROP_DRAINS.load(Relaxed), start + 2, "a clean drop does not drain");
+    assert_eq!(
+        DROP_DRAINS.load(Relaxed),
+        start + 2,
+        "a clean drop does not drain"
+    );
+}
+
+fn dense_scaled(
+    repo: &mut MemoryRepo,
+    role: &str,
+    n: usize,
+    k: usize,
+    active_rows: std::ops::Range<usize>,
+    input_scale: f32,
+    weight_scale: f32,
+) -> Fragment {
+    let mut w = vec![0u8; n * k];
+    for row in active_rows {
+        for tap in 0..8 {
+            let col = (row.wrapping_mul(13).wrapping_add(tap * 509)) % k;
+            w[row * k + col] = if (row + tap) % 2 == 0 { 0x38 } else { 0xb8 };
+        }
+    }
+    let w = tensor::<E4M3, 2>(repo, [n as u64, k as u64], w);
+    let mut scales = operation::<F32, 0>(
+        repo,
+        native::INPUT_SCALE,
+        [],
+        input_scale.to_le_bytes().to_vec(),
+    );
+    scales += operation::<F32, 0>(
+        repo,
+        native::FP8_WEIGHT_SCALE,
+        [],
+        weight_scale.to_le_bytes().to_vec(),
+    );
+    entity! {attrs::kind:role,attrs::weight*:w,attrs::member*:scales}
+}
+
+pub(in crate::models::nemotron_h) fn fixture_hybrid_no_moe(
+    capacity: usize,
+    vocab_size: usize,
+    tokenizer_bytes: Option<&[u8]>,
+) -> (
+    Arc<ModelSnapshot<impl BlobStoreGet + Send + Sync>>,
+    Source,
+    Vec<Id>,
+) {
+    let mut repo = MemoryRepo::default();
+    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let policy = CollectionPolicy::new(
+        AdmissionPolicy::direct(key.verifying_key()),
+        AdmissionPolicy::direct(key.verifying_key()),
+    );
+    let collection: model_collection::ModelCollection = repo
+        .collection("synthetic-hybrid-multimodal", policy)
+        .unwrap();
+    let mut value = configuration();
+    value["max_position_embeddings"] = json!(capacity);
+    value["vocab_size"] = json!(vocab_size);
+    value["layers_block_type"] = json!(["mamba", "attention"]);
+    let c: TextConfig = serde_json::from_value(value.clone()).unwrap();
+    let g = mamba_config(&c).layout().unwrap();
+    let mut layer_ids = Vec::new();
+    let mut members = Fragment::empty();
+    for (index, kind) in c.layers_block_type.iter().enumerate() {
+        let mut ops = operation::<BF16, 1>(&mut repo, "pre-norm", [H as u64], bf(1.0, H));
+        match kind {
+            LayerKind::Mamba => {
+                ops += dense(&mut repo, "mamba.in_proj", g.projected, H);
+                ops += dense(&mut repo, "mamba.out_proj", H, g.inner);
+                ops += operation::<BF16, 3>(
+                    &mut repo,
+                    "mamba.conv1d.weight",
+                    [g.conv_channels as u64, 1, 2],
+                    bf(0.5, g.conv_channels * 2),
+                );
+                ops += operation::<BF16, 1>(
+                    &mut repo,
+                    "mamba.conv1d.bias",
+                    [g.conv_channels as u64],
+                    bf(0.01, g.conv_channels),
+                );
+                ops += operation::<BF16, 1>(
+                    &mut repo,
+                    "mamba.norm",
+                    [g.inner as u64],
+                    bf(1.0, g.inner),
+                );
+                for (role, v) in [
+                    ("mamba.A_log", 0.0f32),
+                    ("mamba.D", 1.0),
+                    ("mamba.dt_bias", -1.0),
+                ] {
+                    ops += operation::<F32, 1>(&mut repo, role, [64], v.to_le_bytes().repeat(64));
+                }
+            }
+            LayerKind::Attention => {
+                for (role, n, k) in [
+                    ("attention.q_proj", H, H),
+                    ("attention.k_proj", 256, H),
+                    ("attention.v_proj", 256, H),
+                    ("attention.o_proj", H, H),
+                ] {
+                    ops += dense_scaled(&mut repo, role, n, k, 0..n, 0.25, 0.25);
+                }
+            }
+            LayerKind::Moe => unreachable!(),
+        }
+        let layer = entity! {attrs::kind:pile::LAYER,attrs::index:index as u64,attrs::member*:ops};
+        layer_ids.push(layer.root().unwrap());
+        members += layer;
+    }
+    let embedding = (0..vocab_size * H)
+        .flat_map(|i| {
+            bf16::from_f32(((i * 7 % 29) as f32 - 14.0) / 16.0)
+                .to_bits()
+                .to_le_bytes()
+        })
+        .collect();
+    members += operation::<BF16, 2>(
+        &mut repo,
+        "embedding",
+        [vocab_size as u64, H as u64],
+        embedding,
+    );
+    members += operation::<BF16, 1>(&mut repo, "final-norm", [H as u64], bf(1.0, H));
+    let lm_active = if vocab_size > 1000 {
+        1000..vocab_size
+    } else {
+        0..vocab_size
+    };
+    members += dense_scaled(&mut repo, "lm-head", vocab_size, H, lm_active, 0.25, 0.25);
+    let mut facts = Fragment::empty();
+    let config = jsonfacts::save_json(&json!({"text": value}), &mut repo, &mut facts).unwrap();
+    members += entity! {attrs::kind:"nemotron-h-config",attrs::member:config};
+    let (tokenizer_id, base, pre_id) = match tokenizer_bytes {
+        Some(bytes) => {
+            let frag = tokenizer_binding::save(bytes, "multimodal-test", &mut repo).unwrap();
+            let tok_id = frag.root().unwrap();
+            let base = tokenizer_binding::bases(frag.facts(), tok_id)
+                .next()
+                .unwrap();
+            let pre_id = tokenizer_binding::pre_tokenizers(frag.facts(), tok_id)
+                .next()
+                .unwrap();
+            members += frag;
+            (tok_id, base, pre_id)
+        }
+        None => {
+            let base = *genid();
+            let base_node = entity! {attrs::kind:tokenizer_binding::BASE,attrs::member:base};
+            let pre = entity! {attrs::kind:tokenizer_binding::PRE_TOKENIZER};
+            let pre_id = pre.root().unwrap();
+            let nodes = base_node + pre;
+            let tokenizer = entity! {attrs::kind:tokenizer_binding::BINDING,attrs::member*:nodes};
+            let tok_id = tokenizer.root().unwrap();
+            members += tokenizer;
+            (tok_id, base, pre_id)
+        }
+    };
+    let mut root = entity! {attrs::kind:"nemotron-h",attrs::member*:members,tokenizer::attrs::tokenizer:tokenizer_id};
+    let root_id = root.root().unwrap();
+    root += facts;
+    repo.commit(collection, &key, root).unwrap();
+    let snapshot =
+        model_collection::snapshot_model_collection_for(&repo.snapshot().unwrap(), collection)
+            .unwrap();
+    (
+        Arc::new(snapshot),
+        Source {
+            collection: collection.handle(),
+            root: root_id,
+            config,
+            tokenizer_binding: tokenizer_id,
+            tokenizer_base: base,
+            pre_tokenizer: pre_id,
+        },
+        layer_ids,
+    )
+}
+
+fn upload_bf16_image_tensor(
+    device: &CudaDevice,
+    rows: usize,
+    cols: usize,
+    seed: usize,
+) -> CudaTensor {
+    let client = CudaRuntime::client(device);
+    let sign = if seed % 2 == 0 { 1.0f32 } else { -1.0f32 };
+    let data: Vec<u8> = (0..rows * cols)
+        .flat_map(|i| {
+            let base = (((i.wrapping_mul(13).wrapping_add(seed * 97)) % 31) as f32 - 15.0) / 8.0;
+            let v = sign * (1.25 + 0.5 * base);
+            bf16::from_f32(v).to_bits().to_le_bytes()
+        })
+        .collect();
+    CudaTensor::new_contiguous(
+        client.clone(),
+        device.clone(),
+        [rows, cols].into(),
+        client.create_from_slice(&data),
+        DType::BF16,
+    )
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+#[test]
+fn session_gpu_multimodal_scatter_chunk_straddle_and_validation() {
+    let device = CudaDevice { index: 0 };
+    let capacity = MAX_CHUNK + 44; // 300 tokens -> exercises layer-major prefill across MAX_CHUNK
+    let (snapshot, source, layers) = fixture_hybrid_no_moe(capacity, 32, None);
+    let lim = Limits {
+        capacity,
+        max_resident_bytes: 512 << 20,
+        max_chunk_bytes: 512 << 20,
+    };
+    let mut session =
+        Session::from_snapshot(snapshot, source, &layers, device.clone(), lim).unwrap();
+    assert_eq!(session.device(), &device);
+    assert_eq!(session.device_model().device(), &device);
+
+    // 1. Short append_ids_with_images: two distinct BF16 image tensors at the exact same token IDs
+    //    must produce measurably different logits on GPU.
+    let short_ids = [1u32, 19, 18, 18, 18, 18, 20, 5];
+    let img_a = upload_bf16_image_tensor(&device, 4, H, 2);
+    let img_b = upload_bf16_image_tensor(&device, 4, H, 9);
+    let digest_a = [0xaa; 32];
+    let digest_b = [0xbb; 32];
+
+    let logits_a = session
+        .append_ids_with_images(
+            &short_ids,
+            &[ImageEmbedding {
+                start: 2,
+                digest: digest_a,
+                embeddings: &img_a,
+            }],
+        )
+        .unwrap()
+        .values
+        .to_vec();
+    assert_eq!(session.status(), Status::Ready);
+    assert_eq!(
+        session.committed_images(),
+        &[RenderedImageSpan {
+            start: 2,
+            len: 4,
+            digest: digest_a,
+        }]
+    );
+
+    session.reset().unwrap();
+    assert!(session.committed_images().is_empty());
+
+    let logits_b = session
+        .append_ids_with_images(
+            &short_ids,
+            &[ImageEmbedding {
+                start: 2,
+                digest: digest_b,
+                embeddings: &img_b,
+            }],
+        )
+        .unwrap()
+        .values
+        .to_vec();
+    assert!(
+        max_abs_diff(&logits_a, &logits_b) > 1e-3,
+        "distinct BF16 image embeddings must change GPU logits (diff={})",
+        max_abs_diff(&logits_a, &logits_b)
+    );
+
+    // 2. Upfront validation refusals must reject BEFORE poisoning or mutating session state.
+    session.reset().unwrap();
+    let baseline = session.append_ids(&[1, 3]).unwrap().values.to_vec();
+    let check_refused_unmutated =
+        |session: &mut Session<_>, ids: &[u32], imgs: &[ImageEmbedding<'_>]| {
+            assert!(session.append_ids_with_images(ids, imgs).is_err());
+            assert_eq!(session.status(), Status::Ready);
+            assert_eq!(session.committed_ids(), &[1, 3]);
+            assert!(session.committed_images().is_empty());
+            assert_eq!(session.last_logits().unwrap().values, baseline.as_slice());
+        };
+    // Out-of-bounds span
+    check_refused_unmutated(
+        &mut session,
+        &[19, 18, 18, 20],
+        &[ImageEmbedding {
+            start: 1,
+            digest: digest_a,
+            embeddings: &img_a,
+        }],
+    );
+    // Non-18 token inside span
+    check_refused_unmutated(
+        &mut session,
+        &[19, 18, 7, 18, 18, 20],
+        &[ImageEmbedding {
+            start: 1,
+            digest: digest_a,
+            embeddings: &img_a,
+        }],
+    );
+    // Uncovered 18 token outside span
+    check_refused_unmutated(
+        &mut session,
+        &[19, 18, 18, 18, 18, 18, 20],
+        &[ImageEmbedding {
+            start: 1,
+            digest: digest_a,
+            embeddings: &img_a,
+        }],
+    );
+    // Overlapping spans
+    let img_2 = upload_bf16_image_tensor(&device, 2, H, 3);
+    check_refused_unmutated(
+        &mut session,
+        &[19, 18, 18, 18, 20],
+        &[
+            ImageEmbedding {
+                start: 1,
+                digest: digest_a,
+                embeddings: &img_2,
+            },
+            ImageEmbedding {
+                start: 2,
+                digest: digest_b,
+                embeddings: &img_2,
+            },
+        ],
+    );
+    // Hidden dimension mismatch ([4, 2048] instead of [4, 4096])
+    let wrong_hidden = upload_bf16_image_tensor(&device, 4, H / 2, 2);
+    check_refused_unmutated(
+        &mut session,
+        &[19, 18, 18, 18, 18, 20],
+        &[ImageEmbedding {
+            start: 1,
+            digest: digest_a,
+            embeddings: &wrong_hidden,
+        }],
+    );
+    // Dtype mismatch (F32 instead of BF16)
+    let client = CudaRuntime::client(&device);
+    let f32_tensor = CudaTensor::new_contiguous(
+        client.clone(),
+        device.clone(),
+        [2, H].into(),
+        client.create_from_slice(f32::as_bytes(&vec![0.1f32; 2 * H])),
+        DType::F32,
+    );
+    check_refused_unmutated(
+        &mut session,
+        &[19, 18, 18, 20],
+        &[ImageEmbedding {
+            start: 1,
+            digest: digest_a,
+            embeddings: &f32_tensor,
+        }],
+    );
+
+    // 3. prefill_ids_with_images straddling MAX_CHUNK (256): span at 252..260 crosses tile 0/1.
+    let mut long_ids = vec![3u32; MAX_CHUNK + 14]; // 270 tokens (> MAX_CHUNK)
+    long_ids[251] = 19;
+    for slot in &mut long_ids[252..260] {
+        *slot = 18;
+    }
+    long_ids[260] = 20;
+    let straddle_a = upload_bf16_image_tensor(&device, 8, H, 10);
+    let straddle_b = upload_bf16_image_tensor(&device, 8, H, 23);
+
+    session.reset().unwrap();
+    let outcome_a = session
+        .prefill_ids_with_images(
+            &long_ids,
+            &[ImageEmbedding {
+                start: 252,
+                digest: digest_a,
+                embeddings: &straddle_a,
+            }],
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(outcome_a, PrefillOutcome::Completed);
+    assert_eq!(session.status(), Status::Ready);
+    assert_eq!(session.committed_ids().len(), long_ids.len());
+    assert_eq!(
+        session.committed_images(),
+        &[RenderedImageSpan {
+            start: 252,
+            len: 8,
+            digest: digest_a,
+        }]
+    );
+    let long_logits_a = session.last_logits().unwrap().values.to_vec();
+
+    session.reset().unwrap();
+    let outcome_b = session
+        .prefill_ids_with_images(
+            &long_ids,
+            &[ImageEmbedding {
+                start: 252,
+                digest: digest_b,
+                embeddings: &straddle_b,
+            }],
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(outcome_b, PrefillOutcome::Completed);
+    let long_logits_b = session.last_logits().unwrap().values.to_vec();
+    assert!(
+        max_abs_diff(&long_logits_a, &long_logits_b) > 1e-3,
+        "MAX_CHUNK-straddling image spans must change GPU logits (diff={})",
+        max_abs_diff(&long_logits_a, &long_logits_b)
+    );
+}
+
+#[test]
+fn session_gpu_multimodal_prefix_reuse_seed_and_checkpoint_refusal() {
+    let device = CudaDevice { index: 0 };
+    let (snapshot, source, layers) = fixture_hybrid_no_moe(32, 32, None);
+    let lim = Limits {
+        capacity: 32,
+        max_resident_bytes: 512 << 20,
+        max_chunk_bytes: 256 << 20,
+    };
+    let mut session =
+        Session::from_snapshot(snapshot, source, &layers, device.clone(), lim).unwrap();
+    let model = session.device_model().clone();
+
+    let prompt_ids = [1u32, 19, 18, 18, 20, 5];
+    let extended_ids = [1u32, 19, 18, 18, 20, 5, 7, 9];
+    let img_a = upload_bf16_image_tensor(&device, 2, H, 4);
+    let img_b = upload_bf16_image_tensor(&device, 2, H, 19);
+    let span_a = RenderedImageSpan {
+        start: 2,
+        len: 2,
+        digest: [0x1a; 32],
+    };
+    let span_b = RenderedImageSpan {
+        start: 2,
+        len: 2,
+        digest: [0x2b; 32],
+    };
+
+    let logits_a = session
+        .append_ids_with_images(
+            &prompt_ids,
+            &[ImageEmbedding {
+                start: span_a.start,
+                digest: span_a.digest,
+                embeddings: &img_a,
+            }],
+        )
+        .unwrap()
+        .values
+        .to_vec();
+    // Text-only reuse MUST refuse when committed images exist.
+    assert!(!session.can_reuse_prefix(&prompt_ids));
+    assert!(!session.can_reuse_prefix(&extended_ids));
+    // Multimodal reuse accepts matching digest and rejects changed digest with identical tokens.
+    assert!(session.can_reuse_multimodal_prefix(&prompt_ids, &[span_a]));
+    assert!(session.can_reuse_multimodal_prefix(&extended_ids, &[span_a]));
+    assert!(!session.can_reuse_multimodal_prefix(&prompt_ids, &[span_b]));
+    assert!(!session.can_reuse_multimodal_prefix(&extended_ids, &[span_b]));
+
+    // Resetting for changed digest resets to empty and yields the new image's logits.
+    session
+        .reset_for_multimodal_prompt(&prompt_ids, &[span_b])
+        .unwrap();
+    assert!(session.committed_ids().is_empty());
+    assert!(session.committed_images().is_empty());
+    let logits_b = session
+        .append_ids_with_images(
+            &prompt_ids,
+            &[ImageEmbedding {
+                start: span_b.start,
+                digest: span_b.digest,
+                embeddings: &img_b,
+            }],
+        )
+        .unwrap()
+        .values
+        .to_vec();
+    assert!(max_abs_diff(&logits_a, &logits_b) > 1e-3);
+
+    // Multimodal Prefix<S> seed seals committed_images, restores on fork, and refuses export.
+    let mut seeded =
+        Session::from_device_model_multimodal_seed(model.clone(), lim, &prompt_ids, &[span_a])
+            .unwrap();
+    assert!(!seeded.can_reuse_prefix(&prompt_ids));
+    assert!(seeded.can_reuse_multimodal_prefix(&prompt_ids, &[span_a]));
+    assert!(!seeded.can_reuse_multimodal_prefix(&prompt_ids, &[span_b]));
+    seeded
+        .append_ids_with_images(
+            &prompt_ids,
+            &[ImageEmbedding {
+                start: span_a.start,
+                digest: span_a.digest,
+                embeddings: &img_a,
+            }],
+        )
+        .unwrap();
+    let prefix = seeded
+        .saved_prefix()
+        .expect("multimodal seed sealed")
+        .clone();
+    assert_eq!(prefix.token_ids(), &prompt_ids);
+    assert_eq!(prefix.images(), &[span_a]);
+
+    // Exporting a multimodal Prefix into a text-only PrefixCheckpoint must refuse.
+    let mut store = triblespace::core::blob::MemoryBlobStore::new();
+    let export_err = prefix
+        .export(&mut store, 16)
+        .err()
+        .expect("multimodal checkpoint export must refuse");
+    assert!(export_err.contains("multimodal"));
+
+    // Forking restores committed_images and honest reuse checks.
+    let mut fork = Session::from_prefix(model, prefix, lim).unwrap();
+    assert_eq!(fork.committed_ids(), &prompt_ids);
+    assert_eq!(fork.committed_images(), &[span_a]);
+    assert!(!fork.can_reuse_prefix(&extended_ids));
+    assert!(fork.can_reuse_multimodal_prefix(&extended_ids, &[span_a]));
+    assert!(!fork.can_reuse_multimodal_prefix(&extended_ids, &[span_b]));
+    // reset_for_multimodal_prompt restores saved multimodal prefix on matching digest...
+    fork.append_ids(&[7]).unwrap();
+    assert_eq!(fork.committed_ids().len(), prompt_ids.len() + 1);
+    fork.reset_for_multimodal_prompt(&extended_ids, &[span_a])
+        .unwrap();
+    assert_eq!(fork.committed_ids(), &prompt_ids);
+    assert_eq!(fork.committed_images(), &[span_a]);
+    // ...and resets to empty on mismatched digest (and on text-only reset_for_prompt).
+    fork.reset_for_multimodal_prompt(&extended_ids, &[span_b])
+        .unwrap();
+    assert!(fork.committed_ids().is_empty());
+    assert!(fork.committed_images().is_empty());
 }

@@ -1,4 +1,5 @@
-//! Text-only Super chat protocol (HF revision da5b2650).
+//! Super chat protocol (HF revision da5b2650), including multimodal user and
+//! tool-result image spans.
 //!
 //! The inference runtime admits the complete tokenized prompt against its real
 //! context capacity. Byte and message counts are not token-capacity bounds.
@@ -14,6 +15,14 @@ use anyhow::{Context, Result, ensure};
 mod tools;
 pub use tools::{Invocation, ToolDefinition, Tools};
 
+/// Pinned vision control tokens from HF revision `da5b2650`.
+pub const IMG_CONTEXT_TOKEN: &str = "<image>";
+pub const IMG_CONTEXT_TOKEN_ID: u32 = 18;
+pub const IMG_START_TOKEN: &str = "<img>";
+pub const IMG_START_TOKEN_ID: u32 = 19;
+pub const IMG_END_TOKEN: &str = "</img>";
+pub const IMG_END_TOKEN_ID: u32 = 20;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     User(String),
@@ -28,6 +37,74 @@ pub enum Message {
     },
 }
 
+/// One ordered part of a multimodal user or tool-result message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContentPart {
+    Text(String),
+    /// Typed image placeholder expanded to `<img>` (19), `token_count` copies
+    /// of `<image>` (18), and `</img>` (20). `token_count` must be positive.
+    Image {
+        token_count: usize,
+        digest: [u8; 32],
+    },
+}
+
+/// Additive multimodal message vocabulary preserving [`Message`] unchanged for
+/// text-only callers. Both `User` and `ToolResult` follow `da5b2650`'s
+/// `render_content` macro verbatim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MultimodalMessage {
+    User(Vec<ContentPart>),
+    Assistant {
+        reasoning: String,
+        answer: String,
+        tool_calls: Vec<Invocation>,
+    },
+    ToolResult {
+        parts: Vec<ContentPart>,
+    },
+}
+
+impl From<&Message> for MultimodalMessage {
+    fn from(message: &Message) -> Self {
+        match message {
+            Message::User(text) => Self::User(vec![ContentPart::Text(text.clone())]),
+            Message::Assistant {
+                reasoning,
+                answer,
+                tool_calls,
+            } => Self::Assistant {
+                reasoning: reasoning.clone(),
+                answer: answer.clone(),
+                tool_calls: tool_calls.clone(),
+            },
+            Message::ToolResult { content } => Self::ToolResult {
+                parts: vec![ContentPart::Text(content.clone())],
+            },
+        }
+    }
+}
+
+impl From<Message> for MultimodalMessage {
+    fn from(message: Message) -> Self {
+        match message {
+            Message::User(text) => Self::User(vec![ContentPart::Text(text)]),
+            Message::Assistant {
+                reasoning,
+                answer,
+                tool_calls,
+            } => Self::Assistant {
+                reasoning,
+                answer,
+                tool_calls,
+            },
+            Message::ToolResult { content } => Self::ToolResult {
+                parts: vec![ContentPart::Text(content)],
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct History {
     pub system: String,
@@ -36,6 +113,43 @@ pub struct History {
     /// validate calls. Original inputs belong to separate source provenance.
     pub rendered_system: Option<SystemBody>,
     pub messages: Vec<Message>,
+}
+
+/// Additive multimodal history preserving [`History`] unchanged for text-only
+/// callers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MultimodalHistory {
+    pub system: String,
+    pub rendered_system: Option<SystemBody>,
+    pub messages: Vec<MultimodalMessage>,
+}
+
+impl From<&History> for MultimodalHistory {
+    fn from(history: &History) -> Self {
+        Self {
+            system: history.system.clone(),
+            rendered_system: history.rendered_system.clone(),
+            messages: history
+                .messages
+                .iter()
+                .map(MultimodalMessage::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<History> for MultimodalHistory {
+    fn from(history: History) -> Self {
+        Self {
+            system: history.system,
+            rendered_system: history.rendered_system,
+            messages: history
+                .messages
+                .into_iter()
+                .map(MultimodalMessage::from)
+                .collect(),
+        }
+    }
 }
 
 /// All choices are explicit. History reasoning is never implicitly truncated.
@@ -49,10 +163,20 @@ pub struct RenderOptions {
     pub tools_enabled: bool,
 }
 
+/// One image's contiguous `<image>` (ID 18) placeholder run in
+/// [`RenderedPrompt::token_ids`] (excluding surrounding `<img>` / `</img>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderedImageSpan {
+    pub start: usize,
+    pub len: usize,
+    pub digest: [u8; 32],
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderedPrompt {
     pub text: String,
     pub token_ids: Vec<u32>,
+    pub images: Vec<RenderedImageSpan>,
 }
 
 /// Definition of the renderer actually compiled and tokenizer actually held.
@@ -86,6 +210,20 @@ const MARKERS: [&str; 18] = [
     "<tool_response>",
     "</tool_response>",
 ];
+const VISION_MARKERS: [(u32, &str); 3] = [
+    (IMG_CONTEXT_TOKEN_ID, IMG_CONTEXT_TOKEN),
+    (IMG_START_TOKEN_ID, IMG_START_TOKEN),
+    (IMG_END_TOKEN_ID, IMG_END_TOKEN),
+];
+fn control_spelling(id: u32) -> Result<&'static str> {
+    if let Some(&spelling) = MARKERS.get(id as usize) {
+        return Ok(spelling);
+    }
+    VISION_MARKERS
+        .iter()
+        .find_map(|&(marker_id, spelling)| (marker_id == id).then_some(spelling))
+        .context("unknown native control ID")
+}
 const TOOL_INSTRUCTIONS: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
 
 /// One observed renderer segment. Literal content and publisher control IDs
@@ -100,14 +238,18 @@ impl RenderSegment {
     /// Resolve only the pinned native marker vocabulary, never ordinary BPE.
     /// ChatCodec verifies this spelling/ID relation against its held tokenizer.
     pub fn control(spelling: &str) -> Result<Self> {
-        let id = MARKERS.iter().position(|marker| *marker == spelling)
+        let id = MARKERS
+            .iter()
+            .position(|marker| *marker == spelling)
             .context("unknown native system control spelling")?;
         Ok(Self::Control(id as u32))
     }
     pub fn text(&self) -> Result<&str> {
         match self {
             Self::Content(text) => Ok(text),
-            Self::Control(id) => MARKERS.get(*id as usize).copied()
+            Self::Control(id) => MARKERS
+                .get(*id as usize)
+                .copied()
                 .context("unknown native system control ID"),
         }
     }
@@ -127,13 +269,22 @@ impl SystemBody {
     pub fn from_segments(segments: Vec<RenderSegment>) -> Result<Self> {
         for segment in &segments {
             segment.text()?;
-            ensure!(!matches!(segment, RenderSegment::Control(10 | 11)),
-                "system body contains an interleaved role boundary");
+            ensure!(
+                !matches!(segment, RenderSegment::Control(10 | 11)),
+                "system body contains an interleaved role boundary"
+            );
         }
-        Ok(Self { text: rendered_text(&segments)?, segments })
+        Ok(Self {
+            text: rendered_text(&segments)?,
+            segments,
+        })
     }
-    pub fn text(&self) -> &str { &self.text }
-    pub fn segments(&self) -> &[RenderSegment] { &self.segments }
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+    pub fn segments(&self) -> &[RenderSegment] {
+        &self.segments
+    }
 }
 fn content(parts: &mut Vec<Part>, text: impl Into<String>) {
     parts.push(Part::Content(text.into()));
@@ -276,7 +427,9 @@ fn system_parts(system: &str, tools_enabled: bool, tools: &Tools) -> Result<Vec<
     let mut parts = Vec::new();
     content(&mut parts, system);
     if tools_enabled && !tools.definitions().is_empty() {
-        if !system.is_empty() { content(&mut parts, "\n\n"); }
+        if !system.is_empty() {
+            content(&mut parts, "\n\n");
+        }
         content(&mut parts, tools.render()?);
         // Only these static publisher examples are trusted control grammar.
         trusted_template(&mut parts, TOOL_INSTRUCTIONS);
@@ -296,7 +449,9 @@ fn rendered_text(parts: &[Part]) -> Result<String> {
             Part::Control(id) => MARKERS[*id as usize].len(),
             Part::Content(s) => s.len(),
         };
-        bytes.checked_add(len).context("rendered history size overflow")
+        bytes
+            .checked_add(len)
+            .context("rendered history size overflow")
     })?;
     let mut text = String::new();
     text.try_reserve_exact(bytes)
@@ -322,10 +477,221 @@ pub fn render_reference_text(
     rendered_text(&render_parts(history, options, tools, false)?)
 }
 
+enum Segment {
+    Control(u32),
+    Content(String),
+    ImageTokens {
+        token_count: usize,
+        digest: [u8; 32],
+    },
+}
+
+fn seg_content(segments: &mut Vec<Segment>, text: impl Into<String>) {
+    segments.push(Segment::Content(text.into()));
+}
+fn seg_control(segments: &mut Vec<Segment>, id: u32) {
+    segments.push(Segment::Control(id));
+}
+fn seg_open(segments: &mut Vec<Segment>, role: &str) {
+    seg_control(segments, 10);
+    seg_content(segments, format!("{role}\n"));
+}
+fn seg_close(segments: &mut Vec<Segment>) {
+    seg_control(segments, 11);
+    seg_content(segments, "\n");
+}
+
+/// Mirror `da5b2650`'s `render_content` macro plus `processing_nemotron_h_omni.py`
+/// image placeholder expansion (`<img>` + `<image>` * `token_count` + `</img>`).
+/// Image numbering (`<image 1>`, `<image 2>`, ...) is per message, matching
+/// `render_content`'s local `counters` and `render_ns` namespaces.
+fn render_content_parts(segments: &mut Vec<Segment>, content_parts: &[ContentPart]) -> Result<()> {
+    let image_count = content_parts
+        .iter()
+        .filter(|part| matches!(part, ContentPart::Image { .. }))
+        .count();
+    let mut image_index = 0usize;
+    let mut after_text = false;
+    let mut ends_with_newline = false;
+    for part in content_parts {
+        match part {
+            ContentPart::Text(text) => {
+                if !text.is_empty() {
+                    seg_content(segments, text.clone());
+                    after_text = true;
+                    ends_with_newline = text.ends_with('\n');
+                }
+            }
+            ContentPart::Image {
+                token_count,
+                digest,
+            } => {
+                ensure!(
+                    *token_count > 0,
+                    "image content part must have positive token_count"
+                );
+                image_index += 1;
+                let sep = if after_text && !ends_with_newline {
+                    "\n"
+                } else {
+                    ""
+                };
+                if image_count > 1 {
+                    seg_content(segments, format!("{sep}<image {image_index}>"));
+                } else if !sep.is_empty() {
+                    seg_content(segments, sep);
+                }
+                seg_control(segments, IMG_START_TOKEN_ID);
+                segments.push(Segment::ImageTokens {
+                    token_count: *token_count,
+                    digest: *digest,
+                });
+                seg_control(segments, IMG_END_TOKEN_ID);
+                after_text = false;
+                ends_with_newline = false;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn render_multimodal_parts(
+    history: &MultimodalHistory,
+    options: RenderOptions,
+    tools: &Tools,
+    adapted: bool,
+) -> Result<Vec<Segment>> {
+    let mut segments = Vec::new();
+    seg_open(&mut segments, "system");
+    let sys = match &history.rendered_system {
+        Some(body) => body.segments.clone(),
+        None => system_parts(&history.system, options.tools_enabled, tools)?,
+    };
+    segments.extend(sys.into_iter().map(|part| match part {
+        Part::Control(id) => Segment::Control(id),
+        Part::Content(text) => Segment::Content(text),
+    }));
+    seg_close(&mut segments);
+    let last_user = history
+        .messages
+        .iter()
+        .rposition(|m| matches!(m, MultimodalMessage::User(_)));
+    for (i, message) in history.messages.iter().enumerate() {
+        match message {
+            MultimodalMessage::User(content_parts) => {
+                seg_open(&mut segments, "user");
+                render_content_parts(&mut segments, content_parts)?;
+                if options.medium_effort && last_user == Some(i) {
+                    seg_content(&mut segments, "\n\n{reasoning effort: efficient}");
+                }
+                seg_close(&mut segments);
+            }
+            MultimodalMessage::Assistant {
+                reasoning,
+                answer,
+                tool_calls,
+            } => {
+                seg_open(&mut segments, "assistant");
+                seg_control(&mut segments, 12);
+                if !reasoning.trim().is_empty() {
+                    seg_content(&mut segments, format!("\n{reasoning}"));
+                }
+                seg_control(&mut segments, 13);
+                seg_content(&mut segments, answer.trim_end());
+                if !tool_calls.is_empty() {
+                    seg_content(&mut segments, "\n");
+                }
+                for invocation in tool_calls {
+                    invocation.validate(tools)?;
+                    seg_control(&mut segments, 14);
+                    seg_content(&mut segments, invocation.body());
+                    seg_control(&mut segments, 15);
+                    seg_content(&mut segments, "\n");
+                }
+                seg_close(&mut segments);
+            }
+            MultimodalMessage::ToolResult { parts } => {
+                let preceding_tool = i > 0
+                    && matches!(
+                        history.messages[i - 1],
+                        MultimodalMessage::ToolResult { .. }
+                    );
+                if !preceding_tool && (adapted || i > 0) {
+                    seg_open(&mut segments, "user");
+                }
+                seg_control(&mut segments, 16);
+                seg_content(&mut segments, "\n");
+                render_content_parts(&mut segments, parts)?;
+                seg_content(&mut segments, "\n");
+                seg_control(&mut segments, 17);
+                seg_content(&mut segments, "\n");
+                if !matches!(
+                    history.messages.get(i + 1),
+                    Some(MultimodalMessage::ToolResult { .. })
+                ) {
+                    seg_close(&mut segments);
+                }
+            }
+        }
+    }
+    if options.add_generation_prompt {
+        seg_open(&mut segments, "assistant");
+        seg_control(&mut segments, 12);
+        if options.enable_thinking {
+            seg_content(&mut segments, "\n");
+        } else {
+            seg_control(&mut segments, 13);
+        }
+    }
+    Ok(segments)
+}
+
+fn rendered_segments_text(segments: &[Segment]) -> Result<String> {
+    let bytes = segments.iter().try_fold(0usize, |bytes, segment| {
+        let len = match segment {
+            Segment::Control(id) => control_spelling(*id)?.len(),
+            Segment::Content(s) => s.len(),
+            Segment::ImageTokens { token_count, .. } => token_count
+                .checked_mul(IMG_CONTEXT_TOKEN.len())
+                .context("rendered image token text size overflow")?,
+        };
+        bytes
+            .checked_add(len)
+            .context("rendered history size overflow")
+    })?;
+    let mut text = String::new();
+    text.try_reserve_exact(bytes)
+        .context("allocate complete rendered history")?;
+    for segment in segments {
+        match segment {
+            Segment::Control(id) => text.push_str(control_spelling(*id)?),
+            Segment::Content(s) => text.push_str(s),
+            Segment::ImageTokens { token_count, .. } => {
+                for _ in 0..*token_count {
+                    text.push_str(IMG_CONTEXT_TOKEN);
+                }
+            }
+        }
+    }
+    Ok(text)
+}
+
+/// Literal reference text for a multimodal history (including expanded
+/// `<img><image>...</img>` placeholders). Use `ChatCodec::render_multimodal`
+/// for actual marker-safe prompt tokenization.
+pub fn render_multimodal_reference_text(
+    history: &MultimodalHistory,
+    options: RenderOptions,
+    tools: &Tools,
+) -> Result<String> {
+    rendered_segments_text(&render_multimodal_parts(history, options, tools, false)?)
+}
+
 #[cfg(feature = "tokenizer")]
 pub struct ChatCodec {
     tokenizer: tokenizers::Tokenizer,
     forbidden: std::collections::HashSet<u32>,
+    has_vision_tokens: bool,
     tools: Tools,
 }
 
@@ -353,8 +719,14 @@ impl ChatCodec {
         // The reverse lookup alone can select one of two IDs with the same
         // spelling. A replayed CONTROL must have one exact held-token meaning.
         for marker in MARKERS {
-            ensure!(added.values().filter(|token| token.content == marker).count() == 1,
-                "ambiguous or absent Super control spelling: {marker}");
+            ensure!(
+                added
+                    .values()
+                    .filter(|token| token.content == marker)
+                    .count()
+                    == 1,
+                "ambiguous or absent Super control spelling: {marker}"
+            );
         }
         ensure!(
             added.len() == 1000 && added.keys().all(|id| *id < 1000),
@@ -368,6 +740,15 @@ impl ChatCodec {
                 "wrong Super added-token flag at {id}"
             );
         }
+        let has_vision_tokens = VISION_MARKERS.iter().all(|&(id, marker)| {
+            tokenizer.token_to_id(marker) == Some(id)
+                && tokenizer.id_to_token(id).as_deref() == Some(marker)
+                && added
+                    .values()
+                    .filter(|token| token.content == marker)
+                    .count()
+                    == 1
+        });
         let mut forbidden: std::collections::HashSet<u32> = added
             .iter()
             .filter_map(|(&id, token)| token.special.then_some(id))
@@ -376,8 +757,15 @@ impl ChatCodec {
         Ok(Self {
             tokenizer,
             forbidden,
+            has_vision_tokens,
             tools: Tools::exec_only(),
         })
+    }
+
+    /// Whether the held tokenizer defines the pinned `da5b2650` vision control
+    /// tokens (`<image>` = 18, `<img>` = 19, `</img>` = 20).
+    pub fn has_vision_tokens(&self) -> bool {
+        self.has_vision_tokens
     }
 
     /// Install the actual immutable tool selection BEFORE preparing any wake
@@ -395,18 +783,29 @@ impl ChatCodec {
     // Share the compiled-source identity with first-fault diagnostics. This
     // path never serializes the held tokenizer or includes generated content.
     fn renderer_source() -> (String, String) {
-        let template = format!("// maryml/src/models/nemotron_h/chat.rs\n{}\n// maryml/src/models/nemotron_h/chat_tools.rs\n{}",
-            include_str!("chat.rs"), include_str!("chat_tools.rs"));
-        let codec = format!("maryml::models::nemotron_h::chat source-blake3:{}",
-            blake3::hash(template.as_bytes()).to_hex());
+        let template = format!(
+            "// maryml/src/models/nemotron_h/chat.rs\n{}\n// maryml/src/models/nemotron_h/chat_tools.rs\n{}",
+            include_str!("chat.rs"),
+            include_str!("chat_tools.rs")
+        );
+        let codec = format!(
+            "maryml::models::nemotron_h::chat source-blake3:{}",
+            blake3::hash(template.as_bytes()).to_hex()
+        );
         (template, codec)
     }
 
     pub fn renderer_definition(&self) -> Result<RendererDefinition> {
         let (template, codec) = Self::renderer_source();
-        let tokenizer = self.tokenizer.to_string(false)
+        let tokenizer = self
+            .tokenizer
+            .to_string(false)
             .map_err(|error| anyhow::anyhow!("serialize held native tokenizer: {error}"))?;
-        Ok(RendererDefinition { template, tokenizer, codec })
+        Ok(RendererDefinition {
+            template,
+            tokenizer,
+            codec,
+        })
     }
 
     fn encode(&self, text: &str) -> Result<Vec<u32>> {
@@ -489,21 +888,84 @@ impl ChatCodec {
         options: RenderOptions,
     ) -> Result<RenderedPrompt> {
         let parts = render_parts(history, options, &self.tools, true)?;
-        let text = rendered_text(&parts)?;
+        let segments = parts
+            .into_iter()
+            .map(|part| match part {
+                Part::Control(id) => Segment::Control(id),
+                Part::Content(text) => Segment::Content(text),
+            })
+            .collect();
+        self.render_segments(segments)
+    }
+
+    /// Render a multimodal history into marker-safe token IDs plus exact
+    /// [`RenderedImageSpan`] ranges for every image's `<image>` (ID 18) run.
+    /// Literal `<image>`, `<img>`, and `</img>` spellings in text content are
+    /// always tokenized as ordinary BPE content, never vision control tokens.
+    pub fn render_multimodal(
+        &self,
+        history: &MultimodalHistory,
+        options: RenderOptions,
+    ) -> Result<RenderedPrompt> {
+        let segments = render_multimodal_parts(history, options, &self.tools, true)?;
+        self.render_segments(segments)
+    }
+
+    fn render_segments(&self, segments: Vec<Segment>) -> Result<RenderedPrompt> {
+        let text = rendered_segments_text(&segments)?;
         let mut token_ids = Vec::new();
+        let mut images = Vec::new();
         // Coalesce adjacent content so benign text keeps normal BPE boundaries.
         let mut pending = String::new();
-        for part in parts {
-            match part {
-                Part::Content(s) => pending.push_str(&s),
-                Part::Control(id) => {
-                    let spelling = MARKERS.get(id as usize).context("unknown native control ID")?;
-                    ensure!(self.tokenizer.token_to_id(spelling) == Some(id)
-                        && self.tokenizer.id_to_token(id).as_deref() == Some(*spelling),
-                        "system control does not match held tokenizer");
+        for segment in segments {
+            match segment {
+                Segment::Content(s) => pending.push_str(&s),
+                Segment::Control(id) => {
+                    if matches!(
+                        id,
+                        IMG_CONTEXT_TOKEN_ID | IMG_START_TOKEN_ID | IMG_END_TOKEN_ID
+                    ) {
+                        ensure!(
+                            self.has_vision_tokens,
+                            "held tokenizer lacks Nemotron vision control tokens"
+                        );
+                    }
+                    let spelling = control_spelling(id)?;
+                    ensure!(
+                        self.tokenizer.token_to_id(spelling) == Some(id)
+                            && self.tokenizer.id_to_token(id).as_deref() == Some(spelling),
+                        "system control does not match held tokenizer"
+                    );
                     token_ids.extend(self.encode_content(&pending)?);
                     pending.clear();
                     token_ids.push(id);
+                }
+                Segment::ImageTokens {
+                    token_count,
+                    digest,
+                } => {
+                    ensure!(
+                        self.has_vision_tokens,
+                        "held tokenizer lacks Nemotron vision control tokens"
+                    );
+                    ensure!(
+                        self.tokenizer.token_to_id(IMG_CONTEXT_TOKEN) == Some(IMG_CONTEXT_TOKEN_ID)
+                            && self.tokenizer.id_to_token(IMG_CONTEXT_TOKEN_ID).as_deref()
+                                == Some(IMG_CONTEXT_TOKEN),
+                        "vision context control does not match held tokenizer"
+                    );
+                    token_ids.extend(self.encode_content(&pending)?);
+                    pending.clear();
+                    let start = token_ids.len();
+                    token_ids
+                        .try_reserve(token_count)
+                        .context("allocate image context token IDs")?;
+                    token_ids.extend(std::iter::repeat_n(IMG_CONTEXT_TOKEN_ID, token_count));
+                    images.push(RenderedImageSpan {
+                        start,
+                        len: token_count,
+                        digest,
+                    });
                 }
             }
         }
@@ -512,7 +974,11 @@ impl ChatCodec {
             self.decode(&token_ids)? == text,
             "rendered token/text mismatch"
         );
-        Ok(RenderedPrompt { text, token_ids })
+        Ok(RenderedPrompt {
+            text,
+            token_ids,
+            images,
+        })
     }
 }
 
@@ -611,22 +1077,41 @@ impl<'a> OutputParser<'a> {
                         None
                     };
                     let (spelling, status) = match known {
-                        Some(text) if text.len() <= 96 =>
-                            (serde_json::to_string(&text).expect("serialize vocabulary text"), "known"),
+                        Some(text) if text.len() <= 96 => (
+                            serde_json::to_string(&text).expect("serialize vocabulary text"),
+                            "known",
+                        ),
                         Some(_) => ("null".into(), "over-limit"),
-                        None if self.codec.forbidden.contains(&token.id) => ("null".into(), "unavailable"),
+                        None if self.codec.forbidden.contains(&token.id) => {
+                            ("null".into(), "unavailable")
+                        }
                         None => ("null".into(), "non-control-or-unknown"),
                     };
-                    (token.id.to_string(), token.index.to_string(), token.phase,
-                        token.index + 1, spelling, status)
+                    (
+                        token.id.to_string(),
+                        token.index.to_string(),
+                        token.phase,
+                        token.index + 1,
+                        spelling,
+                        status,
+                    )
                 }
                 // finish() can reject a complete call or a claimed stop without
                 // knowing one offending token. Do not blame the last emission.
-                None => ("none".into(), "none".into(), self.phase, self.ids.len(),
-                    "null".into(), "no-token"),
+                None => (
+                    "none".into(),
+                    "none".into(),
+                    self.phase,
+                    self.ids.len(),
+                    "null".into(),
+                    "no-token",
+                ),
             };
             let (_, codec) = ChatCodec::renderer_source();
-            self.error = Some(format!("{message} [token_id={id} phase={phase:?} emitted_index={index} emitted_count={count} retained_count={} spelling={spelling} spelling_status={spelling_status} codec={codec:?}]", self.ids.len()));
+            self.error = Some(format!(
+                "{message} [token_id={id} phase={phase:?} emitted_index={index} emitted_count={count} retained_count={} spelling={spelling} spelling_status={spelling_status} codec={codec:?}]",
+                self.ids.len()
+            ));
         }
     }
 
@@ -634,7 +1119,11 @@ impl<'a> OutputParser<'a> {
     /// input is retained for diagnostics. Returns false when the bound is hit.
     pub fn push(&mut self, ids: &[u32]) -> bool {
         for &id in ids {
-            let token = Some(FaultToken { id, phase: self.phase, index: self.ids.len() });
+            let token = Some(FaultToken {
+                id,
+                phase: self.phase,
+                index: self.ids.len(),
+            });
             if self.ids.len() >= self.max_tokens {
                 self.fail("generated token bound exceeded", token);
                 return false;
@@ -670,7 +1159,9 @@ impl<'a> OutputParser<'a> {
                     self.calls.push(std::mem::take(&mut self.call));
                     self.phase = Phase::AfterCall;
                 }
-                _ if self.codec.forbidden.contains(&id) => self.fail("unexpected control token", token),
+                _ if self.codec.forbidden.contains(&id) => {
+                    self.fail("unexpected control token", token)
+                }
                 _ => match self.phase {
                     Phase::Reasoning => self.reasoning.push(id),
                     Phase::Answer => self.answer.push(id),
@@ -713,12 +1204,17 @@ impl<'a> OutputParser<'a> {
                 // and the observed EOS matches. A bad later call voids all.
                 if self.error.is_none() {
                     for call in std::mem::take(&mut self.calls) {
-                        match self.codec.decode_command(&call)
+                        match self
+                            .codec
+                            .decode_command(&call)
                             .and_then(|body| self.codec.tools.parse_call(&body))
                         {
                             Ok(invocation) => proposals.push(invocation),
                             Err(error) => {
-                                self.fail(&format!("invalid registered tool call: {error:#}"), None);
+                                self.fail(
+                                    &format!("invalid registered tool call: {error:#}"),
+                                    None,
+                                );
                                 break;
                             }
                         }

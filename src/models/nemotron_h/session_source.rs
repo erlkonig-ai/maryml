@@ -19,7 +19,8 @@ pub(super) struct NativeExperts<'a, S> {
 impl<'a, S> NativeExperts<'a, S> {
     pub(super) fn new(snapshot: &'a ModelSnapshot<S>, source: moe::SourceBinding) -> Self {
         Self {
-            snapshot, source,
+            snapshot,
+            source,
             weight_leaf: leaf::leaf::<NVFP4, 2>(),
             scale_leaf: leaf::leaf::<F32, 0>(),
         }
@@ -37,10 +38,14 @@ impl<S: BlobStoreGet> moe::ExpertProvider for NativeExperts<'_, S> {
         // Choose only among complete typed expert/up/down/scale tuples. Missing
         // typed facts are negative matches; a selected missing blob is an error.
         let (_, up, down) = pile::nvfp4_expert_minimum_with_attributes(
-            self.snapshot, self.source.layer, index as u64,
-            &self.weight_leaf, &self.scale_leaf,
-        ).ok_or_else(|| format!("missing complete native expert {index}"))?
-            .map_err(|e| e.to_string())?;
+            self.snapshot,
+            self.source.layer,
+            index as u64,
+            &self.weight_leaf,
+            &self.scale_leaf,
+        )
+        .ok_or_else(|| format!("missing complete native expert {index}"))?
+        .map_err(|e| e.to_string())?;
         shape(&up.weight, &[2688, 1024], "moe.up_proj")?;
         shape(&down.weight, &[1024, 2688], "moe.down_proj")?;
         use_pair(moe::ExpertPair {
@@ -251,9 +256,11 @@ pub(super) fn load<S: BlobStoreGet>(
     layer_ids: &[Id],
     device: CudaDevice,
     limits: Limits,
-    seed: Option<Arc<[u32]>>,
+    seed: Option<(Arc<[u32]>, Arc<[RenderedImageSpan]>)>,
     #[cfg(test)] before_upload_completion: impl FnOnce(
-        &ComputeClient<CudaRuntime>, &CudaDevice, &CudaTensor,
+        &ComputeClient<CudaRuntime>,
+        &CudaDevice,
+        &CudaTensor,
     ),
 ) -> Result<Session<S>> {
     let facts = snapshot.facts();
@@ -276,7 +283,10 @@ pub(super) fn load<S: BlobStoreGet>(
     )
     .map_err(|e| e.to_string())?;
     validate_config(&config, limits)?;
-    prefix::validate_seed(&config, limits, seed.as_deref())?;
+    prefix::validate_seed(&config, limits, seed.as_ref().map(|(ids, _)| ids.as_ref()))?;
+    if let Some((ids, imgs)) = &seed {
+        validate_image_spans(ids, imgs, !imgs.is_empty())?;
+    }
     let requirement = load_requirement(&config, limits, seed.is_some())?;
     if layer_ids.len() != config.layers_block_type.len() {
         return Err("selected layer sequence length differs from config".into());
@@ -294,142 +304,156 @@ pub(super) fn load<S: BlobStoreGet>(
     // Every model buffer at its own size. A refused load gives back what it
     // uploaded before it returns its error.
     let uploaded = crate::nn::exact_alloc::exact(&client, || -> Result<_> {
-    let embedding = bf16_aux::<2, S>(
-        &snapshot,
-        source.root,
-        "embedding",
-        &[config.vocab_size, H],
-        &client,
-        &device,
-    )?;
-    let final_norm =
-        bf16_aux::<1, S>(&snapshot, source.root, "final-norm", &[H], &client, &device)?;
-    let head = project(
-        &fp8(&snapshot, source.root, "lm-head", [config.vocab_size, H])?,
-        &device,
-        limits.max_resident_bytes,
-    )?;
-    let mut layers = Vec::with_capacity(layer_ids.len());
-    for (&id, kind) in layer_ids.iter().zip(&config.layers_block_type) {
-        let norm = bf16_aux::<1, S>(&snapshot, id, "pre-norm", &[H], &client, &device)?;
-        let mixer = match kind {
-            LayerKind::Mamba => {
-                let m = mamba_config(&config);
-                let g = m.layout()?;
-                Mixer::Mamba(Mamba {
-                    weights: Arc::new(MambaWeights {
-                        config: m,
-                        input: project(
-                            &fp8(&snapshot, id, "mamba.in_proj", [g.projected, H])?,
-                            &device,
-                            limits.max_resident_bytes,
-                        )?,
-                        output: project(
-                            &fp8(&snapshot, id, "mamba.out_proj", [H, g.inner])?,
-                            &device,
-                            limits.max_resident_bytes,
-                        )?,
-                        conv: bf16_aux::<3, S>(
-                            &snapshot,
-                            id,
-                            "mamba.conv1d.weight",
-                            &[g.conv_channels, 1, m.conv_kernel],
-                            &client,
-                            &device,
-                        )?,
-                        bias: if config.use_conv_bias {
-                            Some(bf16_aux::<1, S>(
+        let embedding = bf16_aux::<2, S>(
+            &snapshot,
+            source.root,
+            "embedding",
+            &[config.vocab_size, H],
+            &client,
+            &device,
+        )?;
+        let final_norm =
+            bf16_aux::<1, S>(&snapshot, source.root, "final-norm", &[H], &client, &device)?;
+        let head = project(
+            &fp8(&snapshot, source.root, "lm-head", [config.vocab_size, H])?,
+            &device,
+            limits.max_resident_bytes,
+        )?;
+        let mut layers = Vec::with_capacity(layer_ids.len());
+        for (&id, kind) in layer_ids.iter().zip(&config.layers_block_type) {
+            let norm = bf16_aux::<1, S>(&snapshot, id, "pre-norm", &[H], &client, &device)?;
+            let mixer = match kind {
+                LayerKind::Mamba => {
+                    let m = mamba_config(&config);
+                    let g = m.layout()?;
+                    Mixer::Mamba(Mamba {
+                        weights: Arc::new(MambaWeights {
+                            config: m,
+                            input: project(
+                                &fp8(&snapshot, id, "mamba.in_proj", [g.projected, H])?,
+                                &device,
+                                limits.max_resident_bytes,
+                            )?,
+                            output: project(
+                                &fp8(&snapshot, id, "mamba.out_proj", [H, g.inner])?,
+                                &device,
+                                limits.max_resident_bytes,
+                            )?,
+                            conv: bf16_aux::<3, S>(
                                 &snapshot,
                                 id,
-                                "mamba.conv1d.bias",
-                                &[g.conv_channels],
+                                "mamba.conv1d.weight",
+                                &[g.conv_channels, 1, m.conv_kernel],
                                 &client,
                                 &device,
-                            )?)
-                        } else {
-                            None
+                            )?,
+                            bias: if config.use_conv_bias {
+                                Some(bf16_aux::<1, S>(
+                                    &snapshot,
+                                    id,
+                                    "mamba.conv1d.bias",
+                                    &[g.conv_channels],
+                                    &client,
+                                    &device,
+                                )?)
+                            } else {
+                                None
+                            },
+                            a_log: f32_aux(
+                                &snapshot,
+                                id,
+                                "mamba.A_log",
+                                m.heads,
+                                &client,
+                                &device,
+                            )?,
+                            dt: f32_aux(&snapshot, id, "mamba.dt_bias", m.heads, &client, &device)?,
+                            d: f32_aux(&snapshot, id, "mamba.D", m.heads, &client, &device)?,
+                            gain: bf16_aux::<1, S>(
+                                &snapshot,
+                                id,
+                                "mamba.norm",
+                                &[g.inner],
+                                &client,
+                                &device,
+                            )?,
+                        }),
+                        committed: None,
+                        staged: None,
+                    })
+                }
+                LayerKind::Attention => {
+                    let q = fp8(&snapshot, id, "attention.q_proj", [H, H])?;
+                    let k = fp8(&snapshot, id, "attention.k_proj", [256, H])?;
+                    let v = fp8(&snapshot, id, "attention.v_proj", [256, H])?;
+                    let o = fp8(&snapshot, id, "attention.o_proj", [H, H])?;
+                    Mixer::Attention(attention::Attention::upload(
+                        device.clone(),
+                        attention::SourceBinding {
+                            model_root: source.root,
+                            layer: id,
+                            operations: [q.operation, k.operation, v.operation, o.operation],
                         },
-                        a_log: f32_aux(&snapshot, id, "mamba.A_log", m.heads, &client, &device)?,
-                        dt: f32_aux(&snapshot, id, "mamba.dt_bias", m.heads, &client, &device)?,
-                        d: f32_aux(&snapshot, id, "mamba.D", m.heads, &client, &device)?,
-                        gain: bf16_aux::<1, S>(
-                            &snapshot,
-                            id,
-                            "mamba.norm",
-                            &[g.inner],
-                            &client,
-                            &device,
-                        )?,
-                    }),
-                    committed: None,
-                    staged: None,
-                })
-            }
-            LayerKind::Attention => {
-                let q = fp8(&snapshot, id, "attention.q_proj", [H, H])?;
-                let k = fp8(&snapshot, id, "attention.k_proj", [256, H])?;
-                let v = fp8(&snapshot, id, "attention.v_proj", [256, H])?;
-                let o = fp8(&snapshot, id, "attention.o_proj", [H, H])?;
-                Mixer::Attention(attention::Attention::upload(
-                    device.clone(),
-                    attention::SourceBinding {
+                        [
+                            attention_op(&q)?,
+                            attention_op(&k)?,
+                            attention_op(&v)?,
+                            attention_op(&o)?,
+                        ],
+                        attention_limits(
+                            &config,
+                            Limits {
+                                capacity: seed
+                                    .as_ref()
+                                    .map_or(limits.capacity, |(ids, _)| ids.len()),
+                                ..limits
+                            },
+                        ),
+                    )?)
+                }
+                LayerKind::Moe => {
+                    let router = aux::<BF16, 2, S>(&snapshot, id, "moe.router", &[512, H])?;
+                    let (bias_id, bias) = f32_values(&snapshot, id, "moe.router-bias", 512)?;
+                    let fc1 = aux::<BF16, 2, S>(&snapshot, id, "moe.fc1_latent_proj", &[1024, H])?;
+                    let fc2 = aux::<BF16, 2, S>(&snapshot, id, "moe.fc2_latent_proj", &[H, 1024])?;
+                    let up = packed(&snapshot, id, "moe.shared.up_proj", [5376, H])?;
+                    let down = packed(&snapshot, id, "moe.shared.down_proj", [H, 5376])?;
+                    let binding = moe::SourceBinding {
                         model_root: source.root,
                         layer: id,
-                        operations: [q.operation, k.operation, v.operation, o.operation],
-                    },
-                    [
-                        attention_op(&q)?,
-                        attention_op(&k)?,
-                        attention_op(&v)?,
-                        attention_op(&o)?,
-                    ],
-                    attention_limits(&config, Limits {
-                        capacity: seed.as_ref().map_or(limits.capacity, |ids| ids.len()), ..limits
-                    }),
-                )?)
-            }
-            LayerKind::Moe => {
-                let router = aux::<BF16, 2, S>(&snapshot, id, "moe.router", &[512, H])?;
-                let (bias_id, bias) = f32_values(&snapshot, id, "moe.router-bias", 512)?;
-                let fc1 = aux::<BF16, 2, S>(&snapshot, id, "moe.fc1_latent_proj", &[1024, H])?;
-                let fc2 = aux::<BF16, 2, S>(&snapshot, id, "moe.fc2_latent_proj", &[H, 1024])?;
-                let up = packed(&snapshot, id, "moe.shared.up_proj", [5376, H])?;
-                let down = packed(&snapshot, id, "moe.shared.down_proj", [H, 5376])?;
-                let binding = moe::SourceBinding {
-                    model_root: source.root,
-                    layer: id,
-                };
-                Mixer::Moe(moe::Moe::upload(
-                    device.clone(),
-                    binding,
-                    moe::FixedOperands {
-                        operations: [router.0, bias_id, fc1.0, fc2.0],
-                        router_bf16: router.1.payload(),
-                        correction_bias: &bias,
-                        fc1_bf16: fc1.1.payload(),
-                        fc2_bf16: fc2.1.payload(),
-                        shared_up: packed_op(&up)?,
-                        shared_down: packed_op(&down)?,
-                    },
-                    &NativeExperts::new(&snapshot, binding),
-                    moe_limits(limits),
-                )?)
-            }
-        };
-        layers.push(Layer { id, norm, mixer });
-    }
-    #[cfg(test)]
-    before_upload_completion(&client, &device, &embedding);
-    // Cross-stream handle events order work, but do not propagate a queued
-    // origin-stream write error. Observe BOTH errors and completion here before
-    // any DeviceModel can escape. Every uploaded operand remains owned by the
-    // locals below until this fence resolves. An Err is not a drain: dropping
-    // those owners still uses the runtime's normal stream-ordered allocator.
-    // The same release as each MoE layer's frees the host copies of whatever
-    // was uploaded after the last of them.
-    stream.executes(|| moe::release_uploads(&client))
-        .map_err(|e| format!("session CUDA completion: {e:?}"))?;
-    Ok((embedding, final_norm, head, layers))
+                    };
+                    Mixer::Moe(moe::Moe::upload(
+                        device.clone(),
+                        binding,
+                        moe::FixedOperands {
+                            operations: [router.0, bias_id, fc1.0, fc2.0],
+                            router_bf16: router.1.payload(),
+                            correction_bias: &bias,
+                            fc1_bf16: fc1.1.payload(),
+                            fc2_bf16: fc2.1.payload(),
+                            shared_up: packed_op(&up)?,
+                            shared_down: packed_op(&down)?,
+                        },
+                        &NativeExperts::new(&snapshot, binding),
+                        moe_limits(limits),
+                    )?)
+                }
+            };
+            layers.push(Layer { id, norm, mixer });
+        }
+        #[cfg(test)]
+        before_upload_completion(&client, &device, &embedding);
+        // Cross-stream handle events order work, but do not propagate a queued
+        // origin-stream write error. Observe BOTH errors and completion here before
+        // any DeviceModel can escape. Every uploaded operand remains owned by the
+        // locals below until this fence resolves. An Err is not a drain: dropping
+        // those owners still uses the runtime's normal stream-ordered allocator.
+        // The same release as each MoE layer's frees the host copies of whatever
+        // was uploaded after the last of them.
+        stream
+            .executes(|| moe::release_uploads(&client))
+            .map_err(|e| format!("session CUDA completion: {e:?}"))?;
+        Ok((embedding, final_norm, head, layers))
     });
     let (embedding, final_norm, head, layers) = match uploaded {
         Ok(parts) => parts,
@@ -441,19 +465,33 @@ pub(super) fn load<S: BlobStoreGet>(
     moe::trim_host_heap();
     // Cloning these handles/Arcs neither reselects source operands nor copies
     // device payloads. No source/upload/failure ordering changed before fence.
-    let fixed_layers = layers.iter().map(|layer| LayerWeights {
-        id: layer.id,
-        norm: layer.norm.clone(),
-        mixer: match &layer.mixer {
-            Mixer::Mamba(m) => MixerWeights::Mamba(m.weights.clone()),
-            Mixer::Attention(a) => MixerWeights::Attention(a.weights.clone()),
-            Mixer::Moe(m) => MixerWeights::Moe(m.weights.clone()),
-        },
-    }).collect();
+    let fixed_layers = layers
+        .iter()
+        .map(|layer| LayerWeights {
+            id: layer.id,
+            norm: layer.norm.clone(),
+            mixer: match &layer.mixer {
+                Mixer::Mamba(m) => MixerWeights::Mamba(m.weights.clone()),
+                Mixer::Attention(a) => MixerWeights::Attention(a.weights.clone()),
+                Mixer::Moe(m) => MixerWeights::Moe(m.weights.clone()),
+            },
+        })
+        .collect();
     let model = Arc::new(DeviceModel {
-        snapshot, source, client, device, config, embedding, final_norm, head,
+        snapshot,
+        source,
+        client,
+        device,
+        config,
+        embedding,
+        final_norm,
+        head,
         layers: fixed_layers,
     });
+    let (seed, seed_images) = match seed {
+        Some((ids, imgs)) => (Some(ids), Some(imgs)),
+        None => (None, None),
+    };
     Ok(Session {
         model,
         stream,
@@ -461,10 +499,12 @@ pub(super) fn load<S: BlobStoreGet>(
         layers,
         status: Status::Ready,
         committed: Vec::new(),
+        committed_images: Vec::new(),
         logits: Vec::new(),
         pending: Vec::new(),
         span_pending: None,
         seed,
+        seed_images,
         prefix: None,
         #[cfg(test)]
         fault: None,
@@ -488,16 +528,22 @@ pub(super) fn allocatable_bytes(device: &CudaDevice) -> Result<(usize, &'static 
     // SAFETY: `handle` is a valid device from the initialized driver.
     let integrated = unsafe {
         result::device::get_attribute(handle, CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED)
-    }.map_err(failed)? != 0;
+    }
+    .map_err(failed)?
+        != 0;
     if integrated {
-        let info = std::fs::read_to_string("/proc/meminfo").map_err(|e| format!("/proc/meminfo: {e}"))?;
-        let kib = info.lines()
+        let info =
+            std::fs::read_to_string("/proc/meminfo").map_err(|e| format!("/proc/meminfo: {e}"))?;
+        let kib = info
+            .lines()
             .find_map(|line| line.strip_prefix("MemAvailable:"))
             .and_then(|value| value.trim().strip_suffix("kB"))
             .and_then(|value| value.trim().parse::<usize>().ok())
             .ok_or("/proc/meminfo has no MemAvailable")?;
-        return Ok((kib.checked_mul(1024).ok_or("MemAvailable overflow")?,
-            "host MemAvailable (integrated GPU)"));
+        return Ok((
+            kib.checked_mul(1024).ok_or("MemAvailable overflow")?,
+            "host MemAvailable (integrated GPU)",
+        ));
     }
     let previous = result::ctx::get_current().map_err(failed)?;
     // SAFETY: the retained primary context is current only for the query and

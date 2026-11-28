@@ -36,12 +36,16 @@ mod tests {
 
     #[test]
     fn session_host_prefill_progress_is_not_disabled_by_span_only_filter() {
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
         #[derive(Clone, Default)]
         struct Capture(Arc<AtomicUsize>);
         impl tracing::Subscriber for Capture {
             fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
-                m.is_span() && m.target() == "mary.nemotron.progress"
+                m.is_span()
+                    && m.target() == "mary.nemotron.progress"
                     && matches!(m.name(), "native_append" | "native_prefill_step")
             }
             fn new_span(&self, a: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -51,7 +55,9 @@ mod tests {
             }
             fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
             fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-            fn event(&self, _: &tracing::Event<'_>) { panic!("no event admitted") }
+            fn event(&self, _: &tracing::Event<'_>) {
+                panic!("no event admitted")
+            }
             fn enter(&self, _: &tracing::span::Id) {}
             fn exit(&self, _: &tracing::span::Id) {}
         }
@@ -152,9 +158,13 @@ pub fn admission(
 ) -> Result<PrefillAllocation> {
     admission_with_prefix(c, l, start, tokens, 0)
 }
-pub(super) fn admission_with_prefix(c: &TextConfig, l: Limits, start: usize,
-    tokens: usize, prefix: usize) -> Result<PrefillAllocation>
-{
+pub(super) fn admission_with_prefix(
+    c: &TextConfig,
+    l: Limits,
+    start: usize,
+    tokens: usize,
+    prefix: usize,
+) -> Result<PrefillAllocation> {
     validate_config(c, l)?;
     let end = start
         .checked_add(tokens)
@@ -208,18 +218,33 @@ pub(super) fn admission_with_prefix(c: &TextConfig, l: Limits, start: usize,
     // width, including one-row tails; this never touches model/store/device.
     for width in 1..=MAX_CHUNK {
         for kind in &c.layers_block_type {
-            mixer_peak =
-                mixer_peak.max(layer_prefix_working_bytes(c, unbounded, end - width, width, kind, prefix)?);
+            mixer_peak = mixer_peak.max(layer_prefix_working_bytes(
+                c,
+                unbounded,
+                end - width,
+                width,
+                kind,
+                prefix,
+            )?);
         }
     }
     // Preserve the existing conservative width envelope, but do not assume
     // split rounding is monotone for prefix/private runs. Check every actual
     // attention tile endpoint, including the B4/B8 boundary.
-    if c.layers_block_type.iter().any(|kind| matches!(kind, LayerKind::Attention)) {
+    if c.layers_block_type
+        .iter()
+        .any(|kind| matches!(kind, LayerKind::Attention))
+    {
         for offset in (0..tokens).step_by(MAX_CHUNK) {
             let width = (tokens - offset).min(MAX_CHUNK);
-            mixer_peak = mixer_peak.max(layer_prefix_working_bytes(c, unbounded,
-                start + offset, width, &LayerKind::Attention, prefix)?);
+            mixer_peak = mixer_peak.max(layer_prefix_working_bytes(
+                c,
+                unbounded,
+                start + offset,
+                width,
+                &LayerKind::Attention,
+                prefix,
+            )?);
         }
     }
     // Copied tile, normalized input, mixer output, residual; tile IDs; the
@@ -568,46 +593,127 @@ impl<S: BlobStoreGet> Session<S> {
         ids: &[u32],
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<PrefillOutcome> {
+        self.prefill_inner(ids, &[], false, cancelled)
+    }
+
+    /// Append a known multimodal prompt suffix by layers, scattering each
+    /// device-resident BF16 [`ImageEmbedding`] directly into `[rows, H]` hidden
+    /// states on GPU (including across `MAX_CHUNK` tile boundaries). All spans
+    /// are validated upfront before poisoning or launching any kernel.
+    pub fn prefill_ids_with_images(
+        &mut self,
+        ids: &[u32],
+        images: &[ImageEmbedding<'_>],
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<PrefillOutcome> {
+        self.prefill_inner(ids, images, true, cancelled)
+    }
+
+    fn prefill_inner(
+        &mut self,
+        ids: &[u32],
+        images: &[ImageEmbedding<'_>],
+        require_complete_coverage: bool,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<PrefillOutcome> {
         // Opt-in bracket around this whole call; the nested call below runs
         // the unchanged body (the probe refuses to bracket twice).
         #[cfg(feature = "nemotron-prefill-timing")]
         {
             use crate::models::nemotron_h::prefill_timing::{Kind, Probe};
-            let kinds = || self.layers.iter().map(|l| match &l.mixer {
-                Mixer::Mamba(_) => Kind::Mamba,
-                Mixer::Attention(_) => Kind::Attention,
-                Mixer::Moe(_) => Kind::Moe,
-            }).collect();
+            let kinds = || {
+                self.layers
+                    .iter()
+                    .map(|l| match &l.mixer {
+                        Mixer::Mamba(_) => Kind::Mamba,
+                        Mixer::Attention(_) => Kind::Attention,
+                        Mixer::Moe(_) => Kind::Moe,
+                    })
+                    .collect()
+            };
             if let Some(probe) = Probe::requested(ids.len(), self.committed.len(), kinds) {
                 let mut probe = probe?;
                 let synced = std::time::Instant::now();
                 self.stream.executes(|| self.fence())?;
                 probe.start(synced.elapsed())?;
-                let result = self.prefill_ids(ids, cancelled);
-                probe.finish(match &result {
-                    Ok(PrefillOutcome::Completed) => "completed",
-                    Ok(PrefillOutcome::Cancelled) => "cancelled",
-                    Err(_) => "error",
-                }, self.committed.len(), self.status == Status::Ready);
+                let result = self.prefill_inner(ids, images, require_complete_coverage, cancelled);
+                probe.finish(
+                    match &result {
+                        Ok(PrefillOutcome::Completed) => "completed",
+                        Ok(PrefillOutcome::Cancelled) => "cancelled",
+                        Err(_) => "error",
+                    },
+                    self.committed.len(),
+                    self.status == Status::Ready,
+                );
                 return result;
             }
         }
         if let Some(seed) = self.seed.clone() {
             let start = self.committed.len();
-            let count = seed.len().checked_sub(start).ok_or("prefix seed position exceeded")?.min(ids.len());
-            if self.status != Status::Ready || ids.is_empty()
+            let count = seed
+                .len()
+                .checked_sub(start)
+                .ok_or("prefix seed position exceeded")?
+                .min(ids.len());
+            if self.status != Status::Ready
+                || ids.is_empty()
                 || ids.iter().any(|&id| id as usize >= self.vocab_size())
-                || seed.get(start..start + count) != Some(&ids[..count]) {
+                || seed.get(start..start + count) != Some(&ids[..count])
+            {
                 return Err("invalid prefill or prepared prefix mismatch".into());
             }
+            let spans = self.validate_image_embeddings(ids, images, require_complete_coverage)?;
+            let mut seed_images = Vec::new();
+            let mut seed_spans = Vec::new();
+            let mut suffix_images = Vec::new();
+            for (img, span) in images.iter().zip(spans) {
+                let end = span.start + span.len;
+                if span.start < count && end > count {
+                    return Err("image span crosses prepared prefix boundary".into());
+                }
+                if span.start < count {
+                    seed_images.push(*img);
+                    seed_spans.push(span);
+                } else {
+                    suffix_images.push(ImageEmbedding {
+                        start: img.start - count,
+                        digest: img.digest,
+                        embeddings: img.embeddings,
+                    });
+                }
+            }
+            check_seed_image_window(
+                self.seed_images.as_deref().unwrap_or(&[]),
+                start,
+                start + count,
+                &seed_spans,
+            )?;
             // Admit BOTH actual spans before changing either. The suffix uses
             // two key runs even though its prefix has not yet been published.
-            if count > 0 { admission(&self.model.config, self.limits, start, count)?; }
-            if count < ids.len() {
-                admission_with_prefix(&self.model.config, self.limits, seed.len(), ids.len() - count, seed.len())?;
+            if count > 0 {
+                admission(&self.model.config, self.limits, start, count)?;
             }
-            if cancelled() { return Ok(PrefillOutcome::Cancelled); }
-            if count > 0 && self.prefill_span(&ids[..count], cancelled)? == PrefillOutcome::Cancelled {
+            if count < ids.len() {
+                admission_with_prefix(
+                    &self.model.config,
+                    self.limits,
+                    seed.len(),
+                    ids.len() - count,
+                    seed.len(),
+                )?;
+            }
+            if cancelled() {
+                return Ok(PrefillOutcome::Cancelled);
+            }
+            if count > 0
+                && self.prefill_span(
+                    &ids[..count],
+                    &seed_images,
+                    require_complete_coverage,
+                    cancelled,
+                )? == PrefillOutcome::Cancelled
+            {
                 return Ok(PrefillOutcome::Cancelled);
             }
             self.publish_seed_if_complete()?;
@@ -615,14 +721,29 @@ impl<S: BlobStoreGet> Session<S> {
             // as short append before cancellation can expose Ready. Otherwise
             // exact-seed reuse can skip prefill but still lack suffix storage.
             // Cancellation remains Cancelled; publication describes only P.
-            if cancelled() { return Ok(PrefillOutcome::Cancelled); }
-            if count == ids.len() { return Ok(PrefillOutcome::Completed); }
-            return self.prefill_span(&ids[count..], cancelled);
+            if cancelled() {
+                return Ok(PrefillOutcome::Cancelled);
+            }
+            if count == ids.len() {
+                return Ok(PrefillOutcome::Completed);
+            }
+            return self.prefill_span(
+                &ids[count..],
+                &suffix_images,
+                require_complete_coverage,
+                cancelled,
+            );
         }
-        self.prefill_span(ids, cancelled)
+        self.prefill_span(ids, images, require_complete_coverage, cancelled)
     }
 
-    fn prefill_span(&mut self, ids: &[u32], cancelled: &mut dyn FnMut() -> bool) -> Result<PrefillOutcome> {
+    fn prefill_span(
+        &mut self,
+        ids: &[u32],
+        images: &[ImageEmbedding<'_>],
+        require_complete_coverage: bool,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<PrefillOutcome> {
         if self.status != Status::Ready
             || self.span_pending.is_some()
             || ids
@@ -631,6 +752,7 @@ impl<S: BlobStoreGet> Session<S> {
         {
             return Err("prefill unavailable session or invalid token ID".into());
         }
+        let spans = self.validate_image_embeddings(ids, images, require_complete_coverage)?;
         let plan = admission_with_prefix(
             &self.model.config,
             self.limits,
@@ -643,22 +765,38 @@ impl<S: BlobStoreGet> Session<S> {
             return Ok(PrefillOutcome::Cancelled);
         }
         if !plan.layer_major {
-            self.append_ids(ids)?;
+            self.stream
+                .executes(|| self.append_on_stream(ids, images, require_complete_coverage))?;
             return Ok(PrefillOutcome::Completed);
         }
         self.status = Status::Poisoned;
         self.span_pending = Some(Pending::empty());
-        let result = self.stream.executes(|| self.run_prefill(ids, cancelled));
-        let outcome = self.finish_span(ids, result);
+        let result = self
+            .stream
+            .executes(|| self.run_prefill(ids, images, cancelled));
+        let outcome = self.finish_span(ids, &spans, result);
         // Exact scratch is only reused at an equal size; free what was dropped.
         self.stream.executes(|| self.model.client.memory_cleanup());
         outcome
     }
 
-    fn finish_span(&mut self, ids: &[u32], result: Result<Option<Vec<f32>>>) -> Result<PrefillOutcome> {
+    fn finish_span(
+        &mut self,
+        ids: &[u32],
+        spans: &[RenderedImageSpan],
+        result: Result<Option<Vec<f32>>>,
+    ) -> Result<PrefillOutcome> {
         match result {
             Ok(Some(logits)) => {
+                let base = self.committed.len();
                 self.committed.extend_from_slice(ids);
+                for span in spans {
+                    self.committed_images.push(RenderedImageSpan {
+                        start: base + span.start,
+                        len: span.len,
+                        digest: span.digest,
+                    });
+                }
                 self.logits = logits;
                 self.pending.clear();
                 self.span_pending = None;
@@ -692,6 +830,7 @@ impl<S: BlobStoreGet> Session<S> {
     fn run_prefill(
         &mut self,
         ids: &[u32],
+        images: &[ImageEmbedding<'_>],
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<f32>>> {
         let tokens = ids.len();
@@ -737,6 +876,22 @@ impl<S: BlobStoreGet> Session<S> {
                     ArrayArg::from_raw_parts(embedded.handle.clone(), rows * H),
                     rows * H,
                 );
+            }
+            for img in images {
+                let img_start = img.start;
+                let img_end = img_start + img.len();
+                let ov_start = img_start.max(offset);
+                let ov_end = img_end.min(offset + rows);
+                if ov_start < ov_end {
+                    self.pending.push(img.embeddings.clone());
+                    scatter_bf16_rows(
+                        img.embeddings,
+                        &embedded,
+                        ov_start - img_start,
+                        ov_start - offset,
+                        ov_end - ov_start,
+                    )?;
+                }
             }
             let page = &self.span_pending.as_ref().unwrap().pages[offset / PAGE_ROWS];
             copy_rows(&embedded, page, 0, offset % PAGE_ROWS, rows)?;

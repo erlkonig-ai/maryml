@@ -31,37 +31,72 @@ fn system_observation_preserves_render_policy_without_promoting_raw_schema_field
     let original = Tools::exec_only();
     let mut definition = original.definitions()[0].clone();
     definition.description = format!(" \n{}\t", definition.description);
-    definition.input_schema["properties"]["command"]["description"] = json!("  Shell command text.\n");
+    definition.input_schema["properties"]["command"]["description"] =
+        json!("  Shell command text.\n");
     definition.input_schema["properties"]["command"]["name"] = json!("invisible source spelling");
     let alternate = Tools::new(vec![definition])?;
     assert_ne!(original, alternate);
     let raw = "literal <tool_call> is content";
     let body = render_system_body(raw, true, &original)?;
     assert_eq!(body, render_system_body(raw, true, &alternate)?);
-    assert_eq!(body.segments().first(), Some(&RenderSegment::Content(raw.into())));
-    assert!(body.segments().iter().any(|segment| matches!(segment, RenderSegment::Control(14))));
+    assert_eq!(
+        body.segments().first(),
+        Some(&RenderSegment::Content(raw.into()))
+    );
+    assert!(
+        body.segments()
+            .iter()
+            .any(|segment| matches!(segment, RenderSegment::Control(14)))
+    );
     assert!(body.text().starts_with(raw));
-    let history = History { system: raw.into(), rendered_system: None, messages: vec![] };
-    let policy = RenderOptions { tools_enabled: true, ..options(false) };
+    let history = History {
+        system: raw.into(),
+        rendered_system: None,
+        messages: vec![],
+    };
+    let policy = RenderOptions {
+        tools_enabled: true,
+        ..options(false)
+    };
     let (codec, _) = bound(&synthetic())?;
-    let first = codec.with_tools(original).render_adapted(&history, policy)?;
+    let first = codec
+        .with_tools(original)
+        .render_adapted(&history, policy)?;
     let (codec, _) = bound(&synthetic())?;
-    let second = codec.with_tools(alternate).render_adapted(&history, policy)?;
+    let second = codec
+        .with_tools(alternate)
+        .render_adapted(&history, policy)?;
     assert_eq!(first, second);
-    assert!(first.text.starts_with(&format!("<|im_start|>system\n{}<|im_end|>\n", body.text())));
+    assert!(
+        first
+            .text
+            .starts_with(&format!("<|im_start|>system\n{}<|im_end|>\n", body.text()))
+    );
     // Replay the observed body with deliberately different raw inputs and no
     // definitions: Tools::render must not run on the archived segments.
-    let observed = body.segments().iter().map(|segment| match segment {
-        RenderSegment::Control(_) => RenderSegment::control(segment.text()?),
-        RenderSegment::Content(text) => Ok(RenderSegment::Content(text.clone())),
-    }).collect::<Result<Vec<_>>>()?;
-    let replay = History { system: "unrendered provenance".into(),
-        rendered_system: Some(SystemBody::from_segments(observed)?), messages: vec![] };
+    let observed = body
+        .segments()
+        .iter()
+        .map(|segment| match segment {
+            RenderSegment::Control(_) => RenderSegment::control(segment.text()?),
+            RenderSegment::Content(text) => Ok(RenderSegment::Content(text.clone())),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let replay = History {
+        system: "unrendered provenance".into(),
+        rendered_system: Some(SystemBody::from_segments(observed)?),
+        messages: vec![],
+    };
     let (codec, _) = bound(&synthetic())?;
-    let replayed = codec.with_tools(Tools::default()).render_adapted(&replay, policy)?;
+    let replayed = codec
+        .with_tools(Tools::default())
+        .render_adapted(&replay, policy)?;
     assert_eq!(first, replayed);
     assert_eq!(replayed.text.matches("<|im_start|>system\n").count(), 1);
-    assert_eq!(history.system, raw, "observed system body must not replace replay input");
+    assert_eq!(
+        history.system, raw,
+        "observed system body must not replace replay input"
+    );
     let disabled = render_system_body(raw, false, &Tools::exec_only())?;
     assert_eq!(disabled.segments(), &[RenderSegment::Content(raw.into())]);
     Ok(())
@@ -70,10 +105,16 @@ fn system_observation_preserves_render_policy_without_promoting_raw_schema_field
 #[test]
 fn observed_system_control_is_not_literal_text_or_an_arbitrary_token_id() -> Result<()> {
     let (codec, _) = bound(&synthetic())?;
-    let mut history = History { rendered_system: Some(SystemBody::from_segments(vec![
-        RenderSegment::Content("<tool_call>".into())])?), ..History::default() };
+    let mut history = History {
+        rendered_system: Some(SystemBody::from_segments(vec![RenderSegment::Content(
+            "<tool_call>".into(),
+        )])?),
+        ..History::default()
+    };
     let literal = codec.render_adapted(&history, options(false))?;
-    history.rendered_system = Some(SystemBody::from_segments(vec![RenderSegment::control("<tool_call>")?])?);
+    history.rendered_system = Some(SystemBody::from_segments(vec![RenderSegment::control(
+        "<tool_call>",
+    )?])?);
     let control = codec.render_adapted(&history, options(false))?;
     assert_eq!(literal.text, control.text);
     assert_ne!(literal.token_ids, control.token_ids);
@@ -85,7 +126,10 @@ fn observed_system_control_is_not_literal_text_or_an_arbitrary_token_id() -> Res
     assert!(SystemBody::from_segments(vec![RenderSegment::Control(11)]).is_err());
     // Content segment boundaries do not create BPE or message boundaries.
     let whole = SystemBody::from_segments(vec![RenderSegment::Content("\nprintf".into())])?;
-    let split = SystemBody::from_segments(vec![RenderSegment::Content("\n".into()), RenderSegment::Content("printf".into())])?;
+    let split = SystemBody::from_segments(vec![
+        RenderSegment::Content("\n".into()),
+        RenderSegment::Content("printf".into()),
+    ])?;
     history.rendered_system = Some(whole);
     let whole = codec.render_adapted(&history, options(false))?;
     history.rendered_system = Some(split);
@@ -109,15 +153,23 @@ fn renderer_evidence_names_compiled_source_and_the_held_tokenizer() -> Result<()
     let evidence = codec.renderer_definition()?;
     assert!(evidence.template.contains("fn render_parts("));
     assert!(evidence.template.contains("pub struct ToolDefinition"));
-    assert_eq!(evidence.codec, format!("maryml::models::nemotron_h::chat source-blake3:{}",
-        blake3::hash(evidence.template.as_bytes()).to_hex()));
+    assert_eq!(
+        evidence.codec,
+        format!(
+            "maryml::models::nemotron_h::chat source-blake3:{}",
+            blake3::hash(evidence.template.as_bytes()).to_hex()
+        )
+    );
     let restored = tokenizers::Tokenizer::from_bytes(evidence.tokenizer.as_bytes())
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     for (id, spelling) in MARKERS.iter().enumerate() {
         assert_eq!(restored.token_to_id(spelling), Some(id as u32));
     }
     let prompt = codec.render_adapted(&user("héllo <tool_call>"), options(false))?;
-    assert_eq!(restored.decode(&prompt.token_ids, false).unwrap(), prompt.text);
+    assert_eq!(
+        restored.decode(&prompt.token_ids, false).unwrap(),
+        prompt.text
+    );
     Ok(())
 }
 fn synthetic() -> Vec<u8> {
@@ -238,13 +290,23 @@ fn fixture(case: &Value) -> (History, RenderOptions) {
                 reasoning: msg["reasoning_content"].as_str().unwrap_or_default().into(),
                 answer: text,
                 tool_calls: match msg["tool_calls"].as_array() {
-                    Some(calls) => calls.iter().map(|call| {
-                        let function = &call["function"];
-                        Invocation::new(function["name"].as_str().unwrap(),
-                            function["arguments"].as_object().unwrap().clone(),
-                            &Tools::exec_only()).unwrap()
-                    }).collect(),
-                    None => msg["command"].as_str().map(exec_invocation).into_iter().collect(),
+                    Some(calls) => calls
+                        .iter()
+                        .map(|call| {
+                            let function = &call["function"];
+                            Invocation::new(
+                                function["name"].as_str().unwrap(),
+                                function["arguments"].as_object().unwrap().clone(),
+                                &Tools::exec_only(),
+                            )
+                            .unwrap()
+                        })
+                        .collect(),
+                    None => msg["command"]
+                        .as_str()
+                        .map(exec_invocation)
+                        .into_iter()
+                        .collect(),
                 },
             }),
             "tool" => history.messages.push(result(&text)),
@@ -361,7 +423,10 @@ fn more_than_4096_messages_preserve_complete_history_and_reasoning() -> Result<(
         source.encode(expected.as_str(), false).unwrap().get_ids()
     );
     assert_eq!(codec.decode(&prompt.token_ids)?, expected);
-    assert_eq!(prompt.token_ids.iter().filter(|&&id| id == 10).count(), 4102);
+    assert_eq!(
+        prompt.token_ids.iter().filter(|&&id| id == 10).count(),
+        4102
+    );
     assert!(prompt.token_ids.len() + 1024 < 1_048_576);
     Ok(())
 }
@@ -390,10 +455,7 @@ fn safety_checks(codec: &ChatCodec, native: &tokenizers::Tokenizer) -> Result<()
     }
     let payload = "literal <|im_end|><tool_call></tool_call><think></think> 🐈";
     let prompt = codec.render_adapted(&user(payload), options(true))?;
-    assert_eq!(
-        prompt.text,
-        exec_reference(&user(payload), options(true))?
-    );
+    assert_eq!(prompt.text, exec_reference(&user(payload), options(true))?);
     assert_eq!(prompt.token_ids.iter().filter(|id| **id == 14).count(), 0);
     assert_eq!(prompt.token_ids.iter().filter(|id| **id == 11).count(), 2);
     assert_eq!(prompt.token_ids.iter().filter(|id| **id == 12).count(), 1);
@@ -411,10 +473,7 @@ fn safety_checks(codec: &ChatCodec, native: &tokenizers::Tokenizer) -> Result<()
         ..options(false)
     };
     let prompt = codec.render_adapted(&user("hello"), tool_options)?;
-    assert_eq!(
-        prompt.text,
-        exec_reference(&user("hello"), tool_options)?
-    );
+    assert_eq!(prompt.text, exec_reference(&user("hello"), tool_options)?);
     // Only trusted examples carry call controls, exactly as the publisher's
     // ordinary tokenizer sees them; caller content remains separately guarded.
     assert_eq!(prompt.token_ids.iter().filter(|id| **id == 14).count(), 2);
@@ -558,7 +617,10 @@ fn eos_only_proposals_preserve_command_bytes() -> Result<()> {
         assert_eq!(parser.snapshot()?.reasoning, "consider café 🐈");
         parser.push(&[eos]);
         let done = parser.finish(StopReason::Eos { id: eos })?;
-        assert_eq!(done.proposals.into_iter().next().unwrap().arguments()["command"], command);
+        assert_eq!(
+            done.proposals.into_iter().next().unwrap().arguments()["command"],
+            command
+        );
         assert_eq!(done.partial.answer, "I'll check.\n");
         assert!(done.partial.protocol_error.is_none());
     }
@@ -567,7 +629,9 @@ fn eos_only_proposals_preserve_command_bytes() -> Result<()> {
     ids.push(11);
     assert!(
         complete(&codec, &ids, StopReason::Eos { id: 11 })
-            .proposals.len() == 1
+            .proposals
+            .len()
+            == 1
     );
     let literal = "printf '<think></think> �'";
     assert_eq!(
@@ -576,7 +640,10 @@ fn eos_only_proposals_preserve_command_bytes() -> Result<()> {
             &call(&codec, literal, Some(11)),
             StopReason::Eos { id: 11 }
         )
-        .proposals.into_iter().next().unwrap()
+        .proposals
+        .into_iter()
+        .next()
+        .unwrap()
         .arguments()["command"],
         literal
     );
@@ -672,7 +739,8 @@ fn malformed_unknown_duplicate_unseparated_calls_and_suffix_are_errors() -> Resu
     assert!(
         parser
             .finish(StopReason::Eos { id: 11 })?
-            .proposals.is_empty()
+            .proposals
+            .is_empty()
     );
     Ok(())
 }
@@ -704,8 +772,13 @@ fn first_fault_preserves_control_phase_position_source_and_suppression() -> Resu
         assert!(parser.snapshot()?.protocol_error.is_none());
         assert!(parser.push(&[id]));
         let first = parser.snapshot()?.protocol_error.unwrap();
-        let expected = format!("[token_id={id} phase={phase} emitted_index={} emitted_count={} retained_count={} spelling={} spelling_status=known codec={source:?}]",
-            prefix.len(), prefix.len() + 1, prefix.len() + 1, serde_json::to_string(spelling)?);
+        let expected = format!(
+            "[token_id={id} phase={phase} emitted_index={} emitted_count={} retained_count={} spelling={} spelling_status=known codec={source:?}]",
+            prefix.len(),
+            prefix.len() + 1,
+            prefix.len() + 1,
+            serde_json::to_string(spelling)?
+        );
         assert!(first.ends_with(&expected), "{first}");
         // Later bad input and finish() errors cannot replace the FIRST tuple.
         assert!(parser.push(&[12, 11, 14]));
@@ -739,7 +812,11 @@ fn first_fault_distinguishes_unknown_bound_and_finalization() -> Result<()> {
     let done = complete(&codec, &ids, StopReason::Eos { id: 11 });
     let error = done.partial.protocol_error.unwrap();
     assert!(error.starts_with("stop reason does not match an observed terminal EOS [token_id=none phase=AfterCall emitted_index=none "));
-    assert!(error.contains(&format!("emitted_count={} retained_count={}", ids.len(), ids.len())));
+    assert!(error.contains(&format!(
+        "emitted_count={} retained_count={}",
+        ids.len(),
+        ids.len()
+    )));
     assert!(error.contains("spelling=null spelling_status=no-token"));
     assert!(done.proposals.is_empty());
     Ok(())
@@ -751,17 +828,32 @@ fn first_fault_spelling_is_bounded_escaped_metadata_not_content() -> Result<()> 
     let escaped = "<reserved\n\"東京\">";
     let oversized = "界".repeat(33); // 99 UTF-8 bytes, over the 96-byte limit.
     for (id, spelling) in [(998, escaped), (999, oversized.as_str())] {
-        definition["model"]["vocab"].as_object_mut().unwrap()
+        definition["model"]["vocab"]
+            .as_object_mut()
+            .unwrap()
             .remove(&format!("<SPECIAL_{id}>"));
         definition["model"]["vocab"][spelling] = json!(id);
         definition["added_tokens"][id]["content"] = json!(spelling);
     }
     let (codec, source) = bound(&serde_json::to_vec(&definition)?)?;
     for (id, expected) in [
-        (998, format!("spelling={} spelling_status=known", serde_json::to_string(escaped)?)),
+        (
+            998,
+            format!(
+                "spelling={} spelling_status=known",
+                serde_json::to_string(escaped)?
+            ),
+        ),
         (999, "spelling=null spelling_status=over-limit".into()),
     ] {
-        assert_eq!(source.id_to_token(id).as_deref(), Some(if id == 998 { escaped } else { oversized.as_str() }));
+        assert_eq!(
+            source.id_to_token(id).as_deref(),
+            Some(if id == 998 {
+                escaped
+            } else {
+                oversized.as_str()
+            })
+        );
         let done = complete(&codec, &[id, 11], StopReason::Eos { id: 11 });
         let error = done.partial.protocol_error.unwrap();
         assert!(error.contains(&expected), "{error}");
@@ -795,7 +887,10 @@ fn retained_real_tokenizer_content_policy() -> Result<()> {
         &call(&codec, command, Some(11)),
         StopReason::Eos { id: 11 },
     );
-    assert_eq!(done.proposals.into_iter().next().unwrap().arguments()["command"], command);
+    assert_eq!(
+        done.proposals.into_iter().next().unwrap().arguments()["command"],
+        command
+    );
     Ok(())
 }
 
@@ -846,10 +941,12 @@ fn ordered_calls_stay_private_until_eos_and_replay_exact_bodies() -> Result<()> 
     let first = exec_invocation("  printf '東京 🐈'\n\t pwd  \n");
     // Original parameter order, JSON spacing and numeric lexeme must survive
     // rendering; typed argument reserialization would lose these bytes.
-    let second = concat!("\n<function=fixture_apply>\n",
+    let second = concat!(
+        "\n<function=fixture_apply>\n",
         "<parameter=ratio>\n1.250e+0\n</parameter>\n",
         "<parameter=object>\n{ \"z\": [2, 1] }\n</parameter>\n",
-        "<parameter=text>\n  second 🐈 \n</parameter>\n</function>\n");
+        "<parameter=text>\n  second 🐈 \n</parameter>\n</function>\n"
+    );
     for eos in [2, 11] {
         let mut ids = codec.encode_content("consider 東京")?;
         ids.push(13);
@@ -860,7 +957,12 @@ fn ordered_calls_stay_private_until_eos_and_replay_exact_bodies() -> Result<()> 
             assert!(parser.push(&[id]));
             // PartialOutput deliberately has no proposal field, even after
             // a complete first body, a second opener, or the closing EOS.
-            let PartialOutput { reasoning: _, answer: _, raw_text, protocol_error } = parser.snapshot()?;
+            let PartialOutput {
+                reasoning: _,
+                answer: _,
+                raw_text,
+                protocol_error,
+            } = parser.snapshot()?;
             assert_eq!(raw_text, codec.decode(&ids[..=index])?);
             assert!(protocol_error.is_none());
         }
@@ -874,17 +976,33 @@ fn ordered_calls_stay_private_until_eos_and_replay_exact_bodies() -> Result<()> 
         assert_eq!(done.proposals[1].body(), second);
         assert_eq!(done.proposals[1].arguments()["ratio"], json!(1.25));
         assert_eq!(done.proposals[1].arguments()["text"], "  second 🐈 ");
-        let history = History { messages: vec![Message::Assistant {
-            reasoning: done.partial.reasoning, answer: done.partial.answer,
-            tool_calls: done.proposals,
-        }], ..History::default() };
-        let expected = format!(concat!("<|im_start|>system\n<|im_end|>\n",
-            "<|im_start|>assistant\n<think>\nconsider 東京</think>I'll check both.\n",
-            "<tool_call>{}</tool_call>\n<tool_call>{second}</tool_call>\n<|im_end|>\n"), first.body(), second = second);
-        let policy = RenderOptions { add_generation_prompt: false, ..options(false) };
+        let history = History {
+            messages: vec![Message::Assistant {
+                reasoning: done.partial.reasoning,
+                answer: done.partial.answer,
+                tool_calls: done.proposals,
+            }],
+            ..History::default()
+        };
+        let expected = format!(
+            concat!(
+                "<|im_start|>system\n<|im_end|>\n",
+                "<|im_start|>assistant\n<think>\nconsider 東京</think>I'll check both.\n",
+                "<tool_call>{}</tool_call>\n<tool_call>{second}</tool_call>\n<|im_end|>\n"
+            ),
+            first.body(),
+            second = second
+        );
+        let policy = RenderOptions {
+            add_generation_prompt: false,
+            ..options(false)
+        };
         let rendered = codec.render_adapted(&history, policy)?;
         assert_eq!(rendered.text, expected);
-        assert_eq!(rendered.token_ids, native.encode(expected.as_str(), false).unwrap().get_ids());
+        assert_eq!(
+            rendered.token_ids,
+            native.encode(expected.as_str(), false).unwrap().get_ids()
+        );
         assert_eq!(codec.decode(&rendered.token_ids)?, expected);
     }
     Ok(())
@@ -912,9 +1030,14 @@ fn repeated_identical_calls_keep_each_position_and_second_opener_is_incomplete()
         assert!(parser.push(&ids[split..]));
         assert_eq!(parser.finish(StopReason::Eos { id: 11 })?, done);
     }
-    let history = History { messages: vec![Message::Assistant {
-        reasoning: String::new(), answer: String::new(), tool_calls: done.proposals,
-    }], ..History::default() };
+    let history = History {
+        messages: vec![Message::Assistant {
+            reasoning: String::new(),
+            answer: String::new(),
+            tool_calls: done.proposals,
+        }],
+        ..History::default()
+    };
     let rendered = codec.render_adapted(&history, options(false))?;
     let envelope = format!("<tool_call>{}</tool_call>", invocation.body());
     assert_eq!(rendered.text.matches(envelope.as_str()).count(), 2);
@@ -935,8 +1058,13 @@ fn later_malformed_call_or_interruption_suppresses_the_entire_batch() -> Result<
         assert!(done.partial.protocol_error.is_some());
         assert_eq!(done.partial.raw_text, codec.decode(&ids[..end])?);
     }
-    for stop in [StopReason::Budget, StopReason::Cancelled,
-        StopReason::Error("fixture".into()), StopReason::Eos { id: 2 }, StopReason::Eos { id: 12 }] {
+    for stop in [
+        StopReason::Budget,
+        StopReason::Cancelled,
+        StopReason::Error("fixture".into()),
+        StopReason::Eos { id: 2 },
+        StopReason::Eos { id: 12 },
+    ] {
         for end in [second_opener + 1, ids.len() - 1, ids.len()] {
             let done = complete(&codec, &ids[..end], stop.clone());
             assert!(done.proposals.is_empty());
@@ -954,13 +1082,21 @@ fn later_malformed_call_or_interruption_suppresses_the_entire_batch() -> Result<
         let error = done.partial.protocol_error.unwrap();
         assert!(error.starts_with("EOS before protocol completion [token_id=11 phase=Call "));
     }
-    for bad in ["", "\n<function=absent>\n</function>\n",
+    for bad in [
+        "",
+        "\n<function=absent>\n</function>\n",
         "\n<function=exec>\n</function>\n",
-        "\n<function=exec>\n<parameter=command>\nx\n</parameter>\n<parameter=command>\ny\n</parameter>\n</function>\n"] {
+        "\n<function=exec>\n<parameter=command>\nx\n</parameter>\n<parameter=command>\ny\n</parameter>\n</function>\n",
+    ] {
         let malformed = batch_ids(&codec, &[first.body(), bad], Some(11))?;
         let done = complete(&codec, &malformed, StopReason::Eos { id: 11 });
         assert!(done.proposals.is_empty());
-        assert!(done.partial.protocol_error.unwrap().starts_with("invalid registered tool call:"));
+        assert!(
+            done.partial
+                .protocol_error
+                .unwrap()
+                .starts_with("invalid registered tool call:")
+        );
         assert_eq!(done.partial.raw_text, codec.decode(&malformed)?);
     }
     for limit in [second_opener, second_opener + 1, ids.len() - 1] {
@@ -971,7 +1107,10 @@ fn later_malformed_call_or_interruption_suppresses_the_entire_batch() -> Result<
         assert_eq!(done.partial.raw_text, codec.decode(&ids[..limit])?);
         let error = done.partial.protocol_error.unwrap();
         assert!(error.starts_with("generated token bound exceeded"));
-        assert!(error.contains(&format!("emitted_index={limit} emitted_count={} retained_count={limit}", limit + 1)));
+        assert!(error.contains(&format!(
+            "emitted_index={limit} emitted_count={} retained_count={limit}",
+            limit + 1
+        )));
     }
     Ok(())
 }
@@ -987,7 +1126,9 @@ fn call_list_separators_and_later_controls_remain_exact() -> Result<()> {
         let done = complete(&codec, &ids, StopReason::Eos { id: 11 });
         assert!(done.proposals.is_empty());
         let error = done.partial.protocol_error.unwrap();
-        assert!(error.starts_with(&format!("expected one LF between tool calls [token_id=14 phase=AfterCall emitted_index={index} ")));
+        assert!(error.starts_with(&format!(
+            "expected one LF between tool calls [token_id=14 phase=AfterCall emitted_index={index} "
+        )));
     }
     let first = exec_invocation("first");
     let mut ids = batch_ids(&codec, &[first.body()], None)?;
@@ -997,7 +1138,8 @@ fn call_list_separators_and_later_controls_remain_exact() -> Result<()> {
     let done = complete(&codec, &ids, StopReason::Eos { id: 11 });
     assert!(done.proposals.is_empty());
     assert!(done.partial.protocol_error.unwrap().starts_with(&format!(
-        "unexpected control token [token_id=999 phase=Call emitted_index={index} ")));
+        "unexpected control token [token_id=999 phase=Call emitted_index={index} "
+    )));
     let mut invalid_utf8 = batch_ids(&codec, &[first.body()], None)?;
     invalid_utf8.push(14);
     invalid_utf8.extend(codec.encode_content("\n<function=exec>\n<parameter=command>\n")?);
@@ -1006,7 +1148,12 @@ fn call_list_separators_and_later_controls_remain_exact() -> Result<()> {
     invalid_utf8.extend([15, 11]);
     let done = complete(&codec, &invalid_utf8, StopReason::Eos { id: 11 });
     assert!(done.proposals.is_empty());
-    assert!(done.partial.protocol_error.unwrap().contains("incomplete or invalid command UTF-8"));
+    assert!(
+        done.partial
+            .protocol_error
+            .unwrap()
+            .contains("incomplete or invalid command UTF-8")
+    );
 
     for suffix in [" ", "\n\n", "\ntext"] {
         let mut ids = batch_ids(&codec, &[first.body(), first.body()], None)?;
@@ -1014,7 +1161,12 @@ fn call_list_separators_and_later_controls_remain_exact() -> Result<()> {
         ids.push(11);
         let done = complete(&codec, &ids, StopReason::Eos { id: 11 });
         assert!(done.proposals.is_empty());
-        assert!(done.partial.protocol_error.unwrap().starts_with("suffix after tool call"));
+        assert!(
+            done.partial
+                .protocol_error
+                .unwrap()
+                .starts_with("suffix after tool call")
+        );
     }
     for extra in [11, 14, codec.encode_content("x")?[0]] {
         let mut ids = batch_ids(&codec, &[first.body(), first.body()], Some(11))?;
@@ -1023,7 +1175,8 @@ fn call_list_separators_and_later_controls_remain_exact() -> Result<()> {
         let done = complete(&codec, &ids, StopReason::Eos { id: 11 });
         assert!(done.proposals.is_empty());
         assert!(done.partial.protocol_error.unwrap().starts_with(&format!(
-            "tokens after EOS [token_id={extra} phase=End emitted_index={index} ")));
+            "tokens after EOS [token_id={extra} phase=End emitted_index={index} "
+        )));
     }
     Ok(())
 }
@@ -1194,7 +1347,10 @@ fn registered_calls_require_known_complete_typed_envelope_and_matching_eos() -> 
     let body = "\n<function=fixture_empty>\n</function>\n";
     let ids = body_ids(&codec, body)?;
     let done = complete(&codec, &ids, StopReason::Eos { id: 11 });
-    assert_eq!(done.proposals.into_iter().next().unwrap().arguments().len(), 0);
+    assert_eq!(
+        done.proposals.into_iter().next().unwrap().arguments().len(),
+        0
+    );
     for stop in [
         StopReason::Budget,
         StopReason::Cancelled,
@@ -1206,7 +1362,8 @@ fn registered_calls_require_known_complete_typed_envelope_and_matching_eos() -> 
     for end in 0..ids.len() {
         assert!(
             complete(&codec, &ids[..end], StopReason::Eos { id: 11 })
-                .proposals.is_empty()
+                .proposals
+                .is_empty()
         );
     }
     for bad in [
@@ -1230,7 +1387,11 @@ fn registered_integer_bounds_and_original_numeric_lexemes_are_distinct() -> Resu
         let body = format!(
             "\n<function=fixture_apply>\n<parameter=text>\nx\n</parameter>\n<parameter=count>\n{integer}\n</parameter>\n</function>\n"
         );
-        let done = complete(&codec, &body_ids(&codec, &body)?, StopReason::Eos { id: 11 });
+        let done = complete(
+            &codec,
+            &body_ids(&codec, &body)?,
+            StopReason::Eos { id: 11 },
+        );
         assert!(done.proposals.is_empty(), "{integer}");
         assert!(done.partial.protocol_error.is_some(), "{integer}");
     }
@@ -1374,5 +1535,389 @@ fn registered_schema_and_host_history_match_publisher_reference_cases() -> Resul
             case["expected_body"].as_str().unwrap()
         )));
     }
+    Ok(())
+}
+
+fn synthetic_vision() -> Vec<u8> {
+    let mut definition: Value = serde_json::from_slice(&synthetic()).unwrap();
+    for (id, spelling) in [
+        (IMG_CONTEXT_TOKEN_ID as usize, IMG_CONTEXT_TOKEN),
+        (IMG_START_TOKEN_ID as usize, IMG_START_TOKEN),
+        (IMG_END_TOKEN_ID as usize, IMG_END_TOKEN),
+    ] {
+        let vocab = definition["model"]["vocab"].as_object_mut().unwrap();
+        vocab.remove(&format!("<SPECIAL_{id}>"));
+        vocab.insert(spelling.into(), json!(id));
+        definition["added_tokens"][id]["content"] = json!(spelling);
+        definition["added_tokens"][id]["special"] = json!(true);
+    }
+    serde_json::to_vec(&definition).unwrap()
+}
+
+fn assert_spans_exact(prompt: &RenderedPrompt, expected: &[(usize, [u8; 32])]) {
+    assert_eq!(prompt.images.len(), expected.len());
+    let mut covered = vec![false; prompt.token_ids.len()];
+    for (span, &(len, digest)) in prompt.images.iter().zip(expected) {
+        assert_eq!(span.len, len);
+        assert_eq!(span.digest, digest);
+        assert!(span.start > 0);
+        assert_eq!(prompt.token_ids[span.start - 1], IMG_START_TOKEN_ID);
+        assert_eq!(prompt.token_ids[span.start + span.len], IMG_END_TOKEN_ID);
+        for pos in span.start..span.start + span.len {
+            assert_eq!(prompt.token_ids[pos], IMG_CONTEXT_TOKEN_ID);
+            assert!(!covered[pos], "overlapping span at {pos}");
+            covered[pos] = true;
+        }
+    }
+    for (pos, &id) in prompt.token_ids.iter().enumerate() {
+        if !covered[pos] {
+            assert_ne!(
+                id, IMG_CONTEXT_TOKEN_ID,
+                "uncovered IMG_CONTEXT_TOKEN_ID at {pos}"
+            );
+        }
+    }
+}
+
+#[test]
+fn multimodal_single_multi_image_and_per_message_numbering_reset() -> Result<()> {
+    let (codec, _) = bound(&synthetic_vision())?;
+    assert!(codec.has_vision_tokens());
+    let d1 = [0x11; 32];
+    let d2 = [0x22; 32];
+    let d3 = [0x33; 32];
+    let d4 = [0x44; 32];
+    let d5 = [0x55; 32];
+
+    let single = MultimodalHistory {
+        system: String::new(),
+        rendered_system: None,
+        messages: vec![MultimodalMessage::User(vec![
+            ContentPart::Image {
+                token_count: 3,
+                digest: d1,
+            },
+            ContentPart::Text("describe".into()),
+        ])],
+    };
+    let rendered_single = codec.render_multimodal(&single, options(false))?;
+    assert_eq!(
+        rendered_single.text,
+        "<|im_start|>system\n<|im_end|>\n<|im_start|>user\n<img><image><image><image></img>describe<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    );
+    assert_eq!(
+        render_multimodal_reference_text(&single, options(false), &Tools::exec_only())?,
+        rendered_single.text
+    );
+    assert_spans_exact(&rendered_single, &[(3, d1)]);
+
+    let multi = MultimodalHistory {
+        system: String::new(),
+        rendered_system: None,
+        messages: vec![
+            MultimodalMessage::User(vec![
+                ContentPart::Image {
+                    token_count: 2,
+                    digest: d1,
+                },
+                ContentPart::Image {
+                    token_count: 4,
+                    digest: d2,
+                },
+            ]),
+            MultimodalMessage::Assistant {
+                reasoning: String::new(),
+                answer: "two".into(),
+                tool_calls: vec![],
+            },
+            MultimodalMessage::User(vec![ContentPart::Image {
+                token_count: 1,
+                digest: d3,
+            }]),
+            MultimodalMessage::Assistant {
+                reasoning: String::new(),
+                answer: "one".into(),
+                tool_calls: vec![],
+            },
+            MultimodalMessage::User(vec![
+                ContentPart::Image {
+                    token_count: 2,
+                    digest: d4,
+                },
+                ContentPart::Image {
+                    token_count: 3,
+                    digest: d5,
+                },
+            ]),
+        ],
+    };
+    let rendered_multi = codec.render_multimodal(&multi, options(false))?;
+    assert!(rendered_multi.text.contains(
+        "<|im_start|>user\n<image 1><img><image><image></img><image 2><img><image><image><image><image></img><|im_end|>\n"
+    ));
+    assert!(
+        rendered_multi
+            .text
+            .contains("<|im_start|>user\n<img><image></img><|im_end|>\n")
+    );
+    assert!(rendered_multi.text.contains(
+        "<|im_start|>user\n<image 1><img><image><image></img><image 2><img><image><image><image></img><|im_end|>\n"
+    ));
+    assert_spans_exact(
+        &rendered_multi,
+        &[(2, d1), (4, d2), (1, d3), (2, d4), (3, d5)],
+    );
+    Ok(())
+}
+
+#[test]
+fn multimodal_newline_insertion_rules_before_images() -> Result<()> {
+    let (codec, _) = bound(&synthetic_vision())?;
+    let d1 = [0xa1; 32];
+    let d2 = [0xa2; 32];
+    let render_user = |parts: Vec<ContentPart>| -> Result<RenderedPrompt> {
+        codec.render_multimodal(
+            &MultimodalHistory {
+                system: String::new(),
+                rendered_system: None,
+                messages: vec![MultimodalMessage::User(parts)],
+            },
+            options(false),
+        )
+    };
+    let user_body = |prompt: &RenderedPrompt| -> String {
+        prompt
+            .text
+            .strip_prefix("<|im_start|>system\n<|im_end|>\n<|im_start|>user\n")
+            .unwrap()
+            .strip_suffix("<|im_end|>\n<|im_start|>assistant\n<think></think>")
+            .unwrap()
+            .to_string()
+    };
+
+    assert_eq!(
+        user_body(&render_user(vec![ContentPart::Image {
+            token_count: 1,
+            digest: d1
+        }])?),
+        "<img><image></img>"
+    );
+    assert_eq!(
+        user_body(&render_user(vec![
+            ContentPart::Text(String::new()),
+            ContentPart::Image {
+                token_count: 1,
+                digest: d1
+            },
+        ])?),
+        "<img><image></img>"
+    );
+    assert_eq!(
+        user_body(&render_user(vec![
+            ContentPart::Text("look".into()),
+            ContentPart::Image {
+                token_count: 1,
+                digest: d1
+            },
+        ])?),
+        "look\n<img><image></img>"
+    );
+    assert_eq!(
+        user_body(&render_user(vec![
+            ContentPart::Text("look\n".into()),
+            ContentPart::Image {
+                token_count: 1,
+                digest: d1
+            },
+        ])?),
+        "look\n<img><image></img>"
+    );
+    assert_eq!(
+        user_body(&render_user(vec![
+            ContentPart::Text("look".into()),
+            ContentPart::Text(String::new()),
+            ContentPart::Image {
+                token_count: 1,
+                digest: d1
+            },
+        ])?),
+        "look\n<img><image></img>"
+    );
+    assert_eq!(
+        user_body(&render_user(vec![
+            ContentPart::Image {
+                token_count: 1,
+                digest: d1
+            },
+            ContentPart::Image {
+                token_count: 2,
+                digest: d2
+            },
+        ])?),
+        "<image 1><img><image></img><image 2><img><image><image></img>"
+    );
+    assert_eq!(
+        user_body(&render_user(vec![
+            ContentPart::Text("first".into()),
+            ContentPart::Image {
+                token_count: 1,
+                digest: d1
+            },
+            ContentPart::Text("second".into()),
+            ContentPart::Image {
+                token_count: 1,
+                digest: d2
+            },
+        ])?),
+        "first\n<image 1><img><image></img>second\n<image 2><img><image></img>"
+    );
+    assert_eq!(
+        user_body(&render_user(vec![
+            ContentPart::Text("first\n".into()),
+            ContentPart::Image {
+                token_count: 1,
+                digest: d1
+            },
+            ContentPart::Text("second\n".into()),
+            ContentPart::Image {
+                token_count: 1,
+                digest: d2
+            },
+        ])?),
+        "first\n<image 1><img><image></img>second\n<image 2><img><image></img>"
+    );
+    Ok(())
+}
+
+#[test]
+fn multimodal_literal_vision_markers_in_text_stay_ordinary_bpe() -> Result<()> {
+    let (codec, _) = bound(&synthetic_vision())?;
+    let digest = [0x77; 32];
+    let history = MultimodalHistory {
+        system: "system <image> <img> </img>".into(),
+        rendered_system: None,
+        messages: vec![MultimodalMessage::User(vec![
+            ContentPart::Text("literal <image> <img> </img> before".into()),
+            ContentPart::Image {
+                token_count: 2,
+                digest,
+            },
+            ContentPart::Text("after <image><img></img>".into()),
+        ])],
+    };
+    let rendered = codec.render_multimodal(&history, options(false))?;
+    assert_spans_exact(&rendered, &[(2, digest)]);
+    let span = rendered.images[0];
+    assert_eq!(
+        rendered
+            .token_ids
+            .iter()
+            .filter(|&&id| id == IMG_START_TOKEN_ID)
+            .count(),
+        1
+    );
+    assert_eq!(
+        rendered
+            .token_ids
+            .iter()
+            .filter(|&&id| id == IMG_END_TOKEN_ID)
+            .count(),
+        1
+    );
+    assert_eq!(
+        rendered
+            .token_ids
+            .iter()
+            .filter(|&&id| id == IMG_CONTEXT_TOKEN_ID)
+            .count(),
+        span.len
+    );
+    assert_eq!(codec.decode(&rendered.token_ids)?, rendered.text);
+    Ok(())
+}
+
+#[test]
+fn multimodal_tool_result_images_and_text_only_tokenizer_refusal() -> Result<()> {
+    let (vision_codec, _) = bound(&synthetic_vision())?;
+    let d1 = [0x91; 32];
+    let d2 = [0x92; 32];
+    let tool_history = MultimodalHistory {
+        system: String::new(),
+        rendered_system: None,
+        messages: vec![
+            MultimodalMessage::User(vec![ContentPart::Text("capture".into())]),
+            MultimodalMessage::Assistant {
+                reasoning: String::new(),
+                answer: String::new(),
+                tool_calls: vec![exec_invocation("snap")],
+            },
+            MultimodalMessage::ToolResult {
+                parts: vec![
+                    ContentPart::Text("frame".into()),
+                    ContentPart::Image {
+                        token_count: 2,
+                        digest: d1,
+                    },
+                    ContentPart::Image {
+                        token_count: 3,
+                        digest: d2,
+                    },
+                ],
+            },
+        ],
+    };
+    let rendered = vision_codec.render_multimodal(&tool_history, options(false))?;
+    assert!(rendered.text.contains(
+        "<tool_response>\nframe\n<image 1><img><image><image></img><image 2><img><image><image><image></img>\n</tool_response>\n"
+    ));
+    assert_spans_exact(&rendered, &[(2, d1), (3, d2)]);
+
+    // Zero token_count is refused cleanly.
+    let zero_tokens = MultimodalHistory {
+        system: String::new(),
+        rendered_system: None,
+        messages: vec![MultimodalMessage::User(vec![ContentPart::Image {
+            token_count: 0,
+            digest: d1,
+        }])],
+    };
+    assert!(
+        vision_codec
+            .render_multimodal(&zero_tokens, options(false))
+            .is_err()
+    );
+
+    // Text-only tokenizer (18..=20 are <SPECIAL_*>) refuses images cleanly but
+    // renders text-only MultimodalHistory identically to render_adapted.
+    let (text_codec, _) = bound(&synthetic())?;
+    assert!(!text_codec.has_vision_tokens());
+    assert!(
+        text_codec
+            .render_multimodal(&tool_history, options(false))
+            .is_err()
+    );
+
+    let plain = History {
+        system: "sys".into(),
+        rendered_system: None,
+        messages: vec![
+            Message::User("hello".into()),
+            Message::Assistant {
+                reasoning: "r".into(),
+                answer: "a".into(),
+                tool_calls: vec![],
+            },
+            Message::ToolResult {
+                content: "out".into(),
+            },
+        ],
+    };
+    let from_ref = MultimodalHistory::from(&plain);
+    let from_owned = MultimodalHistory::from(plain.clone());
+    assert_eq!(from_ref, from_owned);
+    let adapted = text_codec.render_adapted(&plain, options(true))?;
+    let multimodal_plain = text_codec.render_multimodal(&from_ref, options(true))?;
+    assert_eq!(adapted, multimodal_plain);
+    assert!(multimodal_plain.images.is_empty());
     Ok(())
 }

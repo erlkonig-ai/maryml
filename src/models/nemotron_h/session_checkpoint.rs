@@ -2,11 +2,16 @@
 //! This is neither a pile schema nor a second transport. Typed payload handles
 //! and inspectable metadata are the future collection adapter's ordinary facts.
 //! Keep them under the source's private access/custody policy, including handles.
-use super::*;
 use super::prefix::Boundary;
+use super::*;
 use crate::leaf;
-use triblespace::core::blob::{Blob, encodings::tensor::{Tensor, TensorElement, TensorView,
-    elements::{BF16, F32, NVFP4}}};
+use triblespace::core::blob::{
+    Blob,
+    encodings::tensor::{
+        Tensor, TensorElement, TensorView,
+        elements::{BF16, F32, NVFP4},
+    },
+};
 use triblespace::core::inline::{Inline, encodings::hash::Handle as BlobHandle};
 
 /// The state interpretation implemented here, not a general cross-device
@@ -69,13 +74,21 @@ pub struct PrefixCheckpoint {
     pub layers: Vec<PrefixLayer>,
 }
 
-fn put<T: TensorElement, const R: usize, B: BlobStorePut>(store: &mut B,
-    dims: [usize; R], payload: anybytes::Bytes) -> Result<Inline<BlobHandle<Tensor<T, R>>>>
-{
-    let elements = dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d)).ok_or("checkpoint extent overflow")?;
+fn put<T: TensorElement, const R: usize, B: BlobStorePut>(
+    store: &mut B,
+    dims: [usize; R],
+    payload: anybytes::Bytes,
+) -> Result<Inline<BlobHandle<Tensor<T, R>>>> {
+    let elements = dims
+        .iter()
+        .try_fold(1usize, |n, &d| n.checked_mul(d))
+        .ok_or("checkpoint extent overflow")?;
     let expected = T::payload_len(elements).ok_or("checkpoint extent overflow")?;
-    if payload.len() != expected { return Err("checkpoint payload extent differs".into()); }
-    let blob = leaf::leaf_blob::<T, R>(dims.map(|n| n as u64), payload).map_err(|e| e.to_string())?;
+    if payload.len() != expected {
+        return Err("checkpoint payload extent differs".into());
+    }
+    let blob =
+        leaf::leaf_blob::<T, R>(dims.map(|n| n as u64), payload).map_err(|e| e.to_string())?;
     store.put(blob).map_err(|e| format!("checkpoint put: {e}"))
 }
 
@@ -87,17 +100,25 @@ fn kv_planes(view: &TensorView, rows: usize) -> Result<(&[u8], &[u8])> {
     let payload = view.payload();
     let (codes, rest) = payload.split_at(rows * attention::CODE_ROW_BYTES);
     let (scales, global) = rest.split_at(rows * attention::SCALE_ROW_BYTES);
-    if global != 1.0f32.to_le_bytes() { return Err("checkpoint KV global scale is not 1.0".into()); }
-    if scales.iter().any(|b| b & 0x7f == 0x7f) { return Err("checkpoint KV NaN block scale".into()); }
+    if global != 1.0f32.to_le_bytes() {
+        return Err("checkpoint KV global scale is not 1.0".into());
+    }
+    if scales.iter().any(|b| b & 0x7f == 0x7f) {
+        return Err("checkpoint KV NaN block scale".into());
+    }
     Ok((codes, scales))
 }
 
 /// The shared typed decoder validates all extent arithmetic before exposing
 /// its owning view. This layer checks only the model's expected geometry.
-fn read<T: TensorElement, const R: usize, B: BlobStoreGet>(store: &B,
-    handle: Inline<BlobHandle<Tensor<T, R>>>, dims: [usize; R]) -> Result<TensorView>
-{
-    let blob: Blob<Tensor<T, R>> = store.get(handle).map_err(|e| format!("checkpoint get: {e}"))?;
+fn read<T: TensorElement, const R: usize, B: BlobStoreGet>(
+    store: &B,
+    handle: Inline<BlobHandle<Tensor<T, R>>>,
+    dims: [usize; R],
+) -> Result<TensorView> {
+    let blob: Blob<Tensor<T, R>> = store
+        .get(handle)
+        .map_err(|e| format!("checkpoint get: {e}"))?;
     let view = leaf::read_leaf(blob).map_err(|e| e.to_string())?;
     if view.dims() != dims.map(|d| d as u64).as_slice() {
         return Err("checkpoint typed shape differs".into());
@@ -110,19 +131,26 @@ impl PrefixCheckpoint {
     /// verify operand equivalence, authority, durability or device readiness.
     /// The exact token slice is the caller's selected common prefix, not the
     /// full divergent prompt. A later Mamba boundary cannot serve a shorter one.
-    pub fn validate<B: BlobStoreGet>(&self, store: &B, config: &TextConfig,
-        layer_ids: &[Id], limits: Limits, expected_tokens: &[u32]) -> Result<()>
-    {
+    pub fn validate<B: BlobStoreGet>(
+        &self,
+        store: &B,
+        config: &TextConfig,
+        layer_ids: &[Id],
+        limits: Limits,
+        expected_tokens: &[u32],
+    ) -> Result<()> {
         validate_config(config, limits)?;
         resident_ownership(config, limits)?;
         prefix::validate_seed(config, limits, Some(&self.tokens))?;
         if self.position != self.tokens.len() || self.tokens.as_ref() != expected_tokens {
             return Err("checkpoint token sequence or absolute position differs".into());
         }
-        if self.provenance.config != *config || self.provenance.layers != layer_ids
+        if self.provenance.config != *config
+            || self.provenance.layers != layer_ids
             || self.layers.len() != config.layers_block_type.len()
             || layer_ids.len() != self.layers.len()
-            || self.provenance.execution != PrefixExecution::NativeB1Nvfp4KvF32Mamba {
+            || self.provenance.execution != PrefixExecution::NativeB1Nvfp4KvF32Mamba
+        {
             return Err("checkpoint config/layer order/execution contract differs".into());
         }
         for (kind, layer) in config.layers_block_type.iter().zip(&self.layers) {
@@ -130,7 +158,10 @@ impl PrefixCheckpoint {
                 (LayerKind::Attention, PrefixLayer::Attention(chunks)) => {
                     let mut next = 0;
                     for chunk in chunks {
-                        let end = chunk.start.checked_add(chunk.rows).ok_or("checkpoint KV range overflow")?;
+                        let end = chunk
+                            .start
+                            .checked_add(chunk.rows)
+                            .ok_or("checkpoint KV range overflow")?;
                         if chunk.rows == 0 || chunk.start != next || end > self.position {
                             return Err("checkpoint KV has gap/overlap/empty/outside range".into());
                         }
@@ -140,12 +171,27 @@ impl PrefixCheckpoint {
                         }
                         next = end;
                     }
-                    if next != self.position { return Err("incomplete checkpoint KV prefix".into()); }
+                    if next != self.position {
+                        return Err("incomplete checkpoint KV prefix".into());
+                    }
                 }
-                (LayerKind::Mamba, PrefixLayer::Mamba { position, conv, recurrent }) => {
-                    if *position != self.position { return Err("checkpoint Mamba boundary differs".into()); }
+                (
+                    LayerKind::Mamba,
+                    PrefixLayer::Mamba {
+                        position,
+                        conv,
+                        recurrent,
+                    },
+                ) => {
+                    if *position != self.position {
+                        return Err("checkpoint Mamba boundary differs".into());
+                    }
                     let m = mamba_config(config);
-                    read::<BF16, 3, _>(store, *conv, [1, m.layout()?.conv_channels, m.conv_kernel])?;
+                    read::<BF16, 3, _>(
+                        store,
+                        *conv,
+                        [1, m.layout()?.conv_channels, m.conv_kernel],
+                    )?;
                     read::<F32, 4, _>(store, *recurrent, [1, m.heads, m.head_dim, m.state_dim])?;
                 }
                 (LayerKind::Moe, PrefixLayer::Stateless) => {}
@@ -153,7 +199,11 @@ impl PrefixCheckpoint {
             }
         }
         let logits = read::<F32, 1, _>(store, self.last_logits, [config.vocab_size])?;
-        if logits.payload().chunks_exact(4).any(|v| !f32::from_le_bytes(v.try_into().unwrap()).is_finite()) {
+        if logits
+            .payload()
+            .chunks_exact(4)
+            .any(|v| !f32::from_le_bytes(v.try_into().unwrap()).is_finite())
+        {
             return Err("nonfinite checkpoint last logits".into());
         }
         Ok(())
@@ -161,7 +211,8 @@ impl PrefixCheckpoint {
 }
 
 fn fence(client: &ComputeClient<CudaRuntime>) -> Result<()> {
-    cubecl::future::block_on(client.sync()).map_err(|e| format!("checkpoint CUDA completion: {e:?}"))
+    cubecl::future::block_on(client.sync())
+        .map_err(|e| format!("checkpoint CUDA completion: {e:?}"))
 }
 
 impl<S> Prefix<S> {
@@ -171,8 +222,17 @@ impl<S> Prefix<S> {
     /// Store each owning typed chunk immediately: temporary host memory scales
     /// with chunk_rows (plus one Mamba boundary), not the full attention prefix.
     /// Tensor construction currently copies its header/payload once.
-    pub fn export<B: BlobStorePut>(&self, store: &mut B, chunk_rows: usize) -> Result<PrefixCheckpoint> {
-        if chunk_rows == 0 { return Err("checkpoint chunk rows must be positive".into()); }
+    pub fn export<B: BlobStorePut>(
+        &self,
+        store: &mut B,
+        chunk_rows: usize,
+    ) -> Result<PrefixCheckpoint> {
+        if chunk_rows == 0 {
+            return Err("checkpoint chunk rows must be positive".into());
+        }
+        if !self.images.is_empty() {
+            return Err("cannot export multimodal prefix into text-only checkpoint".into());
+        }
         self.stream.executes(|| {
             fence(&self.model.client)?;
             let mut layers = Vec::with_capacity(self.layers.len());
@@ -185,44 +245,85 @@ impl<S> Prefix<S> {
                             let rows = chunk_rows.min(self.ids.len() - start);
                             let [keys, values] = kv.range(start, rows)?;
                             // The cache's two planes, then the global scale 1.0.
-                            let mut capture = |planes: attention::Rows| -> Result<_> {
-                                let mut payload = Vec::new();
-                                for handle in [planes.codes, planes.scales] {
-                                    payload.extend_from_slice(&self.model.client.read_one(handle)
-                                        .map_err(|e| format!("checkpoint KV read: {e:?}"))?);
-                                }
-                                payload.extend_from_slice(&1.0f32.to_le_bytes());
-                                put::<NVFP4, 3, _>(store, [rows, attention::KV_HEADS, attention::HEAD_DIM],
-                                    anybytes::Bytes::from_source(payload))
-                            };
-                            chunks.push(KvChunk { start, rows, keys: capture(keys)?, values: capture(values)? });
+                            let mut capture =
+                                |planes: attention::Rows| -> Result<_> {
+                                    let mut payload = Vec::new();
+                                    for handle in [planes.codes, planes.scales] {
+                                        payload.extend_from_slice(
+                                            &self.model.client.read_one(handle).map_err(|e| {
+                                                format!("checkpoint KV read: {e:?}")
+                                            })?,
+                                        );
+                                    }
+                                    payload.extend_from_slice(&1.0f32.to_le_bytes());
+                                    put::<NVFP4, 3, _>(
+                                        store,
+                                        [rows, attention::KV_HEADS, attention::HEAD_DIM],
+                                        anybytes::Bytes::from_source(payload),
+                                    )
+                                };
+                            chunks.push(KvChunk {
+                                start,
+                                rows,
+                                keys: capture(keys)?,
+                                values: capture(values)?,
+                            });
                             start += rows;
                         }
                         PrefixLayer::Attention(chunks)
                     }
                     Boundary::Mamba(state) => {
-                        if state.attended() != self.ids.len() { return Err("Mamba export boundary differs".into()); }
+                        if state.attended() != self.ids.len() {
+                            return Err("Mamba export boundary differs".into());
+                        }
                         let m = mamba_config(&self.model.config);
-                        let conv = self.model.client.read_one(state.conv().handle.clone())
+                        let conv = self
+                            .model
+                            .client
+                            .read_one(state.conv().handle.clone())
                             .map_err(|e| format!("checkpoint convolution read: {e:?}"))?;
-                        let conv = put::<BF16, 3, _>(store, [1, m.layout()?.conv_channels, m.conv_kernel],
-                            anybytes::Bytes::from_source(conv.to_vec()))?;
-                        let recurrent = self.model.client.read_one(state.recurrent().handle.clone())
+                        let conv = put::<BF16, 3, _>(
+                            store,
+                            [1, m.layout()?.conv_channels, m.conv_kernel],
+                            anybytes::Bytes::from_source(conv.to_vec()),
+                        )?;
+                        let recurrent = self
+                            .model
+                            .client
+                            .read_one(state.recurrent().handle.clone())
                             .map_err(|e| format!("checkpoint recurrence read: {e:?}"))?;
-                        let recurrent = put::<F32, 4, _>(store, [1, m.heads, m.head_dim, m.state_dim],
-                            anybytes::Bytes::from_source(recurrent.to_vec()))?;
-                        PrefixLayer::Mamba { position: state.attended(), conv, recurrent }
+                        let recurrent = put::<F32, 4, _>(
+                            store,
+                            [1, m.heads, m.head_dim, m.state_dim],
+                            anybytes::Bytes::from_source(recurrent.to_vec()),
+                        )?;
+                        PrefixLayer::Mamba {
+                            position: state.attended(),
+                            conv,
+                            recurrent,
+                        }
                     }
                     Boundary::Stateless => PrefixLayer::Stateless,
                 });
             }
             let logits: Vec<u8> = self.logits.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let last_logits = put::<F32, 1, _>(store, [self.logits.len()], anybytes::Bytes::from_source(logits))?;
+            let last_logits = put::<F32, 1, _>(
+                store,
+                [self.logits.len()],
+                anybytes::Bytes::from_source(logits),
+            )?;
             fence(&self.model.client)?;
             Ok(PrefixCheckpoint {
-                provenance: PrefixProvenance { source: self.model.source, config: self.model.config.clone(),
-                    layers: self.model.layer_ids().collect(), execution: PrefixExecution::NativeB1Nvfp4KvF32Mamba },
-                position: self.ids.len(), tokens: self.ids.clone(), last_logits, layers,
+                provenance: PrefixProvenance {
+                    source: self.model.source,
+                    config: self.model.config.clone(),
+                    layers: self.model.layer_ids().collect(),
+                    execution: PrefixExecution::NativeB1Nvfp4KvF32Mamba,
+                },
+                position: self.ids.len(),
+                tokens: self.ids.clone(),
+                last_logits,
+                layers,
             })
         })
     }
@@ -253,22 +354,39 @@ impl<S: BlobStoreGet> Session<S> {
     /// attention layers replace old buffers one at a time with C-P rows; no
     /// second full-C context or second expert bank is constructed. Limits keep
     /// their logical meaning, not physical admission for temporary overlap.
-    pub fn restore_checkpoint<B: BlobStoreGet>(&mut self, checkpoint: &PrefixCheckpoint,
-        store: &B, expected_tokens: &[u32],
-        caller_policy: impl FnOnce(&PrefixProvenance, &DeviceModel<S>) -> Result<()>) -> Result<()>
-    {
-        self.restore_checkpoint_inner(checkpoint, store, expected_tokens, caller_policy,
-            #[cfg(test)] |_, _| {},
+    pub fn restore_checkpoint<B: BlobStoreGet>(
+        &mut self,
+        checkpoint: &PrefixCheckpoint,
+        store: &B,
+        expected_tokens: &[u32],
+        caller_policy: impl FnOnce(&PrefixProvenance, &DeviceModel<S>) -> Result<()>,
+    ) -> Result<()> {
+        self.restore_checkpoint_inner(
+            checkpoint,
+            store,
+            expected_tokens,
+            caller_policy,
+            #[cfg(test)]
+            |_, _| {},
         )
     }
 
-    fn restore_checkpoint_inner<B: BlobStoreGet>(&mut self, checkpoint: &PrefixCheckpoint,
-        store: &B, expected_tokens: &[u32],
+    fn restore_checkpoint_inner<B: BlobStoreGet>(
+        &mut self,
+        checkpoint: &PrefixCheckpoint,
+        store: &B,
+        expected_tokens: &[u32],
         caller_policy: impl FnOnce(&PrefixProvenance, &DeviceModel<S>) -> Result<()>,
         #[cfg(test)] before_fence: impl FnOnce(&DeviceModel<S>, &[Boundary]),
     ) -> Result<()> {
         caller_policy(&checkpoint.provenance, &self.model)?;
-        checkpoint.validate(store, &self.model.config, &self.model.layer_ids().collect::<Vec<_>>(), self.limits, expected_tokens)?;
+        checkpoint.validate(
+            store,
+            &self.model.config,
+            &self.model.layer_ids().collect::<Vec<_>>(),
+            self.limits,
+            expected_tokens,
+        )?;
         let stream = self.stream;
         stream.executes(|| {
             self.invalidate();
@@ -281,26 +399,42 @@ impl<S: BlobStoreGet> Session<S> {
                 let boundary = match (&weights.mixer, state) {
                     (MixerWeights::Attention(w), PrefixLayer::Attention(chunks)) => {
                         let rows = checkpoint.position;
-                        let mut plane = |width: usize, unit: usize, dtype: DType| -> Result<cubecl::server::Handle> {
+                        let mut plane = |width: usize,
+                                         unit: usize,
+                                         dtype: DType|
+                         -> Result<cubecl::server::Handle> {
                             let size = bytes(&[rows, width], 1)?;
                             let shape = [rows, width / unit];
-                            let owner = CudaTensor::new_contiguous(model.client.clone(), model.device.clone(),
-                                shape.into(), model.client.empty(size), dtype);
+                            let owner = CudaTensor::new_contiguous(
+                                model.client.clone(),
+                                model.device.clone(),
+                                shape.into(),
+                                model.client.empty(size),
+                                dtype,
+                            );
                             self.pending.push(owner.clone());
                             Ok(owner.handle)
                         };
                         // Session owns destinations across every failed fence
                         // or unwind, independently of these local wrappers.
                         let mut rows_of = || -> Result<attention::Rows> {
-                            Ok(attention::Rows { codes: plane(attention::CODE_ROW_BYTES, 4, DType::U32)?,
-                                scales: plane(attention::SCALE_ROW_BYTES, 1, DType::U8)? })
+                            Ok(attention::Rows {
+                                codes: plane(attention::CODE_ROW_BYTES, 4, DType::U32)?,
+                                scales: plane(attention::SCALE_ROW_BYTES, 1, DType::U8)?,
+                            })
                         };
                         let (keys, values) = (rows_of()?, rows_of()?);
                         let kv = attention::KvPrefix::imported(w.clone(), rows, keys, values)?;
                         for chunk in chunks {
                             let targets = kv.range(chunk.start, chunk.rows)?;
-                            for (target, handle) in targets.into_iter().zip([chunk.keys, chunk.values]) {
-                                let view = read::<NVFP4, 3, _>(store, handle, [chunk.rows, attention::KV_HEADS, attention::HEAD_DIM])?;
+                            for (target, handle) in
+                                targets.into_iter().zip([chunk.keys, chunk.values])
+                            {
+                                let view = read::<NVFP4, 3, _>(
+                                    store,
+                                    handle,
+                                    [chunk.rows, attention::KV_HEADS, attention::HEAD_DIM],
+                                )?;
                                 let (codes, scales) = kv_planes(&view, chunk.rows)?;
                                 write(&model, target.codes, codes)?;
                                 write(&model, target.scales, scales)?;
@@ -308,24 +442,43 @@ impl<S: BlobStoreGet> Session<S> {
                         }
                         Boundary::Attention(kv)
                     }
-                    (MixerWeights::Mamba(_), PrefixLayer::Mamba { position, conv, recurrent }) => {
+                    (
+                        MixerWeights::Mamba(_),
+                        PrefixLayer::Mamba {
+                            position,
+                            conv,
+                            recurrent,
+                        },
+                    ) => {
                         let m = mamba_config(&model.config);
                         let conv_shape = [1, m.layout()?.conv_channels, m.conv_kernel];
                         let recurrent_shape = [1, m.heads, m.head_dim, m.state_dim];
                         let conv = read::<BF16, 3, _>(store, *conv, conv_shape)?;
-                        let conv = CudaTensor::new_contiguous(model.client.clone(), model.device.clone(), conv_shape.into(),
-                            model.client.create_from_slice(conv.payload()), DType::BF16);
+                        let conv = CudaTensor::new_contiguous(
+                            model.client.clone(),
+                            model.device.clone(),
+                            conv_shape.into(),
+                            model.client.create_from_slice(conv.payload()),
+                            DType::BF16,
+                        );
                         self.pending.push(conv.clone());
                         // Fence each bounded staging operation. A failed sync
                         // is not called a drain; managed owners retain normal
                         // CubeCL stream lifetime, with no external pointer free.
                         fence(&model.client)?;
                         let recurrent = read::<F32, 4, _>(store, *recurrent, recurrent_shape)?;
-                        let recurrent = CudaTensor::new_contiguous(model.client.clone(), model.device.clone(), recurrent_shape.into(),
-                            model.client.create_from_slice(recurrent.payload()), DType::F32);
+                        let recurrent = CudaTensor::new_contiguous(
+                            model.client.clone(),
+                            model.device.clone(),
+                            recurrent_shape.into(),
+                            model.client.create_from_slice(recurrent.payload()),
+                            DType::F32,
+                        );
                         self.pending.push(recurrent.clone());
                         fence(&model.client)?;
-                        Boundary::Mamba(Arc::new(gpu::State::imported(m, *position, conv, recurrent)?))
+                        Boundary::Mamba(Arc::new(gpu::State::imported(
+                            m, *position, conv, recurrent,
+                        )?))
                     }
                     (MixerWeights::Moe(_), PrefixLayer::Stateless) => Boundary::Stateless,
                     _ => return Err("checkpoint layer kind differs from uploaded owner".into()),
@@ -333,21 +486,38 @@ impl<S: BlobStoreGet> Session<S> {
                 layers.push(boundary);
             }
             let view = read::<F32, 1, _>(store, checkpoint.last_logits, [model.config.vocab_size])?;
-            let logits: Vec<f32> = view.payload().chunks_exact(4).map(|v| f32::from_le_bytes(v.try_into().unwrap())).collect();
-            #[cfg(test)] before_fence(&model, &layers);
+            let logits: Vec<f32> = view
+                .payload()
+                .chunks_exact(4)
+                .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+                .collect();
+            #[cfg(test)]
+            before_fence(&model, &layers);
             fence(&model.client)?;
-            let prefix = Arc::new(Prefix { model: model.clone(), stream, ids: checkpoint.tokens.clone(),
-                logits: Arc::from(logits), layers });
+            let prefix = Arc::new(Prefix {
+                model: model.clone(),
+                stream,
+                ids: checkpoint.tokens.clone(),
+                images: Arc::from([]),
+                logits: Arc::from(logits),
+                layers,
+            });
             // Retain imported operands even if private suffix allocation fails
             // or unwinds. Replace one layer at a time, not a second full-C
             // Session. The model's shared expert bank is untouched.
             self.prefix = Some(prefix.clone());
             for (index, layer) in self.layers.iter_mut().enumerate() {
                 match &mut layer.mixer {
-                    Mixer::Mamba(m) => { m.committed = prefix.mamba(index); m.staged = None; }
+                    Mixer::Mamba(m) => {
+                        m.committed = prefix.mamba(index);
+                        m.staged = None;
+                    }
                     Mixer::Attention(a) => {
-                        *a = attention::Attention::from_prefix(a.weights.clone(), prefix.attention(index)?,
-                            attention_limits(&model.config, self.limits))?;
+                        *a = attention::Attention::from_prefix(
+                            a.weights.clone(),
+                            prefix.attention(index)?,
+                            attention_limits(&model.config, self.limits),
+                        )?;
                     }
                     Mixer::Moe(m) => m.reset()?,
                 }
@@ -355,7 +525,9 @@ impl<S: BlobStoreGet> Session<S> {
             fence(&model.client)?;
             self.pending.clear();
             self.seed = None;
+            self.seed_images = None;
             self.committed = prefix.ids.to_vec();
+            self.committed_images.clear();
             self.logits = prefix.logits.to_vec();
             self.status = Status::Ready;
             self.observe_prefix("imported", prefix.ids.len());
@@ -370,13 +542,25 @@ impl<S: BlobStoreGet> Session<S> {
 /// queued write; the caller retains the full destination and observes errors
 /// on THIS stream. Per-chunk fence bounds queued host staging.
 fn write<S>(model: &DeviceModel<S>, target: cubecl::server::Handle, payload: &[u8]) -> Result<()> {
-    use cubecl::{device::Device, device_handle::DeviceHandle, server::{ComputeServer, CopyDescriptor}};
-    if target.size_in_used() != payload.len() as u64 { return Err("checkpoint upload range differs".into()); }
+    use cubecl::{
+        device::Device,
+        device_handle::DeviceHandle,
+        server::{ComputeServer, CopyDescriptor},
+    };
+    if target.size_in_used() != payload.len() as u64 {
+        return Err("checkpoint upload range differs".into());
+    }
     let stream = StreamId::current();
-    let descriptor = CopyDescriptor::new(target.clone().binding(), [payload.len()].into(), [1].into(), 1);
+    let descriptor = CopyDescriptor::new(
+        target.clone().binding(),
+        [payload.len()].into(),
+        [1].into(),
+        1,
+    );
     let data = cubecl::bytes::Bytes::from_bytes_vec(payload.to_vec());
     let service = DeviceHandle::<<CudaRuntime as Runtime>::Server>::new(model.device.to_id());
-    service.submit_blocking(move |server| server.write(vec![(descriptor, data)], stream))
+    service
+        .submit_blocking(move |server| server.write(vec![(descriptor, data)], stream))
         .map_err(|e| format!("checkpoint upload submission: {e:?}"))?;
     fence(&model.client)
 }

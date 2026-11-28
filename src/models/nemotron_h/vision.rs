@@ -1175,7 +1175,7 @@ fn noncausal_flash_attention_kernel(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::models::nemotron_h) mod tests {
     use super::*;
     use crate::{
         format::attrs,
@@ -2087,5 +2087,29 @@ mod tests {
              512x512 (S=1034 -> [256,4096]) {:.1} ms; 1920x1080 (S=8170 -> [2040,4096]) {:.1} ms",
             dt_sq_ms, dt_hd_ms
         );
+    }
+
+    pub(in crate::models::nemotron_h) fn synthetic_tower_for_llm_hidden(
+        device: CudaDevice,
+        llm_hidden: usize,
+    ) -> std::sync::Arc<NemotronVisionTower> {
+        let spec = SyntheticSpec {
+            hidden: 64,
+            heads: 2,
+            layers: 1,
+            patch_size: 4,
+            cpe_side: 8,
+            min_patches: 4,
+            max_patches: 16,
+            num_cls: 2,
+            num_registers: 2,
+            projector_hidden: 128,
+            llm_hidden,
+            final_ln: false,
+            cls_bias_value: 0.0,
+        };
+        let fixture = build_synthetic_companion_pile(&spec);
+        let views = load_vision_companion(&fixture.snapshot, fixture.vision_root).unwrap();
+        std::sync::Arc::new(NemotronVisionTower::from_views(&views, device).unwrap())
     }
 }

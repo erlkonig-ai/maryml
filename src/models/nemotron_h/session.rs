@@ -10,8 +10,10 @@
 //! turn dropping the owner into a reliable device drain. No mmap/external
 //! aliases or bypass-runtime CUDA launches are used by this assembly.
 
+pub use super::chat::RenderedImageSpan as SessionImageSpan;
 use super::{
     attention,
+    chat::{IMG_CONTEXT_TOKEN_ID, RenderedImageSpan},
     fp8::{CudaTensor, Projection},
     ingress::config::{LayerKind, TextConfig},
     mamba2::{contract, gpu},
@@ -37,7 +39,7 @@ mod prefix;
 pub use prefix::{Prefix, PrefixAllocation, PrefixOwnership, prefix_admission};
 #[path = "session_checkpoint.rs"]
 mod checkpoint;
-pub use checkpoint::{PrefixCheckpoint, PrefixExecution, PrefixProvenance, PrefixLayer, KvChunk};
+pub use checkpoint::{KvChunk, PrefixCheckpoint, PrefixExecution, PrefixLayer, PrefixProvenance};
 #[path = "session_checkpoint_manifest.rs"]
 pub mod checkpoint_manifest;
 #[path = "session_prefill.rs"]
@@ -105,6 +107,33 @@ pub enum Status {
     Ready,
     Poisoned,
 }
+/// One image's projected BF16 embeddings (`[len, H]`, contiguous on the
+/// session's CUDA device) to scatter into `[rows, H]` BF16 hidden states at
+/// `start..start + len` (relative to the `ids` slice passed to the append or
+/// prefill call).
+#[derive(Clone, Copy)]
+pub struct ImageEmbedding<'a> {
+    pub start: usize,
+    pub digest: [u8; 32],
+    pub embeddings: &'a CudaTensor,
+}
+impl ImageEmbedding<'_> {
+    /// Number of projected image tokens (leading dimension of `embeddings`).
+    pub fn len(&self) -> usize {
+        self.embeddings
+            .meta
+            .shape()
+            .as_slice()
+            .first()
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// These logits predict AFTER committed_ids, not a generated/attended token.
 pub struct NextLogits<'a> {
     pub committed_len: usize,
@@ -177,6 +206,7 @@ pub struct Session<S> {
     layers: Vec<Layer>,
     status: Status,
     committed: Vec<u32>,
+    committed_images: Vec<RenderedImageSpan>,
     logits: Vec<f32>,
     // Ordinary owning handles, never borrowed raw pointers. Keep outer values
     // across an uncertain append/reset. Component-private pending owners stay
@@ -184,6 +214,7 @@ pub struct Session<S> {
     pending: Vec<CudaTensor>,
     // One explicit checkpoint, not an indexed cache of past observations.
     seed: Option<Arc<[u32]>>,
+    seed_images: Option<Arc<[RenderedImageSpan]>>,
     prefix: Option<Arc<Prefix<S>>>,
     // Span-wide owners survive an error/unwind independently of the current
     // tile. A successful fence retires tile scratch, never these live slabs.
@@ -334,37 +365,40 @@ fn resident_payload(c: &TextConfig, l: Limits) -> Result<ResidentPayload> {
         window = add(window, bytes(&[H], 2)?)?;
         let state_before = private;
         let term = match kind {
-                LayerKind::Attention => {
-                    let a = attention::admission(attention_limits(c, l))?;
-                    private = add(private, a.kv_bytes)?;
-                    a.resident_bytes
+            LayerKind::Attention => {
+                let a = attention::admission(attention_limits(c, l))?;
+                private = add(private, a.kv_bytes)?;
+                a.resident_bytes
+            }
+            LayerKind::Moe => {
+                let a = moe::admission(moe_limits(l))?;
+                bank = add(bank, a.bank_bytes)?;
+                add(a.fixed_bytes, a.bank_bytes)?
+            }
+            LayerKind::Mamba => {
+                let m = mamba_config(c);
+                let g = m.layout()?;
+                let e = m.extents(1, 1)?;
+                let mut n = add(bytes(&[g.projected, H], 1)?, bytes(&[H, g.inner], 1)?)?;
+                for v in [
+                    bytes(&[g.conv_channels, m.conv_kernel], 2)?,
+                    bytes(&[m.heads], 12)?,
+                    bytes(&[g.inner], 2)?,
+                    bytes(&[e.conv], 2)?,
+                    bytes(&[e.recurrent], 4)?,
+                ] {
+                    n = add(n, v)?;
                 }
-                LayerKind::Moe => {
-                    let a = moe::admission(moe_limits(l))?;
-                    bank = add(bank, a.bank_bytes)?;
-                    add(a.fixed_bytes, a.bank_bytes)?
+                if c.use_conv_bias {
+                    n = add(n, bytes(&[g.conv_channels], 2)?)?;
                 }
-                LayerKind::Mamba => {
-                    let m = mamba_config(c);
-                    let g = m.layout()?;
-                    let e = m.extents(1, 1)?;
-                    let mut n = add(bytes(&[g.projected, H], 1)?, bytes(&[H, g.inner], 1)?)?;
-                    for v in [
-                        bytes(&[g.conv_channels, m.conv_kernel], 2)?,
-                        bytes(&[m.heads], 12)?,
-                        bytes(&[g.inner], 2)?,
-                        bytes(&[e.conv], 2)?,
-                        bytes(&[e.recurrent], 4)?,
-                    ] {
-                        n = add(n, v)?;
-                    }
-                    if c.use_conv_bias {
-                        n = add(n, bytes(&[g.conv_channels], 2)?)?;
-                    }
-                    private = add(private, add(bytes(&[e.conv], 2)?, bytes(&[e.recurrent], 4)?)?)?;
-                    n
-                }
-            };
+                private = add(
+                    private,
+                    add(bytes(&[e.conv], 2)?, bytes(&[e.recurrent], 4)?)?,
+                )?;
+                n
+            }
+        };
         total = add(total, term)?;
         // KV and Mamba state are allocated, not uploaded.
         window = add(window, term - (private - state_before))?;
@@ -376,7 +410,12 @@ fn resident_payload(c: &TextConfig, l: Limits) -> Result<ResidentPayload> {
     if total > l.max_resident_bytes {
         return Err("session aggregate resident budget exceeded".into());
     }
-    Ok(ResidentPayload { total, private, bank, window: largest.max(window) })
+    Ok(ResidentPayload {
+        total,
+        private,
+        bank,
+        window: largest.max(window),
+    })
 }
 
 /// The largest working set one call may hold: the cold prefill of the whole
@@ -386,12 +425,20 @@ fn resident_payload(c: &TextConfig, l: Limits) -> Result<ResidentPayload> {
 /// it (Astra's B2 budget report, Files 163cca3d: at most want+1 slots, and P=1
 /// attains it), so a seeded preflight prices that span too.
 fn transient_bytes(c: &TextConfig, l: Limits, seeded: bool) -> Result<usize> {
-    let unbounded = Limits { max_chunk_bytes: usize::MAX, ..l };
+    let unbounded = Limits {
+        max_chunk_bytes: usize::MAX,
+        ..l
+    };
     let a = admission(c, unbounded, l.capacity)?;
-    let mut working = a.prefill.device_working_bytes.max(a.max_capacity_chunk_bytes);
+    let mut working = a
+        .prefill
+        .device_working_bytes
+        .max(a.max_capacity_chunk_bytes);
     if seeded && l.capacity > 1 {
-        working = working.max(prefill::admission_with_prefix(c, unbounded, 1, l.capacity - 1, 1)?
-            .device_working_bytes);
+        working = working.max(
+            prefill::admission_with_prefix(c, unbounded, 1, l.capacity - 1, 1)?
+                .device_working_bytes,
+        );
     }
     Ok(working.min(l.max_chunk_bytes))
 }
@@ -403,14 +450,25 @@ fn transient_bytes(c: &TextConfig, l: Limits, seeded: bool) -> Result<usize> {
 fn load_requirement(c: &TextConfig, l: Limits, seeded: bool) -> Result<usize> {
     let p = resident_payload(c, l)?;
     let n = add(add(p.total, transient_bytes(c, l, seeded)?)?, p.window)?;
-    if seeded { add(n, prefix::mamba_bytes(c)?) } else { Ok(n) }
+    if seeded {
+        add(n, prefix::mamba_bytes(c)?)
+    } else {
+        Ok(n)
+    }
 }
 
 /// What one more Session of a loaded model needs: its private state and its
 /// working set, plus the sealed boundary when seeded.
 fn session_requirement(c: &TextConfig, l: Limits, seeded: bool) -> Result<usize> {
-    let n = add(resident_payload(c, l)?.private, transient_bytes(c, l, seeded)?)?;
-    if seeded { add(n, prefix::mamba_bytes(c)?) } else { Ok(n) }
+    let n = add(
+        resident_payload(c, l)?.private,
+        transient_bytes(c, l, seeded)?,
+    )?;
+    if seeded {
+        add(n, prefix::mamba_bytes(c)?)
+    } else {
+        Ok(n)
+    }
 }
 
 /// Logical ownership breakdown for ONE Session. For multiple sessions of the
@@ -448,7 +506,10 @@ pub fn admission(config: &TextConfig, limits: Limits, prompt_tokens: usize) -> R
     let payload = resident_payload(config, limits)?;
     let expert_cache_pairs_per_moe = if payload.bank == 0 { 0 } else { moe::EXPERTS };
     let prefill = prefill_admission(config, limits, 0, prompt_tokens)?;
-    let comparison = Limits { max_chunk_bytes: usize::MAX, ..limits };
+    let comparison = Limits {
+        max_chunk_bytes: usize::MAX,
+        ..limits
+    };
     let first_chunk_tokens = prompt_tokens.min(MAX_CHUNK);
     let first_chunk_bytes = planned_chunk_bytes(config, comparison, 0, first_chunk_tokens)?;
     let mut max_prompt_chunk_bytes = first_chunk_bytes;
@@ -459,7 +520,10 @@ pub fn admission(config: &TextConfig, limits: Limits, prompt_tokens: usize) -> R
     let full_end = prompt_tokens - remainder;
     if full_end > 0 {
         max_prompt_chunk_bytes = max_prompt_chunk_bytes.max(planned_chunk_bytes(
-            config, comparison, full_end - MAX_CHUNK, MAX_CHUNK,
+            config,
+            comparison,
+            full_end - MAX_CHUNK,
+            MAX_CHUNK,
         )?);
     }
     if remainder > 0 {
@@ -469,20 +533,31 @@ pub fn admission(config: &TextConfig, limits: Limits, prompt_tokens: usize) -> R
     }
     // Report all possible future widths without rejecting a prompt because
     // an unrelated larger chunk would exceed the caller's working budget.
-    let unbounded_chunk = Limits { max_chunk_bytes: usize::MAX, ..limits };
-    let max_capacity_chunk_bytes = (1..=limits.capacity.min(MAX_CHUNK))
-        .try_fold(0usize, |maximum, tokens| -> Result<usize> {
+    let unbounded_chunk = Limits {
+        max_chunk_bytes: usize::MAX,
+        ..limits
+    };
+    let max_capacity_chunk_bytes = (1..=limits.capacity.min(MAX_CHUNK)).try_fold(
+        0usize,
+        |maximum, tokens| -> Result<usize> {
             Ok(maximum.max(planned_chunk_bytes(
-                config, unbounded_chunk, limits.capacity - tokens, tokens,
+                config,
+                unbounded_chunk,
+                limits.capacity - tokens,
+                tokens,
             )?))
-        })?;
+        },
+    )?;
     Ok(Admission {
         base_resident_bytes: payload.total - payload.bank,
         expert_cache_pairs_per_moe,
         expert_cache_bytes: payload.bank,
         resident_bytes: payload.total,
         prefill,
-        first_chunk_tokens, first_chunk_bytes, max_prompt_chunk_bytes, max_capacity_chunk_bytes,
+        first_chunk_tokens,
+        first_chunk_bytes,
+        max_prompt_chunk_bytes,
+        max_capacity_chunk_bytes,
     })
 }
 
@@ -493,9 +568,18 @@ pub fn admission(config: &TextConfig, limits: Limits, prompt_tokens: usize) -> R
 fn planned_chunk_bytes(c: &TextConfig, l: Limits, start: usize, t: usize) -> Result<usize> {
     planned_prefix_chunk_bytes(c, l, start, t, 0)
 }
-fn planned_prefix_chunk_bytes(c: &TextConfig, l: Limits, start: usize, t: usize, prefix: usize) -> Result<usize> {
+fn planned_prefix_chunk_bytes(
+    c: &TextConfig,
+    l: Limits,
+    start: usize,
+    t: usize,
+    prefix: usize,
+) -> Result<usize> {
     if !(1..=MAX_CHUNK).contains(&t)
-        || start.checked_add(t).filter(|&end| end <= l.capacity).is_none()
+        || start
+            .checked_add(t)
+            .filter(|&end| end <= l.capacity)
+            .is_none()
     {
         return Err("empty/oversized chunk or capacity exhausted".into());
     }
@@ -506,7 +590,10 @@ fn planned_prefix_chunk_bytes(c: &TextConfig, l: Limits, start: usize, t: usize,
     total = add(total, super::fp8::working_bytes(1, [c.vocab_size, H])?)?;
     for kind in &c.layers_block_type {
         total = add(total, bytes(&[t, H], 6)?)?;
-        total = add(total, layer_prefix_working_bytes(c, l, start, t, kind, prefix)?)?;
+        total = add(
+            total,
+            layer_prefix_working_bytes(c, l, start, t, kind, prefix)?,
+        )?;
     }
     if total > l.max_chunk_bytes {
         return Err("session aggregate chunk budget exceeded".into());
@@ -514,10 +601,20 @@ fn planned_prefix_chunk_bytes(c: &TextConfig, l: Limits, start: usize, t: usize,
     Ok(total)
 }
 
-fn layer_prefix_working_bytes(c: &TextConfig, l: Limits, start: usize, t: usize, kind: &LayerKind, prefix: usize) -> Result<usize> {
+fn layer_prefix_working_bytes(
+    c: &TextConfig,
+    l: Limits,
+    start: usize,
+    t: usize,
+    kind: &LayerKind,
+    prefix: usize,
+) -> Result<usize> {
     Ok(match kind {
         LayerKind::Attention => attention::Attention::planned_prefix_working_bytes(
-            start, t, attention_limits(c, l), prefix,
+            start,
+            t,
+            attention_limits(c, l),
+            prefix,
         )?,
         LayerKind::Moe => moe::working_bytes(t)?,
         LayerKind::Mamba => {
@@ -528,8 +625,12 @@ fn layer_prefix_working_bytes(c: &TextConfig, l: Limits, start: usize, t: usize,
                 super::fp8::working_bytes(t, [g.projected, H])?,
                 super::fp8::working_bytes(t, [H, g.inner])?,
             )?;
-            for v in [bytes(&[e.output], 6)?, bytes(&[t, g.conv_channels], 2)?,
-                bytes(&[e.conv], 2)?, bytes(&[e.recurrent], 4)?] {
+            for v in [
+                bytes(&[e.output], 6)?,
+                bytes(&[t, g.conv_channels], 2)?,
+                bytes(&[e.conv], 2)?,
+                bytes(&[e.recurrent], 4)?,
+            ] {
                 n = add(n, v)?;
             }
             n
@@ -538,17 +639,119 @@ fn layer_prefix_working_bytes(c: &TextConfig, l: Limits, start: usize, t: usize,
 }
 
 impl<S> DeviceModel<S> {
-    pub fn source(&self) -> Source { self.source }
-    pub fn snapshot(&self) -> &ModelSnapshot<S> { &self.snapshot }
-    pub fn config(&self) -> &TextConfig { &self.config }
+    pub fn source(&self) -> Source {
+        self.source
+    }
+    pub fn snapshot(&self) -> &ModelSnapshot<S> {
+        &self.snapshot
+    }
+    pub fn config(&self) -> &TextConfig {
+        &self.config
+    }
+    pub fn device(&self) -> &CudaDevice {
+        &self.device
+    }
     /// Exact ordered selections used by the original loader, for provenance.
     pub fn layer_ids(&self) -> impl ExactSizeIterator<Item = Id> + '_ {
         self.layers.iter().map(|layer| layer.id)
     }
 }
 
+pub(in crate::models::nemotron_h) fn validate_image_spans(
+    ids: &[u32],
+    spans: &[RenderedImageSpan],
+    require_complete_coverage: bool,
+) -> Result<()> {
+    let mut prev_end = 0usize;
+    for span in spans {
+        if span.len == 0 {
+            return Err("image span must have positive length".into());
+        }
+        if span.start < prev_end {
+            return Err("image spans must be ordered and non-overlapping".into());
+        }
+        let end = span
+            .start
+            .checked_add(span.len)
+            .filter(|&end| end <= ids.len())
+            .ok_or("image span exceeds token sequence bounds")?;
+        if require_complete_coverage && ids[prev_end..span.start].contains(&IMG_CONTEXT_TOKEN_ID) {
+            return Err("uncovered image context token in input IDs".into());
+        }
+        if !ids[span.start..end]
+            .iter()
+            .all(|&id| id == IMG_CONTEXT_TOKEN_ID)
+        {
+            return Err("image span covers non-image-context token ID".into());
+        }
+        prev_end = end;
+    }
+    if require_complete_coverage && ids[prev_end..].contains(&IMG_CONTEXT_TOKEN_ID) {
+        return Err("uncovered image context token in input IDs".into());
+    }
+    Ok(())
+}
+
+pub(super) fn image_spans_match_prefix(
+    prompt_images: &[RenderedImageSpan],
+    prefix_len: usize,
+    committed: &[RenderedImageSpan],
+) -> bool {
+    let mut matched = 0usize;
+    for span in prompt_images {
+        if span.start < prefix_len {
+            if span
+                .start
+                .checked_add(span.len)
+                .is_none_or(|end| end > prefix_len)
+            {
+                return false;
+            }
+            if committed.get(matched) != Some(span) {
+                return false;
+            }
+            matched += 1;
+        }
+    }
+    matched == committed.len()
+}
+
+pub(super) fn check_seed_image_window(
+    seed_images: &[RenderedImageSpan],
+    window_start: usize,
+    window_end: usize,
+    relative_spans: &[RenderedImageSpan],
+) -> Result<()> {
+    let mut expected = Vec::new();
+    for span in seed_images {
+        let Some(span_end) = span.start.checked_add(span.len) else {
+            return Err("prepared prefix image span overflow".into());
+        };
+        if span_end <= window_start || span.start >= window_end {
+            continue;
+        }
+        if span.start < window_start || span_end > window_end {
+            return Err("append crosses a prepared prefix image span".into());
+        }
+        expected.push(RenderedImageSpan {
+            start: span.start - window_start,
+            len: span.len,
+            digest: span.digest,
+        });
+    }
+    if expected != relative_spans {
+        return Err("image spans differ from prepared prefix".into());
+    }
+    Ok(())
+}
+
 impl<S: BlobStoreGet> Session<S> {
-    pub fn device_model(&self) -> &Arc<DeviceModel<S>> { &self.model }
+    pub fn device_model(&self) -> &Arc<DeviceModel<S>> {
+        &self.model
+    }
+    pub fn device(&self) -> &CudaDevice {
+        &self.model.device
+    }
 
     /// Fresh private state on this thread's stream over the SAME uploaded
     /// operands and expert bank. No source lookup/upload or implicit device
@@ -558,52 +761,96 @@ impl<S: BlobStoreGet> Session<S> {
     pub fn from_device_model(model: Arc<DeviceModel<S>>, limits: Limits) -> Result<Self> {
         Self::from_state(model, limits, None, None)
     }
-    fn from_state(model: Arc<DeviceModel<S>>, limits: Limits, seed: Option<Arc<[u32]>>,
-        prefix: Option<Arc<Prefix<S>>>) -> Result<Self>
-    {
+    fn from_state(
+        model: Arc<DeviceModel<S>>,
+        limits: Limits,
+        seed: Option<(Arc<[u32]>, Arc<[RenderedImageSpan]>)>,
+        prefix: Option<Arc<Prefix<S>>>,
+    ) -> Result<Self> {
         validate_config(&model.config, limits)?;
-        prefix::validate_initial(&model, limits, seed.as_deref(), prefix.as_deref())?;
-        source::fits(session_requirement(&model.config, limits, seed.is_some())?,
-            source::allocatable_bytes(&model.device)?)?;
+        prefix::validate_initial(
+            &model,
+            limits,
+            seed.as_ref().map(|(ids, _)| ids.as_ref()),
+            prefix.as_deref(),
+        )?;
+        if let Some((ids, imgs)) = &seed {
+            validate_image_spans(ids, imgs, !imgs.is_empty())?;
+        }
+        source::fits(
+            session_requirement(&model.config, limits, seed.is_some())?,
+            source::allocatable_bytes(&model.device)?,
+        )?;
         let stream = prefix.as_ref().map_or_else(StreamId::current, |p| p.stream);
         stream.executes(|| {
-        // KV and state at their own sizes, not in quarter-device pages.
-        let layers = crate::nn::exact_alloc::exact(&model.client, || -> Result<Vec<Layer>> {
-        let mut layers = Vec::with_capacity(model.layers.len());
-        for (index, layer) in model.layers.iter().enumerate() {
-            let mixer = match &layer.mixer {
-                MixerWeights::Mamba(weights) => Mixer::Mamba(Mamba {
-                    weights: weights.clone(),
-                    committed: prefix.as_ref().and_then(|p| p.mamba(index)), staged: None,
-                }),
-                MixerWeights::Attention(weights) => {
-                    let mut al = attention_limits(&model.config, limits);
-                    if let Some(seed) = &seed { al.capacity = seed.len(); }
-                    Mixer::Attention(if let Some(p) = &prefix {
-                        attention::Attention::from_prefix(weights.clone(), p.attention(index)?, al)?
-                    } else { attention::Attention::from_weights(weights.clone(), al)? })
+            // KV and state at their own sizes, not in quarter-device pages.
+            let layers = crate::nn::exact_alloc::exact(&model.client, || -> Result<Vec<Layer>> {
+                let mut layers = Vec::with_capacity(model.layers.len());
+                for (index, layer) in model.layers.iter().enumerate() {
+                    let mixer = match &layer.mixer {
+                        MixerWeights::Mamba(weights) => Mixer::Mamba(Mamba {
+                            weights: weights.clone(),
+                            committed: prefix.as_ref().and_then(|p| p.mamba(index)),
+                            staged: None,
+                        }),
+                        MixerWeights::Attention(weights) => {
+                            let mut al = attention_limits(&model.config, limits);
+                            if let Some((seed_ids, _)) = &seed {
+                                al.capacity = seed_ids.len();
+                            }
+                            Mixer::Attention(if let Some(p) = &prefix {
+                                attention::Attention::from_prefix(
+                                    weights.clone(),
+                                    p.attention(index)?,
+                                    al,
+                                )?
+                            } else {
+                                attention::Attention::from_weights(weights.clone(), al)?
+                            })
+                        }
+                        MixerWeights::Moe(weights) => {
+                            Mixer::Moe(moe::Moe::from_weights(weights.clone(), moe_limits(limits))?)
+                        }
+                    };
+                    layers.push(Layer {
+                        id: layer.id,
+                        norm: layer.norm.clone(),
+                        mixer,
+                    });
                 }
-                MixerWeights::Moe(weights) => Mixer::Moe(moe::Moe::from_weights(
-                    weights.clone(), moe_limits(limits),
-                )?),
+                Ok(layers)
+            })?;
+            let committed = prefix.as_ref().map_or_else(Vec::new, |p| p.ids.to_vec());
+            let committed_images = prefix.as_ref().map_or_else(Vec::new, |p| p.images.to_vec());
+            let logits = prefix.as_ref().map_or_else(Vec::new, |p| p.logits.to_vec());
+            let (seed, seed_images) = match seed {
+                Some((ids, imgs)) => (Some(ids), Some(imgs)),
+                None => (None, None),
             };
-            layers.push(Layer { id: layer.id, norm: layer.norm.clone(), mixer });
-        }
-        Ok(layers)
-        })?;
-        let committed = prefix.as_ref().map_or_else(Vec::new, |p| p.ids.to_vec());
-        let logits = prefix.as_ref().map_or_else(Vec::new, |p| p.logits.to_vec());
-        let session = Self {
-            model, stream, limits, layers, status: Status::Ready,
-            committed, logits, pending: Vec::new(), span_pending: None, seed, prefix,
-            #[cfg(test)]
-            fault: None,
-            deferred_decode: true,
-        };
-        // Prefix publication has already fenced the origin. Observe allocation
-        // errors here too before a fork advertises a usable boundary.
-        if session.prefix.is_some() { session.fence()?; }
-        Ok(session)
+            let session = Self {
+                model,
+                stream,
+                limits,
+                layers,
+                status: Status::Ready,
+                committed,
+                committed_images,
+                logits,
+                pending: Vec::new(),
+                span_pending: None,
+                seed,
+                seed_images,
+                prefix,
+                #[cfg(test)]
+                fault: None,
+                deferred_decode: true,
+            };
+            // Prefix publication has already fenced the origin. Observe allocation
+            // errors here too before a fork advertises a usable boundary.
+            if session.prefix.is_some() {
+                session.fence()?;
+            }
+            Ok(session)
         })
     }
 
@@ -625,7 +872,13 @@ impl<S: BlobStoreGet> Session<S> {
         device: CudaDevice,
         limits: Limits,
     ) -> Result<Self> {
-        source::load(snapshot, source, layer_ids, device, limits, None,
+        source::load(
+            snapshot,
+            source,
+            layer_ids,
+            device,
+            limits,
+            None,
             #[cfg(test)]
             |_, _, _| {},
         )
@@ -649,26 +902,148 @@ impl<S: BlobStoreGet> Session<S> {
     pub fn committed_ids(&self) -> &[u32] {
         &self.committed
     }
+    /// Committed image spans in absolute sequence coordinates (`0..committed_ids().len()`).
+    /// While poisoned these spans are diagnostic metadata, NOT a reusable cache.
+    pub fn committed_images(&self) -> &[RenderedImageSpan] {
+        &self.committed_images
+    }
     pub fn last_logits(&self) -> Option<NextLogits<'_>> {
         (self.status == Status::Ready && !self.committed.is_empty()).then_some(NextLogits {
             committed_len: self.committed.len(),
             values: &self.logits,
         })
     }
+    /// Text-only prefix reuse check. Always returns `false` if any committed
+    /// or seeded images exist so a text-only check never falsely reuses a
+    /// multimodal prefix.
     pub fn can_reuse_prefix(&self, rendered_ids: &[u32]) -> bool {
-        self.status == Status::Ready && rendered_ids.starts_with(&self.committed)
-            && self.seed.as_ref().is_none_or(|ids| rendered_ids.starts_with(ids))
+        self.committed_images.is_empty()
+            && self.seed_images.as_ref().is_none_or(|imgs| imgs.is_empty())
+            && self.status == Status::Ready
+            && rendered_ids.starts_with(&self.committed)
+            && self
+                .seed
+                .as_ref()
+                .is_none_or(|ids| rendered_ids.starts_with(ids))
+    }
+    /// Multimodal prefix reuse check requiring BOTH token-ID prefix equality
+    /// AND exact matching committed image spans (`start`, `len`, `digest`)
+    /// across `0..committed_ids().len()` (and any pending prepared seed).
+    pub fn can_reuse_multimodal_prefix(
+        &self,
+        rendered_ids: &[u32],
+        images: &[RenderedImageSpan],
+    ) -> bool {
+        if self.status != Status::Ready || !rendered_ids.starts_with(&self.committed) {
+            return false;
+        }
+        if !image_spans_match_prefix(images, self.committed.len(), &self.committed_images) {
+            return false;
+        }
+        if let Some(seed_ids) = &self.seed {
+            if !rendered_ids.starts_with(seed_ids) {
+                return false;
+            }
+            let expected = self.seed_images.as_deref().unwrap_or(&[]);
+            if !image_spans_match_prefix(images, seed_ids.len(), expected) {
+                return false;
+            }
+        }
+        true
+    }
+    /// Exact committed length that `turn_multimodal` will land at after
+    /// reusing or calling `reset_for_multimodal_prompt` for `(rendered_ids, images)`.
+    pub(in crate::models::nemotron_h) fn planned_multimodal_from(
+        &self,
+        rendered_ids: &[u32],
+        images: &[RenderedImageSpan],
+    ) -> usize {
+        if self.can_reuse_multimodal_prefix(rendered_ids, images) {
+            self.committed.len()
+        } else if self.seed.is_none() {
+            self.prefix
+                .as_ref()
+                .filter(|p| {
+                    rendered_ids.starts_with(&p.ids)
+                        && image_spans_match_prefix(images, p.ids.len(), &p.images)
+                })
+                .map_or(0, |p| p.ids.len())
+        } else {
+            0
+        }
     }
     fn chunk_bytes(&self, t: usize) -> Result<usize> {
-        planned_prefix_chunk_bytes(&self.model.config, self.limits, self.committed.len(), t,
-            self.prefix.as_ref().map_or(0, |p| p.ids.len()))
+        planned_prefix_chunk_bytes(
+            &self.model.config,
+            self.limits,
+            self.committed.len(),
+            t,
+            self.prefix.as_ref().map_or(0, |p| p.ids.len()),
+        )
     }
-    fn preflight(&self, ids: &[u32]) -> Result<()> {
+    pub(super) fn validate_image_embeddings(
+        &self,
+        ids: &[u32],
+        images: &[ImageEmbedding<'_>],
+        require_complete_coverage: bool,
+    ) -> Result<Vec<RenderedImageSpan>> {
+        let mut spans = Vec::with_capacity(images.len());
+        for img in images {
+            let tensor = img.embeddings;
+            if tensor.dtype != DType::BF16 || tensor.qparams.is_some() {
+                return Err("image embeddings must be unquantized BF16".into());
+            }
+            if tensor.device != self.model.device
+                || !std::ptr::eq(tensor.client.properties(), self.model.client.properties())
+            {
+                return Err("image embeddings must reside on the session's CUDA device".into());
+            }
+            let shape = tensor.meta.shape().as_slice();
+            let strides = tensor.meta.strides();
+            if shape.len() != 2 || shape[0] == 0 || shape[1] != H {
+                return Err(format!(
+                    "image embeddings must have shape [len, {H}] with len > 0, got {shape:?}"
+                ));
+            }
+            if strides.len() != 2 || strides[1] != 1 || (shape[0] > 1 && strides[0] != H) {
+                return Err("image embeddings must be contiguous row-major".into());
+            }
+            let elems = shape[0]
+                .checked_mul(H)
+                .filter(|&n| n <= u32::MAX as usize)
+                .ok_or("image embeddings element extent overflow")?;
+            let required = (elems as u64)
+                .checked_mul(2)
+                .ok_or("image embeddings byte extent overflow")?;
+            let end = tensor.handle.offset_end.unwrap_or(0);
+            if tensor.handle.offset_start.unwrap_or(0) != 0
+                || end > tensor.handle.size()
+                || tensor.handle.size() - end < required
+            {
+                return Err("image embeddings require covered zero-offset base buffer".into());
+            }
+            spans.push(RenderedImageSpan {
+                start: img.start,
+                len: shape[0],
+                digest: img.digest,
+            });
+        }
+        validate_image_spans(ids, &spans, require_complete_coverage)?;
+        Ok(spans)
+    }
+    fn preflight(
+        &self,
+        ids: &[u32],
+        images: &[ImageEmbedding<'_>],
+        require_complete_coverage: bool,
+    ) -> Result<Vec<RenderedImageSpan>> {
         if self.status != Status::Ready {
             return Err("session poisoned; successful reset required".into());
         }
         if !(1..=MAX_CHUNK).contains(&ids.len())
-            || ids.iter().any(|&id| id as usize >= self.model.config.vocab_size)
+            || ids
+                .iter()
+                .any(|&id| id as usize >= self.model.config.vocab_size)
             || self
                 .committed
                 .len()
@@ -678,14 +1053,22 @@ impl<S: BlobStoreGet> Session<S> {
         {
             return Err("empty/oversized chunk, invalid ID or capacity exhausted".into());
         }
+        let spans = self.validate_image_embeddings(ids, images, require_complete_coverage)?;
         self.chunk_bytes(ids.len())?;
         if let Some(seed) = &self.seed {
             let start = self.committed.len();
             if seed.get(start..start + ids.len()) != Some(ids) {
                 return Err("append differs from or crosses the prepared prefix".into());
             }
+            check_seed_image_window(
+                self.seed_images.as_deref().unwrap_or(&[]),
+                start,
+                start + ids.len(),
+                &spans,
+            )?;
         }
-        self.check_boundary(self.committed.len())
+        self.check_boundary(self.committed.len())?;
+        Ok(spans)
     }
     fn check_boundary(&self, position: usize) -> Result<()> {
         for layer in &self.layers {
@@ -713,23 +1096,45 @@ impl<S: BlobStoreGet> Session<S> {
     /// All IDs (including EOS when intentionally attended) are ordinary inputs;
     /// a generator must keep emitted versus attended IDs separate.
     pub fn append_ids(&mut self, ids: &[u32]) -> Result<NextLogits<'_>> {
-        self.stream.executes(|| self.append_on_stream(ids))
+        self.stream
+            .executes(|| self.append_on_stream(ids, &[], false))
     }
-    fn append_on_stream(&mut self, ids: &[u32]) -> Result<NextLogits<'_>> {
-        self.preflight(ids)?;
+    /// Append up to `MAX_CHUNK` tokens, scattering device-resident BF16 image
+    /// embeddings directly into `[rows, H]` hidden states on GPU after token
+    /// embedding lookup. All image spans are validated upfront before poisoning
+    /// or launching any kernel.
+    pub fn append_ids_with_images(
+        &mut self,
+        ids: &[u32],
+        images: &[ImageEmbedding<'_>],
+    ) -> Result<NextLogits<'_>> {
+        self.stream
+            .executes(|| self.append_on_stream(ids, images, true))
+    }
+    pub(super) fn append_on_stream(
+        &mut self,
+        ids: &[u32],
+        images: &[ImageEmbedding<'_>],
+        require_complete_coverage: bool,
+    ) -> Result<NextLogits<'_>> {
+        let spans = self.preflight(ids, images, require_complete_coverage)?;
         // Poison BEFORE dispatch: even unwinding cannot expose a Ready prefix.
         self.status = Status::Poisoned;
         #[cfg(feature = "nemotron-timing")]
         let mut timing = super::host_timing::start();
         let result = self.run(
             ids,
+            images,
             #[cfg(feature = "nemotron-timing")]
             timing.as_mut().map(|(_, timing)| timing),
         );
         #[cfg(feature = "nemotron-timing")]
         if let Some((started, timing)) = timing {
             timing.emit(
-                started.elapsed(), ids.len(), self.committed.len(), result.is_ok(),
+                started.elapsed(),
+                ids.len(),
+                self.committed.len(),
+                result.is_ok(),
             );
         }
         match result {
@@ -739,7 +1144,15 @@ impl<S: BlobStoreGet> Session<S> {
                         m.committed = m.staged.take().map(Arc::new);
                     }
                 }
+                let base = self.committed.len();
                 self.committed.extend_from_slice(ids);
+                for span in spans {
+                    self.committed_images.push(RenderedImageSpan {
+                        start: base + span.start,
+                        len: span.len,
+                        digest: span.digest,
+                    });
+                }
                 self.logits = logits;
                 self.pending.clear();
                 self.status = Status::Ready;
@@ -758,6 +1171,7 @@ impl<S: BlobStoreGet> Session<S> {
     fn run(
         &mut self,
         ids: &[u32],
+        images: &[ImageEmbedding<'_>],
         #[cfg(feature = "nemotron-timing")] mut timing: Option<&mut super::host_timing::Timings>,
     ) -> Result<Vec<f32>> {
         let t = ids.len();
@@ -777,10 +1191,18 @@ impl<S: BlobStoreGet> Session<S> {
                 CubeCount::new_1d((t * H).div_ceil(128) as u32),
                 CubeDim::new_1d(128),
                 ArrayArg::from_raw_parts(h, t),
-                ArrayArg::from_raw_parts(self.model.embedding.handle.clone(), self.model.config.vocab_size * H),
+                ArrayArg::from_raw_parts(
+                    self.model.embedding.handle.clone(),
+                    self.model.config.vocab_size * H,
+                ),
                 ArrayArg::from_raw_parts(x.handle.clone(), t * H),
                 t * H,
             );
+        }
+        for img in images {
+            let rows = img.len();
+            self.pending.push(img.embeddings.clone());
+            scatter_bf16_rows(img.embeddings, &x, 0, img.start, rows)?;
         }
         // One-token decode: every MoE layer writes its route record and finite
         // flag into its slot of `checks` instead of reading them back, and
@@ -791,19 +1213,38 @@ impl<S: BlobStoreGet> Session<S> {
         let decode = t == 1 && self.deferred_decode;
         #[cfg(feature = "nemotron-timing")]
         let decode = decode && timing.is_none();
-        let moe_layers = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Moe(_))).count();
-        let checks = (decode && moe_layers > 0)
-            .then(|| self.model.client.empty(moe_layers * moe::DEFERRED_SLOT_BYTES));
+        let moe_layers = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, Mixer::Moe(_)))
+            .count();
+        let checks = (decode && moe_layers > 0).then(|| {
+            self.model
+                .client
+                .empty(moe_layers * moe::DEFERRED_SLOT_BYTES)
+        });
         if let Some(c) = &checks {
-            self.pending.push(CudaTensor::new_contiguous(self.model.client.clone(), self.model.device.clone(),
-                [moe_layers * moe::DEFERRED_SLOT_BYTES / 4].into(), c.clone(), DType::U32));
+            self.pending.push(CudaTensor::new_contiguous(
+                self.model.client.clone(),
+                self.model.device.clone(),
+                [moe_layers * moe::DEFERRED_SLOT_BYTES / 4].into(),
+                c.clone(),
+                DType::U32,
+            ));
         }
-        let result = self.run_layers(x, checks.as_ref(), moe_layers,
-            #[cfg(feature = "nemotron-timing")] timing);
+        let result = self.run_layers(
+            x,
+            checks.as_ref(),
+            moe_layers,
+            #[cfg(feature = "nemotron-timing")]
+            timing,
+        );
         if result.is_err() && checks.is_some() {
             if let Err(fence) = self.fence() {
-                return Err(format!("{}; additionally settling deferred MoE work: {fence}",
-                    result.err().unwrap()));
+                return Err(format!(
+                    "{}; additionally settling deferred MoE work: {fence}",
+                    result.err().unwrap()
+                ));
             }
         }
         result
@@ -822,23 +1263,37 @@ impl<S: BlobStoreGet> Session<S> {
             if self.fault == Some(Fault::NanBefore(_index)) {
                 let t = x.meta.shape().as_slice()[1];
                 let nan = vec![0x7fc0u16; t * H];
-                x = CudaTensor::new_contiguous(self.model.client.clone(), self.model.device.clone(),
-                    [1, t, H].into(), self.model.client.create_from_slice(u16::as_bytes(&nan)), DType::BF16);
+                x = CudaTensor::new_contiguous(
+                    self.model.client.clone(),
+                    self.model.device.clone(),
+                    [1, t, H].into(),
+                    self.model.client.create_from_slice(u16::as_bytes(&nan)),
+                    DType::BF16,
+                );
                 self.pending.push(x.clone());
             }
             let deferred = match (checks, &layer.mixer) {
                 (Some(c), Mixer::Moe(_)) => {
                     let bytes = moe::DEFERRED_SLOT_BYTES;
-                    let view = c.clone().offset_start((slot * bytes) as u64)
+                    let view = c
+                        .clone()
+                        .offset_start((slot * bytes) as u64)
                         .offset_end(((moe_layers - 1 - slot) * bytes) as u64);
                     slot += 1;
                     Some(view)
                 }
                 _ => None,
             };
-            x = enqueue_layer_tile(layer, &x, self.committed.len(), self.limits,
-                self.model.config.layer_norm_epsilon as f32, &mut self.pending, deferred.as_ref(),
-                #[cfg(feature = "nemotron-timing")] timing.as_deref_mut(),
+            x = enqueue_layer_tile(
+                layer,
+                &x,
+                self.committed.len(),
+                self.limits,
+                self.model.config.layer_norm_epsilon as f32,
+                &mut self.pending,
+                deferred.as_ref(),
+                #[cfg(feature = "nemotron-timing")]
+                timing.as_deref_mut(),
             )?;
             #[cfg(test)]
             {
@@ -849,16 +1304,25 @@ impl<S: BlobStoreGet> Session<S> {
             }
         }
         let logits = self.enqueue_last_logits(&x)?;
-        let data = self.model
+        let data = self
+            .model
             .client
             .read_one(logits)
             .map_err(|e| format!("session logits read: {e:?}"))?;
         if let Some(c) = checks {
             // Already complete: the logits read above waited for everything.
-            let raw = self.model.client.read_one(c.clone())
+            let raw = self
+                .model
+                .client
+                .read_one(c.clone())
                 .map_err(|e| format!("deferred MoE readback: {e:?}"))?;
-            for (index, record) in raw.chunks(moe::DEFERRED_SLOT_BYTES).take(moe_layers).enumerate() {
-                moe::check_deferred(record).map_err(|e| format!("MoE layer {index} of this token: {e}"))?;
+            for (index, record) in raw
+                .chunks(moe::DEFERRED_SLOT_BYTES)
+                .take(moe_layers)
+                .enumerate()
+            {
+                moe::check_deferred(record)
+                    .map_err(|e| format!("MoE layer {index} of this token: {e}"))?;
             }
         }
         let values = self.decode_logits(&data)?;
@@ -881,7 +1345,8 @@ impl<S: BlobStoreGet> Session<S> {
     }
     fn project_last_logits(&mut self, x: &CudaTensor) -> Result<Vec<f32>> {
         let logits = self.enqueue_last_logits(x)?;
-        let data = self.model
+        let data = self
+            .model
             .client
             .read_one(logits)
             .map_err(|e| format!("session logits read: {e:?}"))?;
@@ -889,7 +1354,11 @@ impl<S: BlobStoreGet> Session<S> {
     }
     fn enqueue_last_logits(&mut self, x: &CudaTensor) -> Result<Handle> {
         let t = x.meta.shape().as_slice()[1];
-        let norm = normalized(x, &self.model.final_norm, self.model.config.layer_norm_epsilon as f32);
+        let norm = normalized(
+            x,
+            &self.model.final_norm,
+            self.model.config.layer_norm_epsilon as f32,
+        );
         self.pending.push(norm.clone());
         // Copy the final row rather than manufacture an offset alias accepted
         // by neither Projection's zero-offset contract nor every downstream op.
@@ -966,7 +1435,9 @@ impl<S: BlobStoreGet> Session<S> {
             self.invalidate();
             return Err(errors.join("; "));
         }
-        if self.seed.is_some() || self.prefix.is_some() { self.fence()?; }
+        if self.seed.is_some() || self.prefix.is_some() {
+            self.fence()?;
+        }
         for layer in &mut self.layers {
             if let Mixer::Mamba(m) = &mut layer.mixer {
                 m.committed = None;
@@ -975,9 +1446,11 @@ impl<S: BlobStoreGet> Session<S> {
         }
         self.pending.clear();
         self.seed = None;
+        self.seed_images = None;
         self.prefix = None;
         self.span_pending = None;
         self.committed.clear();
+        self.committed_images.clear();
         self.logits.clear();
         self.status = Status::Ready;
         Ok(())
@@ -998,7 +1471,9 @@ impl<S> Drop for Session<S> {
             return;
         }
         let client = &self.model.client;
-        let settled = self.stream.executes(|| cubecl::future::block_on(client.sync()));
+        let settled = self
+            .stream
+            .executes(|| cubecl::future::block_on(client.sync()));
         #[cfg(test)]
         DROP_DRAINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Err(error) = settled {
@@ -1008,12 +1483,18 @@ impl<S> Drop for Session<S> {
     }
 }
 #[cfg(test)]
-pub(super) static DROP_DRAINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(super) static DROP_DRAINS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 // Both ordinary short append and span prefill share this exact layer dispatch.
 // Caller owns publication and chooses when a successful tile may be retired.
-fn enqueue_layer_tile(layer: &mut Layer, x: &CudaTensor,
-    start: usize, limits: Limits, epsilon: f32, pending: &mut Vec<CudaTensor>,
+fn enqueue_layer_tile(
+    layer: &mut Layer,
+    x: &CudaTensor,
+    start: usize,
+    limits: Limits,
+    epsilon: f32,
+    pending: &mut Vec<CudaTensor>,
     deferred: Option<&Handle>,
     #[cfg(feature = "nemotron-timing")] mut timing: Option<&mut super::host_timing::Timings>,
 ) -> Result<CudaTensor> {
@@ -1021,7 +1502,9 @@ fn enqueue_layer_tile(layer: &mut Layer, x: &CudaTensor,
     pending.push(norm.clone());
     let y = match &mut layer.mixer {
         Mixer::Attention(a) => a.enqueue(&norm, start)?.values,
-        Mixer::Moe(m) if deferred.is_some() => m.forward_deferred(&norm, deferred.unwrap(), pending)?,
+        Mixer::Moe(m) if deferred.is_some() => {
+            m.forward_deferred(&norm, deferred.unwrap(), pending)?
+        }
         Mixer::Moe(m) => {
             #[cfg(feature = "nemotron-timing")]
             let result = match timing.as_deref_mut() {
@@ -1051,14 +1534,15 @@ fn enqueue_layer_tile(layer: &mut Layer, x: &CudaTensor,
             )?;
             m.staged = Some(out.state);
             pending.push(out.values.clone());
-            m.weights.output.project(&out.values, limits.max_chunk_bytes)?
+            m.weights
+                .output
+                .project(&out.values, limits.max_chunk_bytes)?
         }
     };
     pending.push(y.clone());
     let output = residual(x, &y);
     pending.push(output.clone());
     Ok(output)
-
 }
 
 fn empty(
@@ -1081,6 +1565,69 @@ fn embedding_kernel(ids: &Array<u32>, weight: &Array<bf16>, out: &mut Array<bf16
     if i < len {
         out[i] = weight[ids[i / 4096usize] as usize * 4096usize + i % 4096usize];
     }
+}
+#[cube(launch_unchecked)]
+fn scatter_bf16_rows_kernel(
+    input: &Array<bf16>,
+    output: &mut Array<bf16>,
+    input_offset: usize,
+    output_offset: usize,
+    len: usize,
+) {
+    let i = ABSOLUTE_POS as usize;
+    if i < len {
+        output[output_offset + i] = input[input_offset + i];
+    }
+}
+pub(super) fn scatter_bf16_rows(
+    src: &CudaTensor,
+    dst: &CudaTensor,
+    src_row: usize,
+    dst_row: usize,
+    rows: usize,
+) -> Result<()> {
+    let s = src.meta.shape().as_slice();
+    let d = dst.meta.shape().as_slice();
+    if s.len() != 2
+        || d.len() != 3
+        || d[0] != 1
+        || s[1] != H
+        || d[2] != H
+        || src.dtype != DType::BF16
+        || dst.dtype != DType::BF16
+        || src.device != dst.device
+        || !std::ptr::eq(src.client.properties(), dst.client.properties())
+        || rows == 0
+        || src_row.checked_add(rows).is_none_or(|n| n > s[0])
+        || dst_row.checked_add(rows).is_none_or(|n| n > d[1])
+    {
+        return Err("image embedding scatter shape/device/range mismatch".into());
+    }
+    let src_elems = s[0]
+        .checked_mul(H)
+        .filter(|&n| n <= u32::MAX as usize)
+        .ok_or("image embedding source extent overflow")?;
+    let dst_elems = d[1]
+        .checked_mul(H)
+        .filter(|&n| n <= u32::MAX as usize)
+        .ok_or("image embedding destination extent overflow")?;
+    let len = rows
+        .checked_mul(H)
+        .filter(|&n| n <= u32::MAX as usize)
+        .ok_or("image embedding scatter length overflow")?;
+    unsafe {
+        scatter_bf16_rows_kernel::launch_unchecked::<CudaRuntime>(
+            &dst.client,
+            CubeCount::new_1d(len.div_ceil(128) as u32),
+            CubeDim::new_1d(128),
+            ArrayArg::from_raw_parts(src.handle.clone(), src_elems),
+            ArrayArg::from_raw_parts(dst.handle.clone(), dst_elems),
+            src_row * H,
+            dst_row * H,
+            len,
+        );
+    }
+    Ok(())
 }
 #[cube(launch_unchecked)]
 fn last_row_kernel(x: &Array<bf16>, out: &mut Array<bf16>, offset: usize) {
