@@ -2233,7 +2233,7 @@ pub fn try_w4a16_linear_cubek_launch<R: Runtime>(
     Ok(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "inkling-cuda"))]
 mod tests {
     use super::*;
     use crate::models::inkling::burn::linear_bf16 as burn_linear_bf16;

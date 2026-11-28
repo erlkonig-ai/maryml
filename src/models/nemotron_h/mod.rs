@@ -4,6 +4,7 @@ pub mod ingress;
 pub mod mamba2;
 #[path = "pile.rs"]
 mod text_pile;
+pub mod vision_input;
 pub mod vision_pile;
 pub mod pile {
     #[allow(unused_imports)]
@@ -34,3 +35,5 @@ pub mod moe;
 pub mod prefill_timing;
 #[cfg(feature = "nemotron-cuda")]
 pub mod session;
+#[cfg(feature = "nemotron-cuda")]
+pub mod vision;
