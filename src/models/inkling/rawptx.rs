@@ -459,6 +459,7 @@ mod tests {
     /// branch `raw-ptx-kernel`:
     /// `cargo test --release --features inkling-cuda --lib models::inkling::rawptx -- --nocapture`
     #[test]
+    #[ignore = "requires cubecl raw-ptx-kernel branch (load_ptx bypass for .version-led PTX)"]
     fn scale_matches_the_eager_path() {
         use super::super::seam::{Bk, client_of, handle_of, tensor_of};
         use burn::tensor::{Tensor, TensorData};

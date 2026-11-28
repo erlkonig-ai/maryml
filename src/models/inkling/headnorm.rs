@@ -315,15 +315,26 @@ mod tests {
         );
     }
 
+    /// One BF16 ULP at the magnitude of `v` (spacing between adjacent BF16
+    /// values in `v.abs()`'s binade, exact for all normal and subnormal finite
+    /// values well below `f32::MAX`).
+    fn bf16_ulp(v: f32) -> f32 {
+        let base = v.abs().to_bits() & 0xffff_0000;
+        f32::from_bits(base + 0x0001_0000) - f32::from_bits(base)
+    }
+
     /// The BF16 arm against the f32 arm's result: the same kernel at
     /// `I = O = bf16`, which is the arm that runs if the call site ever
     /// narrows. Not against Burn, whose BF16 `rms_norm` accumulates the mean in
     /// BF16 and is the wrong control (module doc).
     ///
-    /// Tolerance `2^-7` absolute at unit magnitude: one bf16 ulp from rounding
-    /// the INPUT (which moves each element by up to half an ulp and the
-    /// denominator by less) plus one from rounding the OUTPUT. Same execution
-    /// note as above.
+    /// Checks two invariants:
+    /// 1. On the exact same BF16-rounded input (`x.cast(BF16)`), the BF16 arm
+    ///    matches the f32 arm within `0.5` local BF16 ULP (the single BF16
+    ///    store round after identical f32 accumulation).
+    /// 2. Against the unrounded f32 input `x`, each element stays within `2.0`
+    ///    local BF16 ULPs (input rounding scaled by `gain / rms` plus the final
+    ///    output round; outputs reach `|y| > 2` where 1 BF16 ULP is `2^-6`).
     #[test]
     fn bf16_arm_is_the_f32_arm_rounded() {
         let dev = Default::default();
@@ -332,29 +343,57 @@ mod tests {
         let eps = 1e-6f64;
         let x: Tensor<Bk, 2> = Tensor::from_data(TensorData::new(xv, [rows, hd]), &dev);
         let gain: Tensor<Bk, 1> = Tensor::from_data(TensorData::new(gv, [hd]), &dev);
+        let x_bf16 = x.clone().cast(FloatDType::BF16);
 
-        let wide = head_rms_norm(x.clone(), gain.clone(), 1, hd, eps)
+        let wide = head_rms_norm(x, gain.clone(), 1, hd, eps)
             .into_data()
             .to_vec::<f32>()
             .unwrap();
-        let narrow = head_rms_norm(x.cast(FloatDType::BF16), gain, 1, hd, eps)
+        let wide_same = head_rms_norm(
+            x_bf16.clone().cast(FloatDType::F32),
+            gain.clone(),
+            1,
+            hd,
+            eps,
+        )
+        .into_data()
+        .to_vec::<f32>()
+        .unwrap();
+        let narrow = head_rms_norm(x_bf16, gain, 1, hd, eps)
             .cast(FloatDType::F32)
             .into_data()
             .to_vec::<f32>()
             .unwrap();
 
-        let bar = 2f32.powi(-7);
-        let mut worst = 0f32;
-        for (i, (n, w)) in narrow.iter().zip(&wide).enumerate() {
-            let d = (n - w).abs();
-            worst = worst.max(d);
+        let mut worst_same_ulps = 0f32;
+        let mut worst_wide_ulps = 0f32;
+        for (i, ((&n, &ws), &w)) in narrow.iter().zip(&wide_same).zip(&wide).enumerate() {
+            assert!(n.is_finite(), "row {} element {} is {n}", i / hd, i % hd);
+            let ulp_same = bf16_ulp(ws);
+            let d_same = (n - ws).abs();
+            let bar_same = 0.5 * ulp_same;
+            worst_same_ulps = worst_same_ulps.max(d_same / ulp_same);
             assert!(
-                d <= bar,
-                "row {} element {}: bf16 arm {n} vs f32 arm {w}, off by {d} (bar {bar})",
+                d_same <= bar_same,
+                "row {} element {} (same bf16 input): bf16 arm {n} vs f32 arm {ws}, off by {d_same} (bar {bar_same}, ulp {ulp_same})",
+                i / hd,
+                i % hd
+            );
+
+            let ulp_wide = bf16_ulp(w.abs().max(1.0));
+            let d_wide = (n - w).abs();
+            let bar_wide = 2.0 * ulp_wide;
+            worst_wide_ulps = worst_wide_ulps.max(d_wide / ulp_wide);
+            assert!(
+                d_wide <= bar_wide,
+                "row {} element {} (unrounded f32 input): bf16 arm {n} vs f32 arm {w}, off by {d_wide} (bar {bar_wide}, ulp {ulp_wide})",
                 i / hd,
                 i % hd
             );
         }
-        eprintln!("head_rms_norm bf16 arm: worst |bf16 - f32| = {worst:.3e} (bar {bar:.3e})");
+        eprintln!(
+            "head_rms_norm bf16 arm: worst same-input = {worst_same_ulps:.3} ulp (bar 0.5), \
+             worst unrounded = {worst_wide_ulps:.3} ulp (bar 2.0)"
+        );
     }
 }
