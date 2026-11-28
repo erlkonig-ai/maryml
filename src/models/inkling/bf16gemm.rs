@@ -332,7 +332,12 @@ pub fn bf16_linear_row_launch<R: Runtime>(
     n: usize,
 ) -> Handle {
     assert_eq!(n % NTILE, 0, "n {n} is not a multiple of {NTILE}");
-    assert_eq!(k % (KTILE * ROW_UNROLL), 0, "k {k} is not a multiple of {}", KTILE * ROW_UNROLL);
+    assert_eq!(
+        k % (KTILE * ROW_UNROLL),
+        0,
+        "k {k} is not a multiple of {}",
+        KTILE * ROW_UNROLL
+    );
     let out = client.empty(n * core::mem::size_of::<f32>());
     let vs = 32 / bf16::cube_type().size_bits();
     // SAFETY: a holds k BF16, b the [n, k] weight; every fragment and slab
@@ -771,6 +776,319 @@ fn binding<R: Runtime>(h: &Handle, shape: [usize; 2], strides: [usize; 2]) -> Te
     }
 }
 
+/// Guard against `cubek-matmul`'s odd-stage-count overrun on non-TMA multi-stage
+/// routines.
+///
+/// `TilingBlueprint::builder` disables K bounds checks whenever `k` is a
+/// multiple of `stage_k = tiling_scheme.elements_per_stage_along_k()`, while
+/// the double-buffered, ordered, and specialized multi-stage matmuls round
+/// `needed_stage_matmuls` up to an even count (`needed + needed % 2`). When `k`
+/// is an odd multiple of `stage_k`, the extra dummy stage reads `[k, k + stage_k)`
+/// with `check_k_bounds == false`: non-TMA loaders wrap into adjacent rows or
+/// columns (or read out of bounds under `cp.async`) and corrupt the output.
+///
+/// Queries `cubek`'s own `Routine::expand_blueprint` with the exact stamped
+/// strategy so `stage_k` and `check_k_bounds` match the kernel that would run.
+#[allow(clippy::result_large_err)]
+fn check_even_stage_k<R, A>(
+    client: &ComputeClient<R>,
+    problem: &cubek::matmul::definition::MatmulProblem,
+    view_vector_sizes: cubek::matmul::definition::MatmulVectorSizes,
+    strategy: &cubek::matmul::routines::BlueprintStrategy<(), A>,
+    lane: Lane,
+) -> Result<(), cubek::matmul::definition::MatmulSetupError>
+where
+    R: Runtime,
+    A: cubek::matmul::routines::Routine<(), Blueprint = cubek::matmul::definition::TilingBlueprint>,
+{
+    let device_settings = A::device_settings(client, view_vector_sizes);
+    let expand = A::expand_blueprint(problem, &device_settings, strategy)?;
+    let bp = expand.blueprint;
+    let stage_k = bp.tiling_scheme.elements_per_stage_along_k();
+    if !bp.check_k_bounds && stage_k > 0 && ((problem.k as u32) / stage_k) % 2 == 1 {
+        return Err(cubek::matmul::definition::MatmulSetupError::InvalidConfig(
+            Box::new(format!(
+                "{} has odd stage count ({} / {stage_k} = {}) with check_k_bounds=false",
+                lane.name(),
+                problem.k,
+                (problem.k as u32) / stage_k,
+            )),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject non-TMA multi-stage `cubek` lanes whose inferred blueprint would run
+/// an unguarded dummy K stage (`!check_k_bounds && (k / stage_k) % 2 == 1`).
+#[allow(clippy::result_large_err)]
+fn guard_cubek_lane<R: Runtime>(
+    client: &ComputeClient<R>,
+    lhs: &cubek::std::InputBinding<R>,
+    rhs: &cubek::std::InputBinding<R>,
+    out: &TensorBinding<R>,
+    dtypes: &cubek::matmul::definition::MatmulElems,
+    lane: Lane,
+) -> Result<(), cubek::matmul::definition::MatmulSetupError> {
+    use cubek::matmul::components::{
+        global::read::async_partial_cyclic::AsyncPartialCyclicLoading, stage::ColMajorTilingOrder,
+        tile::TileMatmulKind,
+    };
+    use cubek::matmul::definition::{AvailableVectorSizes, MatmulProblem};
+    use cubek::matmul::routines::{
+        BlueprintStrategy,
+        double_buffering::{
+            CyclicDoubleBufferingAlgorithm, DoubleBufferingArgs, HybridDoubleBufferingAlgorithm,
+        },
+        double_unit::{DoubleUnitAlgorithm, DoubleUnitSelectionArgs},
+        ordered_double_buffering::{OrderedDoubleBufferingAlgorithm, OrderedSelectionArgs},
+        specialized::{SpecializedAlgorithm, SpecializedStrategy},
+        vecmat_innerproduct::{DoubleVecMatInnerProductAlgorithm, VecMatInnerProductStrategy},
+    };
+
+    // Exhaustive classification so any future `Lane` variant must be checked.
+    match lane {
+        Lane::Hand
+        | Lane::GemvRows
+        | Lane::Auto
+        | Lane::SimpleCyclicCmma
+        | Lane::SimpleCyclicMma
+        | Lane::SimpleCyclicMmaMulti
+        | Lane::SimpleTmaCmma
+        | Lane::SimpleTmaMma
+        | Lane::SimpleTmaMmaMulti
+        | Lane::SimpleUnit
+        | Lane::SimpleVecMat
+        | Lane::GemvUnitPerpendicular
+        | Lane::GemvPlaneParallel
+        | Lane::DoubleTmaCmma
+        | Lane::DoubleTmaMma
+        | Lane::DoubleTmaMmaSpec
+        | Lane::SpecializedTmaCmma => return Ok(()),
+        Lane::DoubleCyclicCmma
+        | Lane::DoubleCyclicMma
+        | Lane::DoubleHybridCmma
+        | Lane::DoubleHybridMma
+        | Lane::OrderedDoubleCmma
+        | Lane::OrderedDoubleMma
+        | Lane::OrderedDoubleMmaPk2
+        | Lane::OrderedDoubleMmaPk4
+        | Lane::SpecializedCyclicCmma
+        | Lane::DoubleUnit
+        | Lane::DoubleVecMat => {}
+    }
+
+    let address_type = lhs
+        .required_address_type()
+        .max(rhs.required_address_type())
+        .max(out.required_address_type(dtypes.acc_global.size()));
+
+    let problem = MatmulProblem::from_shapes_and_strides(
+        lhs.shape().clone(),
+        rhs.shape().clone(),
+        out.shape.clone(),
+        lhs.data().strides.clone(),
+        rhs.data().strides.clone(),
+        out.strides.clone(),
+        dtypes.as_global_elems(),
+        address_type,
+        lhs.scheme(),
+        rhs.scheme(),
+    )?;
+
+    let mut vector_sizes = AvailableVectorSizes::from_type_sizes(
+        client,
+        lhs.data_elem_size(),
+        rhs.data_elem_size(),
+        dtypes.acc_global.size(),
+    )
+    .filter_lhs_with_tensor(&problem.lhs_strides, &problem.lhs_shape, problem.lhs_layout)
+    .filter_rhs_with_tensor(&problem.rhs_strides, &problem.rhs_shape, problem.rhs_layout)
+    .filter_out_with_tensor(&problem.out_strides, &problem.out_shape)
+    .pick_max()?;
+
+    if lhs.scale().is_some() {
+        vector_sizes.lhs = 1;
+    }
+    if rhs.scale().is_some() {
+        vector_sizes.rhs = 1;
+    }
+
+    let mut view_vector_sizes = vector_sizes;
+    if let cubek::std::InputBinding::Quantized { scheme, .. } = lhs {
+        view_vector_sizes.lhs *= scheme.num_quants();
+    }
+    if let cubek::std::InputBinding::Quantized { scheme, .. } = rhs {
+        view_vector_sizes.rhs *= scheme.num_quants();
+    }
+
+    match lane {
+        Lane::DoubleCyclicCmma => check_even_stage_k::<R, CyclicDoubleBufferingAlgorithm>(
+            client,
+            &problem,
+            view_vector_sizes,
+            &BlueprintStrategy::Inferred(DoubleBufferingArgs {
+                tile_matmul: TileMatmulKind::Cmma,
+                specialized: false,
+            }),
+            lane,
+        ),
+        Lane::DoubleCyclicMma => check_even_stage_k::<R, CyclicDoubleBufferingAlgorithm>(
+            client,
+            &problem,
+            view_vector_sizes,
+            &BlueprintStrategy::Inferred(DoubleBufferingArgs {
+                tile_matmul: TileMatmulKind::Mma,
+                specialized: false,
+            }),
+            lane,
+        ),
+        Lane::DoubleHybridCmma => check_even_stage_k::<R, HybridDoubleBufferingAlgorithm>(
+            client,
+            &problem,
+            view_vector_sizes,
+            &BlueprintStrategy::Inferred(DoubleBufferingArgs {
+                tile_matmul: TileMatmulKind::Cmma,
+                specialized: false,
+            }),
+            lane,
+        ),
+        Lane::DoubleHybridMma => check_even_stage_k::<R, HybridDoubleBufferingAlgorithm>(
+            client,
+            &problem,
+            view_vector_sizes,
+            &BlueprintStrategy::Inferred(DoubleBufferingArgs {
+                tile_matmul: TileMatmulKind::Mma,
+                specialized: false,
+            }),
+            lane,
+        ),
+        Lane::OrderedDoubleCmma => check_even_stage_k::<R, OrderedDoubleBufferingAlgorithm>(
+            client,
+            &problem,
+            view_vector_sizes,
+            &BlueprintStrategy::Inferred(OrderedSelectionArgs {
+                tile_matmul: TileMatmulKind::Cmma,
+                ..Default::default()
+            }),
+            lane,
+        ),
+        Lane::OrderedDoubleMma => check_even_stage_k::<R, OrderedDoubleBufferingAlgorithm>(
+            client,
+            &problem,
+            view_vector_sizes,
+            &BlueprintStrategy::Inferred(OrderedSelectionArgs {
+                tile_matmul: TileMatmulKind::Mma,
+                ..Default::default()
+            }),
+            lane,
+        ),
+        Lane::OrderedDoubleMmaPk2 => check_even_stage_k::<R, OrderedDoubleBufferingAlgorithm>(
+            client,
+            &problem,
+            view_vector_sizes,
+            &BlueprintStrategy::Inferred(OrderedSelectionArgs {
+                tile_matmul: TileMatmulKind::Mma,
+                partition_k: Some(2),
+                ..Default::default()
+            }),
+            lane,
+        ),
+        Lane::OrderedDoubleMmaPk4 => check_even_stage_k::<R, OrderedDoubleBufferingAlgorithm>(
+            client,
+            &problem,
+            view_vector_sizes,
+            &BlueprintStrategy::Inferred(OrderedSelectionArgs {
+                tile_matmul: TileMatmulKind::Mma,
+                partition_k: Some(4),
+                ..Default::default()
+            }),
+            lane,
+        ),
+        Lane::SpecializedCyclicCmma => check_even_stage_k::<
+            R,
+            SpecializedAlgorithm<AsyncPartialCyclicLoading<ColMajorTilingOrder>>,
+        >(
+            client,
+            &problem,
+            view_vector_sizes,
+            &BlueprintStrategy::Inferred(SpecializedStrategy {
+                tile_matmul: TileMatmulKind::Cmma,
+            }),
+            lane,
+        ),
+        Lane::DoubleUnit => check_even_stage_k::<R, DoubleUnitAlgorithm>(
+            client,
+            &problem,
+            view_vector_sizes,
+            &BlueprintStrategy::Inferred(DoubleUnitSelectionArgs::default()),
+            lane,
+        ),
+        Lane::DoubleVecMat => check_even_stage_k::<R, DoubleVecMatInnerProductAlgorithm>(
+            client,
+            &problem,
+            view_vector_sizes,
+            &BlueprintStrategy::Inferred(VecMatInnerProductStrategy::default()),
+            lane,
+        ),
+        Lane::Hand
+        | Lane::GemvRows
+        | Lane::Auto
+        | Lane::SimpleCyclicCmma
+        | Lane::SimpleCyclicMma
+        | Lane::SimpleCyclicMmaMulti
+        | Lane::SimpleTmaCmma
+        | Lane::SimpleTmaMma
+        | Lane::SimpleTmaMmaMulti
+        | Lane::SimpleUnit
+        | Lane::SimpleVecMat
+        | Lane::GemvUnitPerpendicular
+        | Lane::GemvPlaneParallel
+        | Lane::DoubleTmaCmma
+        | Lane::DoubleTmaMma
+        | Lane::DoubleTmaMmaSpec
+        | Lane::SpecializedTmaCmma => Ok(()),
+    }
+}
+
+/// Shared launch body for [`try_bf16_linear_cubek_launch`] and already-validated
+/// cache hits via [`launch_lane_unchecked`].
+#[allow(clippy::result_large_err)]
+#[allow(clippy::too_many_arguments)]
+fn launch_bf16_cubek_inner<R: Runtime>(
+    client: &ComputeClient<R>,
+    a: &Handle,
+    b: &Handle,
+    m_pad: usize,
+    k: usize,
+    n: usize,
+    lane: Lane,
+    checked: bool,
+) -> Result<Handle, cubek::matmul::definition::MatmulSetupError> {
+    use cubecl::ir::{ElemType, FloatKind, StorageType};
+    use cubek::matmul::definition::{MatmulElems, MatmulGlobalElems};
+    use cubek::std::InputBinding;
+
+    let bf = StorageType::Scalar(ElemType::Float(FloatKind::BF16));
+    let f32s = StorageType::Scalar(ElemType::Float(FloatKind::F32));
+    let out = client.empty(m_pad * n * core::mem::size_of::<f32>());
+
+    // `[k, n]` strided `[1, k]` over a `[n, k]` row-major buffer: the same
+    // bytes, read as the column-major B the product wants. No copy, no kernel.
+    let lhs = InputBinding::new(binding::<R>(a, [m_pad, k], [k, 1]), bf);
+    let rhs = InputBinding::new(binding::<R>(b, [k, n], [1, k]), bf);
+    let outb = binding::<R>(&out, [m_pad, n], [n, 1]);
+    let mut dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
+        lhs: bf,
+        rhs: bf,
+        out: f32s,
+    });
+    if checked {
+        guard_cubek_lane(client, &lhs, &rhs, &outb, &dtypes, lane)?;
+    }
+    cubek::matmul::launch::launch_ref::<R>(&lane.strategy(), client, lhs, rhs, outb, &mut dtypes)?;
+    Ok(out)
+}
+
 /// `out = a @ b^T` through `cubek`'s tuned matmul, with `a` and `b` BF16 and
 /// `out` f32.
 ///
@@ -790,30 +1108,8 @@ pub fn bf16_linear_cubek_launch<R: Runtime>(
     n: usize,
     lane: Lane,
 ) -> Handle {
-    use cubecl::ir::{ElemType, FloatKind, StorageType};
-    use cubek::matmul::definition::{MatmulElems, MatmulGlobalElems};
-    use cubek::std::InputBinding;
-
-    let bf = StorageType::Scalar(ElemType::Float(FloatKind::BF16));
-    let f32s = StorageType::Scalar(ElemType::Float(FloatKind::F32));
-
-    let out = client.empty(m_pad * n * core::mem::size_of::<f32>());
-
-    // `[k, n]` strided `[1, k]` over a `[n, k]` row-major buffer: the same
-    // bytes, read as the column-major B the product wants. No copy, no kernel.
-    let lhs = InputBinding::new(binding::<R>(a, [m_pad, k], [k, 1]), bf);
-    let rhs = InputBinding::new(binding::<R>(b, [k, n], [1, k]), bf);
-    let outb = binding::<R>(&out, [m_pad, n], [n, 1]);
-
-    let mut dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
-        lhs: bf,
-        rhs: bf,
-        out: f32s,
-    });
-
-    cubek::matmul::launch::launch_ref::<R>(&lane.strategy(), client, lhs, rhs, outb, &mut dtypes)
-        .unwrap_or_else(|e| panic!("cubek matmul [{m_pad},{k}]x[{n},{k}]^T on {lane:?}: {e:?}"));
-    out
+    try_bf16_linear_cubek_launch(client, a, b, m_pad, k, n, lane)
+        .unwrap_or_else(|e| panic!("cubek matmul [{m_pad},{k}]x[{n},{k}]^T on {lane:?}: {e:?}"))
 }
 
 /// The same, returning the setup error instead of panicking on it.
@@ -848,23 +1144,7 @@ pub fn try_bf16_linear_cubek_launch<R: Runtime>(
         }
         return Ok(bf16_gemv_rows_launch(client, a, b, m_pad, k, n));
     }
-    use cubecl::ir::{ElemType, FloatKind, StorageType};
-    use cubek::matmul::definition::{MatmulElems, MatmulGlobalElems};
-    use cubek::std::InputBinding;
-
-    let bf = StorageType::Scalar(ElemType::Float(FloatKind::BF16));
-    let f32s = StorageType::Scalar(ElemType::Float(FloatKind::F32));
-    let out = client.empty(m_pad * n * core::mem::size_of::<f32>());
-    let lhs = InputBinding::new(binding::<R>(a, [m_pad, k], [k, 1]), bf);
-    let rhs = InputBinding::new(binding::<R>(b, [k, n], [1, k]), bf);
-    let outb = binding::<R>(&out, [m_pad, n], [n, 1]);
-    let mut dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
-        lhs: bf,
-        rhs: bf,
-        out: f32s,
-    });
-    cubek::matmul::launch::launch_ref::<R>(&lane.strategy(), client, lhs, rhs, outb, &mut dtypes)?;
-    Ok(out)
+    launch_bf16_cubek_inner(client, a, b, m_pad, k, n, lane, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1608,7 +1888,7 @@ pub fn tuned_lane<R: Runtime>(
             let lane = cands[slot];
             let t0 = std::time::Instant::now();
             for _ in 0..iters {
-                let h = launch_lane(client, a, b, m, k, n, lane);
+                let h = launch_lane_unchecked(client, a, b, m, k, n, lane);
                 core::hint::black_box(&h);
             }
             // THE SYNC. Without it this times the enqueue, which is the failure
@@ -1693,7 +1973,8 @@ pub fn tuned_lane<R: Runtime>(
     Some((pick, ranked))
 }
 
-/// Launch one lane, which must be known to accept the shape.
+/// Launch one lane, validating non-TMA multi-stage `cubek` lanes against the
+/// odd-stage-K guard before launching.
 fn launch_lane<R: Runtime>(
     client: &ComputeClient<R>,
     a: &Handle,
@@ -1707,6 +1988,26 @@ fn launch_lane<R: Runtime>(
         Lane::Hand => bf16_linear_launch(client, a, b, m, k, n),
         Lane::GemvRows => bf16_gemv_rows_launch(client, a, b, m, k, n),
         _ => bf16_linear_cubek_launch(client, a, b, m, k, n, lane),
+    }
+}
+
+/// Launch one lane already validated for `(m, k, n)` (a [`lane_cache`] hit or a
+/// [`tuned_lane`] candidate that already passed [`try_bf16_linear_cubek_launch`]),
+/// avoiding per-launch blueprint re-expansion on the hot path.
+fn launch_lane_unchecked<R: Runtime>(
+    client: &ComputeClient<R>,
+    a: &Handle,
+    b: &Handle,
+    m: usize,
+    k: usize,
+    n: usize,
+    lane: Lane,
+) -> Handle {
+    match lane {
+        Lane::Hand => bf16_linear_launch(client, a, b, m, k, n),
+        Lane::GemvRows => bf16_gemv_rows_launch(client, a, b, m, k, n),
+        _ => launch_bf16_cubek_inner(client, a, b, m, k, n, lane, false)
+            .unwrap_or_else(|e| panic!("cubek matmul [{m},{k}]x[{n},{k}]^T on {lane:?}: {e:?}")),
     }
 }
 
@@ -1742,15 +2043,21 @@ pub fn bf16_gemm<R: Runtime>(
         HAND[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return bf16_linear_launch(client, a, b, m, k, n);
     }
+    let shape = (m, k, n);
     if let Some(lane) = forced_lane() {
         if lane == Lane::Hand {
             HAND[3].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return bf16_linear_launch(client, a, b, m, k, n);
         }
-        return launch_lane(client, a, b, m, k, n, lane);
+        if lane_cache(shape, None) == Some(lane) {
+            return launch_lane_unchecked(client, a, b, m, k, n, lane);
+        }
+        let h = launch_lane(client, a, b, m, k, n, lane);
+        lane_cache(shape, Some(lane));
+        return h;
     }
-    let shape = (m, k, n);
     if let Some(lane) = lane_cache(shape, None) {
-        return launch_lane(client, a, b, m, k, n, lane);
+        return launch_lane_unchecked(client, a, b, m, k, n, lane);
     }
     // First sight of this shape. With `INK_GEMM_AUTOTUNE` on, TIME the order
     // rather than walking it -- see the block above for what that does and does
@@ -1765,7 +2072,7 @@ pub fn bf16_gemm<R: Runtime>(
     if tune {
         if let Some((lane, _ranked)) = tuned_lane(client, a, b, m, k, n) {
             lane_cache(shape, Some(lane));
-            return launch_lane(client, a, b, m, k, n, lane);
+            return launch_lane_unchecked(client, a, b, m, k, n, lane);
         }
     }
     for lane in preference(m) {
@@ -1921,6 +2228,316 @@ pub fn try_w4a16_linear_cubek_launch<R: Runtime>(
         rhs: bf,
         out: f32s,
     });
+    guard_cubek_lane(client, &lhs, &rhs, &outb, &dtypes, lane)?;
     cubek::matmul::launch::launch_ref::<R>(&lane.strategy(), client, lhs, rhs, outb, &mut dtypes)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::inkling::burn::linear_bf16 as burn_linear_bf16;
+    use crate::models::inkling::seam::{Bk, client_of};
+    use burn::tensor::{Tensor, TensorData};
+    use cubecl::cuda::CudaRuntime;
+
+    /// Deterministic pseudorandom f32 values rounded to BF16, zero-mean in [-1, 1].
+    fn pseudo_bf16(len: usize, mut seed: u64) -> (Vec<f32>, Vec<u8>) {
+        let mut vals = Vec::with_capacity(len);
+        let mut bytes = Vec::with_capacity(len * 2);
+        for _ in 0..len {
+            // SplitMix64 step.
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let u = ((z >> 40) as f32) / ((1u32 << 24) as f32);
+            let b = bf16::from_f32(u * 2.0 - 1.0);
+            vals.push(b.to_f32());
+            bytes.extend_from_slice(&b.to_le_bytes());
+        }
+        (vals, bytes)
+    }
+
+    /// Host f32 reference for `a [m, k] @ w [n, k]^T -> [m, n]`.
+    fn host_matmul(a: &[f32], w: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; m * n];
+        for r in 0..m {
+            let a_row = &a[r * k..(r + 1) * k];
+            for c in 0..n {
+                let w_row = &w[c * k..(c + 1) * k];
+                let mut sum = 0.0f64;
+                for i in 0..k {
+                    sum += a_row[i] as f64 * w_row[i] as f64;
+                }
+                out[r * n + c] = sum as f32;
+            }
+        }
+        out
+    }
+
+    fn row_max_rel(got: &[f32], expected: &[f32], r: usize, n: usize) -> f32 {
+        let g = &got[r * n..(r + 1) * n];
+        let e = &expected[r * n..(r + 1) * n];
+        let row_scale = e.iter().fold(0.0f32, |acc, &v| acc.max(v.abs())).max(1e-6);
+        let mut worst = 0.0f32;
+        for c in 0..n {
+            let diff = (g[c] - e[c]).abs();
+            let rel = diff / e[c].abs().max(row_scale * 1e-3);
+            if rel > worst {
+                worst = rel;
+            }
+        }
+        worst
+    }
+
+    fn row_max_abs_over_scale(got: &[f32], expected: &[f32], r: usize, n: usize) -> f32 {
+        let g = &got[r * n..(r + 1) * n];
+        let e = &expected[r * n..(r + 1) * n];
+        let scale = e.iter().fold(0.0f32, |acc, &v| acc.max(v.abs())).max(1e-6);
+        g.iter()
+            .zip(e)
+            .fold(0.0f32, |acc, (&a, &b)| acc.max((a - b).abs()))
+            / scale
+    }
+
+    fn read_f32(client: &ComputeClient<CudaRuntime>, h: Handle, len: usize) -> Vec<f32> {
+        let raw = client.read_one(h).expect("read_one");
+        let vals = f32::from_bytes(&raw);
+        vals[..len].to_vec()
+    }
+
+    #[test]
+    fn linear_bf16_matches_host_dot_across_k_and_m() {
+        let dev = burn::backend::cuda::CudaDevice::default();
+        let probe: Tensor<Bk, 2> = Tensor::from_data(TensorData::new(vec![0f32], [1, 1]), &dev);
+        let client = client_of(&probe);
+
+        let mut cases: Vec<(usize, usize, usize, usize)> = Vec::new();
+        // Bug shapes: k=64, n in {128, 256}, m in {1, 2, 7, 16, 17}, align=16.
+        for &n in &[128usize, 256] {
+            for &m in &[1usize, 2, 7, 16, 17] {
+                cases.push((m, 64, n, 16));
+            }
+        }
+        // Odd/even multiples of stage_k=16/32/64/256, plus non-multiples.
+        for &k in &[32usize, 48, 96, 128, 192, 256] {
+            for &m in &[1usize, 2, 7, 16, 17] {
+                cases.push((m, k, 128, 16));
+            }
+        }
+        // Release shape control.
+        for &m in &[1usize, 2, 7] {
+            cases.push((m, 1152, 2304, 16));
+        }
+        // Unaligned weight control (hand lane).
+        for &m in &[2usize, 7] {
+            cases.push((m, 64, 128, 4));
+        }
+
+        let mut failures = Vec::new();
+        for (idx, &(m, k, n, align)) in cases.iter().enumerate() {
+            let (w_f32, w_bytes) = pseudo_bf16(n * k, 0x1000 + idx as u64);
+            let (x_f32, x_bytes) = pseudo_bf16(m * k, 0x2000 + idx as u64);
+            let expected = host_matmul(&x_f32, &w_f32, m, k, n);
+
+            let w = Bf16W {
+                h: client.create_from_slice(&w_bytes),
+                n,
+                k,
+                align,
+            };
+            let x: Tensor<Bk, 2> = Tensor::from_data(TensorData::new(x_f32.clone(), [m, k]), &dev);
+            let y = burn_linear_bf16(x, &w).into_data().convert::<f32>();
+            let got = y.as_slice::<f32>().unwrap();
+            assert_eq!(got.len(), m * n);
+
+            // Also verify linear_bf16_narrow (BF16 activation path).
+            let a_h = client.create_from_slice(&x_bytes);
+            let narrow_h = linear_bf16_narrow(&client, &a_h, &w, m);
+            let narrow_got = read_f32(&client, narrow_h, m * n);
+
+            let picked = if align < MIN_TUNED_ALIGN {
+                Some(Lane::Hand)
+            } else {
+                static_lane(&client, &a_h, &w.h, m, k, n)
+            };
+
+            // Release shape fast path must stay on OrderedDoubleMmaPk4.
+            if (m, k, n, align) == (2, 1152, 2304, 16) || (m, k, n, align) == (7, 1152, 2304, 16) {
+                assert_eq!(
+                    picked,
+                    Some(Lane::OrderedDoubleMmaPk4),
+                    "release shape (m={m},k={k},n={n}) unexpectedly moved off OrderedDoubleMmaPk4"
+                );
+            }
+
+            let mut bad_rows = Vec::new();
+            let mut max_rel_all = 0.0f32;
+            let mut max_rel_narrow = 0.0f32;
+            for r in 0..m {
+                let rel = row_max_abs_over_scale(got, &expected, r, n);
+                let rel_n = row_max_abs_over_scale(&narrow_got, &expected, r, n);
+                max_rel_all = max_rel_all.max(rel);
+                max_rel_narrow = max_rel_narrow.max(rel_n);
+                if rel > 1e-3 || rel_n > 1e-3 {
+                    bad_rows.push((r, rel, rel_n));
+                }
+            }
+            println!(
+                "default m={m:<2} k={k:<4} n={n:<4} align={align:<2} lane={:<22} max_rel={max_rel_all:.5} narrow_rel={max_rel_narrow:.5} bad_rows={}",
+                picked.map(|l| l.name()).unwrap_or("none"),
+                bad_rows.len(),
+            );
+            if !bad_rows.is_empty() {
+                failures.push(format!(
+                    "(m={m},k={k},n={n},align={align},lane={:?}): bad_rows={bad_rows:?}",
+                    picked.map(|l| l.name())
+                ));
+            }
+        }
+
+        // Autotune (`tuned_lane`) must also skip corrupt lanes on k=64.
+        for &m in &[2usize, 7] {
+            let (k, n) = (64usize, 128usize);
+            let (w_f32, w_bytes) = pseudo_bf16(n * k, 0x5000 + m as u64);
+            let (x_f32, x_bytes) = pseudo_bf16(m * k, 0x6000 + m as u64);
+            let expected = host_matmul(&x_f32, &w_f32, m, k, n);
+            let a_h = client.create_from_slice(&x_bytes);
+            let b_h = client.create_from_slice(&w_bytes);
+            if let Some((lane, _)) = tuned_lane(&client, &a_h, &b_h, m, k, n) {
+                let out_h = launch_lane(&client, &a_h, &b_h, m, k, n, lane);
+                let got = read_f32(&client, out_h, m * n);
+                for r in 0..m {
+                    let rel = row_max_abs_over_scale(&got, &expected, r, n);
+                    if rel > 1e-3 {
+                        failures.push(format!(
+                            "tuned_lane(m={m},k={k},n={n}) picked {}: row {r} rel={rel:.5}",
+                            lane.name()
+                        ));
+                    }
+                }
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "linear_bf16 disagreed with host f32 reference on {} case(s):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn every_cubek_lane_is_exact_or_declined_across_odd_stage_k() {
+        let dev = burn::backend::cuda::CudaDevice::default();
+        let probe: Tensor<Bk, 2> = Tensor::from_data(TensorData::new(vec![0f32], [1, 1]), &dev);
+        let client = client_of(&probe);
+
+        let mut shapes: Vec<(usize, usize, usize)> = Vec::new();
+        for &k in &[32usize, 48, 64, 96, 128, 192, 256] {
+            for &m in &[1usize, 2, 7, 16] {
+                shapes.push((m, k, 128));
+            }
+        }
+        shapes.push((2, 64, 256));
+        shapes.push((7, 64, 256));
+
+        let mut failures = Vec::new();
+        for &(m, k, n) in &shapes {
+            let (w_f32, w_bytes) = pseudo_bf16(n * k, 0xA000 + (m * 10000 + k * 10 + n) as u64);
+            let (x_f32, x_bytes) = pseudo_bf16(m * k, 0xB000 + (m * 10000 + k * 10 + n) as u64);
+            let expected = host_matmul(&x_f32, &w_f32, m, k, n);
+            let a_h = client.create_from_slice(&x_bytes);
+            let b_h = client.create_from_slice(&w_bytes);
+
+            let m_pad = m.div_ceil(MTILE) * MTILE;
+            let mut x_pad_bytes = x_bytes.clone();
+            x_pad_bytes.resize(m_pad * k * 2, 0);
+            let a_pad_h = client.create_from_slice(&x_pad_bytes);
+
+            for &lane in Lane::ALL {
+                let res = if lane == Lane::Hand {
+                    Ok(bf16_linear_launch(&client, &a_pad_h, &b_h, m_pad, k, n))
+                } else {
+                    try_bf16_linear_cubek_launch(&client, &a_h, &b_h, m, k, n, lane)
+                };
+                match res {
+                    Err(_) => {
+                        // Declining an unsupported or odd-stage-K shape is valid.
+                    }
+                    Ok(out_h) => {
+                        let got = read_f32(&client, out_h, m * n);
+                        let mut max_rel = 0.0f32;
+                        let mut bad_rows = Vec::new();
+                        for r in 0..m {
+                            let rel = row_max_abs_over_scale(&got, &expected, r, n);
+                            max_rel = max_rel.max(rel);
+                            if rel > 1e-3 {
+                                bad_rows.push(r);
+                            }
+                        }
+                        if !bad_rows.is_empty() {
+                            let elem_rel0 = row_max_rel(&got, &expected, 0, n);
+                            failures.push(format!(
+                                "(m={m},k={k},n={n}) {}: max_rel={max_rel:.4} elem_rel0={elem_rel0:.2} bad_rows={bad_rows:?}",
+                                lane.name()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Explicitly confirm the known odd-stage-K non-TMA multi-stage pairs are declined,
+        // including m=1 (e.g. SpecializedCyclicCmma on k=32).
+        let must_decline: &[(Lane, usize, usize, usize)] = &[
+            (Lane::OrderedDoubleMmaPk4, 1, 64, 128),
+            (Lane::OrderedDoubleMmaPk4, 2, 64, 128),
+            (Lane::OrderedDoubleMmaPk4, 2, 192, 128),
+            (Lane::DoubleCyclicMma, 2, 32, 128),
+            (Lane::DoubleCyclicMma, 2, 96, 128),
+            (Lane::DoubleHybridMma, 2, 32, 128),
+            (Lane::OrderedDoubleMma, 2, 32, 128),
+            (Lane::OrderedDoubleMmaPk2, 2, 96, 128),
+            (Lane::SpecializedCyclicCmma, 1, 32, 128),
+            (Lane::SpecializedCyclicCmma, 2, 32, 128),
+            (Lane::DoubleUnit, 2, 48, 128),
+            (Lane::DoubleVecMat, 2, 256, 128),
+        ];
+        for &(lane, m, k, n) in must_decline {
+            let (_, w_bytes) = pseudo_bf16(n * k, 0xC000 + k as u64);
+            let (_, x_bytes) = pseudo_bf16(m * k, 0xD000 + k as u64);
+            let a_h = client.create_from_slice(&x_bytes);
+            let b_h = client.create_from_slice(&w_bytes);
+            if try_bf16_linear_cubek_launch(&client, &a_h, &b_h, m, k, n, lane).is_ok() {
+                failures.push(format!(
+                    "expected {} to decline odd-stage-K shape (m={m},k={k},n={n})",
+                    lane.name()
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "per-lane odd-stage-K check had {} failure(s):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "odd stage count")]
+    fn bf16_linear_cubek_launch_refuses_odd_stage_k() {
+        let dev = burn::backend::cuda::CudaDevice::default();
+        let probe: Tensor<Bk, 2> = Tensor::from_data(TensorData::new(vec![0f32], [1, 1]), &dev);
+        let client = client_of(&probe);
+        let (m, k, n) = (2usize, 64usize, 128usize);
+        let (_, w_bytes) = pseudo_bf16(n * k, 0xE000);
+        let (_, x_bytes) = pseudo_bf16(m * k, 0xF000);
+        let a_h = client.create_from_slice(&x_bytes);
+        let b_h = client.create_from_slice(&w_bytes);
+        let _ = bf16_linear_cubek_launch(&client, &a_h, &b_h, m, k, n, Lane::OrderedDoubleMmaPk4);
+    }
 }
