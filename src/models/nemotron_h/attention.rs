@@ -220,6 +220,30 @@ impl KvSegment {
     }
 }
 
+impl KvSegment {
+    /// Validate exact backing extents for one imported immutable KV segment.
+    pub(super) fn imported(rows: usize, keys: Rows, values: Rows) -> Result<Arc<Self>> {
+        let codes = checked_elements(&[rows, CODE_ROW_BYTES], 1)? as u64;
+        let scales = checked_elements(&[rows, SCALE_ROW_BYTES], 1)? as u64;
+        if [&keys, &values]
+            .iter()
+            .any(|r| r.codes.size_in_used() != codes || r.scales.size_in_used() != scales)
+        {
+            return Err("imported KV backing differs from prefix extent".into());
+        }
+        Ok(Arc::new(Self { keys, values, rows }))
+    }
+
+    /// Owning handles over `[start, start + rows)` within this segment, `[keys, values]`.
+    pub(super) fn import_range(&self, start: usize, rows: usize) -> Result<[Rows; 2]> {
+        let end = start.checked_add(rows).ok_or("KV import range overflow")?;
+        if rows == 0 || end > self.rows {
+            return Err("KV import outside prefix".into());
+        }
+        Ok([self.keys.rows(start, rows)?, self.values.rows(start, rows)?])
+    }
+}
+
 /// Sealed NVFP4 K/V rows as a chain of immutable segments covering `[0, rows)`.
 /// Nested boundaries share all prior `Arc<KvSegment>`s with zero duplicate KV
 /// rows. Never writable through a Session. The exact uploaded projection owner
@@ -319,11 +343,23 @@ impl KvPrefix {
         let [seg] = self.segments.as_slice() else {
             return Err("KV import requires a single contiguous target segment".into());
         };
-        let end = start.checked_add(rows).ok_or("KV import range overflow")?;
-        if rows == 0 || end > self.rows {
-            return Err("KV import outside prefix".into());
+        seg.import_range(start, rows)
+    }
+
+    /// Construct a single-segment prefix from an already validated segment.
+    pub(super) fn from_segment(
+        weights: Arc<Weights>,
+        segment: Arc<KvSegment>,
+    ) -> Result<Arc<Self>> {
+        if segment.rows == 0 {
+            return Err("KV segment must have positive row count".into());
         }
-        Ok([seg.keys.rows(start, rows)?, seg.values.rows(start, rows)?])
+        let rows = segment.rows;
+        Ok(Arc::new(Self {
+            weights,
+            segments: vec![segment],
+            rows,
+        }))
     }
 
     /// The hybrid importer owns/fences every upload before publishing Prefix.
@@ -333,19 +369,7 @@ impl KvPrefix {
         keys: Rows,
         values: Rows,
     ) -> Result<Arc<Self>> {
-        let codes = checked_elements(&[rows, CODE_ROW_BYTES], 1)? as u64;
-        let scales = checked_elements(&[rows, SCALE_ROW_BYTES], 1)? as u64;
-        if [&keys, &values]
-            .iter()
-            .any(|r| r.codes.size_in_used() != codes || r.scales.size_in_used() != scales)
-        {
-            return Err("imported KV backing differs from prefix extent".into());
-        }
-        Ok(Arc::new(Self {
-            weights,
-            segments: vec![Arc::new(KvSegment { keys, values, rows })],
-            rows,
-        }))
+        Self::from_segment(weights, KvSegment::imported(rows, keys, values)?)
     }
 }
 

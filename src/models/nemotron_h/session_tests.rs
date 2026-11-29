@@ -890,7 +890,7 @@ fn fixture_experts(
     fixture_layers(capacity, experts, None)
 }
 /// The synthetic hybrid with an explicit layer list (e.g. a MoE in the middle).
-fn fixture_layers(
+pub(super) fn fixture_layers(
     capacity: usize,
     experts: u64,
     kinds: Option<&[&str]>,

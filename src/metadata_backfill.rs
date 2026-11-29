@@ -44,12 +44,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::SigningKey;
 use triblespace::core::attribute::Attribute;
-use triblespace::core::blob::encodings::UnknownBlob;
 use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
 use triblespace::core::blob::encodings::utf8string::UTF8String;
+use triblespace::core::blob::encodings::UnknownBlob;
 use triblespace::core::blob::{Blob, IntoBlob, TryFromBlob};
 use triblespace::core::collection::covered::Covered;
 use triblespace::core::collection::records::{CollectionData, CollectionHandle};
@@ -57,8 +57,8 @@ use triblespace::core::collection::{
     CollectionCommit, CollectionRead, CollectionRecord, CollectionRecordSelector, CollectionStore,
 };
 use triblespace::core::id::Id;
-use triblespace::core::inline::encodings::UnknownInline;
 use triblespace::core::inline::encodings::hash::Handle;
+use triblespace::core::inline::encodings::UnknownInline;
 use triblespace::core::inline::{Inline, InlineEncoding};
 use triblespace::core::metadata;
 use triblespace::core::repo::pile::{GetBlobError, Pile, PileFile, PileSnapshot};
@@ -213,7 +213,7 @@ impl Catalog {
         #[cfg(feature = "nemotron-cuda")]
         declare!(catalog, crate::models::nemotron_h::session::checkpoint_manifest::schema =>
             model_facts, token_ids, token_range, source_layer, selected_config,
-            tokenizer_base, execution_profile, position);
+            tokenizer_base, execution_profile, position, seal_boundary_budget);
         #[cfg(feature = "gemma")]
         declare!(catalog, crate::models::gemma::lora::attrs =>
             lora_rank, lora_alpha, lora_adapter, lora_projection, lora_a, lora_b, model_name);

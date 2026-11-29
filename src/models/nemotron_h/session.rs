@@ -41,7 +41,10 @@ pub use prefix::{
 };
 #[path = "session_checkpoint.rs"]
 mod checkpoint;
-pub use checkpoint::{KvChunk, PrefixCheckpoint, PrefixExecution, PrefixLayer, PrefixProvenance};
+pub use checkpoint::{
+    export_prefix_stack, KvChunk, PrefixCheckpoint, PrefixExecution, PrefixLayer, PrefixProvenance,
+    PrefixStackBoundary, PrefixStackCheckpoint, RestoredPrefixStack,
+};
 #[path = "session_checkpoint_manifest.rs"]
 pub mod checkpoint_manifest;
 #[path = "session_prefill.rs"]

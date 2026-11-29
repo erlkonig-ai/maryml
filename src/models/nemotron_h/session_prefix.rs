@@ -111,7 +111,7 @@ fn images_clean_at(imgs: &[RenderedImageSpan], boundary: usize) -> bool {
     })
 }
 
-fn kv_row_bytes(c: &TextConfig) -> Result<usize> {
+pub(super) fn kv_row_bytes(c: &TextConfig) -> Result<usize> {
     c.layers_block_type
         .iter()
         .filter(|k| matches!(k, LayerKind::Attention))
