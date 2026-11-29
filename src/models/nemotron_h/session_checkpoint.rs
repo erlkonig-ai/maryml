@@ -396,6 +396,7 @@ impl<S: BlobStoreGet> Session<S> {
         caller_policy: impl FnOnce(&PrefixProvenance, &DeviceModel<S>) -> Result<()>,
         #[cfg(test)] before_fence: impl FnOnce(&DeviceModel<S>, &[Boundary]),
     ) -> Result<()> {
+        self.model.health.check()?;
         caller_policy(&checkpoint.provenance, &self.model)?;
         checkpoint.validate(
             store,

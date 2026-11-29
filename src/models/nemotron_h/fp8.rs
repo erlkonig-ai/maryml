@@ -162,6 +162,118 @@ impl Projection {
         Ok(CubeTensor::new_contiguous(client.clone(), self.device.clone(),
             [dims[0], dims[1], n].into(), output, DType::BF16))
     }
+
+    /// Small-batch (`1 <= rows <= 16`) staged FP8 projection retaining every
+    /// transient buffer in `held` BEFORE launching any kernel that reads or
+    /// writes it. When `rows <= 16 && k % GEMV_K == 0 && n % 8 == 0`, runs the
+    /// shared-memory staged `m16n8k32` kernel so weights load once for all rows
+    /// and every row is byte-identical to `rows == 1`. Falls back to the
+    /// general MMA path otherwise (still retaining intermediates in `held`).
+    pub(super) fn project_staged_rows(
+        &self,
+        input: &CudaTensor,
+        max_working_bytes: usize,
+        held: &mut Vec<CudaTensor>,
+    ) -> Result<CudaTensor> {
+        let dims = input.meta.shape().as_slice();
+        if dims.len() != 3 || dims[2] != self.shape[1] || input.dtype != DType::BF16
+            || input.qparams.is_some() || input.device != self.device
+            || !std::ptr::eq(input.client.properties(), self.client.properties())
+        {
+            return Err("FP8 input requires BF16 [B,T,K] on the weight's CUDA client/device".into());
+        }
+        let rows = extent(&dims[..2], 1)?;
+        let input_len = extent(dims, 2)?;
+        let mut stride = 1usize;
+        if input.meta.strides().len() != dims.len() {
+            return Err("FP8 input strides have wrong rank".into());
+        }
+        for (axis, &dim) in dims.iter().enumerate().rev() {
+            if dim > 1 && input.meta.strides()[axis] != stride {
+                return Err("FP8 input must be contiguous row-major".into());
+            }
+            stride *= dim;
+        }
+        if !base_buffer_covers(
+            input.handle.size(),
+            input.handle.offset_start.unwrap_or(0),
+            input.handle.offset_end.unwrap_or(0),
+            (input_len * 2) as u64,
+        ) {
+            return Err("FP8 input requires an aligned base buffer covering its BF16 bytes".into());
+        }
+        if self.working_bytes(rows)? > max_working_bytes {
+            return Err("FP8 projection exceeds logical working-byte budget".into());
+        }
+        let [n, k] = self.shape;
+        let output_len = extent(&[rows, n], 4)?;
+        let client = &self.client;
+        capability(client)?;
+        let quantized = client.empty(input_len);
+        held.push(CubeTensor::new_contiguous(
+            client.clone(),
+            self.device.clone(),
+            [input_len].into(),
+            quantized.clone(),
+            DType::U8,
+        ));
+        let output = client.empty(output_len * 2);
+        let out_tensor = CubeTensor::new_contiguous(
+            client.clone(),
+            self.device.clone(),
+            [dims[0], dims[1], n].into(),
+            output.clone(),
+            DType::BF16,
+        );
+        held.push(out_tensor.clone());
+        let cube = CubeDim::new_1d(THREADS);
+        unsafe {
+            quantize::launch_unchecked::<CudaRuntime>(
+                client,
+                cubecl::calculate_cube_count_elemwise(client, input_len, cube),
+                cube,
+                ArrayArg::from_raw_parts(input.handle.clone(), input_len),
+                ArrayArg::from_raw_parts(quantized.clone(), input_len),
+                input_len,
+                self.input_scale,
+            );
+        }
+        if (1..=16).contains(&rows) && k % GEMV_K == 0 && n % 8 == 0 {
+            launch_gemv_staged_rows(
+                client,
+                &quantized,
+                &self.weight,
+                &output,
+                self.alpha,
+                rows,
+                n,
+                k,
+                GEMV_UNROLL,
+            );
+            return Ok(out_tensor);
+        }
+        let scratch = client.empty(output_len * 4);
+        held.push(CubeTensor::new_contiguous(
+            client.clone(),
+            self.device.clone(),
+            [output_len].into(),
+            scratch.clone(),
+            DType::F32,
+        ));
+        launch_mma(client, &quantized, &self.weight, &scratch, rows, n, k)?;
+        unsafe {
+            finish::launch_unchecked::<CudaRuntime>(
+                client,
+                cubecl::calculate_cube_count_elemwise(client, output_len, cube),
+                cube,
+                ArrayArg::from_raw_parts(scratch, output_len),
+                ArrayArg::from_raw_parts(output, output_len),
+                output_len,
+                self.alpha,
+            );
+        }
+        Ok(out_tensor)
+    }
 }
 
 fn base_buffer_covers(size: u64, start: u64, end: u64, required: u64) -> bool {
@@ -353,6 +465,127 @@ fn launch_gemv_staged(client: &ComputeClient<CudaRuntime>, a: &Handle, weight: &
             ArrayArg::from_raw_parts(a.clone(), k / vs),
             ArrayArg::from_raw_parts(weight.clone(), n * k / vs),
             ArrayArg::from_raw_parts(out.clone(), n), alpha, k, unroll,
+        );
+    }
+}
+
+/// [`gemv_staged`] generalized to `1 <= m <= 16` activation rows in one
+/// `m16n8k32` MMA tile: stages each 8-row weight slab once in shared memory and
+/// writes `BF16(dot * alpha)` for every row `0..m`, byte-identical per row to
+/// `gemv_staged`.
+#[cube(launch_unchecked)]
+fn gemv_staged_rows<NA: Size, NC: Size>(
+    a: &Array<Vector<e4m3, NA>>,
+    b: &Array<Vector<e4m3, NA>>,
+    out: &mut Array<bf16>,
+    alpha: f32,
+    m: u32,
+    #[comptime] size_k: usize,
+    #[comptime] size_n: usize,
+    #[comptime] unroll: usize,
+) {
+    let def = cmma::MmaDefinition::<e4m3, e4m3, f32>::new(16usize, 8usize, 32usize);
+    let lane = UNIT_POS_PLANE;
+    let n_base = CUBE_POS_X as usize * 8usize;
+    let vec = b.vector_size();
+    let last = m as usize - 1usize;
+    let row = comptime!(8 * unroll);
+    let stride = comptime!(8 * unroll + 4);
+    let mut slab = SharedMemory::<Vector<e4m3, NA>>::new(comptime!(8 * (8 * unroll + 4)));
+    let ec_a = def.elems_per_lane(MatrixIdent::A);
+    let vs_a = def.vector_size(MatrixIdent::A);
+    let vc_a = comptime!(ec_a / vs_a);
+    let ec_b = def.elems_per_lane(MatrixIdent::B);
+    let vs_b = def.vector_size(MatrixIdent::B);
+    let vc_b = comptime!(ec_b / vs_b);
+    let ec_c = def.elems_per_lane(MatrixIdent::Accumulator);
+    let vs_c = def.vector_size(MatrixIdent::Accumulator);
+    let vc_c = comptime!(ec_c / vs_c);
+    let mut reg_a = Array::<Vector<e4m3, NA>>::new(vc_a);
+    let mut reg_b = Array::<Vector<e4m3, NA>>::new(vc_b);
+    let mut acc = Array::<Vector<f32, NC>>::new(vc_c);
+    #[unroll]
+    for i in 0..vc_c {
+        acc[i] = Vector::<f32, NC>::cast_from(0.0f32);
+    }
+    let steps = comptime!(size_k / (32 * unroll));
+    let row_elems = size_k / vec;
+    for s in 0..steps {
+        let k0 = s * row;
+        #[unroll]
+        for j in 0..comptime!(2 * unroll) {
+            let e = j * 32usize + lane as usize;
+            let r = e / row;
+            let c = e % row;
+            slab[r * stride + c] = b[(n_base + r) * row_elems + k0 + c];
+        }
+        sync_cube();
+        #[unroll]
+        for u in 0..unroll {
+            let kbase = (s * unroll + u) * 32usize;
+            #[unroll]
+            for i in 0..vc_a {
+                let (r, col) = def.position_of_nth(lane, (i * vs_a) as u32, MatrixIdent::A);
+                let gr = min(r as usize, last);
+                reg_a[i] = a[(gr * size_k + col as usize + kbase) / a.vector_size()];
+            }
+            #[unroll]
+            for i in 0..vc_b {
+                let (k_in, n_in) = def.position_of_nth(lane, (i * vs_b) as u32, MatrixIdent::B);
+                reg_b[i] = slab[n_in as usize * stride + (u * 32usize + k_in as usize) / vec];
+            }
+            let d = def.execute(&reg_a, &reg_b, &acc);
+            #[unroll]
+            for i in 0..vc_c {
+                acc[i] = d[i];
+            }
+        }
+        sync_cube();
+    }
+    #[unroll]
+    for i in 0..vc_c {
+        let (r, col) = def.position_of_nth(lane, (i * vs_c) as u32, MatrixIdent::Accumulator);
+        if (r as usize) < (m as usize) {
+            let v = acc[i];
+            let gc = col as usize + n_base;
+            #[unroll]
+            for j in 0..vs_c {
+                out[r as usize * size_n + gc + j] = bf16::cast_from(v[j] * alpha);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_gemv_staged_rows(
+    client: &ComputeClient<CudaRuntime>,
+    a: &Handle,
+    weight: &Handle,
+    out: &Handle,
+    alpha: f32,
+    m: usize,
+    n: usize,
+    k: usize,
+    unroll: usize,
+) {
+    let vs = 32 / e4m3::cube_type().size_bits();
+    // SAFETY: 1 <= m <= 16, n % 8 == 0 and k % (32 * unroll) == 0 bound every
+    // fragment and slab load; each plane owns 8 output columns across all m rows.
+    unsafe {
+        gemv_staged_rows::launch_unchecked::<CudaRuntime>(
+            client,
+            CubeCount::new_1d((n / 8) as u32),
+            CubeDim::new_1d(32),
+            vs,
+            2,
+            ArrayArg::from_raw_parts(a.clone(), m * k / vs),
+            ArrayArg::from_raw_parts(weight.clone(), n * k / vs),
+            ArrayArg::from_raw_parts(out.clone(), m * n),
+            alpha,
+            m as u32,
+            k,
+            n,
+            unroll,
         );
     }
 }

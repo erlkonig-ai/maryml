@@ -47,6 +47,9 @@ pub mod checkpoint_manifest;
 #[path = "session_prefill.rs"]
 mod prefill;
 pub use prefill::{admission as prefill_admission, PrefillAllocation, PrefillOutcome};
+#[path = "session_grouped_decode.rs"]
+mod grouped_decode;
+pub use grouped_decode::{decode_grouped, MAX_GROUPED_BATCH};
 
 type Result<T> = std::result::Result<T, String>;
 const H: usize = 4096;
@@ -186,6 +189,8 @@ struct LayerWeights {
 /// the origin stream before this owner can escape. This is not a certificate of
 /// future device health. No raw mutable weight handles are exposed.
 pub struct DeviceModel<S> {
+    // Terminal execution health, not sequence state or a Session registry.
+    health: ExecutionHealth,
     snapshot: Arc<ModelSnapshot<S>>,
     source: Source,
     client: ComputeClient<CudaRuntime>,
@@ -195,6 +200,46 @@ pub struct DeviceModel<S> {
     final_norm: CudaTensor,
     head: Projection,
     layers: Vec<LayerWeights>,
+}
+
+/// Same-bank fatal-stop authority. Different DeviceModels may share a client:
+/// the caller must still stop that WHOLE client after a fatal service failure.
+/// This latch cannot be cleared by resetting or constructing a private owner.
+#[derive(Default)]
+pub(super) struct ExecutionHealth(std::sync::atomic::AtomicBool);
+impl ExecutionHealth {
+    pub(super) fn check(&self) -> Result<()> {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) {
+            Err("uploaded model stopped after grouped dispatch failure; stop the whole client".into())
+        } else {
+            Ok(())
+        }
+    }
+    pub(super) fn dispatch(&self) -> DispatchHealth<'_> {
+        DispatchHealth {
+            health: self,
+            completed: false,
+        }
+    }
+}
+pub(super) struct DispatchHealth<'a> {
+    health: &'a ExecutionHealth,
+    completed: bool,
+}
+impl DispatchHealth<'_> {
+    pub(super) fn complete(mut self) {
+        self.completed = true;
+    }
+}
+impl Drop for DispatchHealth<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            // No fence, allocation or handle destruction on error/unwind.
+            self.health
+                .0
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 pub struct Session<S> {
@@ -798,6 +843,7 @@ impl<S: BlobStoreGet> Session<S> {
         prefixes: Vec<Arc<Prefix<S>>>,
         seal_budget: Option<usize>,
     ) -> Result<Self> {
+        model.health.check()?; // Before allocation/admission's device query.
         validate_config(&model.config, limits)?;
         prefix::validate_initial(
             &model,
@@ -956,7 +1002,11 @@ impl<S: BlobStoreGet> Session<S> {
         &self.model.snapshot
     }
     pub fn status(&self) -> Status {
-        self.status
+        if self.model.health.check().is_err() {
+            Status::Poisoned
+        } else {
+            self.status
+        }
     }
     pub fn capacity(&self) -> usize {
         self.limits.capacity
@@ -974,7 +1024,7 @@ impl<S: BlobStoreGet> Session<S> {
         &self.committed_images
     }
     pub fn last_logits(&self) -> Option<NextLogits<'_>> {
-        (self.status == Status::Ready && !self.committed.is_empty()).then_some(NextLogits {
+        (self.status() == Status::Ready && !self.committed.is_empty()).then_some(NextLogits {
             committed_len: self.committed.len(),
             values: &self.logits,
         })
@@ -985,7 +1035,7 @@ impl<S: BlobStoreGet> Session<S> {
     pub fn can_reuse_prefix(&self, rendered_ids: &[u32]) -> bool {
         self.committed_images.is_empty()
             && self.seed_images.as_ref().is_none_or(|imgs| imgs.is_empty())
-            && self.status == Status::Ready
+            && self.status() == Status::Ready
             && rendered_ids.starts_with(&self.committed)
             && self
                 .seed
@@ -1000,7 +1050,7 @@ impl<S: BlobStoreGet> Session<S> {
         rendered_ids: &[u32],
         images: &[RenderedImageSpan],
     ) -> bool {
-        if self.status != Status::Ready || !rendered_ids.starts_with(&self.committed) {
+        if self.status() != Status::Ready || !rendered_ids.starts_with(&self.committed) {
             return false;
         }
         if !image_spans_match_prefix(images, self.committed.len(), &self.committed_images) {
@@ -1110,6 +1160,7 @@ impl<S: BlobStoreGet> Session<S> {
         images: &[ImageEmbedding<'_>],
         require_complete_coverage: bool,
     ) -> Result<Vec<RenderedImageSpan>> {
+        self.model.health.check()?;
         if self.status != Status::Ready {
             return Err("session poisoned; successful reset required".into());
         }
@@ -1494,6 +1545,7 @@ impl<S: BlobStoreGet> Session<S> {
     /// the reset. The full capacity, or exactly a pending seed's length, as
     /// `from_state` reserves for a seeded owner until its prefix publishes.
     fn reset_on_stream(&mut self, attention_capacity: usize) -> Result<()> {
+        self.model.health.check()?;
         self.invalidate();
         let mut errors = Vec::new();
         if let Err(e) = self.fence() {

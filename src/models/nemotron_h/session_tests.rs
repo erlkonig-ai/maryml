@@ -2728,3 +2728,6 @@ fn session_gpu_multimodal_prefix_reuse_seed_and_checkpoint_refusal() {
     assert!(fork.committed_ids().is_empty());
     assert!(fork.committed_images().is_empty());
 }
+
+#[path = "session_grouped_decode_tests.rs"]
+mod grouped_decode_tests;

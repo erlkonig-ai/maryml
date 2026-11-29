@@ -656,11 +656,12 @@ impl<S: BlobStoreGet> Session<S> {
                         Err(_) => "error",
                     },
                     self.committed.len(),
-                    self.status == Status::Ready,
+                    self.status() == Status::Ready,
                 );
                 return result;
             }
         }
+        self.model.health.check()?;
         if let Some(seed) = self.seed.clone() {
             let start = self.committed.len();
             let final_end = start
@@ -680,7 +681,7 @@ impl<S: BlobStoreGet> Session<S> {
                 .checked_sub(start)
                 .ok_or("prefix seed position exceeded")?
                 .min(ids.len());
-            if self.status != Status::Ready
+            if self.status() != Status::Ready
                 || self.span_pending.is_some()
                 || ids.iter().any(|&id| id as usize >= self.vocab_size())
                 || seed.get(start..start + seed_overlap) != Some(&ids[..seed_overlap])
@@ -798,7 +799,8 @@ impl<S: BlobStoreGet> Session<S> {
         require_complete_coverage: bool,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<PrefillOutcome> {
-        if self.status != Status::Ready
+        self.model.health.check()?;
+        if self.status() != Status::Ready
             || self.span_pending.is_some()
             || ids
                 .iter()

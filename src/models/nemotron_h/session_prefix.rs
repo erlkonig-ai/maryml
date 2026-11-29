@@ -717,7 +717,7 @@ impl<S: BlobStoreGet> Session<S> {
     }
 
     pub fn saved_prefixes(&self) -> &[Arc<Prefix<S>>] {
-        if self.status == Status::Ready && self.publishing.is_none() {
+        if self.status() == Status::Ready && self.publishing.is_none() {
             &self.prefixes
         } else {
             &[]
@@ -782,13 +782,13 @@ impl<S: BlobStoreGet> Session<S> {
                 shared_kv_bytes = bytes.shared_kv_bytes, private_kv_bytes = bytes.private_kv_bytes,
                 shared_mamba_bytes = bytes.shared_mamba_bytes, private_mamba_bytes = bytes.private_mamba_bytes,
                 shared_logits_bytes = bytes.shared_logits_bytes,
-                session_ready = self.status == Status::Ready).entered();
+                session_ready = self.status() == Status::Ready).entered();
         }
     }
 
     // generation is a sibling of session; pub(super) here only reaches session.
     pub(in crate::models::nemotron_h) fn observe_reuse(&self) {
-        if self.status == Status::Ready {
+        if self.status() == Status::Ready {
             let outcome = if !self.prefixes.is_empty() {
                 "continued"
             } else if self.seed.is_some() {
@@ -815,7 +815,7 @@ impl<S: BlobStoreGet> Session<S> {
             return Err("committed tokens differ from prepared prefix boundary".into());
         }
         self.stream.executes(|| {
-            if self.status != Status::Ready
+            if self.status() != Status::Ready
                 || self.span_pending.is_some()
                 || !self.pending.is_empty()
             {
@@ -928,6 +928,7 @@ impl<S: BlobStoreGet> Session<S> {
         index: usize,
         forward_seed: Option<(Arc<[u32]>, Arc<[RenderedImageSpan]>, Vec<usize>)>,
     ) -> Result<()> {
+        self.model.health.check()?;
         if self.publishing.is_some() {
             return Err("no successfully published prefix".into());
         }
@@ -1061,6 +1062,7 @@ impl<S: BlobStoreGet> Session<S> {
     /// Otherwise clears and, when admitted, schedules sealing for `seals`. All
     /// validation and admission precede any mutation.
     pub fn reset_for_prompt_sealed(&mut self, ids: &[u32], seals: &[usize]) -> Result<PromptReset> {
+        self.model.health.check()?;
         if ids.is_empty()
             || ids.len() > self.capacity()
             || ids.iter().any(|&id| id as usize >= self.vocab_size())
@@ -1145,6 +1147,7 @@ impl<S: BlobStoreGet> Session<S> {
         images: &[RenderedImageSpan],
         seals: &[usize],
     ) -> Result<PromptReset> {
+        self.model.health.check()?;
         if ids.is_empty()
             || ids.len() > self.capacity()
             || ids.iter().any(|&id| id as usize >= self.vocab_size())

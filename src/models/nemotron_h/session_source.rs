@@ -484,6 +484,7 @@ pub(super) fn load<S: BlobStoreGet>(
         })
         .collect();
     let model = Arc::new(DeviceModel {
+        health: ExecutionHealth::default(),
         snapshot,
         source,
         client,

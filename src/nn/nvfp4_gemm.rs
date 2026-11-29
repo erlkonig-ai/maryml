@@ -522,6 +522,324 @@ pub(crate) fn w4a4_grouped_bf16(
     Ok(out)
 }
 
+/// Multi-session grouped decode quantization: block `blk` belongs to packed
+/// slot `slot = blk / slot_blocks` and 16-block `within = blk % slot_blocks`.
+/// When `direct` is true, reads row `slot` of `x`; otherwise reads row
+/// `slot_src[slot]` of `x`. Quantizes with `input_scale[slot_expert[slot]]`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn quantize_grouped_batch_kernel<E: Scalar + Cast>(
+    x: &Array<E>,
+    codes: &mut Array<u32>,
+    scales: &mut Array<e4m3>,
+    slot_src: &Array<u32>,
+    slot_expert: &Array<u32>,
+    input_scale: &Array<f32>,
+    slot_blocks: usize,
+    total_blocks: usize,
+    #[comptime] direct: bool,
+) {
+    let blk = ABSOLUTE_POS;
+    if blk < total_blocks {
+        let slot = blk / slot_blocks;
+        let within = blk % slot_blocks;
+        let src_row = if direct { slot } else { slot_src[slot] as usize };
+        let scale2 = input_scale[slot_expert[slot] as usize];
+        quantize_block::<E>(x, (src_row * slot_blocks + within) * 16, codes, scales, blk, scale2);
+    }
+}
+
+/// Multi-row grouped W4A4 GEMM over compact active expert groups: cube `z` is
+/// group `g in 0..max_groups`, returning immediately when `g >= active_count[0]`
+/// (zero host sync). For each active group `g`, stages expert `group_expert[g]`'s
+/// 8-row weight slab ONCE into shared memory per K-step and computes all
+/// `group_len[g]` rows (`1..=16`, fitting in ONE `MTILE=16` MMA tile) in parallel
+/// along the exact same K-tile order and `alpha[e]` as [`w4a4_grouped_kernel`].
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn w4a4_grouped_batch_kernel<AB: Scalar, S: Scalar, O: Scalar + Cast, NA: Size, NC: Size>(
+    a: &Array<Vector<AB, NA>>,
+    a_sc: &Array<S>,
+    b: &Array<Vector<AB, NA>>,
+    b_sc: &Array<S>,
+    out: &mut Array<O>,
+    active_count: &Array<u32>,
+    group_expert: &Array<u32>,
+    group_offset: &Array<u32>,
+    group_len: &Array<u32>,
+    alpha: &Array<f32>,
+    #[comptime] size_k: usize,
+    #[comptime] size_n: usize,
+    #[comptime] unroll: usize,
+) {
+    let g = CUBE_POS_Z as usize;
+    if g < active_count[0usize] as usize {
+        let def = cmma::MmaDefinition::<AB, AB, f32>::new_scaled::<S>(MTILE, NTILE, KTILE4, 4usize);
+        let lane = UNIT_POS_PLANE;
+        let pack = AB::packing_factor();
+        let n_base = CUBE_POS_Y as usize * NTILE;
+        let e = group_expert[g] as usize;
+        let base_row = group_offset[g] as usize;
+        let m = group_len[g] as usize;
+        let last_row = base_row + m - 1usize;
+
+        let vec = b.vector_size();
+        let per_tile = comptime!(KTILE4 / 8);
+        let row = comptime!(KTILE4 / 8 * unroll);
+        let stride = comptime!(KTILE4 / 8 * unroll + 4);
+        let mut slab = SharedMemory::<Vector<AB, NA>>::new(comptime!(8 * (KTILE4 / 8 * unroll + 4)));
+
+        let ec_a = def.elems_per_lane(MatrixIdent::A);
+        let vs_a = def.vector_size(MatrixIdent::A);
+        let vc_a = comptime!(ec_a / vs_a);
+        let ec_b = def.elems_per_lane(MatrixIdent::B);
+        let vs_b = def.vector_size(MatrixIdent::B);
+        let vc_b = comptime!(ec_b / vs_b);
+        let ec_c = def.elems_per_lane(MatrixIdent::Accumulator);
+        let vs_c = def.vector_size(MatrixIdent::Accumulator);
+        let vc_c = comptime!(ec_c / vs_c);
+
+        let mut reg_a = Array::<Vector<AB, NA>>::new(vc_a);
+        let mut reg_b = Array::<Vector<AB, NA>>::new(vc_b);
+        let mut acc = Array::<Vector<f32, NC>>::new(vc_c);
+        #[unroll]
+        for i in 0..vc_c {
+            acc[i] = Vector::<f32, NC>::cast_from(0.0f32);
+        }
+
+        let scales_count = def.scales_count();
+        let size!(NS) = def.scales_vector_size();
+        let sia = min(base_row + def.scales_index(lane, MatrixIdent::A) as usize, last_row);
+        let sib = def.scales_index(lane, MatrixIdent::B) as usize + n_base;
+        let spr = comptime!(size_k / GROUP);
+        let steps = comptime!(size_k / (KTILE4 * unroll));
+        let b_rows = e * size_n;
+        let row_elems = size_k / 2 / vec;
+
+        for s in 0..steps {
+            let k0 = s * row;
+            #[unroll]
+            for j in 0..comptime!(KTILE4 / 8 * unroll * 8 / 32) {
+                let el = j * 32usize + lane as usize;
+                let r = el / row;
+                let c = el % row;
+                slab[r * stride + c] = b[(b_rows + n_base + r) * row_elems + k0 + c];
+            }
+            sync_cube();
+            #[unroll]
+            for u in 0..unroll {
+                let t = s * unroll + u;
+                let kbase = t * KTILE4;
+                #[unroll]
+                for i in 0..vc_a {
+                    let (a_r, col) = def.position_of_nth(lane, (i * vs_a * pack) as u32, MatrixIdent::A);
+                    let gr = min(base_row + a_r as usize, last_row);
+                    let gc = col as usize + kbase;
+                    reg_a[i] = a[(gr * size_k / 2 + gc / 2) / a.vector_size()];
+                }
+                #[unroll]
+                for i in 0..vc_b {
+                    let (k_in, n_in) = def.position_of_nth(lane, (i * vs_b * pack) as u32, MatrixIdent::B);
+                    reg_b[i] = slab[n_in as usize * stride + u * per_tile + k_in as usize / 2 / vec];
+                }
+                let mut sa = Vector::<S, NS>::empty();
+                let mut sb = Vector::<S, NS>::empty();
+                #[unroll]
+                for i in 0..scales_count {
+                    sa[i] = a_sc[sia * spr + t * 4 + i];
+                    sb[i] = b_sc[(b_rows + sib) * spr + t * 4 + i];
+                }
+                let d = def.execute_scaled(&reg_a, &reg_b, &acc, sa, sb);
+                #[unroll]
+                for i in 0..vc_c {
+                    acc[i] = d[i];
+                }
+            }
+            sync_cube();
+        }
+
+        let scale = alpha[e];
+        #[unroll]
+        for i in 0..vc_c {
+            let (c_r, col) = def.position_of_nth(lane, (i * vs_c) as u32, MatrixIdent::Accumulator);
+            if (c_r as usize) < m {
+                let gr = base_row + c_r as usize;
+                let gc = col as usize + n_base;
+                let v = acc[i];
+                #[unroll]
+                for j in 0..vs_c {
+                    out[gr * size_n + gc + j] = O::cast_from(v[j] * scale);
+                }
+            }
+        }
+    }
+}
+
+/// Device-side schedule describing compact active expert groups over `slots`
+/// packed rows (`1..=16` rows per group).
+pub(crate) struct GroupedBatchPlan<'a> {
+    pub active_count: &'a Handle,
+    pub group_expert: &'a Handle,
+    pub group_offset: &'a Handle,
+    pub group_len: &'a Handle,
+    pub slot_src: &'a Handle,
+    pub slot_expert: &'a Handle,
+    pub max_groups: usize,
+    pub total_slots: usize,
+}
+
+/// Multi-row grouped W4A4 over a device-built [`GroupedBatchPlan`]: quantizes
+/// all `total_slots` activation rows (reading `x[slot_src[slot]]` when `direct`
+/// is false, or `x[slot]` when `direct` is true) and runs one grouped W4A4
+/// launch over `max_groups` cubes along Z with early return past
+/// `active_count[0]`. Pushes every transient buffer to `retain` BEFORE launch.
+/// Returns BF16 `[total_slots, n]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn w4a4_grouped_batch_bf16(
+    client: &ComputeClient<CudaRuntime>,
+    x: &Handle,
+    x_rows: usize,
+    direct: bool,
+    plan: &GroupedBatchPlan<'_>,
+    bank: &GroupedBank<'_>,
+    mut retain: impl FnMut(Handle),
+) -> Result<Handle> {
+    let (n, k) = (bank.n, bank.k);
+    let max_groups = plan.max_groups;
+    let total_slots = plan.total_slots;
+    ensure!(
+        k % KTILE4 == 0
+            && n % NTILE == 0
+            && x_rows > 0
+            && total_slots > 0
+            && max_groups > 0
+            && max_groups <= u16::MAX as usize,
+        "grouped batch W4A4 geometry [slots={total_slots}, groups={max_groups}, {n}x{k}]"
+    );
+    let slot_blocks = k / GROUP;
+    let blocks = total_slots * slot_blocks;
+    let codes = client.empty(total_slots * k / 2);
+    retain(codes.clone());
+    let scales = client.empty(blocks);
+    retain(scales.clone());
+    // SAFETY: one thread per 16-block of `total_slots` packed rows; every
+    // slot_src < x_rows (or direct slot < x_rows == total_slots) and every
+    // slot_expert < bank.experts (validated by the device scheduler).
+    unsafe {
+        quantize_grouped_batch_kernel::launch_unchecked::<bf16, CudaRuntime>(
+            client,
+            CubeCount::new_1d(blocks.div_ceil(256) as u32),
+            CubeDim::new_1d(256),
+            ArrayArg::from_raw_parts(x.clone(), x_rows * k),
+            ArrayArg::from_raw_parts(codes.clone(), total_slots * k / 8),
+            ArrayArg::from_raw_parts(scales.clone(), blocks),
+            ArrayArg::from_raw_parts(plan.slot_src.clone(), total_slots),
+            ArrayArg::from_raw_parts(plan.slot_expert.clone(), total_slots),
+            ArrayArg::from_raw_parts(bank.input_scale.clone(), bank.experts),
+            slot_blocks,
+            blocks,
+            direct,
+        );
+    }
+    let out = client.empty(total_slots * n * 2);
+    retain(out.clone());
+    let vs = 32 / e2m1x2::cube_type().size_bits();
+    // SAFETY: activation planes hold [total_slots, k/2] codes and [total_slots, k/16]
+    // scales; bank planes hold [experts, n, k/2] and [experts, n, k/16]; every
+    // active group g < active_count[0] has group_len[g] in 1..=16 and
+    // group_offset[g] + group_len[g] <= total_slots.
+    unsafe {
+        w4a4_grouped_batch_kernel::launch_unchecked::<e2m1x2, e4m3, bf16, CudaRuntime>(
+            client,
+            CubeCount::Static(1, (n / NTILE) as u32, max_groups as u32),
+            CubeDim::new_1d(32),
+            vs,
+            2,
+            ArrayArg::from_raw_parts(codes, total_slots * (k / 2) / vs),
+            ArrayArg::from_raw_parts(scales, blocks),
+            ArrayArg::from_raw_parts(bank.codes.clone(), bank.experts * n * (k / 2) / vs),
+            ArrayArg::from_raw_parts(bank.scales.clone(), bank.experts * n * k / GROUP),
+            ArrayArg::from_raw_parts(out.clone(), total_slots * n),
+            ArrayArg::from_raw_parts(plan.active_count.clone(), 1),
+            ArrayArg::from_raw_parts(plan.group_expert.clone(), max_groups),
+            ArrayArg::from_raw_parts(plan.group_offset.clone(), max_groups),
+            ArrayArg::from_raw_parts(plan.group_len.clone(), max_groups),
+            ArrayArg::from_raw_parts(bank.alpha.clone(), bank.experts),
+            k,
+            n,
+            grouped_unroll(k),
+        );
+    }
+    Ok(out)
+}
+
+/// One shared NVFP4 weight `[n, k]` applied to `1 <= rows <= 16` contiguous
+/// BF16 rows using the exact same staged `m16n8k64` kernel as grouped experts
+/// (`max_groups = 1`), pushing every transient buffer to `retain` before launch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn w4a4_staged_rows_bf16(
+    client: &ComputeClient<CudaRuntime>,
+    x: &Handle,
+    rows: usize,
+    rows_handle: &Handle,
+    one_handle: &Handle,
+    zero_handle: &Handle,
+    input_scale: f32,
+    bank: &GroupedBank<'_>,
+    mut retain: impl FnMut(Handle),
+) -> Result<Handle> {
+    let (n, k) = (bank.n, bank.k);
+    ensure!(
+        k % KTILE4 == 0 && n % NTILE == 0 && (1..=MTILE).contains(&rows) && bank.experts == 1,
+        "staged rows W4A4 geometry [rows={rows}, {n}x{k}]"
+    );
+    let blocks = rows * (k / GROUP);
+    let codes = client.empty(rows * k / 2);
+    retain(codes.clone());
+    let scales = client.empty(blocks);
+    retain(scales.clone());
+    // SAFETY: one thread per 16-block of `rows` rows of k BF16.
+    unsafe {
+        quantize_kernel::launch_unchecked::<bf16, CudaRuntime>(
+            client,
+            CubeCount::new_1d(blocks.div_ceil(256) as u32),
+            CubeDim::new_1d(256),
+            ArrayArg::from_raw_parts(x.clone(), rows * k),
+            ArrayArg::from_raw_parts(codes.clone(), rows * k / 8),
+            ArrayArg::from_raw_parts(scales.clone(), blocks),
+            blocks,
+            input_scale,
+        );
+    }
+    let out = client.empty(rows * n * 2);
+    retain(out.clone());
+    let vs = 32 / e2m1x2::cube_type().size_bits();
+    // SAFETY: single active group (expert 0, offset 0, len = rows in 1..=16).
+    unsafe {
+        w4a4_grouped_batch_kernel::launch_unchecked::<e2m1x2, e4m3, bf16, CudaRuntime>(
+            client,
+            CubeCount::Static(1, (n / NTILE) as u32, 1),
+            CubeDim::new_1d(32),
+            vs,
+            2,
+            ArrayArg::from_raw_parts(codes, rows * (k / 2) / vs),
+            ArrayArg::from_raw_parts(scales, blocks),
+            ArrayArg::from_raw_parts(bank.codes.clone(), n * (k / 2) / vs),
+            ArrayArg::from_raw_parts(bank.scales.clone(), n * k / GROUP),
+            ArrayArg::from_raw_parts(out.clone(), rows * n),
+            ArrayArg::from_raw_parts(one_handle.clone(), 1),
+            ArrayArg::from_raw_parts(zero_handle.clone(), 1),
+            ArrayArg::from_raw_parts(zero_handle.clone(), 1),
+            ArrayArg::from_raw_parts(rows_handle.clone(), 1),
+            ArrayArg::from_raw_parts(bank.alpha.clone(), 1),
+            k,
+            n,
+            grouped_unroll(k),
+        );
+    }
+    Ok(out)
+}
+
 /// Rows `t` of `x` if it is a contiguous `[1, t, k]` (or `[t, k]`) activation
 /// of the weight's 16-bit type on its device, at a 4-byte aligned offset.
 fn rows_of(w: &Nvfp4, x: &Tensor) -> Result<usize> {

@@ -21,7 +21,7 @@
 use super::host_timing::{self, Phase, Timings};
 use crate::{
     models::inkling::{bf16gemm, moegroup},
-    nn::{nvfp4_gemm::{self, GroupedBank, calibrated_scale}, nvfp4_gemv::Nvfp4},
+    nn::{nvfp4_gemm::{self, GroupedBank, GroupedBatchPlan, calibrated_scale}, nvfp4_gemv::Nvfp4},
 };
 use burn::tensor::DType;
 use burn_cubecl::tensor::CubeTensor;
@@ -177,6 +177,7 @@ struct Bank {
     /// The shared expert as two one-expert banks for the decode path: ID 0
     /// plus each side's input scale and epilogue product.
     zero: Handle,
+    one: Handle,
     shared_up_input: Handle,
     shared_up_alpha: Handle,
     shared_down_input: Handle,
@@ -184,6 +185,8 @@ struct Bank {
     /// A one-token tile's scatter rows (0..TOP_K) and per-token count (TOP_K).
     rows: Handle,
     counts: Handle,
+    /// Per-token counts (`[TOP_K; MAX_DEFERRED_BATCH]`) for batched scatter.
+    batch_counts: Handle,
 }
 
 #[cube(launch_unchecked)]
@@ -257,10 +260,12 @@ fn upload_bank<P: ExpertProvider>(
     let sd_alpha = calibrated_scale(sd.input_scale, sd.weight.scale2).map_err(|e| e.to_string())?;
     Ok((experts, Bank { up_codes, up_scales, up_input, up_alpha, down_codes, down_scales, down_input, down_alpha,
         zero: client.create_from_slice(u32::as_bytes(&[0u32])),
+        one: client.create_from_slice(u32::as_bytes(&[1u32])),
         shared_up_input: one(su.input_scale), shared_up_alpha: one(su_alpha),
         shared_down_input: one(sd.input_scale), shared_down_alpha: one(sd_alpha),
         rows: client.create_from_slice(u32::as_bytes(&(0..TOP_K as u32).collect::<Vec<_>>())),
-        counts: client.create_from_slice(u32::as_bytes(&[TOP_K as u32])) }))
+        counts: client.create_from_slice(u32::as_bytes(&[TOP_K as u32])),
+        batch_counts: client.create_from_slice(u32::as_bytes(&[TOP_K as u32; MAX_DEFERRED_BATCH])) }))
 }
 
 pub struct Moe {
@@ -861,11 +866,39 @@ impl Moe {
     }
 
     /// Keep a raw handle a queued launch uses, as a byte tensor.
+    fn keep_one(&self, held: &mut Vec<CudaTensor>, h: Handle) {
+        let bytes = h.size_in_used() as usize;
+        held.push(self.tensor(h, 1, bytes, DType::U8));
+    }
     fn keep(&self, held: &mut Vec<CudaTensor>, handles: Vec<Handle>) {
         for h in handles {
-            let bytes = h.size_in_used() as usize;
-            held.push(self.tensor(h, 1, bytes, DType::U8));
+            self.keep_one(held, h);
         }
+    }
+    fn linear_rows(
+        &self,
+        x: &CudaTensor,
+        weight: &Handle,
+        k: usize,
+        n: usize,
+        held: &mut Vec<CudaTensor>,
+    ) -> CudaTensor {
+        let t = x.meta.shape().as_slice()[1];
+        let out = if (1..=MAX_DEFERRED_BATCH).contains(&t)
+            && n % bf16gemm::NTILE == 0
+            && k % (bf16gemm::KTILE * bf16gemm::ROW_UNROLL) == 0
+            && x.handle.offset_start.unwrap_or(0) == 0
+        {
+            bf16gemm::bf16_linear_rows_launch(&self.weights.client, &x.handle, weight, t, k, n)
+        } else {
+            let p = t.div_ceil(16) * 16;
+            let padded = bf16gemm::pad_bf16_launch(&self.weights.client, &x.handle, t * k, p * k);
+            self.keep_one(held, padded.clone());
+            bf16gemm::bf16_linear_launch(&self.weights.client, &padded, weight, p, k, n)
+        };
+        let tensor = self.tensor(out, t, n, DType::F32);
+        held.push(tensor.clone());
+        tensor
     }
 
     /// The grouped decode experts for ascending, distinct, in-range device
@@ -972,6 +1005,259 @@ impl Moe {
         let (_up, _active, shared) = self.shared_decode(x, held)?;
         let out = self.sum_tile(&expanded, &shared, 1, &flag);
         let values = self.tensor(out, 1, HIDDEN, DType::BF16);
+        held.push(values.clone());
+        Ok(values)
+    }
+
+    /// Multi-session grouped decode (`1 <= N <= MAX_DEFERRED_BATCH`) with zero
+    /// host synchronization: routes all `N` rows on device, compacts active
+    /// experts via `schedule_batch_kernel`, runs multi-row grouped W4A4 up/down
+    /// over `max_groups = (N * TOP_K).min(EXPERTS)` (loading each active
+    /// expert's weight slab once per K-step for all `1..=16` rows in its
+    /// group), scatters in canonical ascending expert order, runs batched
+    /// `fc2` and shared expert, and writes route records into `routes_slot`
+    /// and finite flags into `flags_slot` for post-step [`check_deferred_batch`].
+    /// Every transient device buffer is pushed into `held` BEFORE any kernel
+    /// reading or writing it is launched. Every participating `Moe` stays
+    /// poisoned until [`Moe::complete_deferred`] after the step fence and check.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_deferred_batch(
+        moes: &mut [&mut Moe],
+        x: &CudaTensor,
+        routes_slot: &Handle,
+        flags_slot: &Handle,
+        n_rows_handle: &Handle,
+        held: &mut Vec<CudaTensor>,
+    ) -> Result<CudaTensor> {
+        let n = moes.len();
+        if !(1..=MAX_DEFERRED_BATCH).contains(&n) {
+            return Err("deferred batch MoE requires 1..=16 sessions".into());
+        }
+        let weights = moes[0].weights.clone();
+        for m in moes.iter() {
+            if !Arc::ptr_eq(&m.weights, &weights) {
+                return Err("deferred batch MoE requires identical weight bank".into());
+            }
+            if m.poisoned {
+                return Err("MoE poisoned; successful drain/reset required".into());
+            }
+            if !m.grouped_decode {
+                return Err("deferred batch MoE requires grouped_decode enabled".into());
+            }
+        }
+        let (t, _) = moes[0].check_input(x)?;
+        if t != n || x.handle.offset_start.unwrap_or(0) != 0 {
+            return Err("deferred batch MoE expects zero-offset BF16[1,N,4096]".into());
+        }
+        for m in moes.iter_mut() {
+            m.poisoned = true;
+        }
+        let m0 = &*moes[0];
+        let client = &weights.client;
+        let b = &weights.bank;
+        let total_slots = n * TOP_K;
+        let max_groups = total_slots.min(EXPERTS);
+
+        let logits = m0.linear_rows(x, &weights.router, HIDDEN, EXPERTS, held);
+        #[cfg(test)]
+        for (row, m) in moes.iter().enumerate() {
+            if let Some(value) = m.router_override {
+                let values = vec![value; EXPERTS];
+                let src = client.create_from_slice(f32::as_bytes(&values));
+                m0.keep_one(held, src.clone());
+                unsafe {
+                    copy_words_kernel::launch_unchecked::<CudaRuntime>(
+                        client,
+                        CubeCount::new_1d(1),
+                        CubeDim::new_1d(EXPERTS as u32),
+                        ArrayArg::from_raw_parts(src, EXPERTS),
+                        ArrayArg::from_raw_parts(logits.handle.clone(), n * EXPERTS),
+                        EXPERTS,
+                        row * EXPERTS,
+                    );
+                }
+            }
+        }
+        // SAFETY: x is [1, n, HIDDEN], logits is [1, n, EXPERTS], routes_slot
+        // covers n * ROUTE_WIDTH f32 elements.
+        unsafe {
+            route_kernel::launch_unchecked::<CudaRuntime>(
+                client,
+                CubeCount::new_1d(n as u32),
+                CubeDim::new_1d(EXPERTS as u32),
+                ArrayArg::from_raw_parts(x.handle.clone(), n * HIDDEN),
+                ArrayArg::from_raw_parts(logits.handle.clone(), n * EXPERTS),
+                ArrayArg::from_raw_parts(weights.bias.clone(), EXPERTS),
+                ArrayArg::from_raw_parts(routes_slot.clone(), n * ROUTE_WIDTH),
+            );
+        }
+
+        let active_count = client.empty(4);
+        m0.keep_one(held, active_count.clone());
+        let group_expert = client.empty(max_groups * 4);
+        m0.keep_one(held, group_expert.clone());
+        let group_offset = client.empty(max_groups * 4);
+        m0.keep_one(held, group_offset.clone());
+        let group_len = client.empty(max_groups * 4);
+        m0.keep_one(held, group_len.clone());
+        let slot_token = client.empty(total_slots * 4);
+        m0.keep_one(held, slot_token.clone());
+        let slot_expert = client.empty(total_slots * 4);
+        m0.keep_one(held, slot_expert.clone());
+        let slot_weight = client.empty(total_slots * 4);
+        m0.keep_one(held, slot_weight.clone());
+        let tok_rows = client.empty(total_slots * 4);
+        m0.keep_one(held, tok_rows.clone());
+        // SAFETY: one cube of EXPERTS threads reads n * ROUTE_WIDTH records and
+        // populates all group and flat-slot schedule arrays in bounds.
+        unsafe {
+            schedule_batch_kernel::launch_unchecked::<CudaRuntime>(
+                client,
+                CubeCount::new_1d(1),
+                CubeDim::new_1d(EXPERTS as u32),
+                ArrayArg::from_raw_parts(routes_slot.clone(), n * ROUTE_WIDTH),
+                ArrayArg::from_raw_parts(active_count.clone(), 1),
+                ArrayArg::from_raw_parts(group_expert.clone(), max_groups),
+                ArrayArg::from_raw_parts(group_offset.clone(), max_groups),
+                ArrayArg::from_raw_parts(group_len.clone(), max_groups),
+                ArrayArg::from_raw_parts(slot_token.clone(), total_slots),
+                ArrayArg::from_raw_parts(slot_expert.clone(), total_slots),
+                ArrayArg::from_raw_parts(slot_weight.clone(), total_slots),
+                ArrayArg::from_raw_parts(tok_rows.clone(), total_slots),
+                n,
+            );
+        }
+
+        let latent_f32 = m0.linear_rows(x, &weights.fc1, HIDDEN, LATENT, held);
+        let latent = m0.narrow(&latent_f32);
+        held.push(latent.clone());
+
+        let plan = GroupedBatchPlan {
+            active_count: &active_count,
+            group_expert: &group_expert,
+            group_offset: &group_offset,
+            group_len: &group_len,
+            slot_src: &slot_token,
+            slot_expert: &slot_expert,
+            max_groups,
+            total_slots,
+        };
+        let up = GroupedBank {
+            codes: &b.up_codes,
+            scales: &b.up_scales,
+            input_scale: &b.up_input,
+            alpha: &b.up_alpha,
+            experts: EXPERTS,
+            n: INTERMEDIATE,
+            k: LATENT,
+        };
+        let down = GroupedBank {
+            codes: &b.down_codes,
+            scales: &b.down_scales,
+            input_scale: &b.down_input,
+            alpha: &b.down_alpha,
+            experts: EXPERTS,
+            n: LATENT,
+            k: INTERMEDIATE,
+        };
+        let high = nvfp4_gemm::w4a4_grouped_batch_bf16(
+            client,
+            &latent.handle,
+            n,
+            false,
+            &plan,
+            &up,
+            |h| m0.keep_one(held, h),
+        )
+        .map_err(|e| e.to_string())?;
+        let high = m0.tensor(high, total_slots, INTERMEDIATE, DType::BF16);
+        let active = m0.relu2(&high);
+        held.push(active.clone());
+        #[cfg(test)]
+        if moes.iter().any(|m| m.fail_between_grouped) {
+            return Err("injected failure between the grouped expert launches".into());
+        }
+        let low = nvfp4_gemm::w4a4_grouped_batch_bf16(
+            client,
+            &active.handle,
+            total_slots,
+            true,
+            &plan,
+            &down,
+            |h| m0.keep_one(held, h),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let combined = moegroup::scatter_weighted_bf16(
+            client,
+            &low,
+            &slot_weight,
+            &tok_rows,
+            &b.batch_counts,
+            total_slots,
+            n,
+            LATENT,
+            TOP_K,
+        );
+        let combined = m0.tensor(combined, n, LATENT, DType::F32);
+        held.push(combined.clone());
+        let combined = m0.narrow(&combined);
+        held.push(combined.clone());
+
+        let expanded_f32 = m0.linear_rows(&combined, &weights.fc2, LATENT, HIDDEN, held);
+        let expanded = m0.narrow(&expanded_f32);
+        held.push(expanded.clone());
+
+        let (su, sd) = (&weights.shared_up.weight, &weights.shared_down.weight);
+        let shared_up_bank = GroupedBank {
+            codes: &su.codes,
+            scales: &su.scales,
+            input_scale: &b.shared_up_input,
+            alpha: &b.shared_up_alpha,
+            experts: 1,
+            n: SHARED,
+            k: HIDDEN,
+        };
+        let shared_down_bank = GroupedBank {
+            codes: &sd.codes,
+            scales: &sd.scales,
+            input_scale: &b.shared_down_input,
+            alpha: &b.shared_down_alpha,
+            experts: 1,
+            n: HIDDEN,
+            k: SHARED,
+        };
+        let shared_high = nvfp4_gemm::w4a4_staged_rows_bf16(
+            client,
+            &x.handle,
+            n,
+            n_rows_handle,
+            &b.one,
+            &b.zero,
+            weights.shared_up.input_scale,
+            &shared_up_bank,
+            |h| m0.keep_one(held, h),
+        )
+        .map_err(|e| e.to_string())?;
+        let shared_high = m0.tensor(shared_high, n, SHARED, DType::BF16);
+        let shared_active = m0.relu2(&shared_high);
+        held.push(shared_active.clone());
+        let shared = nvfp4_gemm::w4a4_staged_rows_bf16(
+            client,
+            &shared_active.handle,
+            n,
+            n_rows_handle,
+            &b.one,
+            &b.zero,
+            weights.shared_down.input_scale,
+            &shared_down_bank,
+            |h| m0.keep_one(held, h),
+        )
+        .map_err(|e| e.to_string())?;
+        let shared = m0.tensor(shared, n, HIDDEN, DType::BF16);
+
+        let out = m0.sum_tile(&expanded, &shared, n, flags_slot);
+        let values = m0.tensor(out, n, HIDDEN, DType::BF16);
         held.push(values.clone());
         Ok(values)
     }
@@ -1322,6 +1608,188 @@ const _: () = assert!((ROUTE_WIDTH + 1) * 4 <= DEFERRED_SLOT_BYTES);
 fn finite_flags_clear(status: &[u8], t: usize) -> bool {
     status.len() >= t * 4
         && status[..t * 4].chunks_exact(4).all(|b| u32::from_le_bytes(b.try_into().unwrap()) == 0)
+}
+
+/// Maximum concurrent sessions supported by one grouped deferred MoE batch
+/// (every active expert group has `1..=16` rows, fitting one `MTILE=16` MMA).
+pub(super) const MAX_DEFERRED_BATCH: usize = 16;
+
+/// 256-byte aligned `(routes_bytes, flags_bytes, stride_bytes)` for one MoE
+/// layer's deferred batch readback slice of `n` sessions.
+pub(super) fn deferred_batch_layout(n: usize) -> (usize, usize, usize) {
+    let routes = (n * ROUTE_WIDTH * 4).div_ceil(256) * 256;
+    let flags = (n * 4).div_ceil(256) * 256;
+    (routes, flags, routes + flags)
+}
+
+/// The checks `forward` makes at its two readbacks, on one deferred batch
+/// layer's routes and finite flags for `n` sessions. Returns the decoded
+/// [`Routing`] on success.
+pub(super) fn check_deferred_batch(routes: &[u8], flags: &[u8], n: usize) -> Result<Routing> {
+    if routes.len() < n * ROUTE_WIDTH * 4 || flags.len() < n * 4 {
+        return Err("short MoE deferred batch readback".into());
+    }
+    let routing = decode_routing(routes, n)?;
+    if !finite_flags_clear(flags, n) {
+        return Err("MoE nonfinite mixer result".into());
+    }
+    Ok(routing)
+}
+
+/// Logical working bytes of one batched deferred MoE layer for `n` sessions.
+pub(super) fn batch_working_bytes(n: usize) -> Result<usize> {
+    if !(1..=MAX_DEFERRED_BATCH).contains(&n) {
+        return Err("MoE deferred batch requires 1..=16 sessions".into());
+    }
+    let slots = n * TOP_K;
+    let max_groups = slots.min(EXPERTS);
+    let mut sum = 0usize;
+    let mut add = |dims: &[usize], width| -> Result<()> {
+        sum = sum
+            .checked_add(bytes(dims, width)?)
+            .ok_or("MoE batch working sum overflow")?;
+        Ok(())
+    };
+    add(&[n, EXPERTS], 4)?; // router logits
+    add(&[1], 4)?; // active_count
+    add(&[max_groups], 12)?; // group_expert, group_offset, group_len
+    add(&[slots], 16)?; // slot_token, slot_expert, slot_weight, tok_rows
+    add(&[n, LATENT], 6)?; // fc1 f32 + bf16
+    add(&[slots, LATENT / 16], 9)?; // up quant
+    add(&[slots, INTERMEDIATE], 4)?; // up + relu2 bf16
+    add(&[slots, INTERMEDIATE / 16], 9)?; // down quant
+    add(&[slots, LATENT], 2)?; // down bf16
+    add(&[n, LATENT], 6)?; // scatter f32 + bf16
+    add(&[n, HIDDEN], 6)?; // fc2 f32 + bf16
+    add(&[n, HIDDEN / 16], 9)?; // shared up quant
+    add(&[n, SHARED], 4)?; // shared up + relu2 bf16
+    add(&[n, SHARED / 16], 9)?; // shared down quant
+    add(&[n, HIDDEN], 4)?; // shared down + sum bf16
+    Ok(sum)
+}
+
+/// One cube of `EXPERTS` (= 512) threads turns `n_tokens` (`1..=16`) route
+/// records into compact ascending-expert groups on device with zero host sync.
+/// Every token's `TOP_K` picks are validated and sorted identically to
+/// [`schedule_kernel`]; any flagged/invalid token falls back to IDs `0..TOP_K`
+/// with zero weights so downstream grouped kernels stay in-bounds while
+/// [`check_deferred_batch`] still rejects the step.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn schedule_batch_kernel(
+    routes: &Array<f32>,
+    active_count: &mut Array<u32>,
+    group_expert: &mut Array<u32>,
+    group_offset: &mut Array<u32>,
+    group_len: &mut Array<u32>,
+    slot_token: &mut Array<u32>,
+    slot_expert: &mut Array<u32>,
+    slot_weight: &mut Array<f32>,
+    tok_rows: &mut Array<u32>,
+    n_tokens: usize,
+) {
+    let u = UNIT_POS_X as usize;
+    let mut tok_ids = SharedMemory::<u32>::new(comptime!(MAX_DEFERRED_BATCH * TOP_K));
+    let mut tok_w = SharedMemory::<f32>::new(comptime!(MAX_DEFERRED_BATCH * TOP_K));
+    let mut tok_slot_rank = SharedMemory::<u32>::new(comptime!(MAX_DEFERRED_BATCH * TOP_K));
+    let mut exp_group = SharedMemory::<u32>::new(EXPERTS);
+    let mut exp_offset = SharedMemory::<u32>::new(EXPERTS);
+
+    if u < n_tokens {
+        let base = u * ROUTE_WIDTH;
+        let mut id = Array::<u32>::new(TOP_K);
+        let mut w = Array::<f32>::new(TOP_K);
+        let mut bad = routes[base + ROUTE_WIDTH - 1usize] != 0.0f32;
+        for j in 0..TOP_K {
+            let v = routes[base + j];
+            let in_range = v >= 0.0f32 && v < (EXPERTS as f32) && v == v;
+            bad = bad || !in_range;
+            id[j] = select(in_range, u32::cast_from(v), 0u32);
+            if in_range && f32::cast_from(id[j]) != v {
+                bad = true;
+            }
+            w[j] = routes[base + TOP_K + j];
+        }
+        for _pass in 0..TOP_K {
+            for j in 0..TOP_K - 1usize {
+                if id[j] > id[j + 1usize] {
+                    let (a, b) = (id[j], id[j + 1usize]);
+                    id[j] = b;
+                    id[j + 1usize] = a;
+                    let (c, d) = (w[j], w[j + 1usize]);
+                    w[j] = d;
+                    w[j + 1usize] = c;
+                }
+            }
+        }
+        for j in 0..TOP_K - 1usize {
+            if id[j] == id[j + 1usize] {
+                bad = true;
+            }
+        }
+        let dst = u * TOP_K;
+        for j in 0..TOP_K {
+            tok_ids[dst + j] = select(bad, j as u32, id[j]);
+            tok_w[dst + j] = select(bad, 0.0f32, w[j]);
+        }
+    }
+    sync_cube();
+
+    let mut cnt = 0u32;
+    for t in 0..n_tokens {
+        let row = t * TOP_K;
+        for j in 0..TOP_K {
+            if tok_ids[row + j] == u as u32 {
+                tok_slot_rank[row + j] = cnt;
+                cnt += 1u32;
+            }
+        }
+    }
+    let act = select(cnt > 0u32, 1u32, 0u32);
+    exp_group[u] = act;
+    exp_offset[u] = cnt;
+    sync_cube();
+
+    let mut step = 1usize;
+    while step < EXPERTS {
+        let mut add_act = 0u32;
+        let mut add_cnt = 0u32;
+        if u >= step {
+            add_act = exp_group[u - step];
+            add_cnt = exp_offset[u - step];
+        }
+        sync_cube();
+        if u >= step {
+            exp_group[u] += add_act;
+            exp_offset[u] += add_cnt;
+        }
+        sync_cube();
+        step *= 2usize;
+    }
+
+    let g = exp_group[u] - act;
+    let off = exp_offset[u] - cnt;
+    if u == EXPERTS - 1usize {
+        active_count[0usize] = exp_group[u];
+    }
+    if cnt > 0u32 {
+        group_expert[g as usize] = u as u32;
+        group_offset[g as usize] = off;
+        group_len[g as usize] = cnt;
+    }
+    sync_cube();
+    exp_offset[u] = off;
+    sync_cube();
+
+    if u < n_tokens * TOP_K {
+        let t = u / TOP_K;
+        let e = tok_ids[u] as usize;
+        let slot = (exp_offset[e] + tok_slot_rank[u]) as usize;
+        slot_token[slot] = t as u32;
+        slot_expert[slot] = e as u32;
+        slot_weight[slot] = tok_w[u];
+        tok_rows[u] = slot as u32;
+    }
 }
 
 /// The checks `forward` makes at its two readbacks, on one deferred slot.

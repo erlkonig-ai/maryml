@@ -30,6 +30,7 @@ use cubecl::{
     prelude::*,
     server::Handle,
 };
+use half::bf16;
 use std::sync::Arc;
 use triblespace::prelude::Id;
 
@@ -846,6 +847,180 @@ impl Attention {
         })
     }
 
+    /// Batched one-token enqueue over `1..=16` sessions sharing the same
+    /// uploaded attention weights: projects Q, K, V, and O once across `[1, N, H]`
+    /// while updating each session's private KV tail and running each session's
+    /// attention MMA unfenced on the shared stream. Every transient buffer is
+    /// pushed into `held` BEFORE any kernel reading or writing it launches.
+    pub(super) fn enqueue_projected_batch(
+        attentions: &mut [&mut Attention],
+        input: &CudaTensor,
+        expected_starts: &[usize],
+        max_working_bytes: usize,
+        held: &mut Vec<CudaTensor>,
+    ) -> Result<CudaTensor> {
+        let n = attentions.len();
+        if !(1..=16).contains(&n) || expected_starts.len() != n {
+            return Err("batched attention requires 1..=16 matching sessions".into());
+        }
+        let weights = attentions[0].weights.clone();
+        let dims = input.meta.shape().as_slice();
+        if dims != [1, n, HIDDEN]
+            || input.dtype != DType::BF16
+            || input.qparams.is_some()
+            || input.device != weights.device
+            || !std::ptr::eq(input.client.properties(), weights.client.properties())
+            || input.handle.offset_start.unwrap_or(0) != 0
+        {
+            return Err("batched attention expects zero-offset BF16 [1,N,4096]".into());
+        }
+        let mut plans = Vec::with_capacity(n);
+        for (a, &start) in attentions.iter().zip(expected_starts) {
+            if !Arc::ptr_eq(&a.weights, &weights) {
+                return Err("batched attention requires identical weight bank".into());
+            }
+            a.sequence.ready(start)?;
+            let segs = a.prefix_segments();
+            plans.push(plan_with_prefix(start, 1, a.limits, &segs)?);
+        }
+        for projection in &weights.projections {
+            if projection.working_bytes(n)? > max_working_bytes {
+                return Err("batched attention projection exceeds working budget".into());
+            }
+        }
+        for a in attentions.iter_mut() {
+            a.sequence.phase = Phase::Poisoned;
+        }
+        let client = &weights.client;
+        let q_all = weights.projections[0].project_staged_rows(input, max_working_bytes, held)?;
+        let k_all = weights.projections[1].project_staged_rows(input, max_working_bytes, held)?;
+        let v_all = weights.projections[2].project_staged_rows(input, max_working_bytes, held)?;
+        let attn_all = CudaTensor::new_contiguous(
+            client.clone(),
+            weights.device.clone(),
+            [1, n, HIDDEN].into(),
+            client.empty(n * HIDDEN * 2),
+            DType::BF16,
+        );
+        held.push(attn_all.clone());
+
+        let kv_row_bytes = (KV_WIDTH * 2) as u64;
+        for (i, (a, p)) in attentions.iter_mut().zip(&plans).enumerate() {
+            let start = expected_starts[i];
+            let at = start - a.prefix_len();
+            let k_slice = k_all
+                .handle
+                .clone()
+                .offset_start((i as u64) * kv_row_bytes)
+                .offset_end(k_all.handle.size_in_used() - ((i + 1) as u64) * kv_row_bytes);
+            let v_slice = v_all
+                .handle
+                .clone()
+                .offset_start((i as u64) * kv_row_bytes)
+                .offset_end(v_all.handle.size_in_used() - ((i + 1) as u64) * kv_row_bytes);
+            for (rows, x_handle) in [(&a.keys, &k_slice), (&a.values, &v_slice)] {
+                let tail = rows.rows(at, 1)?;
+                fp4quant::quantize_nvfp4_bf16_into(
+                    client,
+                    x_handle,
+                    1,
+                    KV_WIDTH,
+                    &tail.codes,
+                    &tail.scales,
+                );
+            }
+            // attention_mma requires a zero-offset q handle; row 0 already has one.
+            let q_row = if i == 0 {
+                q_all.handle.clone()
+            } else {
+                let q_copy = client.empty(HIDDEN * 2);
+                held.push(CudaTensor::new_contiguous(
+                    client.clone(),
+                    weights.device.clone(),
+                    [1, 1, HIDDEN].into(),
+                    q_copy.clone(),
+                    DType::BF16,
+                ));
+                unsafe {
+                    copy_bf16_row_kernel::launch_unchecked::<CudaRuntime>(
+                        client,
+                        CubeCount::new_1d((HIDDEN / 128) as u32),
+                        CubeDim::new_1d(128),
+                        ArrayArg::from_raw_parts(q_all.handle.clone(), n * HIDDEN),
+                        ArrayArg::from_raw_parts(q_copy.clone(), HIDDEN),
+                        i * HIDDEN,
+                        0,
+                        HIDDEN,
+                    );
+                }
+                q_copy
+            };
+            let seg_count = a.prefix.as_ref().map_or(0, |pr| pr.segments.len());
+            let mut runs = Vec::with_capacity(seg_count + 1);
+            if let Some(prefix) = &a.prefix {
+                let mut base = 0usize;
+                for seg in &prefix.segments {
+                    runs.push(KeyRun {
+                        k: &seg.keys.codes,
+                        v: &seg.values.codes,
+                        k_scales: Some(&seg.keys.scales),
+                        v_scales: Some(&seg.values.scales),
+                        rows: seg.rows,
+                        base,
+                        lo: 0,
+                        hi: seg.rows,
+                        row0: 0,
+                    });
+                    base += seg.rows;
+                }
+            }
+            runs.push(KeyRun {
+                k: &a.keys.codes,
+                v: &a.values.codes,
+                k_scales: Some(&a.keys.scales),
+                v_scales: Some(&a.values.scales),
+                rows: a.private_rows,
+                base: a.prefix_len(),
+                lo: 0,
+                hi: p.end - a.prefix_len(),
+                row0: 0,
+            });
+            let handle = attention_mma::launch_planned(
+                client,
+                &q_row,
+                &runs,
+                1.0 / (HEAD_DIM as f32).sqrt(),
+                &p.mma,
+            )?;
+            held.push(CudaTensor::new_contiguous(
+                client.clone(),
+                weights.device.clone(),
+                [1, 1, HIDDEN].into(),
+                handle.clone(),
+                DType::F32,
+            ));
+            unsafe {
+                cast_f32_row_to_bf16_kernel::launch_unchecked::<CudaRuntime>(
+                    client,
+                    CubeCount::new_1d((HIDDEN / 128) as u32),
+                    CubeDim::new_1d(128),
+                    ArrayArg::from_raw_parts(handle, HIDDEN),
+                    ArrayArg::from_raw_parts(attn_all.handle.clone(), n * HIDDEN),
+                    i * HIDDEN,
+                    HIDDEN,
+                );
+            }
+            a.sequence.phase = Phase::Pending(p.end);
+        }
+        weights.projections[3].project_staged_rows(&attn_all, max_working_bytes, held)
+    }
+
+    /// Advance this layer's committed length after the caller has ALREADY
+    /// fenced the shared stream and verified completion.
+    pub(super) fn commit_after_fence(&mut self) -> Result<()> {
+        self.sequence.commit(|| Ok(()))
+    }
+
     /// Fence the shared client before advancing this layer's committed length.
     /// This advances this layer's PRIVATE position, not a hybrid usable prefix.
     /// Short append commits after all layers; layer-major prefill may advance
@@ -923,6 +1098,33 @@ impl Attention {
             push(planes(&self.keys, suffix)?, planes(&self.values, suffix)?);
         }
         Ok(result)
+    }
+}
+
+#[cube(launch_unchecked)]
+fn copy_bf16_row_kernel(
+    src: &Array<bf16>,
+    dst: &mut Array<bf16>,
+    src_offset: usize,
+    dst_offset: usize,
+    len: usize,
+) {
+    let i = ABSOLUTE_POS as usize;
+    if i < len {
+        dst[dst_offset + i] = src[src_offset + i];
+    }
+}
+
+#[cube(launch_unchecked)]
+fn cast_f32_row_to_bf16_kernel(
+    src: &Array<f32>,
+    dst: &mut Array<bf16>,
+    dst_offset: usize,
+    len: usize,
+) {
+    let i = ABSOLUTE_POS as usize;
+    if i < len {
+        dst[dst_offset + i] = bf16::cast_from(src[i]);
     }
 }
 
