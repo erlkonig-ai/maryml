@@ -1027,8 +1027,26 @@ struct FaultToken {
 }
 
 #[cfg(feature = "tokenizer")]
+enum CodecRef<'a> {
+    Borrowed(&'a ChatCodec),
+    Shared(std::sync::Arc<ChatCodec>),
+}
+
+#[cfg(feature = "tokenizer")]
+impl std::ops::Deref for CodecRef<'_> {
+    type Target = ChatCodec;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(codec) => codec,
+            Self::Shared(codec) => codec,
+        }
+    }
+}
+
+#[cfg(feature = "tokenizer")]
 pub struct OutputParser<'a> {
-    codec: &'a ChatCodec,
+    codec: CodecRef<'a>,
     phase: Phase,
     max_tokens: usize,
     ids: Vec<u32>,
@@ -1046,6 +1064,21 @@ impl<'a> OutputParser<'a> {
     /// Starts AFTER the rendered generation prefix. Runtime supplies every
     /// ordered generated ID including terminal IDs omitted by display decoding.
     pub fn new(codec: &'a ChatCodec, enable_thinking: bool, max_tokens: usize) -> Self {
+        Self::from_codec(CodecRef::Borrowed(codec), enable_thinking, max_tokens)
+    }
+
+    /// Owned-codec counterpart holding an `Arc<ChatCodec>` so long-lived
+    /// cooperative turn state can live inside `Generator` without a borrow
+    /// lifetime tying callers to LIFO turn nesting.
+    pub fn new_shared(
+        codec: std::sync::Arc<ChatCodec>,
+        enable_thinking: bool,
+        max_tokens: usize,
+    ) -> OutputParser<'static> {
+        OutputParser::from_codec(CodecRef::Shared(codec), enable_thinking, max_tokens)
+    }
+
+    fn from_codec(codec: CodecRef<'a>, enable_thinking: bool, max_tokens: usize) -> Self {
         Self {
             codec,
             phase: if enable_thinking {

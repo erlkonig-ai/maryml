@@ -530,9 +530,11 @@ fn grouped_host_n2_admission_and_predispatch_rejections_preserve_peer_and_health
                 .to_string()
         };
         assert!(err.contains("at most"));
-        assert!(turns
-            .iter()
-            .all(|t| !t.is_finished() && t.emitted_ids().is_empty()));
+        assert!(
+            turns
+                .iter()
+                .all(|t| !t.is_finished() && t.emitted_ids().is_empty())
+        );
         assert!(!bank.stopped.get());
     }
 
@@ -1287,6 +1289,206 @@ fn grouped_host_chunked_prefill_cancel_at_yield_preserves_prefix_and_reuses() {
     );
 }
 
+#[test]
+fn grouped_host_inplace_turn_supports_crossing_lifetimes_and_send_bounds() {
+    fn assert_send<T: Send>() {}
+    assert_send::<Generator<triblespace::core::blob::MemoryBlobStoreSnapshot>>();
+    assert_send::<OutputParser<'static>>();
+
+    struct Slot {
+        runtime: GroupedScript,
+        sampler: Sampler,
+        active: Option<TurnProgressState<ScriptDecoder>>,
+    }
+
+    let bank = Rc::new(SharedBank::default());
+    let mut slots = vec![Slot {
+        runtime: GroupedScript::new(bank.clone(), &[4, 5, 11, 7, 8, 11]),
+        sampler: greedy_sampler(),
+        active: None,
+    }];
+
+    // A starts Turn 1 (chunk_size=2 over 4 tokens -> 2 prefill chunks).
+    slots[0].active = Some(init_grouped_turn_chunked_progress(
+        &mut slots[0].runtime,
+        &[1, 2, 3, 4],
+        4,
+        false,
+        2,
+        &mut || false,
+        ScriptDecoder::default(),
+    ));
+    {
+        let slot0 = &mut slots[0];
+        assert_eq!(
+            step_prefill_chunk_state(
+                &mut slot0.runtime,
+                slot0.active.as_mut().unwrap(),
+                &mut || false,
+            ),
+            PrefillChunkOutcome::Progressed {
+                committed_tokens: 2,
+                remaining_tokens: 2
+            }
+        );
+        assert_eq!(
+            step_prefill_chunk_state(
+                &mut slot0.runtime,
+                slot0.active.as_mut().unwrap(),
+                &mut || false,
+            ),
+            PrefillChunkOutcome::ReadyForDecode {
+                committed_tokens: 2
+            }
+        );
+    }
+
+    // Step A once (emits 4), then dynamically push B into the Vec while A's turn stays live.
+    {
+        let slot0 = &mut slots[0];
+        let mut s0 = GroupedStepSlot {
+            runtime: &mut slot0.runtime,
+            sampler: &mut slot0.sampler,
+            progress: slot0.active.as_mut().unwrap(),
+        };
+        let step = step_grouped_inner(&mut [&mut s0], &mut |_| false).unwrap();
+        assert_eq!(step.dispatched, 1);
+    }
+
+    slots.push(Slot {
+        runtime: GroupedScript::new(bank.clone(), &[6, 9, 10, 12, 11]),
+        sampler: greedy_sampler(),
+        active: None,
+    });
+    slots[1].active = Some(init_grouped_turn_chunked_progress(
+        &mut slots[1].runtime,
+        &[1, 3, 5, 7],
+        8,
+        false,
+        2,
+        &mut || false,
+        ScriptDecoder::default(),
+    ));
+    // Interleave B's prefill chunks with A's decode step.
+    {
+        let slot1 = &mut slots[1];
+        assert_eq!(
+            step_prefill_chunk_state(
+                &mut slot1.runtime,
+                slot1.active.as_mut().unwrap(),
+                &mut || false,
+            ),
+            PrefillChunkOutcome::Progressed {
+                committed_tokens: 2,
+                remaining_tokens: 2
+            }
+        );
+    }
+    {
+        let slot0 = &mut slots[0];
+        let mut s0 = GroupedStepSlot {
+            runtime: &mut slot0.runtime,
+            sampler: &mut slot0.sampler,
+            progress: slot0.active.as_mut().unwrap(),
+        };
+        let step = step_grouped_inner(&mut [&mut s0], &mut |_| false).unwrap();
+        assert_eq!(step.dispatched, 1); // A emits 5
+    }
+    {
+        let slot1 = &mut slots[1];
+        assert_eq!(
+            step_prefill_chunk_state(
+                &mut slot1.runtime,
+                slot1.active.as_mut().unwrap(),
+                &mut || false,
+            ),
+            PrefillChunkOutcome::ReadyForDecode {
+                committed_tokens: 2
+            }
+        );
+    }
+
+    // Both A and B step together: A hits EOS(11), B emits 6 and stays active.
+    {
+        let (left, right) = slots.split_at_mut(1);
+        let slot0 = &mut left[0];
+        let slot1 = &mut right[0];
+        let mut s0 = GroupedStepSlot {
+            runtime: &mut slot0.runtime,
+            sampler: &mut slot0.sampler,
+            progress: slot0.active.as_mut().unwrap(),
+        };
+        let mut s1 = GroupedStepSlot {
+            runtime: &mut slot1.runtime,
+            sampler: &mut slot1.sampler,
+            progress: slot1.active.as_mut().unwrap(),
+        };
+        let step = step_grouped_inner(&mut [&mut s0, &mut s1], &mut |_| false).unwrap();
+        assert_eq!(step.sampled, 2);
+        assert_eq!(step.dispatched, 1); // only B continues
+        assert_eq!(step.newly_finished, 1);
+    }
+
+    let out_a1 = slots[0].active.take().unwrap().finished.unwrap();
+    assert_eq!(out_a1.emitted_ids, vec![4, 5, 11]);
+    assert_eq!(out_a1.completion.stop, StopReason::Eos { id: 11 });
+    assert!(!slots[1].active.as_ref().unwrap().is_finished());
+
+    // A starts Turn 2 WHILE B is STILL in Turn 1 (crossing non-LIFO lifetime).
+    slots[0].active = Some(init_grouped_turn_chunked_progress(
+        &mut slots[0].runtime,
+        &[1, 2, 3, 4, 4, 5, 13],
+        4,
+        false,
+        2,
+        &mut || false,
+        ScriptDecoder::default(),
+    ));
+    {
+        let slot0 = &mut slots[0];
+        assert_eq!(
+            step_prefill_chunk_state(
+                &mut slot0.runtime,
+                slot0.active.as_mut().unwrap(),
+                &mut || false,
+            ),
+            PrefillChunkOutcome::ReadyForDecode {
+                committed_tokens: 1
+            }
+        );
+    }
+
+    // Drive both until both finish (A2 finishes before B1 or vice versa, both grouped N=2).
+    let mut n2_steps = 0usize;
+    while slots
+        .iter()
+        .any(|s| s.active.as_ref().is_some_and(|p| !p.is_finished()))
+    {
+        let mut step_slots: Vec<GroupedStepSlot<'_, GroupedScript>> = slots
+            .iter_mut()
+            .filter_map(|s| {
+                let p = s.active.as_mut()?;
+                (!p.is_finished() && !p.is_prefilling()).then_some(GroupedStepSlot {
+                    runtime: &mut s.runtime,
+                    sampler: &mut s.sampler,
+                    progress: p,
+                })
+            })
+            .collect();
+        let mut refs: Vec<&mut GroupedStepSlot<'_, GroupedScript>> =
+            step_slots.iter_mut().collect();
+        let step = step_grouped_inner(&mut refs, &mut |_| false).unwrap();
+        if step.dispatched >= 2 {
+            n2_steps += 1;
+        }
+    }
+    assert!(n2_steps >= 2, "expected grouped N=2 steps across A2 and B1");
+    let out_a2 = slots[0].active.take().unwrap().finished.unwrap();
+    let out_b1 = slots[1].active.take().unwrap().finished.unwrap();
+    assert_eq!(out_a2.emitted_ids, vec![7, 8, 11]);
+    assert_eq!(out_b1.emitted_ids, vec![6, 9, 10, 12, 11]);
+}
+
 // ============================================================================
 // GB10 CUDA GPU Fixture, Parity, Dynamic, Fault, and Warmed Timing Tests
 // ============================================================================
@@ -1298,9 +1500,8 @@ mod gpu_tests {
         mamba2::contract,
         moe, pile,
         session::{
-            admission, resident_ownership,
+            DeviceModel, Limits, Session, Source, admission, resident_ownership,
             tests::{inject_nan_before_layer, state_bytes},
-            DeviceModel, Limits, Session, Source,
         },
     };
     use super::*;
@@ -1309,12 +1510,12 @@ mod gpu_tests {
     use cubecl::cuda::CudaDevice;
     use ed25519_dalek::SigningKey;
     use half::bf16;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use triblespace::{
         core::{
             blob::encodings::tensor::{
-                elements::{BF16, E4M3, F32, NVFP4},
                 TensorElement,
+                elements::{BF16, E4M3, F32, NVFP4},
             },
             collection::{AdmissionPolicy, CollectionPolicy, CollectionStoreExt},
         },
@@ -1801,11 +2002,7 @@ mod gpu_tests {
         for tok in 0..VOCAB_SIZE {
             for col in 0..H {
                 let v = if col == EOS_TRIGGER_COL {
-                    if tok == eos_trigger_id {
-                        48.0
-                    } else {
-                        0.0
-                    }
+                    if tok == eos_trigger_id { 48.0 } else { 0.0 }
                 } else {
                     rng.next_f32_signed() * 0.3
                 };
@@ -3792,5 +3989,204 @@ mod gpu_tests {
                 "mem_available_bytes": meminfo_kib("MemAvailable") * 1024,
             })
         );
+    }
+
+    #[test]
+    #[ignore = "GB10 CUDA GPU verification: lifetime-free in-place Generator crossing turns and guards"]
+    fn grouped_gpu_inplace_generator_crossing_turns_and_guards() {
+        let fixture = build_hybrid_generator_model(2048);
+        let opts_short = TurnOptions {
+            enable_thinking: false,
+            tools_enabled: false,
+            max_new_tokens: 4,
+        };
+        let opts_long = TurnOptions {
+            enable_thinking: false,
+            tools_enabled: false,
+            max_new_tokens: 10,
+        };
+        let hist_a1 = History {
+            system: "resident alpha".into(),
+            rendered_system: None,
+            messages: vec![Message::User("alpha turn one prompt".into())],
+        };
+        let hist_a2 = History {
+            system: "resident alpha".into(),
+            rendered_system: None,
+            messages: vec![
+                Message::User("alpha turn one prompt".into()),
+                Message::Assistant {
+                    reasoning: String::new(),
+                    answer: "alpha reply one".into(),
+                    tool_calls: Vec::new(),
+                },
+                Message::User("alpha turn two follow up".into()),
+            ],
+        };
+        let hist_b1 = History {
+            system: "resident beta".into(),
+            rendered_system: None,
+            messages: vec![Message::User("beta long prompt ".repeat(40))],
+        };
+
+        // Serial reference on independent sessions over the same model.
+        let mut ref_gen_a = Generator::new(
+            Session::from_device_model(fixture.model.clone(), fixture.limits).unwrap(),
+        )
+        .unwrap();
+        let ref_a1 = ref_gen_a.turn(&hist_a1, opts_short, || false);
+        let ref_a2 = ref_gen_a.turn(&hist_a2, opts_short, || false);
+        let mut ref_gen_b = Generator::new(
+            Session::from_device_model(fixture.model.clone(), fixture.limits).unwrap(),
+        )
+        .unwrap();
+        let ref_b1 = ref_gen_b.turn(&hist_b1, opts_long, || false);
+        assert_ne!(ref_a1.emitted_ids, ref_b1.emitted_ids);
+        assert_ne!(ref_a1.emitted_ids, ref_a2.emitted_ids);
+
+        // Live Vec<Generator> exercising dynamic late arrival, active-turn guards,
+        // crossing non-LIFO turn lifetimes, and clean cancellation.
+        let mut gens = vec![
+            Generator::new(
+                Session::from_device_model(fixture.model.clone(), fixture.limits).unwrap(),
+            )
+            .unwrap(),
+        ];
+        assert!(!gens[0].has_active_grouped_turn());
+        assert!(gens[0].as_grouped_step().is_none());
+
+        gens[0]
+            .start_grouped_turn_chunked(&hist_a1, opts_short, 256, || false)
+            .unwrap();
+        assert!(gens[0].has_active_grouped_turn());
+        assert!(gens[0].is_grouped_turn_prefilling());
+        assert!(gens[0].as_grouped_step().is_none());
+
+        // Guard checks while A1 is active: all conflicting entrypoints reject unchanged.
+        assert!(
+            gens[0]
+                .start_grouped_turn_chunked(&hist_a2, opts_short, 256, || false)
+                .is_err()
+        );
+        assert!(matches!(
+            gens[0].prepare_history_replacement(&hist_a2, opts_short),
+            ReplacementOutcome::RejectedUnchanged { .. }
+        ));
+        assert!(matches!(
+            gens[0].turn(&hist_a2, opts_short, || false).completion.stop,
+            StopReason::Error(_)
+        ));
+        assert!(matches!(
+            gens[0]
+                .begin_grouped_turn(&hist_a2, opts_short, || false)
+                .into_output()
+                .unwrap()
+                .completion
+                .stop,
+            StopReason::Error(_)
+        ));
+        // A1 remained completely intact after all rejected calls.
+        assert!(gens[0].is_grouped_turn_prefilling());
+
+        while gens[0].is_grouped_turn_prefilling() {
+            gens[0].step_grouped_prefill_chunk(|| false);
+        }
+        assert!(gens[0].is_grouped_turn_ready_to_decode());
+
+        // Step A1 once, then dynamically append Resident B to `gens` while A1 is mid-decode.
+        {
+            let mut steps: Vec<_> = gens
+                .iter_mut()
+                .filter_map(Generator::as_grouped_step)
+                .collect();
+            assert_eq!(steps.len(), 1);
+            step_grouped(&mut steps, |_| false).unwrap();
+        }
+        gens.push(
+            Generator::new(
+                Session::from_device_model(fixture.model.clone(), fixture.limits).unwrap(),
+            )
+            .unwrap(),
+        );
+        gens[1]
+            .start_grouped_turn_chunked(&hist_b1, opts_long, 256, || false)
+            .unwrap();
+        assert!(gens[1].is_grouped_turn_prefilling());
+
+        // Interleave B1's prefill chunks with A1's decode, then start A2 while B1 is still decoding.
+        let mut out_a1 = None;
+        let mut out_a2 = None;
+        let mut out_b1 = None;
+        let mut started_a2 = false;
+        let mut n2_dispatches = 0usize;
+
+        while out_a2.is_none() || out_b1.is_none() {
+            // Advance at most one prefill chunk per tick, then step all ready turns together.
+            if let Some(prefiller) = gens.iter_mut().find(|g| g.is_grouped_turn_prefilling()) {
+                prefiller.step_grouped_prefill_chunk(|| false);
+            }
+            let mut steps: Vec<_> = gens
+                .iter_mut()
+                .filter_map(Generator::as_grouped_step)
+                .collect();
+            if !steps.is_empty() {
+                let outcome = step_grouped(&mut steps, |_| false).unwrap();
+                if outcome.dispatched >= 2 {
+                    n2_dispatches += 1;
+                }
+            }
+            if out_a1.is_none() {
+                if let Some(out) = gens[0].take_grouped_turn_output() {
+                    out_a1 = Some(out);
+                    assert!(
+                        !gens[1].is_grouped_turn_finished(),
+                        "A1 must finish while B1 is still active to exercise crossing lifetimes"
+                    );
+                    // Start A2 while B1 is STILL decoding.
+                    gens[0]
+                        .start_grouped_turn_chunked(&hist_a2, opts_short, 256, || false)
+                        .unwrap();
+                    started_a2 = true;
+                }
+            } else if started_a2 && out_a2.is_none() {
+                if let Some(out) = gens[0].take_grouped_turn_output() {
+                    out_a2 = Some(out);
+                }
+            }
+            if out_b1.is_none() {
+                if let Some(out) = gens[1].take_grouped_turn_output() {
+                    out_b1 = Some(out);
+                }
+            }
+        }
+
+        let out_a1 = out_a1.unwrap();
+        let out_a2 = out_a2.unwrap();
+        let out_b1 = out_b1.unwrap();
+        assert!(n2_dispatches > 0, "must have dispatched grouped N=2 steps");
+        assert_eq!(out_a1.emitted_ids, ref_a1.emitted_ids);
+        assert_eq!(out_a2.emitted_ids, ref_a2.emitted_ids);
+        assert_eq!(out_b1.emitted_ids, ref_b1.emitted_ids);
+        assert_eq!(
+            out_a1.completion.partial.answer,
+            ref_a1.completion.partial.answer
+        );
+        assert_eq!(
+            out_a2.completion.partial.answer,
+            ref_a2.completion.partial.answer
+        );
+        assert_eq!(
+            out_b1.completion.partial.answer,
+            ref_b1.completion.partial.answer
+        );
+
+        // Verify cancel_grouped_turn cleanly cancels an active turn and clears the slot.
+        gens[0]
+            .start_grouped_turn_chunked(&hist_a1, opts_long, 256, || false)
+            .unwrap();
+        let cancelled = gens[0].cancel_grouped_turn().unwrap();
+        assert_eq!(cancelled.completion.stop, StopReason::Cancelled);
+        assert!(!gens[0].has_active_grouped_turn());
+        assert_eq!(gens[0].session().status(), Status::Ready);
     }
 }
