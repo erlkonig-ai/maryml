@@ -207,6 +207,18 @@ pub(super) struct KvSegment {
     rows: usize,
 }
 
+#[cfg(test)]
+impl KvSegment {
+    pub(super) fn diagnostic_handles(&self) -> [&Handle; 4] {
+        [
+            &self.keys.codes,
+            &self.keys.scales,
+            &self.values.codes,
+            &self.values.scales,
+        ]
+    }
+}
+
 /// Sealed NVFP4 K/V rows as a chain of immutable segments covering `[0, rows)`.
 /// Nested boundaries share all prior `Arc<KvSegment>`s with zero duplicate KV
 /// rows. Never writable through a Session. The exact uploaded projection owner
@@ -221,6 +233,28 @@ impl KvPrefix {
     #[cfg(test)]
     pub(super) fn segments(&self) -> &[Arc<KvSegment>] {
         &self.segments
+    }
+
+    pub(super) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub(super) fn same_weights(&self, weights: &Arc<Weights>) -> bool {
+        Arc::ptr_eq(&self.weights, weights)
+    }
+
+    /// True iff `self` strictly extends `earlier` on the exact same uploaded
+    /// weights, sharing every segment of `earlier` by `Arc::ptr_eq`.
+    pub(super) fn extends(&self, earlier: &Self) -> bool {
+        Arc::ptr_eq(&self.weights, &earlier.weights)
+            && !earlier.segments.is_empty()
+            && earlier.segments.len() < self.segments.len()
+            && earlier.rows < self.rows
+            && earlier
+                .segments
+                .iter()
+                .zip(&self.segments)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
     }
 
     pub(super) fn segment_lengths(&self) -> Vec<usize> {
@@ -836,6 +870,22 @@ impl Attention {
         self.sequence.reset(|| {
             cubecl::future::block_on(client.sync()).map_err(|e| format!("attention reset: {e:?}"))
         })
+    }
+    /// Test-only inspection of the active sealed KV prefix, if any.
+    #[cfg(test)]
+    pub(super) fn diagnostic_prefix(&self) -> Option<&Arc<KvPrefix>> {
+        self.prefix.as_ref()
+    }
+    /// Test-only inspection of private tail KV buffer handles
+    /// `[key codes, key scales, value codes, value scales]`.
+    #[cfg(test)]
+    pub(super) fn diagnostic_private_handles(&self) -> [&Handle; 4] {
+        [
+            &self.keys.codes,
+            &self.keys.scales,
+            &self.values.codes,
+            &self.values.scales,
+        ]
     }
     /// Test-only committed readback, `[key codes, key scales, value codes,
     /// value scales]` of every committed row; never exports uninitialized tail.

@@ -789,14 +789,14 @@ impl<S: BlobStoreGet> Session<S> {
     /// Sharing does not certify CUDA health or drain another failed Session;
     /// a lost device context may affect every Session using this model.
     pub fn from_device_model(model: Arc<DeviceModel<S>>, limits: Limits) -> Result<Self> {
-        Self::from_state(model, limits, None, None, 0)
+        Self::from_state(model, limits, None, Vec::new(), None)
     }
     fn from_state(
         model: Arc<DeviceModel<S>>,
         limits: Limits,
         seed: Option<(Arc<[u32]>, Arc<[RenderedImageSpan]>, Vec<usize>)>,
-        prefix: Option<Arc<Prefix<S>>>,
-        max_boundaries: usize,
+        prefixes: Vec<Arc<Prefix<S>>>,
+        seal_budget: Option<usize>,
     ) -> Result<Self> {
         validate_config(&model.config, limits)?;
         prefix::validate_initial(
@@ -804,22 +804,41 @@ impl<S: BlobStoreGet> Session<S> {
             limits,
             seed.as_ref()
                 .map(|(ids, imgs, seals)| (ids.as_ref(), imgs.as_ref(), seals.as_slice())),
-            prefix.as_deref(),
-            max_boundaries,
+            &prefixes,
+            seal_budget,
         )?;
-        let required = if let Some(p) = &prefix {
-            let segs = p.segment_lengths().len();
-            add(
-                resident_payload(&model.config, limits)?.private,
-                transient_bytes(&model.config, limits, segs)?,
-            )?
+        let max_boundaries = seal_budget.unwrap_or(0);
+        let deepest = prefixes.last().cloned();
+        let required = if let Some(p) = &deepest {
+            let deepest_segs = p.segment_lengths().len();
+            if seal_budget.is_none() {
+                add(
+                    resident_payload(&model.config, limits)?.private,
+                    transient_bytes(&model.config, limits, deepest_segs)?,
+                )?
+            } else {
+                let extra_forward = max_boundaries - prefixes.len();
+                let working_segs = deepest_segs
+                    .saturating_add(extra_forward)
+                    .min(limits.capacity);
+                let base = add(
+                    resident_payload(&model.config, limits)?.private,
+                    transient_bytes(&model.config, limits, working_segs)?,
+                )?;
+                let extra = max_boundaries
+                    .checked_mul(prefix::boundary_bytes(&model.config)?)
+                    .ok_or("session boundary byte overflow")?;
+                add(base, extra)?
+            }
         } else {
             session_requirement(&model.config, limits, max_boundaries)?
         };
         source::fits(required, source::allocatable_bytes(&model.device)?)?;
-        let reseedable = max_boundaries > 0;
+        let reseedable = seal_budget.is_some_and(|b| b > 0);
         let priced_boundaries = max_boundaries;
-        let stream = prefix.as_ref().map_or_else(StreamId::current, |p| p.stream);
+        let stream = deepest
+            .as_ref()
+            .map_or_else(StreamId::current, |p| p.stream);
         stream.executes(|| {
             // KV and state at their own sizes, not in quarter-device pages.
             let layers = crate::nn::exact_alloc::exact(&model.client, || -> Result<Vec<Layer>> {
@@ -828,7 +847,7 @@ impl<S: BlobStoreGet> Session<S> {
                     let mixer = match &layer.mixer {
                         MixerWeights::Mamba(weights) => Mixer::Mamba(Mamba {
                             weights: weights.clone(),
-                            committed: prefix.as_ref().and_then(|p| p.mamba(index)),
+                            committed: deepest.as_ref().and_then(|p| p.mamba(index)),
                             staged: None,
                         }),
                         MixerWeights::Attention(weights) => {
@@ -836,7 +855,7 @@ impl<S: BlobStoreGet> Session<S> {
                             if let Some((_, _, seals)) = &seed {
                                 al.capacity = seals[0];
                             }
-                            Mixer::Attention(if let Some(p) = &prefix {
+                            Mixer::Attention(if let Some(p) = &deepest {
                                 attention::Attention::from_prefix(
                                     weights.clone(),
                                     p.attention(index)?,
@@ -858,16 +877,16 @@ impl<S: BlobStoreGet> Session<S> {
                 }
                 Ok(layers)
             })?;
-            let committed = prefix.as_ref().map_or_else(Vec::new, |p| p.ids.to_vec());
-            let committed_images = prefix.as_ref().map_or_else(Vec::new, |p| p.images.to_vec());
-            let logits = prefix.as_ref().map_or_else(Vec::new, |p| p.logits.to_vec());
+            let committed = deepest.as_ref().map_or_else(Vec::new, |p| p.ids.to_vec());
+            let committed_images = deepest
+                .as_ref()
+                .map_or_else(Vec::new, |p| p.images.to_vec());
+            let logits = deepest
+                .as_ref()
+                .map_or_else(Vec::new, |p| p.logits.to_vec());
             let (seed, seed_images, pending_seals) = match seed {
                 Some((ids, imgs, seals)) => (Some(ids), Some(imgs), seals),
                 None => (None, None, Vec::new()),
-            };
-            let prefixes = match prefix {
-                Some(p) => vec![p],
-                None => Vec::new(),
             };
             let session = Self {
                 model,

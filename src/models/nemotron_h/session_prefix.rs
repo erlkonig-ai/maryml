@@ -265,30 +265,139 @@ pub(super) fn validate_seed_boundaries(
     Ok(())
 }
 
+pub(super) fn validate_prefixes<S>(
+    model: &Arc<DeviceModel<S>>,
+    l: Limits,
+    prefixes: &[Arc<Prefix<S>>],
+    seal_budget: Option<usize>,
+) -> Result<()> {
+    if prefixes.is_empty() {
+        return Err("forked session requires at least one saved prefix".into());
+    }
+    match seal_budget {
+        None => {
+            if prefixes.len() != 1 {
+                return Err("unbudgeted prefix fork requires exactly one prefix".into());
+            }
+        }
+        Some(max_boundaries) => {
+            if max_boundaries < prefixes.len() || max_boundaries > l.capacity {
+                return Err("boundary budget must be in prefixes.len()..=capacity".into());
+            }
+        }
+    }
+    let stream = prefixes[0].stream;
+    let mut prev: Option<&Prefix<S>> = None;
+    for prefix in prefixes {
+        if !prefix.compatible_with(model) {
+            return Err("prefix exact model owner differs".into());
+        }
+        if prefix.stream != stream {
+            return Err("retained prefixes must share the same origin stream".into());
+        }
+        let len = prefix.ids.len();
+        if len == 0
+            || len > l.capacity
+            || prefix
+                .ids
+                .iter()
+                .any(|&id| id as usize >= model.config.vocab_size)
+        {
+            return Err("empty/oversized prefix or invalid token ID".into());
+        }
+        if prefix.logits.len() != model.config.vocab_size {
+            return Err("prefix logits extent differs from model vocabulary".into());
+        }
+        validate_image_spans(&prefix.ids, &prefix.images, !prefix.images.is_empty())?;
+        if prefix.layers.len() != model.layers.len() {
+            return Err("prefix layer count differs from model".into());
+        }
+        let mut expected_segments: Option<Vec<usize>> = None;
+        for (layer_weights, boundary) in model.layers.iter().zip(&prefix.layers) {
+            match (&layer_weights.mixer, boundary) {
+                (MixerWeights::Mamba(_), Boundary::Mamba(state)) => {
+                    if state.attended() != len {
+                        return Err("prefix Mamba boundary differs from token length".into());
+                    }
+                }
+                (MixerWeights::Attention(w), Boundary::Attention(kv)) => {
+                    let seg_lens = kv.segment_lengths();
+                    let seg_sum = seg_lens.iter().try_fold(0usize, |acc, &r| {
+                        (r > 0).then(|| acc.checked_add(r)).flatten()
+                    });
+                    if !kv.same_weights(w)
+                        || seg_lens.is_empty()
+                        || kv.rows() != len
+                        || seg_sum != Some(len)
+                    {
+                        return Err("prefix attention KV owner or extent differs".into());
+                    }
+                    match &expected_segments {
+                        Some(expected) if expected != &seg_lens => {
+                            return Err(
+                                "prefix attention segment layout differs across layers".into()
+                            );
+                        }
+                        None => expected_segments = Some(seg_lens),
+                        _ => {}
+                    }
+                }
+                (MixerWeights::Moe(_), Boundary::Stateless) => {}
+                _ => return Err("prefix layer kind differs from model".into()),
+            }
+        }
+        if let Some(earlier) = prev {
+            if len <= earlier.ids.len() {
+                return Err("retained prefixes must have strictly ascending token lengths".into());
+            }
+            if !prefix.ids.starts_with(&earlier.ids) {
+                return Err("retained prefixes must share exact token prefix ancestry".into());
+            }
+            if !image_spans_match_prefix(&prefix.images, earlier.ids.len(), &earlier.images) {
+                return Err("retained prefixes must have consistent monotonic image spans".into());
+            }
+            for (index, layer_weights) in model.layers.iter().enumerate() {
+                if matches!(layer_weights.mixer, MixerWeights::Attention(_)) {
+                    let earlier_kv = earlier.attention(index)?;
+                    let current_kv = prefix.attention(index)?;
+                    if !current_kv.extends(&earlier_kv) {
+                        return Err(
+                            "retained prefixes must share monotonic KvPrefix segment ancestry"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        prev = Some(prefix);
+    }
+    Ok(())
+}
+
 pub(super) fn validate_initial<S>(
     model: &Arc<DeviceModel<S>>,
     l: Limits,
     seed: Option<(&[u32], &[RenderedImageSpan], &[usize])>,
-    prefix: Option<&Prefix<S>>,
-    max_boundaries: usize,
+    prefixes: &[Arc<Prefix<S>>],
+    seal_budget: Option<usize>,
 ) -> Result<()> {
-    if max_boundaries > l.capacity {
-        return Err("boundary budget exceeds session capacity".into());
+    if seed.is_some() && !prefixes.is_empty() {
+        return Err("initial state cannot specify both a seed and retained prefixes".into());
+    }
+    if let Some(max_boundaries) = seal_budget {
+        if max_boundaries > l.capacity {
+            return Err("boundary budget exceeds session capacity".into());
+        }
     }
     if let Some((ids, imgs, seals)) = seed {
         validate_seed_boundaries(&model.config, l, ids, imgs, seals)?;
+        let max_boundaries = seal_budget.unwrap_or(0);
         if max_boundaries < seals.len() {
             return Err("boundary budget smaller than initial seed boundaries".into());
         }
     }
-    if let Some(p) = prefix {
-        if seed.is_some()
-            || max_boundaries > 0
-            || !p.compatible_with(model)
-            || p.ids.len() > l.capacity
-        {
-            return Err("prefix exact model owner or capacity differs".into());
-        }
+    if !prefixes.is_empty() {
+        validate_prefixes(model, l, prefixes, seal_budget)?;
     }
     Ok(())
 }
@@ -477,7 +586,7 @@ impl<S: BlobStoreGet> Session<S> {
         if max_boundaries == 0 || max_boundaries > limits.capacity {
             return Err("boundary budget must be in 1..=capacity".into());
         }
-        Self::from_state(model, limits, None, None, max_boundaries)
+        Self::from_state(model, limits, None, Vec::new(), Some(max_boundaries))
     }
 
     pub fn from_device_model_seed(
@@ -511,8 +620,8 @@ impl<S: BlobStoreGet> Session<S> {
             model,
             limits,
             Some((Arc::from(ids), Arc::from([]), seals.to_vec())),
-            None,
-            max_boundaries,
+            Vec::new(),
+            Some(max_boundaries),
         )
     }
 
@@ -558,19 +667,49 @@ impl<S: BlobStoreGet> Session<S> {
             model,
             limits,
             Some((Arc::from(ids), Arc::from(images), seals.to_vec())),
-            None,
-            max_boundaries,
+            Vec::new(),
+            Some(max_boundaries),
         )
     }
 
     /// Exact same uploaded model/client/device and native execution profile.
     /// Forks use the sealed origin stream, not concurrent kernel scheduling.
+    /// Retains one fixed prefix without a reseal budget (`priced_boundaries() == 0`).
     pub fn from_prefix(
         model: Arc<DeviceModel<S>>,
         prefix: Arc<Prefix<S>>,
         limits: Limits,
     ) -> Result<Self> {
-        Self::from_state(model, limits, None, Some(prefix), 0)
+        Self::from_state(model, limits, None, vec![prefix], None)
+    }
+
+    /// Fork a Session from an ordered stack of nested sealed prefixes on the
+    /// exact same uploaded model and origin stream, admitting a reseal budget
+    /// equal to `prefixes.len()` so partial edits can restore the deepest
+    /// matching retained boundary and reseal forward in place.
+    pub fn from_prefixes(
+        model: Arc<DeviceModel<S>>,
+        prefixes: &[Arc<Prefix<S>>],
+        limits: Limits,
+    ) -> Result<Self> {
+        Self::from_prefixes_with_budget(model, prefixes, limits, prefixes.len())
+    }
+
+    /// [`Self::from_prefixes`] admitting an explicit `max_boundaries` reseal
+    /// budget (`prefixes.len()..=limits.capacity`). Validates non-empty slice,
+    /// exact model/stream ownership, strictly ascending token prefixes,
+    /// monotonic `KvPrefix` segment ancestry, and consistent image spans before
+    /// allocating any device memory.
+    pub fn from_prefixes_with_budget(
+        model: Arc<DeviceModel<S>>,
+        prefixes: &[Arc<Prefix<S>>],
+        limits: Limits,
+        max_boundaries: usize,
+    ) -> Result<Self> {
+        if prefixes.is_empty() {
+            return Err("forked session requires at least one saved prefix".into());
+        }
+        Self::from_state(model, limits, None, prefixes.to_vec(), Some(max_boundaries))
     }
 
     pub fn saved_prefix(&self) -> Option<&Arc<Prefix<S>>> {
