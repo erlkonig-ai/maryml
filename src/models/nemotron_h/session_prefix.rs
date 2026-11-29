@@ -1,5 +1,7 @@
-//! One explicit, immutable hybrid checkpoint. No lookup catalogue, eviction or
-//! cross-process identity. Tokens and exact uploaded ownership decide reuse.
+//! Explicit, immutable hybrid checkpoints arranged as a nested prefix stack.
+//! No lookup catalogue, eviction or cross-process identity. Tokens, image spans,
+//! and exact uploaded ownership decide reuse. Nested boundaries share all prior
+//! sealed `Arc<KvSegment>` chunks with zero duplicate KV rows.
 use super::*;
 
 pub(super) enum Boundary {
@@ -45,20 +47,34 @@ impl<S> Prefix<S> {
             _ => Err("prefix layer kind differs".into()),
         }
     }
+    pub(super) fn segment_lengths(&self) -> Vec<usize> {
+        for layer in &self.layers {
+            if let Boundary::Attention(kv) = layer {
+                return kv.segment_lengths();
+            }
+        }
+        if self.ids.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.ids.len()]
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrefixOwnership {
+    pub boundary_count: usize,
     pub prefix_tokens: usize,
     pub shared_kv_bytes: usize,
     pub private_kv_bytes: usize,
     pub shared_mamba_bytes: usize,
     pub private_mamba_bytes: usize,
+    pub shared_logits_bytes: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrefixAllocation {
-    pub seed: PrefillAllocation,
+    pub segments: Vec<PrefillAllocation>,
     pub suffix: Option<PrefillAllocation>,
     /// Logical payload after private advancement; excludes fixed weights (the
     /// expert bank included), temporary allocations and allocator/runtime overhead.
@@ -76,83 +92,201 @@ pub(super) fn mamba_bytes(c: &TextConfig) -> Result<usize> {
     )
     .ok_or("prefix Mamba byte overflow".into())
 }
-fn ownership(c: &TextConfig, l: Limits, prefix: usize) -> Result<PrefixOwnership> {
-    if prefix == 0 || prefix > l.capacity {
-        return Err("prefix outside context capacity".into());
-    }
-    let row = c
-        .layers_block_type
+
+pub(super) fn logits_bytes(c: &TextConfig) -> Result<usize> {
+    bytes(&[c.vocab_size], 4)
+}
+
+pub(super) fn boundary_bytes(c: &TextConfig) -> Result<usize> {
+    add(mamba_bytes(c)?, logits_bytes(c)?)
+}
+
+fn images_clean_at(imgs: &[RenderedImageSpan], boundary: usize) -> bool {
+    imgs.iter().all(|span| {
+        span.start >= boundary
+            || span
+                .start
+                .checked_add(span.len)
+                .is_some_and(|end| end <= boundary)
+    })
+}
+
+fn kv_row_bytes(c: &TextConfig) -> Result<usize> {
+    c.layers_block_type
         .iter()
         .filter(|k| matches!(k, LayerKind::Attention))
         .count()
         .checked_mul(attention::KV_ROW_BYTES)
-        .ok_or("prefix KV row overflow")?;
+        .ok_or("prefix KV row overflow".into())
+}
+
+fn ownership(c: &TextConfig, l: Limits, seals: &[usize]) -> Result<PrefixOwnership> {
+    if seals.is_empty() {
+        return Err("prefix requires at least one boundary".into());
+    }
+    let mut prev = 0usize;
+    for &seal in seals {
+        if seal <= prev || seal > l.capacity {
+            return Err("prefix boundaries must be strictly increasing within capacity".into());
+        }
+        prev = seal;
+    }
+    let prefix = prev;
+    let boundary_count = seals.len();
+    let row = kv_row_bytes(c)?;
+    let one_mamba = mamba_bytes(c)?;
+    let one_logits = logits_bytes(c)?;
     Ok(PrefixOwnership {
+        boundary_count,
         prefix_tokens: prefix,
         shared_kv_bytes: prefix.checked_mul(row).ok_or("prefix KV overflow")?,
         private_kv_bytes: (l.capacity - prefix)
             .checked_mul(row)
             .ok_or("suffix KV overflow")?,
-        shared_mamba_bytes: mamba_bytes(c)?,
-        private_mamba_bytes: if prefix == l.capacity {
-            0
-        } else {
-            mamba_bytes(c)?
-        },
+        shared_mamba_bytes: boundary_count
+            .checked_mul(one_mamba)
+            .ok_or("prefix Mamba overflow")?,
+        private_mamba_bytes: if prefix == l.capacity { 0 } else { one_mamba },
+        shared_logits_bytes: boundary_count
+            .checked_mul(one_logits)
+            .ok_or("prefix logits overflow")?,
     })
 }
 
-/// The two actual prefill spans, with exact multi-run scratch for the suffix.
-/// The complete-model resident allowance must still admit the model.
-/// Retaining Mamba for restore is additional shared payload.
+/// Every actual sealed segment span plus optional suffix span, with exact
+/// multi-run attention scratch (`k + 1` runs after `k` segments). The
+/// complete-model resident allowance must still admit the model. Each retained
+/// boundary adds Mamba state + logits bytes and 0 extra KV bytes.
 pub fn prefix_admission(
     c: &TextConfig,
     l: Limits,
     prompt: usize,
-    prefix: usize,
+    seals: &[usize],
 ) -> Result<PrefixAllocation> {
     validate_config(c, l)?;
     resident_ownership(c, l)?;
-    if prefix == 0 || prefix > prompt || prompt > l.capacity {
+    if prompt == 0 || prompt > l.capacity || seals.is_empty() {
         return Err("prefix/prompt outside context capacity".into());
     }
+    let mut segments = Vec::with_capacity(seals.len());
+    let mut prefix_segments = Vec::with_capacity(seals.len());
+    let mut prev = 0usize;
+    for &seal in seals {
+        if seal <= prev || seal > prompt {
+            return Err("seal boundaries must be strictly increasing within prompt".into());
+        }
+        let seg_len = seal - prev;
+        segments.push(prefill::admission_with_prefix(
+            c,
+            l,
+            prev,
+            seg_len,
+            &prefix_segments,
+        )?);
+        prefix_segments.push(seg_len);
+        prev = seal;
+    }
+    let suffix = if prompt == prev {
+        None
+    } else {
+        Some(prefill::admission_with_prefix(
+            c,
+            l,
+            prev,
+            prompt - prev,
+            &prefix_segments,
+        )?)
+    };
     Ok(PrefixAllocation {
-        seed: prefill::admission(c, l, 0, prefix)?,
-        suffix: if prompt == prefix {
-            None
-        } else {
-            Some(prefill::admission_with_prefix(
-                c,
-                l,
-                prefix,
-                prompt - prefix,
-                prefix,
-            )?)
-        },
-        after_advance: ownership(c, l, prefix)?,
+        segments,
+        suffix,
+        after_advance: ownership(c, l, seals)?,
     })
 }
 
-pub(super) fn validate_seed(c: &TextConfig, l: Limits, ids: Option<&[u32]>) -> Result<()> {
-    if let Some(ids) = ids {
-        if ids.is_empty()
-            || ids.len() > l.capacity
-            || ids.iter().any(|&id| id as usize >= c.vocab_size)
-        {
-            return Err("empty/oversized prefix or invalid token ID".into());
+fn admit_forward_seals(
+    c: &TextConfig,
+    l: Limits,
+    prompt: usize,
+    restored_tokens: usize,
+    existing_segments: &[usize],
+    forward: &[usize],
+) -> Result<()> {
+    validate_config(c, l)?;
+    resident_ownership(c, l)?;
+    if prompt == 0 || prompt > l.capacity || forward.is_empty() {
+        return Err("forward seals outside context capacity".into());
+    }
+    let mut sim_segments = existing_segments.to_vec();
+    let mut prev = restored_tokens;
+    for &seal in forward {
+        if seal <= prev || seal > prompt {
+            return Err("forward seals must be strictly increasing within prompt".into());
         }
+        let seg_len = seal - prev;
+        prefill::admission_with_prefix(c, l, prev, seg_len, &sim_segments)?;
+        sim_segments.push(seg_len);
+        prev = seal;
+    }
+    if prompt > prev {
+        prefill::admission_with_prefix(c, l, prev, prompt - prev, &sim_segments)?;
     }
     Ok(())
 }
+
+pub(super) fn validate_seed_boundaries(
+    c: &TextConfig,
+    l: Limits,
+    ids: &[u32],
+    imgs: &[RenderedImageSpan],
+    seals: &[usize],
+) -> Result<()> {
+    if ids.is_empty() || ids.len() > l.capacity || ids.iter().any(|&id| id as usize >= c.vocab_size)
+    {
+        return Err("empty/oversized prefix or invalid token ID".into());
+    }
+    validate_image_spans(ids, imgs, !imgs.is_empty())?;
+    if seals.is_empty() {
+        return Err("prepared prefix requires at least one seal boundary".into());
+    }
+    let mut prev = 0usize;
+    for &seal in seals {
+        if seal <= prev || seal > ids.len() {
+            return Err("seal boundaries must be strictly increasing within seed".into());
+        }
+        if !images_clean_at(imgs, seal) {
+            return Err("image span crosses prepared prefix seal boundary".into());
+        }
+        prev = seal;
+    }
+    if prev != ids.len() {
+        return Err("last seal boundary must equal seed token length".into());
+    }
+    Ok(())
+}
+
 pub(super) fn validate_initial<S>(
     model: &Arc<DeviceModel<S>>,
     l: Limits,
-    seed: Option<&[u32]>,
+    seed: Option<(&[u32], &[RenderedImageSpan], &[usize])>,
     prefix: Option<&Prefix<S>>,
+    max_boundaries: usize,
 ) -> Result<()> {
-    validate_seed(&model.config, l, seed)?;
+    if max_boundaries > l.capacity {
+        return Err("boundary budget exceeds session capacity".into());
+    }
+    if let Some((ids, imgs, seals)) = seed {
+        validate_seed_boundaries(&model.config, l, ids, imgs, seals)?;
+        if max_boundaries < seals.len() {
+            return Err("boundary budget smaller than initial seed boundaries".into());
+        }
+    }
     if let Some(p) = prefix {
-        if seed.is_some() || !p.compatible_with(model) || p.ids.len() > l.capacity {
+        if seed.is_some()
+            || max_boundaries > 0
+            || !p.compatible_with(model)
+            || p.ids.len() > l.capacity
+        {
             return Err("prefix exact model owner or capacity differs".into());
         }
     }
@@ -160,9 +294,33 @@ pub(super) fn validate_initial<S>(
 }
 
 impl<S: BlobStoreGet> Session<S> {
-    /// Cold source loading keeps the original fixed upload order. Only
-    /// P rows are reserved until that exact prefix completes; no eager full-C
-    /// KV allocation or large device copy precedes sealing.
+    /// Cold source loading admitting an explicit reseal boundary budget (up to
+    /// `max_boundaries` concurrently sealed boundaries) with no initial seed.
+    pub fn from_snapshot_with_seal_budget(
+        snapshot: Arc<ModelSnapshot<S>>,
+        source: Source,
+        layers: &[Id],
+        device: CudaDevice,
+        limits: Limits,
+        max_boundaries: usize,
+    ) -> Result<Self> {
+        if max_boundaries == 0 || max_boundaries > limits.capacity {
+            return Err("boundary budget must be in 1..=capacity".into());
+        }
+        source::load(
+            snapshot,
+            source,
+            layers,
+            device,
+            limits,
+            None,
+            max_boundaries,
+            #[cfg(test)]
+            |_, _, _| {},
+        )
+    }
+
+    /// Cold source loading with a single prepared prefix boundary at `ids.len()`.
     pub fn from_snapshot_seed(
         snapshot: Arc<ModelSnapshot<S>>,
         source: Source,
@@ -174,17 +332,64 @@ impl<S: BlobStoreGet> Session<S> {
         if ids.is_empty() || ids.len() > limits.capacity {
             return Err("empty/oversized prepared prefix".into());
         }
+        Self::from_snapshot_seeds(snapshot, source, layers, device, limits, ids, &[ids.len()])
+    }
+
+    /// Cold source loading with multiple strictly-increasing sealed boundaries
+    /// inside `ids` (the last boundary must equal `ids.len()`). Only `seals[0]`
+    /// KV rows are reserved until the first boundary seals; each subsequent
+    /// segment allocates exact delta rows with zero duplicate KV.
+    pub fn from_snapshot_seeds(
+        snapshot: Arc<ModelSnapshot<S>>,
+        source: Source,
+        layers: &[Id],
+        device: CudaDevice,
+        limits: Limits,
+        ids: &[u32],
+        seals: &[usize],
+    ) -> Result<Self> {
+        Self::from_snapshot_seeds_with_budget(
+            snapshot,
+            source,
+            layers,
+            device,
+            limits,
+            ids,
+            seals,
+            seals.len(),
+        )
+    }
+
+    /// [`Self::from_snapshot_seeds`] admitting an explicit `max_boundaries`
+    /// budget (`>= seals.len()`) so later dynamic reseals can add more cover
+    /// levels without exceeding startup admission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_snapshot_seeds_with_budget(
+        snapshot: Arc<ModelSnapshot<S>>,
+        source: Source,
+        layers: &[Id],
+        device: CudaDevice,
+        limits: Limits,
+        ids: &[u32],
+        seals: &[usize],
+        max_boundaries: usize,
+    ) -> Result<Self> {
+        if ids.is_empty() || ids.len() > limits.capacity || seals.is_empty() {
+            return Err("empty/oversized prepared prefix".into());
+        }
         source::load(
             snapshot,
             source,
             layers,
             device,
             limits,
-            Some((Arc::from(ids), Arc::from([]))),
+            Some((Arc::from(ids), Arc::from([]), seals.to_vec())),
+            max_boundaries,
             #[cfg(test)]
             |_, _, _| {},
         )
     }
+
     pub fn from_snapshot_multimodal_seed(
         snapshot: Arc<ModelSnapshot<S>>,
         source: Source,
@@ -197,6 +402,57 @@ impl<S: BlobStoreGet> Session<S> {
         if ids.is_empty() || ids.len() > limits.capacity {
             return Err("empty/oversized prepared prefix".into());
         }
+        Self::from_snapshot_multimodal_seeds(
+            snapshot,
+            source,
+            layers,
+            device,
+            limits,
+            ids,
+            images,
+            &[ids.len()],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_snapshot_multimodal_seeds(
+        snapshot: Arc<ModelSnapshot<S>>,
+        source: Source,
+        layers: &[Id],
+        device: CudaDevice,
+        limits: Limits,
+        ids: &[u32],
+        images: &[RenderedImageSpan],
+        seals: &[usize],
+    ) -> Result<Self> {
+        Self::from_snapshot_multimodal_seeds_with_budget(
+            snapshot,
+            source,
+            layers,
+            device,
+            limits,
+            ids,
+            images,
+            seals,
+            seals.len(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_snapshot_multimodal_seeds_with_budget(
+        snapshot: Arc<ModelSnapshot<S>>,
+        source: Source,
+        layers: &[Id],
+        device: CudaDevice,
+        limits: Limits,
+        ids: &[u32],
+        images: &[RenderedImageSpan],
+        seals: &[usize],
+        max_boundaries: usize,
+    ) -> Result<Self> {
+        if ids.is_empty() || ids.len() > limits.capacity || seals.is_empty() {
+            return Err("empty/oversized prepared prefix".into());
+        }
         validate_image_spans(ids, images, true)?;
         source::load(
             snapshot,
@@ -204,34 +460,109 @@ impl<S: BlobStoreGet> Session<S> {
             layers,
             device,
             limits,
-            Some((Arc::from(ids), Arc::from(images))),
+            Some((Arc::from(ids), Arc::from(images), seals.to_vec())),
+            max_boundaries,
             #[cfg(test)]
             |_, _, _| {},
         )
     }
+
+    /// Fresh private Session over an uploaded model admitting up to
+    /// `max_boundaries` concurrently sealed boundaries with no initial seed.
+    pub fn from_device_model_with_seal_budget(
+        model: Arc<DeviceModel<S>>,
+        limits: Limits,
+        max_boundaries: usize,
+    ) -> Result<Self> {
+        if max_boundaries == 0 || max_boundaries > limits.capacity {
+            return Err("boundary budget must be in 1..=capacity".into());
+        }
+        Self::from_state(model, limits, None, None, max_boundaries)
+    }
+
     pub fn from_device_model_seed(
         model: Arc<DeviceModel<S>>,
         limits: Limits,
         ids: &[u32],
     ) -> Result<Self> {
-        validate_seed(&model.config, limits, Some(ids))?;
-        Self::from_state(model, limits, Some((Arc::from(ids), Arc::from([]))), None)
+        if ids.is_empty() || ids.len() > limits.capacity {
+            return Err("empty/oversized prepared prefix".into());
+        }
+        Self::from_device_model_seeds(model, limits, ids, &[ids.len()])
     }
+
+    pub fn from_device_model_seeds(
+        model: Arc<DeviceModel<S>>,
+        limits: Limits,
+        ids: &[u32],
+        seals: &[usize],
+    ) -> Result<Self> {
+        Self::from_device_model_seeds_with_budget(model, limits, ids, seals, seals.len())
+    }
+
+    pub fn from_device_model_seeds_with_budget(
+        model: Arc<DeviceModel<S>>,
+        limits: Limits,
+        ids: &[u32],
+        seals: &[usize],
+        max_boundaries: usize,
+    ) -> Result<Self> {
+        Self::from_state(
+            model,
+            limits,
+            Some((Arc::from(ids), Arc::from([]), seals.to_vec())),
+            None,
+            max_boundaries,
+        )
+    }
+
     pub fn from_device_model_multimodal_seed(
         model: Arc<DeviceModel<S>>,
         limits: Limits,
         ids: &[u32],
         images: &[RenderedImageSpan],
     ) -> Result<Self> {
-        validate_seed(&model.config, limits, Some(ids))?;
+        if ids.is_empty() || ids.len() > limits.capacity {
+            return Err("empty/oversized prepared prefix".into());
+        }
+        Self::from_device_model_multimodal_seeds(model, limits, ids, images, &[ids.len()])
+    }
+
+    pub fn from_device_model_multimodal_seeds(
+        model: Arc<DeviceModel<S>>,
+        limits: Limits,
+        ids: &[u32],
+        images: &[RenderedImageSpan],
+        seals: &[usize],
+    ) -> Result<Self> {
+        Self::from_device_model_multimodal_seeds_with_budget(
+            model,
+            limits,
+            ids,
+            images,
+            seals,
+            seals.len(),
+        )
+    }
+
+    pub fn from_device_model_multimodal_seeds_with_budget(
+        model: Arc<DeviceModel<S>>,
+        limits: Limits,
+        ids: &[u32],
+        images: &[RenderedImageSpan],
+        seals: &[usize],
+        max_boundaries: usize,
+    ) -> Result<Self> {
         validate_image_spans(ids, images, true)?;
         Self::from_state(
             model,
             limits,
-            Some((Arc::from(ids), Arc::from(images))),
+            Some((Arc::from(ids), Arc::from(images), seals.to_vec())),
             None,
+            max_boundaries,
         )
     }
+
     /// Exact same uploaded model/client/device and native execution profile.
     /// Forks use the sealed origin stream, not concurrent kernel scheduling.
     pub fn from_prefix(
@@ -239,26 +570,44 @@ impl<S: BlobStoreGet> Session<S> {
         prefix: Arc<Prefix<S>>,
         limits: Limits,
     ) -> Result<Self> {
-        Self::from_state(model, limits, None, Some(prefix))
+        Self::from_state(model, limits, None, Some(prefix), 0)
     }
+
     pub fn saved_prefix(&self) -> Option<&Arc<Prefix<S>>> {
-        (self.status == Status::Ready && self.seed.is_none())
-            .then_some(self.prefix.as_ref())
-            .flatten()
+        self.saved_prefixes().last()
     }
-    pub fn prefix_ownership(&self) -> Result<PrefixOwnership> {
-        let mut result = PrefixOwnership {
-            prefix_tokens: 0,
-            shared_kv_bytes: 0,
-            private_kv_bytes: 0,
-            shared_mamba_bytes: 0,
-            private_mamba_bytes: 0,
-        };
-        if let Some(prefix) = &self.prefix {
-            result = ownership(&self.model.config, self.limits, prefix.ids.len())?;
-            result.private_kv_bytes = 0;
-            result.private_mamba_bytes = 0;
+
+    pub fn saved_prefixes(&self) -> &[Arc<Prefix<S>>] {
+        if self.status == Status::Ready && self.publishing.is_none() {
+            &self.prefixes
+        } else {
+            &[]
         }
+    }
+
+    pub fn priced_boundaries(&self) -> usize {
+        self.priced_boundaries
+    }
+
+    pub fn prefix_ownership(&self) -> Result<PrefixOwnership> {
+        let row = kv_row_bytes(&self.model.config)?;
+        let one_mamba = mamba_bytes(&self.model.config)?;
+        let one_logits = logits_bytes(&self.model.config)?;
+        let boundary_count = self.prefixes.len();
+        let prefix_tokens = self.prefixes.last().map_or(0, |p| p.ids.len());
+        let mut result = PrefixOwnership {
+            boundary_count,
+            prefix_tokens,
+            shared_kv_bytes: prefix_tokens.checked_mul(row).ok_or("prefix KV overflow")?,
+            private_kv_bytes: 0,
+            shared_mamba_bytes: boundary_count
+                .checked_mul(one_mamba)
+                .ok_or("prefix Mamba overflow")?,
+            private_mamba_bytes: 0,
+            shared_logits_bytes: boundary_count
+                .checked_mul(one_logits)
+                .ok_or("prefix logits overflow")?,
+        };
         let c = mamba_config(&self.model.config).extents(1, 1)?;
         let state_bytes = add(bytes(&[c.conv], 2)?, bytes(&[c.recurrent], 4)?)?;
         for (index, layer) in self.layers.iter().enumerate() {
@@ -268,11 +617,10 @@ impl<S: BlobStoreGet> Session<S> {
                 }
                 Mixer::Mamba(m) => {
                     if let Some(state) = &m.committed {
-                        let shared = self
-                            .prefix
-                            .as_ref()
-                            .and_then(|p| p.mamba(index))
-                            .is_some_and(|boundary| Arc::ptr_eq(state, &boundary));
+                        let shared = self.prefixes.iter().any(|p| {
+                            p.mamba(index)
+                                .is_some_and(|boundary| Arc::ptr_eq(state, &boundary))
+                        });
                         if !shared {
                             result.private_mamba_bytes =
                                 add(result.private_mamba_bytes, state_bytes)?;
@@ -284,36 +632,48 @@ impl<S: BlobStoreGet> Session<S> {
         }
         Ok(result)
     }
+
     pub(super) fn observe_prefix(&self, outcome: &'static str, reused: usize) {
         if let Ok(bytes) = self.prefix_ownership() {
             // No IDs, prompt text or hashes. The fields describe only this
             // completed transition, not allocator reservation/physical fit.
             let _observation = tracing::info_span!(target: "mary.nemotron.progress", "native_prefix",
                 outcome, reused_prefix_tokens = reused, saved_prefix_tokens = bytes.prefix_tokens,
+                boundary_count = bytes.boundary_count,
                 shared_kv_bytes = bytes.shared_kv_bytes, private_kv_bytes = bytes.private_kv_bytes,
                 shared_mamba_bytes = bytes.shared_mamba_bytes, private_mamba_bytes = bytes.private_mamba_bytes,
+                shared_logits_bytes = bytes.shared_logits_bytes,
                 session_ready = self.status == Status::Ready).entered();
         }
     }
+
     // generation is a sibling of session; pub(super) here only reaches session.
     pub(in crate::models::nemotron_h) fn observe_reuse(&self) {
         if self.status == Status::Ready {
-            let outcome = if self.prefix.is_some() {
+            let outcome = if !self.prefixes.is_empty() {
                 "continued"
             } else if self.seed.is_some() {
                 "seed_pending"
             } else {
                 "no_saved_prefix"
             };
-            self.observe_prefix(outcome, self.prefix.as_ref().map_or(0, |p| p.ids.len()));
+            self.observe_prefix(outcome, self.prefixes.last().map_or(0, |p| p.ids.len()));
         }
     }
+
     pub(super) fn publish_seed_if_complete(&mut self) -> Result<()> {
-        let Some(seed) = self.seed.clone() else {
+        let Some(&target) = self.pending_seals.first() else {
             return Ok(());
         };
-        if self.committed.len() != seed.len() {
+        if self.committed.len() != target {
             return Ok(());
+        }
+        let seed = self
+            .seed
+            .clone()
+            .ok_or("pending seal missing prepared prefix tokens")?;
+        if seed.len() < target || self.committed.as_slice() != &seed[..target] {
+            return Err("committed tokens differ from prepared prefix boundary".into());
         }
         self.stream.executes(|| {
             if self.status != Status::Ready
@@ -322,7 +682,7 @@ impl<S: BlobStoreGet> Session<S> {
             {
                 return Err("prefix publication needs a completed hybrid boundary".into());
             }
-            self.check_boundary(seed.len())?;
+            self.check_boundary(target)?;
             self.status = Status::Poisoned;
             #[cfg(test)]
             if self.fault == Some(Fault::PrefixUpload) {
@@ -345,48 +705,108 @@ impl<S: BlobStoreGet> Session<S> {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let expected_images = self.seed_images.as_deref().unwrap_or(&[]);
-            if self.committed_images.as_slice() != expected_images {
+            let expected_images: Vec<RenderedImageSpan> = self
+                .seed_images
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .copied()
+                .filter(|span| span.start < target)
+                .collect();
+            if expected_images.iter().any(|span| {
+                span.start
+                    .checked_add(span.len)
+                    .is_none_or(|end| end > target)
+            }) || self.committed_images.as_slice() != expected_images.as_slice()
+            {
                 return Err("committed image spans differ from prepared prefix".into());
             }
             let prefix = Arc::new(Prefix {
                 model: self.model.clone(),
                 stream: self.stream,
-                ids: seed,
+                ids: Arc::from(&seed[..target]),
                 images: Arc::from(self.committed_images.as_slice()),
                 logits: Arc::from(self.logits.as_slice()),
                 layers,
             });
             // Retain sealed inputs even if private suffix allocation fails or
-            // unwinds. saved_prefix cannot expose an incomplete transition.
-            self.prefix = Some(prefix.clone());
+            // unwinds. saved_prefixes cannot expose an incomplete transition.
+            self.publishing = Some(prefix.clone());
+            let next_capacity = self
+                .pending_seals
+                .get(1)
+                .copied()
+                .unwrap_or(self.limits.capacity);
+            let next_limits = attention_limits(
+                &self.model.config,
+                Limits {
+                    capacity: next_capacity,
+                    ..self.limits
+                },
+            );
             for (index, layer) in self.layers.iter_mut().enumerate() {
                 if let Mixer::Attention(a) = &mut layer.mixer {
                     *a = attention::Attention::from_prefix(
                         a.weights.clone(),
                         prefix.attention(index)?,
-                        attention_limits(&self.model.config, self.limits),
+                        next_limits,
                     )?;
                 }
             }
             self.fence()?;
-            self.seed = None;
-            self.seed_images = None;
+            self.prefixes.push(prefix);
+            self.publishing = None;
+            self.pending_seals.remove(0);
+            if self.pending_seals.is_empty() {
+                self.seed = None;
+                self.seed_images = None;
+            }
             self.status = Status::Ready;
             self.observe_prefix("published", 0);
             Ok(())
         })
     }
 
-    /// Restore only the saved P boundary, never an inferred shorter prefix.
+    /// Restore the deepest saved boundary, never an inferred shorter prefix.
     /// Failure leaves the private owner poisoned and all uncertain operands
     /// retained. A fatal shared CUDA-context failure is not recovered here.
     pub fn restore_prefix(&mut self) -> Result<()> {
+        if self.publishing.is_some() || self.prefixes.is_empty() {
+            return Err("no successfully published prefix".into());
+        }
+        let index = self.prefixes.len() - 1;
+        self.restore_prefix_at(index)
+    }
+
+    /// Restore saved boundary `index`, dropping any deeper saved boundaries
+    /// while keeping segments `0..=index` untouched.
+    pub fn restore_prefix_at(&mut self, index: usize) -> Result<()> {
+        self.restore_prefix_at_with_seals(index, None)
+    }
+
+    fn restore_prefix_at_with_seals(
+        &mut self,
+        index: usize,
+        forward_seed: Option<(Arc<[u32]>, Arc<[RenderedImageSpan]>, Vec<usize>)>,
+    ) -> Result<()> {
+        if self.publishing.is_some() {
+            return Err("no successfully published prefix".into());
+        }
         let prefix = self
-            .prefix
-            .clone()
-            .filter(|_| self.seed.is_none())
-            .ok_or("no successfully published prefix")?;
+            .prefixes
+            .get(index)
+            .cloned()
+            .ok_or("saved prefix index out of bounds")?;
+        let next_capacity = forward_seed
+            .as_ref()
+            .map_or(self.limits.capacity, |(_, _, seals)| seals[0]);
+        let next_limits = attention_limits(
+            &self.model.config,
+            Limits {
+                capacity: next_capacity,
+                ..self.limits
+            },
+        );
         self.stream.executes(|| {
             self.invalidate();
             let mut errors = Vec::new();
@@ -397,9 +817,12 @@ impl<S: BlobStoreGet> Session<S> {
             if let Err(e) = inject(self.fault, Fault::Reset) {
                 errors.push(e);
             }
-            for layer in &mut self.layers {
+            for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
                 let result = match &mut layer.mixer {
-                    Mixer::Attention(a) => a.restore_prefix(),
+                    Mixer::Attention(a) => match prefix.attention(layer_idx) {
+                        Ok(kv) => a.restore_to_prefix(kv, next_limits),
+                        Err(e) => Err(e),
+                    },
                     Mixer::Moe(m) => m.reset(),
                     Mixer::Mamba(_) => Ok(()),
                 };
@@ -411,12 +834,22 @@ impl<S: BlobStoreGet> Session<S> {
                 self.invalidate();
                 return Err(errors.join("; "));
             }
-            for (index, layer) in self.layers.iter_mut().enumerate() {
+            self.fence()?;
+            for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
                 if let Mixer::Mamba(m) = &mut layer.mixer {
-                    m.committed = prefix.mamba(index);
+                    m.committed = prefix.mamba(layer_idx);
                     m.staged = None;
                 }
             }
+            self.prefixes.truncate(index + 1);
+            self.publishing = None;
+            let (seed, seed_images, pending_seals) = match forward_seed {
+                Some((ids, imgs, seals)) => (Some(ids), Some(imgs), seals),
+                None => (None, None, Vec::new()),
+            };
+            self.seed = seed;
+            self.seed_images = seed_images;
+            self.pending_seals = pending_seals;
             self.pending.clear();
             self.span_pending = None;
             self.committed = prefix.ids.to_vec();
@@ -427,58 +860,118 @@ impl<S: BlobStoreGet> Session<S> {
             Ok(())
         })
     }
-    /// Complete caller-side prompt validation precedes reset/restore. An exact
-    /// text-only seed prompt uses saved last_logits; a mismatch (or a saved
-    /// prefix containing images) gets full-C empty backing.
-    pub fn reset_for_prompt(&mut self, ids: &[u32]) -> Result<()> {
-        self.reset_for_prompt_sealed(ids, 0).map(|_| ())
+
+    fn admit_reseal(
+        &self,
+        prompt: usize,
+        restored_tokens: usize,
+        forward: &[usize],
+        images: &[RenderedImageSpan],
+    ) -> bool {
+        if !self.reseedable || forward.is_empty() {
+            return false;
+        }
+        if forward.iter().any(|&s| !images_clean_at(images, s)) {
+            return false;
+        }
+        let (kept_boundaries, existing_segments) = if restored_tokens == 0 {
+            (0usize, Vec::new())
+        } else {
+            let Some((idx, prefix)) = self
+                .prefixes
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.ids.len() == restored_tokens)
+            else {
+                return false;
+            };
+            (idx + 1, prefix.segment_lengths())
+        };
+        let Some(total_boundaries) = kept_boundaries.checked_add(forward.len()) else {
+            return false;
+        };
+        if total_boundaries > self.priced_boundaries {
+            return false;
+        }
+        admit_forward_seals(
+            &self.model.config,
+            self.limits,
+            prompt,
+            restored_tokens,
+            &existing_segments,
+            forward,
+        )
+        .is_ok()
     }
 
-    /// [`Self::reset_for_prompt`] with an offered SEAL: the first `seal` IDs of
-    /// `ids` are the boundary the caller wants its one saved prefix kept at
-    /// (Drive: the end of the cover's sealed head).
+    /// Complete caller-side prompt validation precedes reset/restore. Restores
+    /// the deepest matching text-only saved prefix; a mismatch (or saved
+    /// prefixes containing images) gets full-C empty backing.
+    pub fn reset_for_prompt(&mut self, ids: &[u32]) -> Result<()> {
+        self.reset_for_prompt_sealed(ids, &[]).map(|_| ())
+    }
+
+    /// [`Self::reset_for_prompt`] with ordered offered `seals`: token boundaries
+    /// inside `ids` that the caller wants sealed as nested prefix checkpoints.
     ///
-    /// An exact text-only saved prefix still restores, whatever the seal. On a
-    /// mismatch (or when the saved prefix carries images) the old seed/prefix
-    /// is cleared exactly as before, and, when [`reseal_plan`] admits it, the
-    /// reset installs `ids[..seal]` as the pending seed: attention reserves
-    /// exactly `seal` rows (as `from_state` does for a seeded owner), the next
-    /// ordinary prefill must reproduce those IDs, and publication seals them at
-    /// the same origin fence as a startup seed. Nothing is computed here, so
-    /// the reseal costs no extra model work beyond the prompt the caller was
-    /// going to prefill anyway. All validation, including the reseal's own
-    /// admission, precedes any mutation; a refused reseal falls back to today's
-    /// cleared reset.
-    pub fn reset_for_prompt_sealed(&mut self, ids: &[u32], seal: usize) -> Result<PromptReset> {
+    /// Restores the deepest text-only saved boundary that is an exact token
+    /// prefix of `ids`, drops any deeper invalidated boundaries while keeping
+    /// earlier KV segments untouched, and schedules forward sealing for offered
+    /// boundaries strictly greater than the restored position when `reseedable`
+    /// and admitted within `self.limits` and `self.priced_boundaries`.
+    /// Otherwise clears and, when admitted, schedules sealing for `seals`. All
+    /// validation and admission precede any mutation.
+    pub fn reset_for_prompt_sealed(&mut self, ids: &[u32], seals: &[usize]) -> Result<PromptReset> {
         if ids.is_empty()
             || ids.len() > self.capacity()
             || ids.iter().any(|&id| id as usize >= self.vocab_size())
         {
             return Err("invalid prompt before prefix reset".into());
         }
-        let saved = self
-            .prefix
-            .as_ref()
-            .filter(|p| self.seed.is_none() && p.images.is_empty())
-            .map(|p| &p.ids[..]);
+        let eligible: Vec<(usize, &[u32])> = self
+            .prefixes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.images.is_empty())
+            .map(|(i, p)| (i, p.ids.as_ref()))
+            .collect();
+        let saved_slices: Vec<&[u32]> = eligible.iter().map(|(_, ids)| *ids).collect();
         let plan = reseal_plan(
-            saved,
-            self.seed.is_some(),
+            &saved_slices,
+            self.publishing.is_some(),
             self.reseedable,
             ids,
-            seal,
-            |prompt, seal| prefix_admission(&self.model.config, self.limits, prompt, seal).is_ok(),
+            seals,
+            |prompt, restored_tokens, forward| {
+                self.admit_reseal(prompt, restored_tokens, forward, &[])
+            },
         );
-        match plan {
-            PromptReset::Restored { .. } => self.restore_prefix()?,
-            PromptReset::Resealed { tokens } => {
-                self.stream.executes(|| self.reset_on_stream(tokens))?;
-                self.seed = Some(Arc::from(&ids[..tokens]));
+        match &plan {
+            PromptReset::Restored { tokens, seals } => {
+                let &(idx, _) = eligible
+                    .iter()
+                    .find(|(_, p_ids)| p_ids.len() == *tokens)
+                    .expect("restored boundary came from eligible prefixes");
+                let forward_seed = (!seals.is_empty()).then(|| {
+                    let last = *seals.last().unwrap();
+                    (Arc::from(&ids[..last]), Arc::from([]), seals.clone())
+                });
+                self.restore_prefix_at_with_seals(idx, forward_seed)?;
+            }
+            PromptReset::Resealed { seals } => {
+                let first = seals[0];
+                let last = *seals.last().unwrap();
+                self.stream.executes(|| self.reset_on_stream(first))?;
+                self.seed = Some(Arc::from(&ids[..last]));
                 self.seed_images = Some(Arc::from([]));
+                self.pending_seals = seals.clone();
                 self.observe_prefix("resealed", 0);
             }
             PromptReset::Cleared => {
-                let reason = if self.prefix.is_some() || self.seed.is_some() {
+                let reason = if !self.prefixes.is_empty()
+                    || self.seed.is_some()
+                    || self.publishing.is_some()
+                {
                     "token_mismatch"
                 } else {
                     "no_saved_prefix"
@@ -491,26 +984,27 @@ impl<S: BlobStoreGet> Session<S> {
     }
 
     /// Multimodal counterpart to [`Self::reset_for_prompt`]: restores the
-    /// saved prefix only if BOTH `ids` and image spans (`start`, `len`,
-    /// `digest`) match the saved prefix boundary; otherwise resets to empty.
+    /// deepest saved prefix whose tokens AND image spans (`start`, `len`,
+    /// `digest`) match `ids`/`images`; otherwise resets to empty.
     pub fn reset_for_multimodal_prompt(
         &mut self,
         ids: &[u32],
         images: &[RenderedImageSpan],
     ) -> Result<()> {
-        self.reset_for_multimodal_prompt_sealed(ids, images, 0)
+        self.reset_for_multimodal_prompt_sealed(ids, images, &[])
             .map(|_| ())
     }
 
-    /// Multimodal counterpart to [`Self::reset_for_prompt_sealed`]: restores an
-    /// exact token-and-image saved prefix first; otherwise reseals at `seal`
-    /// when `reseedable`, no image span straddles `seal`, and
-    /// [`prefix_admission`] admits both spans.
+    /// Multimodal counterpart to [`Self::reset_for_prompt_sealed`]: restores the
+    /// deepest matching token-and-image boundary first, then schedules forward
+    /// sealing for valid non-straddling boundaries strictly past it (or full
+    /// reseal from 0 on miss) when admitted within `self.limits` and
+    /// `self.priced_boundaries`.
     pub fn reset_for_multimodal_prompt_sealed(
         &mut self,
         ids: &[u32],
         images: &[RenderedImageSpan],
-        seal: usize,
+        seals: &[usize],
     ) -> Result<PromptReset> {
         if ids.is_empty()
             || ids.len() > self.capacity()
@@ -519,46 +1013,64 @@ impl<S: BlobStoreGet> Session<S> {
             return Err("invalid prompt before prefix reset".into());
         }
         validate_image_spans(ids, images, true)?;
-        let saved = self
-            .prefix
-            .as_ref()
-            .filter(|p| {
-                self.seed.is_none() && image_spans_match_prefix(images, p.ids.len(), &p.images)
-            })
-            .map(|p| &p.ids[..]);
-        let seal_clean = images.iter().all(|span| {
-            span.start >= seal
-                || span
-                    .start
-                    .checked_add(span.len)
-                    .is_some_and(|end| end <= seal)
-        });
+        let eligible: Vec<(usize, &[u32])> = self
+            .prefixes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| image_spans_match_prefix(images, p.ids.len(), &p.images))
+            .map(|(i, p)| (i, p.ids.as_ref()))
+            .collect();
+        let saved_slices: Vec<&[u32]> = eligible.iter().map(|(_, ids)| *ids).collect();
         let plan = reseal_plan(
-            saved,
-            self.seed.is_some(),
+            &saved_slices,
+            self.publishing.is_some(),
             self.reseedable,
             ids,
-            seal,
-            |prompt, seal| {
-                seal_clean
-                    && prefix_admission(&self.model.config, self.limits, prompt, seal).is_ok()
+            seals,
+            |prompt, restored_tokens, forward| {
+                self.admit_reseal(prompt, restored_tokens, forward, images)
             },
         );
-        match plan {
-            PromptReset::Restored { .. } => self.restore_prefix()?,
-            PromptReset::Resealed { tokens } => {
+        match &plan {
+            PromptReset::Restored { tokens, seals } => {
+                let &(idx, _) = eligible
+                    .iter()
+                    .find(|(_, p_ids)| p_ids.len() == *tokens)
+                    .expect("restored boundary came from eligible prefixes");
+                let forward_seed = (!seals.is_empty()).then(|| {
+                    let last = *seals.last().unwrap();
+                    let seal_images: Vec<RenderedImageSpan> = images
+                        .iter()
+                        .copied()
+                        .filter(|span| span.start < last)
+                        .collect();
+                    (
+                        Arc::from(&ids[..last]),
+                        Arc::from(seal_images),
+                        seals.clone(),
+                    )
+                });
+                self.restore_prefix_at_with_seals(idx, forward_seed)?;
+            }
+            PromptReset::Resealed { seals } => {
+                let first = seals[0];
+                let last = *seals.last().unwrap();
                 let seal_images: Vec<RenderedImageSpan> = images
                     .iter()
                     .copied()
-                    .filter(|span| span.start < tokens)
+                    .filter(|span| span.start < last)
                     .collect();
-                self.stream.executes(|| self.reset_on_stream(tokens))?;
-                self.seed = Some(Arc::from(&ids[..tokens]));
+                self.stream.executes(|| self.reset_on_stream(first))?;
+                self.seed = Some(Arc::from(&ids[..last]));
                 self.seed_images = Some(Arc::from(seal_images));
+                self.pending_seals = seals.clone();
                 self.observe_prefix("resealed", 0);
             }
             PromptReset::Cleared => {
-                let reason = if self.prefix.is_some() || self.seed.is_some() {
+                let reason = if !self.prefixes.is_empty()
+                    || self.seed.is_some()
+                    || self.publishing.is_some()
+                {
                     "token_mismatch"
                 } else {
                     "no_saved_prefix"
@@ -572,40 +1084,76 @@ impl<S: BlobStoreGet> Session<S> {
 }
 
 /// What [`Session::reset_for_prompt_sealed`] did, in tokens of the prompt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptReset {
-    /// The saved prefix was an exact token prefix of the prompt and was restored.
-    Restored { tokens: usize },
-    /// Cleared, with `ids[..tokens]` installed as the pending seed the next
-    /// prefill will publish as the new saved prefix.
-    Resealed { tokens: usize },
-    /// Cleared with no seed: nothing is saved until a later reseal.
+    /// The deepest matching saved prefix was restored at `tokens`; any forward
+    /// boundaries in `seals` (strictly `> tokens`) are installed as pending
+    /// seals for the next prefill.
+    Restored { tokens: usize, seals: Vec<usize> },
+    /// Cleared, with `seals` installed as the ordered pending boundaries the
+    /// next prefill will publish.
+    Resealed { seals: Vec<usize> },
+    /// Cleared with no pending seals: nothing is saved until a later reseal.
     Cleared,
+}
+
+fn valid_offered_seals(seals: &[usize], prompt_len: usize) -> bool {
+    let mut prev = 0usize;
+    for &s in seals {
+        if s <= prev || s > prompt_len {
+            return false;
+        }
+        prev = s;
+    }
+    true
 }
 
 /// The decision alone, host-visible so it can be tested without a device.
 ///
-/// Restore wins whenever the saved prefix is an exact token prefix of the
-/// prompt: reuse never depends on the seal. Otherwise reseal only when a seal
-/// is offered inside the prompt (`0 < seal <= ids.len()`), the owner was
-/// admitted as seeded (`reseedable`), and the seed and suffix spans are
-/// admitted for THIS prompt at THIS boundary (`admitted(prompt, seal)`, which
-/// is `prefix_admission`). Anything else clears, exactly as an unsealed reset.
+/// Restores the deepest saved prefix in `saved` that is an exact token prefix
+/// of `ids` (unless `seed_pending` marks an incomplete publication). When
+/// restored, any strictly-deeper boundaries from a well-formed `seals` slice
+/// are scheduled for forward sealing iff `reseedable` and `admitted(prompt,
+/// restored_tokens, forward)` accepts them. On a miss, reseals at `seals` iff
+/// `reseedable`, `seals` is non-empty and strictly increasing within
+/// `1..=ids.len()`, and `admitted(prompt, 0, seals)` accepts them; otherwise
+/// clears.
 pub fn reseal_plan(
-    saved: Option<&[u32]>,
+    saved: &[&[u32]],
     seed_pending: bool,
     reseedable: bool,
     ids: &[u32],
-    seal: usize,
-    admitted: impl FnOnce(usize, usize) -> bool,
+    seals: &[usize],
+    admitted: impl FnOnce(usize, usize, &[usize]) -> bool,
 ) -> PromptReset {
-    if let Some(saved) = saved.filter(|saved| !seed_pending && ids.starts_with(saved)) {
-        return PromptReset::Restored {
-            tokens: saved.len(),
+    let valid_seals = valid_offered_seals(seals, ids.len());
+    let restored = (!seed_pending)
+        .then(|| {
+            saved
+                .iter()
+                .copied()
+                .filter(|prefix| !prefix.is_empty() && ids.starts_with(prefix))
+                .max_by_key(|prefix| prefix.len())
+        })
+        .flatten();
+    if let Some(best) = restored {
+        let tokens = best.len();
+        let forward: Vec<usize> = if reseedable && valid_seals {
+            seals.iter().copied().filter(|&s| s > tokens).collect()
+        } else {
+            Vec::new()
         };
+        let seals = if !forward.is_empty() && admitted(ids.len(), tokens, &forward) {
+            forward
+        } else {
+            Vec::new()
+        };
+        return PromptReset::Restored { tokens, seals };
     }
-    if reseedable && seal > 0 && seal <= ids.len() && admitted(ids.len(), seal) {
-        PromptReset::Resealed { tokens: seal }
+    if reseedable && valid_seals && !seals.is_empty() && admitted(ids.len(), 0, seals) {
+        PromptReset::Resealed {
+            seals: seals.to_vec(),
+        }
     } else {
         PromptReset::Cleared
     }

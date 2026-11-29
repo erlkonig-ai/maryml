@@ -3,8 +3,8 @@ use super::super::{ingress::tokenizer_binding, pile};
 use super::*;
 use crate::{format::attrs, jsonfacts, leaf, tokenizer};
 use triblespace::core::blob::encodings::tensor::{
-    Tensor, TensorElement, TensorView,
     elements::{BF16, F32, NVFP4},
+    Tensor, TensorElement, TensorView,
 };
 
 /// The bank loader's view of one layer's experts in the held snapshot, used
@@ -256,7 +256,8 @@ pub(super) fn load<S: BlobStoreGet>(
     layer_ids: &[Id],
     device: CudaDevice,
     limits: Limits,
-    seed: Option<(Arc<[u32]>, Arc<[RenderedImageSpan]>)>,
+    seed: Option<(Arc<[u32]>, Arc<[RenderedImageSpan]>, Vec<usize>)>,
+    max_boundaries: usize,
     #[cfg(test)] before_upload_completion: impl FnOnce(
         &ComputeClient<CudaRuntime>,
         &CudaDevice,
@@ -283,11 +284,16 @@ pub(super) fn load<S: BlobStoreGet>(
     )
     .map_err(|e| e.to_string())?;
     validate_config(&config, limits)?;
-    prefix::validate_seed(&config, limits, seed.as_ref().map(|(ids, _)| ids.as_ref()))?;
-    if let Some((ids, imgs)) = &seed {
-        validate_image_spans(ids, imgs, !imgs.is_empty())?;
+    if let Some((ids, imgs, seals)) = &seed {
+        prefix::validate_seed_boundaries(&config, limits, ids, imgs, seals)?;
+        if max_boundaries < seals.len() {
+            return Err("boundary budget smaller than initial seed boundaries".into());
+        }
     }
-    let requirement = load_requirement(&config, limits, seed.is_some())?;
+    if max_boundaries > limits.capacity {
+        return Err("boundary budget exceeds session capacity".into());
+    }
+    let requirement = load_requirement(&config, limits, max_boundaries)?;
     if layer_ids.len() != config.layers_block_type.len() {
         return Err("selected layer sequence length differs from config".into());
     }
@@ -405,7 +411,7 @@ pub(super) fn load<S: BlobStoreGet>(
                             Limits {
                                 capacity: seed
                                     .as_ref()
-                                    .map_or(limits.capacity, |(ids, _)| ids.len()),
+                                    .map_or(limits.capacity, |(_, _, seals)| seals[0]),
                                 ..limits
                             },
                         ),
@@ -488,10 +494,11 @@ pub(super) fn load<S: BlobStoreGet>(
         head,
         layers: fixed_layers,
     });
-    let reseedable = seed.is_some();
-    let (seed, seed_images) = match seed {
-        Some((ids, imgs)) => (Some(ids), Some(imgs)),
-        None => (None, None),
+    let reseedable = max_boundaries > 0;
+    let priced_boundaries = max_boundaries;
+    let (seed, seed_images, pending_seals) = match seed {
+        Some((ids, imgs, seals)) => (Some(ids), Some(imgs), seals),
+        None => (None, None, Vec::new()),
     };
     Ok(Session {
         model,
@@ -506,8 +513,11 @@ pub(super) fn load<S: BlobStoreGet>(
         span_pending: None,
         seed,
         seed_images,
-        prefix: None,
+        pending_seals,
+        prefixes: Vec::new(),
+        publishing: None,
         reseedable,
+        priced_boundaries,
         #[cfg(test)]
         fault: None,
         deferred_decode: true,

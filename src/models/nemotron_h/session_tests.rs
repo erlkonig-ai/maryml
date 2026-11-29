@@ -9,11 +9,11 @@ use super::*;
 use crate::{format::attrs, jsonfacts, leaf, model_collection, tokenizer};
 use anybytes::Bytes;
 use ed25519_dalek::SigningKey;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use triblespace::core::{
     blob::encodings::tensor::{
-        TensorElement,
         elements::{BF16, E4M3, F32, NVFP4},
+        TensorElement,
     },
     collection::{AdmissionPolicy, CollectionPolicy, CollectionStoreExt},
 };
@@ -79,30 +79,31 @@ fn session_host_prefix_admission_counts_shared_boundary_and_only_private_suffix(
         max_resident_bytes: 74_119_106_880,
         max_chunk_bytes: usize::MAX,
     };
-    assert!(
-        prefix_admission(
-            &c,
-            Limits {
-                max_resident_bytes: l.max_resident_bytes - 1,
-                ..l
-            },
-            786_432 + 17,
-            786_432
-        )
-        .is_err()
-    );
-    let p = prefix_admission(&c, l, 786_432 + 17, 786_432).unwrap();
+    assert!(prefix_admission(
+        &c,
+        Limits {
+            max_resident_bytes: l.max_resident_bytes - 1,
+            ..l
+        },
+        786_432 + 17,
+        &[786_432]
+    )
+    .is_err());
+    let p = prefix_admission(&c, l, 786_432 + 17, &[786_432]).unwrap();
+    assert_eq!(p.after_advance.boundary_count, 1);
     assert_eq!(p.after_advance.shared_kv_bytes, 786_432 * 8 * 288);
     assert_eq!(p.after_advance.private_kv_bytes, 262_144 * 8 * 288);
     assert_eq!(p.after_advance.shared_mamba_bytes, 171_048_960);
     assert_eq!(p.after_advance.private_mamba_bytes, 171_048_960);
+    assert_eq!(p.after_advance.shared_logits_bytes, 131_072 * 4);
+    assert_eq!(p.segments.len(), 1);
     assert_eq!(
         resident_ownership(&c, l).unwrap().expert_bank_bytes,
         63_417_876_480
     );
     assert_eq!(
         p.suffix.unwrap().device_working_bytes,
-        planned_prefix_chunk_bytes(&c, l, 786_432, 17, 786_432).unwrap()
+        planned_prefix_chunk_bytes(&c, l, 786_432, 17, &[786_432]).unwrap()
     );
     // Diagnostic from the actual planner, not a measured allocation.
     // Reset retains the prefix while replacing private buffers; 2C bounds KV
@@ -111,35 +112,66 @@ fn session_host_prefix_admission_counts_shared_boundary_and_only_private_suffix(
         "PREFIX_ALLOCATION {}",
         json!({
             "scope": "synthetic_full_geometry_logical_payload_not_physical_peak",
-            "capacity": l.capacity, "prefix_tokens": p.after_advance.prefix_tokens,
-            "seed_tokens": p.seed.tokens, "seed_working_bytes": p.seed.device_working_bytes,
+            "capacity": l.capacity,
+            "boundary_count": p.after_advance.boundary_count,
+            "prefix_tokens": p.after_advance.prefix_tokens,
+            "seed_tokens": p.segments[0].tokens, "seed_working_bytes": p.segments[0].device_working_bytes,
             "suffix_tokens": p.suffix.unwrap().tokens,
             "suffix_working_bytes": p.suffix.unwrap().device_working_bytes,
             "shared_kv_bytes": p.after_advance.shared_kv_bytes,
             "private_kv_bytes": p.after_advance.private_kv_bytes,
             "extra_retained_mamba_bytes": p.after_advance.shared_mamba_bytes,
+            "extra_retained_logits_bytes": p.after_advance.shared_logits_bytes,
             "cold_miss_kv_overlap_conservative_bytes": 2 * (p.after_advance.shared_kv_bytes + p.after_advance.private_kv_bytes),
         })
     );
     assert_eq!(
-        prefix_admission(&c, l, l.capacity, l.capacity)
+        prefix_admission(&c, l, l.capacity, &[l.capacity])
             .unwrap()
             .after_advance
             .private_kv_bytes,
         0
     );
-    assert!(
-        prefix_admission(&c, l, l.capacity, l.capacity)
-            .unwrap()
-            .suffix
-            .is_none()
-    );
-    for (prompt, prefix) in [(0, 0), (1, 0), (2, 3), (l.capacity + 1, 1), (1, usize::MAX)] {
-        assert!(prefix_admission(&c, l, prompt, prefix).is_err());
+    assert!(prefix_admission(&c, l, l.capacity, &[l.capacity])
+        .unwrap()
+        .suffix
+        .is_none());
+    for (prompt, seals) in [
+        (0, &[][..]),
+        (1, &[][..]),
+        (1, &[0][..]),
+        (2, &[3][..]),
+        (l.capacity + 1, &[1][..]),
+        (1, &[usize::MAX][..]),
+        (10, &[4, 4][..]),
+        (10, &[6, 4][..]),
+        (10, &[0, 4][..]),
+    ] {
+        assert!(prefix_admission(&c, l, prompt, seals).is_err());
     }
-    assert!(prefix::validate_seed(&c, l, Some(&[])).is_err());
-    assert!(prefix::validate_seed(&c, l, Some(&[c.vocab_size as u32])).is_err());
-    assert!(prefix::validate_seed(&c, l, Some(&[1, 2])).is_ok());
+    assert!(prefix::validate_seed_boundaries(&c, l, &[], &[], &[1]).is_err());
+    assert!(prefix::validate_seed_boundaries(&c, l, &[c.vocab_size as u32], &[], &[1]).is_err());
+    assert!(prefix::validate_seed_boundaries(&c, l, &[1, 2], &[], &[]).is_err());
+    assert!(prefix::validate_seed_boundaries(&c, l, &[1, 2], &[], &[1]).is_err());
+    assert!(prefix::validate_seed_boundaries(&c, l, &[1, 2], &[], &[2, 2]).is_err());
+    assert!(prefix::validate_seed_boundaries(&c, l, &[1, 2, 3], &[], &[2, 1, 3]).is_err());
+    assert!(prefix::validate_seed_boundaries(&c, l, &[1, 2], &[], &[2]).is_ok());
+    assert!(prefix::validate_seed_boundaries(&c, l, &[1, 2, 3], &[], &[1, 3]).is_ok());
+    // Multimodal straddling-image rejection at seed boundaries.
+    let img_ids = [1u32, IMG_CONTEXT_TOKEN_ID, IMG_CONTEXT_TOKEN_ID, 2];
+    let img_span = RenderedImageSpan {
+        start: 1,
+        len: 2,
+        digest: [0x11; 32],
+    };
+    assert!(
+        prefix::validate_seed_boundaries(&c, l, &img_ids, &[img_span], &[2, 4]).is_err(),
+        "boundary 2 straddles image span 1..3"
+    );
+    assert!(
+        prefix::validate_seed_boundaries(&c, l, &img_ids, &[img_span], &[1, 3, 4]).is_ok(),
+        "clean boundaries around image span 1..3"
+    );
 }
 
 #[test]
@@ -190,30 +222,26 @@ fn session_host_prefill_full_window_pages_and_allocation_inventory() {
             a.host_routing_bytes,
             tokens * 272 + tokens.div_ceil(64) * 512 * 8
         );
-        assert!(
-            prefill_admission(
-                &c,
-                Limits {
-                    max_chunk_bytes: total,
-                    ..l
-                },
-                0,
-                tokens
-            )
-            .is_ok()
-        );
-        assert!(
-            prefill_admission(
-                &c,
-                Limits {
-                    max_chunk_bytes: total - 1,
-                    ..l
-                },
-                0,
-                tokens
-            )
-            .is_err()
-        );
+        assert!(prefill_admission(
+            &c,
+            Limits {
+                max_chunk_bytes: total,
+                ..l
+            },
+            0,
+            tokens
+        )
+        .is_ok());
+        assert!(prefill_admission(
+            &c,
+            Limits {
+                max_chunk_bytes: total - 1,
+                ..l
+            },
+            0,
+            tokens
+        )
+        .is_err());
     }
     let tail = prefill_admission(&c, l, 7, prefill::PAGE_ROWS + 1).unwrap();
     assert_eq!(tail.hidden_pages, 2);
@@ -241,8 +269,8 @@ fn session_host_full_tile_chunk_and_span_budgets() {
     };
     // B4 at every T: 8 key splits at T256 here, 8 + 1 over the prefix.
     for (prefix, chunk_bytes, span_bytes, tile_bytes) in [
-        (0, 69_219_328, 68_430_848, 66_325_504),
-        (524_032, 73_479_168, 72_690_688, 70_585_344),
+        (&[][..], 69_219_328, 68_430_848, 66_325_504),
+        (&[524_032][..], 73_479_168, 72_690_688, 70_585_344),
     ] {
         assert_eq!(
             planned_prefix_chunk_bytes(&c, l, 524_032, 256, prefix).unwrap(),
@@ -257,32 +285,28 @@ fn session_host_full_tile_chunk_and_span_budgets() {
         assert_eq!(span.device_working_bytes, span_bytes);
         assert_eq!(span.hidden_bytes, 257 * H * 2);
         for (tokens, exact) in [(256, chunk_bytes), (257, span_bytes)] {
-            assert!(
-                prefill::admission_with_prefix(
-                    &c,
-                    Limits {
-                        max_chunk_bytes: exact,
-                        ..l
-                    },
-                    524_032,
-                    tokens,
-                    prefix
-                )
-                .is_ok()
-            );
-            assert!(
-                prefill::admission_with_prefix(
-                    &c,
-                    Limits {
-                        max_chunk_bytes: exact - 1,
-                        ..l
-                    },
-                    524_032,
-                    tokens,
-                    prefix
-                )
-                .is_err()
-            );
+            assert!(prefill::admission_with_prefix(
+                &c,
+                Limits {
+                    max_chunk_bytes: exact,
+                    ..l
+                },
+                524_032,
+                tokens,
+                prefix
+            )
+            .is_ok());
+            assert!(prefill::admission_with_prefix(
+                &c,
+                Limits {
+                    max_chunk_bytes: exact - 1,
+                    ..l
+                },
+                524_032,
+                tokens,
+                prefix
+            )
+            .is_err());
         }
     }
 }
@@ -298,10 +322,10 @@ fn session_host_prefill_covers_actual_prefix_tile_peak() {
         ..full_limits(65536)
     };
     let earlier =
-        layer_prefix_working_bytes(&c, l, 8192, 256, &LayerKind::Attention, 8192).unwrap();
+        layer_prefix_working_bytes(&c, l, 8192, 256, &LayerKind::Attention, &[8192]).unwrap();
     let final_width_peak = (1..=256)
         .map(|t| {
-            layer_prefix_working_bytes(&c, l, 65536 - t, t, &LayerKind::Attention, 8192).unwrap()
+            layer_prefix_working_bytes(&c, l, 65536 - t, t, &LayerKind::Attention, &[8192]).unwrap()
         })
         .max()
         .unwrap();
@@ -309,23 +333,21 @@ fn session_host_prefill_covers_actual_prefix_tile_peak() {
         earlier > final_width_peak,
         "actual earlier tile must not be hidden by final-width scan"
     );
-    let a = prefill::admission_with_prefix(&c, l, 8192, 65536 - 8192, 8192).unwrap();
+    let a = prefill::admission_with_prefix(&c, l, 8192, 65536 - 8192, &[8192]).unwrap();
     let outer = bytes(&[MAX_CHUNK, H], 8).unwrap() + bytes(&[MAX_CHUNK], 12).unwrap();
     assert!(a.tile_workspace_bytes >= outer + earlier);
-    assert!(
-        prefill::admission_with_prefix(
-            &c,
-            Limits {
-                max_chunk_bytes: a.device_working_bytes - 1,
-                ..l
-            },
-            8192,
-            65536 - 8192,
-            8192
-        )
-        .is_err()
-    );
-    let whole = prefix_admission(&c, l, 65536, 8192).unwrap();
+    assert!(prefill::admission_with_prefix(
+        &c,
+        Limits {
+            max_chunk_bytes: a.device_working_bytes - 1,
+            ..l
+        },
+        8192,
+        65536 - 8192,
+        &[8192]
+    )
+    .is_err());
+    let whole = prefix_admission(&c, l, 65536, &[8192]).unwrap();
     assert_eq!(
         whole.suffix.unwrap().device_working_bytes,
         a.device_working_bytes
@@ -409,13 +431,11 @@ fn session_host_execution_stream_scope_restores_after_return_and_unwind() {
     assert_ne!(owner, caller);
     owner.executes(|| assert_eq!(StreamId::current(), owner));
     assert_eq!(StreamId::current(), caller);
-    assert!(
-        std::panic::catch_unwind(|| owner.executes(|| {
-            assert_eq!(StreamId::current(), owner);
-            panic!("synthetic session unwind");
-        }))
-        .is_err()
-    );
+    assert!(std::panic::catch_unwind(|| owner.executes(|| {
+        assert_eq!(StreamId::current(), owner);
+        panic!("synthetic session unwind");
+    }))
+    .is_err());
     assert_eq!(StreamId::current(), caller);
 }
 
@@ -502,16 +522,14 @@ fn session_host_bank_full_geometry_minimum_resident_limit() {
         };
         validate_config(&c, l).unwrap();
         assert_eq!(resident_bytes(&c, l).unwrap(), minimum);
-        assert!(
-            resident_bytes(
-                &c,
-                Limits {
-                    max_resident_bytes: minimum - 1,
-                    ..l
-                }
-            )
-            .is_err()
-        );
+        assert!(resident_bytes(
+            &c,
+            Limits {
+                max_resident_bytes: minimum - 1,
+                ..l
+            }
+        )
+        .is_err());
     }
 }
 
@@ -599,30 +617,26 @@ fn session_host_admission_budget_boundaries_precede_any_session() {
         ..l
     };
     assert!(admission(&c, span_exact, 511).is_ok());
-    assert!(
-        admission(
-            &c,
-            Limits {
-                max_chunk_bytes: span_exact.max_chunk_bytes - 1,
-                ..l
-            },
-            511
-        )
-        .is_err()
-    );
+    assert!(admission(
+        &c,
+        Limits {
+            max_chunk_bytes: span_exact.max_chunk_bytes - 1,
+            ..l
+        },
+        511
+    )
+    .is_err());
     l.max_chunk_bytes -= 1;
     assert!(admission(&c, l, 256).is_err());
-    assert!(
-        admission(
-            &full_config(1048576),
-            Limits {
-                max_resident_bytes: 74_119_106_879,
-                ..full_limits(1048576)
-            },
-            1
-        )
-        .is_err()
-    );
+    assert!(admission(
+        &full_config(1048576),
+        Limits {
+            max_resident_bytes: 74_119_106_879,
+            ..full_limits(1048576)
+        },
+        1
+    )
+    .is_err());
 }
 
 #[test]
@@ -771,11 +785,9 @@ fn session_host_complete_typed_expert_survives_merged_alternatives() {
     let snapshot =
         model_collection::snapshot_model_collection_for(&repo.snapshot().unwrap(), collection)
             .unwrap();
-    assert!(
-        pile::nvfp4_expert_minimum(&snapshot, *layer, 8)
-            .unwrap()
-            .is_err()
-    );
+    assert!(pile::nvfp4_expert_minimum(&snapshot, *layer, 8)
+        .unwrap()
+        .is_err());
     let provider = source::NativeExperts::new(&snapshot, binding);
     let reused_error = moe::ExpertProvider::with_expert(&provider, 8, |_| Ok(())).unwrap_err();
     let fresh_error = pile::nvfp4_expert_minimum(&snapshot, *layer, 8)
@@ -1099,12 +1111,10 @@ fn session_gpu_three_kind_native_chain() {
         assert!(session.pending.is_empty());
     }
     session.fault = Some(Fault::PanicAfterLayer(1));
-    assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = session.append_ids(&[1]);
-        }))
-        .is_err()
-    );
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = session.append_ids(&[1]);
+    }))
+    .is_err());
     assert_eq!(session.status(), Status::Poisoned);
     assert!(session.append_ids(&[2]).is_err());
     session.fault = None;
@@ -1253,6 +1263,7 @@ fn session_gpu_shared_model_rejects_origin_upload_error() {
                 device.clone(),
                 limits(),
                 None,
+                0,
                 |client, device, embedding| {
                     assert_eq!(StreamId::current(), origin);
                     // A real ordinary CUDA-server write Err, on a real fixed operand's
@@ -1383,20 +1394,17 @@ fn session_gpu_shared_model_private_state_and_streams() {
         let caller = StreamId::current();
         assert_ne!(caller, a.stream);
         a.fault = Some(Fault::PanicAfterLayer(1));
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = a.append_ids(&[1]);
-            }))
-            .is_err()
-        );
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = a.append_ids(&[1]);
+        }))
+        .is_err());
         assert_eq!(StreamId::current(), caller);
         assert_eq!(a.status(), Status::Poisoned);
         assert!(!a.pending.is_empty());
-        assert!(
-            a.pending
-                .iter()
-                .all(|tensor| tensor.handle.stream == a.stream)
-        );
+        assert!(a
+            .pending
+            .iter()
+            .all(|tensor| tensor.handle.stream == a.stream));
         a.fault = None;
         a.reset().unwrap();
         assert_eq!(StreamId::current(), caller);
@@ -1531,29 +1539,123 @@ fn session_host_physical_requirement_at_1m() {
     // 40 x (norm 8_192 + Mamba weights 109_696_512), then the first MoE layer
     // (norm 8_192 + fixed 45_746_184 + bank 1_585_446_912).
     assert_eq!(resident_payload(&c, l).unwrap().window, 7_630_010_376);
-    assert_eq!(transient_bytes(&c, l, false).unwrap(), 15_100_824_576);
+    assert_eq!(transient_bytes(&c, l, 0).unwrap(), 15_100_824_576);
     // 74_119_106_880 resident + 15_100_824_576 span + 7_630_010_376 window.
-    assert_eq!(load_requirement(&c, l, false).unwrap(), 96_849_941_832);
-    // A seed keeps a sealed boundary: 40 x 4_276_224 Mamba state.
-    assert_eq!(load_requirement(&c, l, true).unwrap(), 97_020_990_792);
+    assert_eq!(load_requirement(&c, l, 0).unwrap(), 96_849_941_832);
+    // One sealed boundary: 40 x 4_276_224 Mamba state + 131_072 x 4 logits.
+    let per_boundary = 171_048_960 + 524_288;
+    assert_eq!(prefix::boundary_bytes(&c).unwrap(), per_boundary);
+    assert_eq!(
+        load_requirement(&c, l, 1).unwrap(),
+        96_849_941_832 + per_boundary
+    );
     // A further Session: NVFP4 KV 2_415_919_104 + Mamba 171_048_960 + span.
-    assert_eq!(session_requirement(&c, l, false).unwrap(), 17_687_792_640);
+    assert_eq!(session_requirement(&c, l, 0).unwrap(), 17_687_792_640);
+    assert_eq!(
+        session_requirement(&c, l, 1).unwrap(),
+        17_687_792_640 + per_boundary
+    );
+    // Six sealed boundaries at full 1M geometry (capped chunk budget):
+    // 6 x (171_048_960 Mamba + 524_288 logits), 0 extra KV bytes.
+    assert_eq!(
+        load_requirement(&c, l, 6).unwrap(),
+        96_849_941_832 + 6 * per_boundary
+    );
+    assert_eq!(
+        session_requirement(&c, l, 6).unwrap(),
+        17_687_792_640 + 6 * per_boundary
+    );
     // A smaller allowance caps the working set it admits.
     let small = Limits {
         max_chunk_bytes: 6 << 30,
         ..l
     };
-    assert_eq!(transient_bytes(&c, small, false).unwrap(), 6 << 30);
-    // A seeded suffix reads two key runs: a one-token prefix with the
-    // C-1 suffix after it needs 2_131_968 bytes more than the cold span
-    // (Astra's witness), so an allowance that admits it is priced for it.
+    assert_eq!(transient_bytes(&c, small, 0).unwrap(), 6 << 30);
+    // A seeded suffix reads k + 1 key runs: 1 boundary adds 2_131_968 bytes
+    // over the cold span, and 6 boundaries add 6-segment multi-run scratch.
     let open = Limits {
         max_chunk_bytes: usize::MAX,
         ..l
     };
-    assert_eq!(transient_bytes(&c, open, false).unwrap(), 15_100_824_576);
-    assert_eq!(transient_bytes(&c, open, true).unwrap(), 15_102_956_544);
-    assert_eq!(transient_bytes(&c, l, true).unwrap(), 15_100_824_576);
+    assert_eq!(transient_bytes(&c, open, 0).unwrap(), 15_100_824_576);
+    assert_eq!(transient_bytes(&c, open, 1).unwrap(), 15_102_956_544);
+    assert_eq!(transient_bytes(&c, l, 1).unwrap(), 15_100_824_576);
+    assert!(transient_bytes(&c, open, 6).unwrap() > transient_bytes(&c, open, 1).unwrap());
+    assert!(load_requirement(&c, l, l.capacity + 1).is_err());
+    assert!(session_requirement(&c, l, l.capacity + 1).is_err());
+}
+
+#[test]
+fn session_host_multiboundary_pricing_1_vs_6_at_full_geometry() {
+    let c = full_config(1 << 20);
+    let l = Limits {
+        capacity: 1 << 20,
+        max_resident_bytes: 74_119_106_880,
+        max_chunk_bytes: usize::MAX,
+    };
+    let one_seals = [786_432];
+    let six_seals = [131_072, 262_144, 393_216, 524_288, 655_360, 786_432];
+    let prompt = 786_432 + 256;
+    let p1 = prefix_admission(&c, l, prompt, &one_seals).unwrap();
+    let p6 = prefix_admission(&c, l, prompt, &six_seals).unwrap();
+    // Zero extra KV bytes across 6 boundaries vs 1 boundary.
+    assert_eq!(
+        p1.after_advance.shared_kv_bytes,
+        p6.after_advance.shared_kv_bytes
+    );
+    assert_eq!(
+        p1.after_advance.private_kv_bytes,
+        p6.after_advance.private_kv_bytes
+    );
+    assert_eq!(p1.after_advance.shared_kv_bytes, 786_432 * 8 * 288);
+    assert_eq!(p1.after_advance.private_kv_bytes, 262_144 * 8 * 288);
+    // Exact Mamba and logits scaling: 1x vs 6x.
+    assert_eq!(p1.after_advance.boundary_count, 1);
+    assert_eq!(p6.after_advance.boundary_count, 6);
+    assert_eq!(p1.after_advance.shared_mamba_bytes, 171_048_960);
+    assert_eq!(p6.after_advance.shared_mamba_bytes, 6 * 171_048_960);
+    assert_eq!(p1.after_advance.shared_logits_bytes, 524_288);
+    assert_eq!(p6.after_advance.shared_logits_bytes, 6 * 524_288);
+    assert_eq!(p6.segments.len(), 6);
+    // Multi-run suffix scratch for 6 segments (7 runs) >= 1 segment (2 runs).
+    let s1 = p1.suffix.unwrap().device_working_bytes;
+    let s6 = p6.suffix.unwrap().device_working_bytes;
+    assert!(s6 > s1);
+    let sess_1 = session_requirement(&c, l, 1).unwrap();
+    let sess_6 = session_requirement(&c, l, 6).unwrap();
+    let load_1 = load_requirement(&c, l, 1).unwrap();
+    let load_6 = load_requirement(&c, l, 6).unwrap();
+    let trans_1 = transient_bytes(&c, l, 1).unwrap();
+    let trans_6 = transient_bytes(&c, l, 6).unwrap();
+    let boundary_delta = 5 * (171_048_960 + 524_288);
+    let transient_delta = trans_6 - trans_1;
+    assert_eq!(sess_6 - sess_1, boundary_delta + transient_delta);
+    assert_eq!(load_6 - load_1, boundary_delta + transient_delta);
+    println!(
+        "FULL_GEOMETRY_1_VS_6 {}",
+        json!({
+            "capacity": l.capacity,
+            "prompt_tokens": prompt,
+            "shared_kv_bytes_1": p1.after_advance.shared_kv_bytes,
+            "shared_kv_bytes_6": p6.after_advance.shared_kv_bytes,
+            "private_kv_bytes_1": p1.after_advance.private_kv_bytes,
+            "private_kv_bytes_6": p6.after_advance.private_kv_bytes,
+            "shared_mamba_bytes_1": p1.after_advance.shared_mamba_bytes,
+            "shared_mamba_bytes_6": p6.after_advance.shared_mamba_bytes,
+            "shared_logits_bytes_1": p1.after_advance.shared_logits_bytes,
+            "shared_logits_bytes_6": p6.after_advance.shared_logits_bytes,
+            "suffix_working_bytes_1": s1,
+            "suffix_working_bytes_6": s6,
+            "transient_bytes_1_open": trans_1,
+            "transient_bytes_6_open": trans_6,
+            "session_requirement_1_open": sess_1,
+            "session_requirement_6_open": sess_6,
+            "load_requirement_1_open": load_1,
+            "load_requirement_6_open": load_6,
+            "resident_boundary_delta_bytes": boundary_delta,
+            "transient_delta_bytes_open": transient_delta,
+        })
+    );
 }
 
 fn rss_anon_bytes() -> usize {
@@ -1909,12 +2011,10 @@ fn session_gpu_deferred_decode_error_after_launches_keeps_poison() {
     session.reset().unwrap();
     session.append_ids(&[1, 5]).unwrap();
     session.fault = Some(Fault::PanicAfterLayer(2));
-    assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = session.append_ids(&[7]);
-        }))
-        .is_err()
-    );
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = session.append_ids(&[7]);
+    }))
+    .is_err());
     assert_eq!(session.status(), Status::Poisoned);
     assert_eq!(session.committed_ids(), &[1, 5]);
     assert_eq!(
@@ -2062,12 +2162,10 @@ fn session_gpu_drop_settles_queued_work() {
         let mut s = open();
         s.append_ids(&[1, 5]).unwrap();
         s.fault = Some(Fault::PanicAfterLayer(2));
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = s.append_ids(&[7]);
-            }))
-            .is_err()
-        );
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = s.append_ids(&[7]);
+        }))
+        .is_err());
         assert_eq!(s.status(), Status::Poisoned);
     } // dropped after an unwind mid-token
     assert_eq!(
@@ -2079,12 +2177,10 @@ fn session_gpu_drop_settles_queued_work() {
     let mut s = open();
     s.append_ids(&[1, 5]).unwrap();
     let again = s.append_ids(&[7]).unwrap().values.to_vec();
-    assert!(
-        clean
-            .iter()
-            .zip(&again)
-            .all(|(x, y)| x.to_bits() == y.to_bits())
-    );
+    assert!(clean
+        .iter()
+        .zip(&again)
+        .all(|(x, y)| x.to_bits() == y.to_bits()));
     drop(s);
     assert_eq!(
         DROP_DRAINS.load(Relaxed),

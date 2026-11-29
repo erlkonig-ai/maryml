@@ -19,12 +19,12 @@ use super::{
         ChatCodec, Completion, History, MultimodalHistory, OutputParser, PartialOutput,
         RenderOptions, RenderedImageSpan, RenderedPrompt, StopReason, Tools,
     },
-    session::{ImageEmbedding, PrefillOutcome, PromptReset, Session, Status, validate_image_spans},
+    session::{validate_image_spans, ImageEmbedding, PrefillOutcome, PromptReset, Session, Status},
     vision::{CudaTensor, NemotronVisionTower},
     vision_input::PreparedVisionImage,
 };
 use crate::sampling::{Sampler, SamplingConfig};
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use std::{collections::BTreeMap, sync::Arc};
 use triblespace::prelude::BlobStoreGet;
 
@@ -103,13 +103,14 @@ pub enum ReplacementOutcome {
         session_status: Status,
         committed_tokens: usize,
     },
-    /// Reset/restore succeeded: Ready at zero or the exact saved prefix. The
-    /// caller may now assign its host History; this owner never stores that copy.
-    /// `offered_seal` is the token boundary the caller asked to keep the saved
-    /// prefix at (0: none), and `reset` what the runtime did with it.
+    /// Reset/restore succeeded: Ready at zero or the deepest matching saved
+    /// prefix. The caller may now assign its host History; this owner never
+    /// stores that copy. `offered_seals` are the ordered token boundaries the
+    /// caller asked to keep sealed (empty: none), and `reset` records what the
+    /// runtime did with them.
     ReadyForAssignment {
         admission: PromptAdmission,
-        offered_seal: usize,
+        offered_seals: Vec<usize>,
         reset: PromptReset,
     },
 }
@@ -267,79 +268,75 @@ impl<S: BlobStoreGet> Generator<S> {
         options: TurnOptions,
     ) -> ReplacementOutcome {
         let admission = self.preflight(history, options);
-        replace_admitted(&mut self.session, admission, 0)
+        replace_admitted(&mut self.session, admission, &[])
     }
 
-    /// [`Self::prepare_history_replacement`], offering to keep the one saved
-    /// prefix at the end of the first `sealed_messages` messages of `history`
-    /// (`0`: at the end of the system frame).
+    /// [`Self::prepare_history_replacement`], offering to keep sealed prefixes
+    /// at the ends of the strictly-increasing `sealed_messages` message counts
+    /// of `history` (`0`: at the end of the system frame).
     ///
-    /// The seal is the exact token rendering of that message prefix
-    /// ([`prefix_token_ids`]: whole messages, no generation prompt), and is
-    /// offered only if it is a token prefix of the admitted prompt. The
-    /// runtime restores an exact saved prefix first and otherwise reseals at
-    /// the offered boundary when it can admit that ([`Session::reset_for_prompt_sealed`]).
-    /// A seal that cannot be rendered as an exact prefix is not offered: that
-    /// is the ordinary cleared reset, never a guessed shorter boundary.
+    /// Each boundary is rendered via [`prefix_token_ids`] (whole messages, no
+    /// generation prompt) and offered only if it is an exact token prefix of
+    /// the admitted prompt. The runtime restores the deepest matching saved
+    /// prefix first and schedules forward sealing for deeper offered boundaries
+    /// when admitted ([`Session::reset_for_prompt_sealed`]).
     pub fn prepare_history_replacement_sealed(
         &mut self,
         history: &History,
         options: TurnOptions,
-        sealed_messages: usize,
+        sealed_messages: &[usize],
     ) -> ReplacementOutcome {
         let admission = self.preflight(history, options);
-        let seal = match &admission {
-            Ok(admission) => prefix_token_ids(
+        let seals = match &admission {
+            Ok(admission) => collect_text_seals(
                 &self.codec,
                 history,
                 &admission.prompt.token_ids,
                 sealed_messages,
                 options.enable_thinking,
                 options.tools_enabled,
-            )
-            .map_or(0, |ids| ids.len()),
-            _ => 0,
+            ),
+            Err(_) => Vec::new(),
         };
-        replace_admitted(&mut self.session, admission, seal)
+        replace_admitted(&mut self.session, admission, &seals)
     }
 
     /// Multimodal counterpart to [`Self::prepare_history_replacement`]:
     /// validates the complete multimodal proposal before resetting or restoring
-    /// a matching saved prefix via [`Session::reset_for_multimodal_prompt`].
+    /// the deepest matching saved prefix via [`Session::reset_for_multimodal_prompt`].
     pub fn prepare_multimodal_history_replacement(
         &mut self,
         history: &MultimodalHistory,
         options: TurnOptions,
     ) -> ReplacementOutcome {
         let admission = self.preflight_multimodal(history, options);
-        replace_admitted_multimodal(&mut self.session, admission, 0)
+        replace_admitted_multimodal(&mut self.session, admission, &[])
     }
 
     /// Multimodal counterpart to [`Self::prepare_history_replacement_sealed`]:
-    /// renders the first `sealed_messages` messages (`0`: the system frame with
-    /// tool schemas) via [`prefix_multimodal_token_ids`] and offers that exact
-    /// token-and-image prefix boundary to
+    /// renders each message boundary in `sealed_messages` (`0`: the system
+    /// frame with tool schemas) via [`prefix_multimodal_token_ids`] and offers
+    /// the exact verified token-and-image prefix boundaries to
     /// [`Session::reset_for_multimodal_prompt_sealed`].
     pub fn prepare_multimodal_history_replacement_sealed(
         &mut self,
         history: &MultimodalHistory,
         options: TurnOptions,
-        sealed_messages: usize,
+        sealed_messages: &[usize],
     ) -> ReplacementOutcome {
         let admission = self.preflight_multimodal(history, options);
-        let seal = match &admission {
-            Ok(admission) => prefix_multimodal_token_ids(
+        let seals = match &admission {
+            Ok(admission) => collect_multimodal_seals(
                 &self.codec,
                 history,
                 &admission.prompt,
                 sealed_messages,
                 options.enable_thinking,
                 options.tools_enabled,
-            )
-            .map_or(0, |ids| ids.len()),
-            _ => 0,
+            ),
+            Err(_) => Vec::new(),
         };
-        replace_admitted_multimodal(&mut self.session, admission, seal)
+        replace_admitted_multimodal(&mut self.session, admission, &seals)
     }
 
     /// A turn always returns its partial/result, even on render, reset, runtime
@@ -466,7 +463,7 @@ trait Runtime {
     fn reset_for_prompt(&mut self, _ids: &[u32]) -> Result<()> {
         self.reset()
     }
-    fn reset_for_prompt_sealed(&mut self, ids: &[u32], _seal: usize) -> Result<PromptReset> {
+    fn reset_for_prompt_sealed(&mut self, ids: &[u32], _seals: &[usize]) -> Result<PromptReset> {
         self.reset_for_prompt(ids).map(|()| PromptReset::Cleared)
     }
     fn can_reuse(&self, ids: &[u32]) -> bool {
@@ -484,8 +481,8 @@ impl<S: BlobStoreGet> Runtime for Session<S> {
     fn reset_for_prompt(&mut self, ids: &[u32]) -> Result<()> {
         Session::reset_for_prompt(self, ids).map_err(anyhow::Error::msg)
     }
-    fn reset_for_prompt_sealed(&mut self, ids: &[u32], seal: usize) -> Result<PromptReset> {
-        Session::reset_for_prompt_sealed(self, ids, seal).map_err(anyhow::Error::msg)
+    fn reset_for_prompt_sealed(&mut self, ids: &[u32], seals: &[usize]) -> Result<PromptReset> {
+        Session::reset_for_prompt_sealed(self, ids, seals).map_err(anyhow::Error::msg)
     }
     fn can_reuse(&self, ids: &[u32]) -> bool {
         self.can_reuse_prefix(ids)
@@ -535,7 +532,7 @@ trait MultimodalRuntime: Runtime {
         &mut self,
         ids: &[u32],
         images: &[RenderedImageSpan],
-        _seal: usize,
+        _seals: &[usize],
     ) -> Result<PromptReset> {
         self.reset_for_multimodal_prompt(ids, images)
             .map(|()| PromptReset::Cleared)
@@ -566,9 +563,9 @@ impl<S: BlobStoreGet> MultimodalRuntime for Session<S> {
         &mut self,
         ids: &[u32],
         images: &[RenderedImageSpan],
-        seal: usize,
+        seals: &[usize],
     ) -> Result<PromptReset> {
-        Session::reset_for_multimodal_prompt_sealed(self, ids, images, seal)
+        Session::reset_for_multimodal_prompt_sealed(self, ids, images, seals)
             .map_err(anyhow::Error::msg)
     }
     fn prefill_multimodal(
@@ -753,10 +750,70 @@ pub fn prefix_multimodal_token_ids(
     Ok(rendered.token_ids)
 }
 
+fn collect_text_seals(
+    codec: &ChatCodec,
+    history: &History,
+    full_ids: &[u32],
+    sealed_messages: &[usize],
+    enable_thinking: bool,
+    tools_enabled: bool,
+) -> Vec<usize> {
+    if !sealed_messages.windows(2).all(|w| w[0] < w[1]) {
+        return Vec::new();
+    }
+    let mut offered = Vec::with_capacity(sealed_messages.len());
+    for &count in sealed_messages {
+        if let Ok(ids) = prefix_token_ids(
+            codec,
+            history,
+            full_ids,
+            count,
+            enable_thinking,
+            tools_enabled,
+        ) {
+            let len = ids.len();
+            if len > 0 && offered.last().is_none_or(|&prev| len > prev) {
+                offered.push(len);
+            }
+        }
+    }
+    offered
+}
+
+fn collect_multimodal_seals(
+    codec: &ChatCodec,
+    history: &MultimodalHistory,
+    full_prompt: &RenderedPrompt,
+    sealed_messages: &[usize],
+    enable_thinking: bool,
+    tools_enabled: bool,
+) -> Vec<usize> {
+    if !sealed_messages.windows(2).all(|w| w[0] < w[1]) {
+        return Vec::new();
+    }
+    let mut offered = Vec::with_capacity(sealed_messages.len());
+    for &count in sealed_messages {
+        if let Ok(ids) = prefix_multimodal_token_ids(
+            codec,
+            history,
+            full_prompt,
+            count,
+            enable_thinking,
+            tools_enabled,
+        ) {
+            let len = ids.len();
+            if len > 0 && offered.last().is_none_or(|&prev| len > prev) {
+                offered.push(len);
+            }
+        }
+    }
+    offered
+}
+
 fn replace_admitted(
     runtime: &mut impl Runtime,
     admission: Result<PromptAdmission>,
-    seal: usize,
+    seals: &[usize],
 ) -> ReplacementOutcome {
     let admission = match admission {
         Ok(value) => value,
@@ -766,10 +823,10 @@ fn replace_admitted(
             };
         }
     };
-    match runtime.reset_for_prompt_sealed(&admission.prompt.token_ids, seal) {
+    match runtime.reset_for_prompt_sealed(&admission.prompt.token_ids, seals) {
         Ok(reset) => ReplacementOutcome::ReadyForAssignment {
             admission,
-            offered_seal: seal,
+            offered_seals: seals.to_vec(),
             reset,
         },
         Err(error) => ReplacementOutcome::ResetFailedTerminal {
@@ -783,7 +840,7 @@ fn replace_admitted(
 fn replace_admitted_multimodal(
     runtime: &mut impl MultimodalRuntime,
     admission: Result<PromptAdmission>,
-    seal: usize,
+    seals: &[usize],
 ) -> ReplacementOutcome {
     let admission = match admission {
         Ok(value) => value,
@@ -796,11 +853,11 @@ fn replace_admitted_multimodal(
     match runtime.reset_for_multimodal_prompt_sealed(
         &admission.prompt.token_ids,
         &admission.prompt.images,
-        seal,
+        seals,
     ) {
         Ok(reset) => ReplacementOutcome::ReadyForAssignment {
             admission,
-            offered_seal: seal,
+            offered_seals: seals.to_vec(),
             reset,
         },
         Err(error) => ReplacementOutcome::ResetFailedTerminal {

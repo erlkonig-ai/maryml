@@ -6,13 +6,13 @@ use super::prefix::Boundary;
 use super::*;
 use crate::leaf;
 use triblespace::core::blob::{
-    Blob,
     encodings::tensor::{
-        Tensor, TensorElement, TensorView,
         elements::{BF16, F32, NVFP4},
+        Tensor, TensorElement, TensorView,
     },
+    Blob,
 };
-use triblespace::core::inline::{Inline, encodings::hash::Handle as BlobHandle};
+use triblespace::core::inline::{encodings::hash::Handle as BlobHandle, Inline};
 
 /// The state interpretation implemented here, not a general cross-device
 /// numerical-equivalence promise. Caller policy must approve the producer's
@@ -141,7 +141,7 @@ impl PrefixCheckpoint {
     ) -> Result<()> {
         validate_config(config, limits)?;
         resident_ownership(config, limits)?;
-        prefix::validate_seed(config, limits, Some(&self.tokens))?;
+        prefix::validate_seed_boundaries(config, limits, &self.tokens, &[], &[self.tokens.len()])?;
         if self.position != self.tokens.len() || self.tokens.as_ref() != expected_tokens {
             return Err("checkpoint token sequence or absolute position differs".into());
         }
@@ -243,30 +243,47 @@ impl<S> Prefix<S> {
                         let mut start = 0;
                         while start < self.ids.len() {
                             let rows = chunk_rows.min(self.ids.len() - start);
-                            let [keys, values] = kv.range(start, rows)?;
-                            // The cache's two planes, then the global scale 1.0.
-                            let mut capture =
-                                |planes: attention::Rows| -> Result<_> {
-                                    let mut payload = Vec::new();
-                                    for handle in [planes.codes, planes.scales] {
-                                        payload.extend_from_slice(
-                                            &self.model.client.read_one(handle).map_err(|e| {
-                                                format!("checkpoint KV read: {e:?}")
-                                            })?,
-                                        );
-                                    }
-                                    payload.extend_from_slice(&1.0f32.to_le_bytes());
-                                    put::<NVFP4, 3, _>(
-                                        store,
-                                        [rows, attention::KV_HEADS, attention::HEAD_DIM],
-                                        anybytes::Bytes::from_source(payload),
-                                    )
-                                };
+                            let slices = kv.export_slices(start, rows)?;
+                            // The cache's two planes across all slices (all codes,
+                            // then all scales), then the global scale 1.0.
+                            let mut capture = |plane_idx: usize| -> Result<_> {
+                                let mut codes =
+                                    Vec::with_capacity(rows * attention::CODE_ROW_BYTES);
+                                let mut scales =
+                                    Vec::with_capacity(rows * attention::SCALE_ROW_BYTES);
+                                for (pair, _take) in &slices {
+                                    let rows_plane = &pair[plane_idx];
+                                    codes.extend_from_slice(
+                                        &self
+                                            .model
+                                            .client
+                                            .read_one(rows_plane.codes.clone())
+                                            .map_err(|e| format!("checkpoint KV read: {e:?}"))?,
+                                    );
+                                    scales.extend_from_slice(
+                                        &self
+                                            .model
+                                            .client
+                                            .read_one(rows_plane.scales.clone())
+                                            .map_err(|e| format!("checkpoint KV read: {e:?}"))?,
+                                    );
+                                }
+                                let mut payload =
+                                    Vec::with_capacity(codes.len() + scales.len() + 4);
+                                payload.extend_from_slice(&codes);
+                                payload.extend_from_slice(&scales);
+                                payload.extend_from_slice(&1.0f32.to_le_bytes());
+                                put::<NVFP4, 3, _>(
+                                    store,
+                                    [rows, attention::KV_HEADS, attention::HEAD_DIM],
+                                    anybytes::Bytes::from_source(payload),
+                                )
+                            };
                             chunks.push(KvChunk {
                                 start,
                                 rows,
-                                keys: capture(keys)?,
-                                values: capture(values)?,
+                                keys: capture(0)?,
+                                values: capture(1)?,
                             });
                             start += rows;
                         }
@@ -426,7 +443,7 @@ impl<S: BlobStoreGet> Session<S> {
                         let (keys, values) = (rows_of()?, rows_of()?);
                         let kv = attention::KvPrefix::imported(w.clone(), rows, keys, values)?;
                         for chunk in chunks {
-                            let targets = kv.range(chunk.start, chunk.rows)?;
+                            let targets = kv.import_range(chunk.start, chunk.rows)?;
                             for (target, handle) in
                                 targets.into_iter().zip([chunk.keys, chunk.values])
                             {
@@ -505,7 +522,7 @@ impl<S: BlobStoreGet> Session<S> {
             // Retain imported operands even if private suffix allocation fails
             // or unwinds. Replace one layer at a time, not a second full-C
             // Session. The model's shared expert bank is untouched.
-            self.prefix = Some(prefix.clone());
+            self.publishing = Some(prefix.clone());
             for (index, layer) in self.layers.iter_mut().enumerate() {
                 match &mut layer.mixer {
                     Mixer::Mamba(m) => {
@@ -523,9 +540,12 @@ impl<S: BlobStoreGet> Session<S> {
                 }
             }
             fence(&model.client)?;
+            self.prefixes = vec![prefix.clone()];
+            self.publishing = None;
             self.pending.clear();
             self.seed = None;
             self.seed_images = None;
+            self.pending_seals.clear();
             self.committed = prefix.ids.to_vec();
             self.committed_images.clear();
             self.logits = prefix.logits.to_vec();

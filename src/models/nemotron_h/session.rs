@@ -13,7 +13,7 @@
 pub use super::chat::RenderedImageSpan as SessionImageSpan;
 use super::{
     attention,
-    chat::{IMG_CONTEXT_TOKEN_ID, RenderedImageSpan},
+    chat::{RenderedImageSpan, IMG_CONTEXT_TOKEN_ID},
     fp8::{CudaTensor, Projection},
     ingress::config::{LayerKind, TextConfig},
     mamba2::{contract, gpu},
@@ -37,7 +37,7 @@ mod source;
 #[path = "session_prefix.rs"]
 mod prefix;
 pub use prefix::{
-    Prefix, PrefixAllocation, PrefixOwnership, PromptReset, prefix_admission, reseal_plan,
+    prefix_admission, reseal_plan, Prefix, PrefixAllocation, PrefixOwnership, PromptReset,
 };
 #[path = "session_checkpoint.rs"]
 mod checkpoint;
@@ -46,7 +46,7 @@ pub use checkpoint::{KvChunk, PrefixCheckpoint, PrefixExecution, PrefixLayer, Pr
 pub mod checkpoint_manifest;
 #[path = "session_prefill.rs"]
 mod prefill;
-pub use prefill::{PrefillAllocation, PrefillOutcome, admission as prefill_admission};
+pub use prefill::{admission as prefill_admission, PrefillAllocation, PrefillOutcome};
 
 type Result<T> = std::result::Result<T, String>;
 const H: usize = 4096;
@@ -214,17 +214,20 @@ pub struct Session<S> {
     // across an uncertain append/reset. Component-private pending owners stay
     // inside their respective layers; Mamba staged states are installed early.
     pending: Vec<CudaTensor>,
-    // One explicit checkpoint, not an indexed cache of past observations.
+    // Ordered stack of sealed prefixes, strictly increasing in token length.
+    // Nested boundaries share all prior Arc<KvSegment>s with zero duplicate KV.
     seed: Option<Arc<[u32]>>,
     seed_images: Option<Arc<[RenderedImageSpan]>>,
-    prefix: Option<Arc<Prefix<S>>>,
-    // Whether this owner's admission priced a SEEDED session: the sealed Mamba
-    // boundary beside private state and the seeded two-run suffix scratch
-    // (`session_requirement`/`load_requirement` with `seeded`). Only such an
-    // owner may reseal in place (`reset_for_prompt_sealed` /
-    // `reset_for_multimodal_prompt_sealed`); any other keeps the cleared reset,
-    // never an unpriced boundary.
+    pending_seals: Vec<usize>,
+    prefixes: Vec<Arc<Prefix<S>>>,
+    // Holds an in-flight published or imported Prefix across attention private
+    // buffer replacement so partial allocation failure retains live operands.
+    publishing: Option<Arc<Prefix<S>>>,
+    // Whether this owner's admission priced sealed boundaries (Mamba + logits
+    // per boundary and multi-run suffix scratch). Only such an owner may reseal
+    // in place, and never past `priced_boundaries`.
     reseedable: bool,
+    priced_boundaries: usize,
     // Span-wide owners survive an error/unwind independently of the current
     // tile. A successful fence retires tile scratch, never these live slabs.
     span_pending: Option<prefill::Pending>,
@@ -429,11 +432,11 @@ fn resident_payload(c: &TextConfig, l: Limits) -> Result<ResidentPayload> {
 
 /// The largest working set one call may hold: the cold prefill of the whole
 /// capacity, or the widest late decode chunk, within the caller's allowance.
-/// A seeded Session's suffix reads two key runs, which can need more than the
-/// cold span; the worst split is a one-token prefix with the C-1 suffix after
-/// it (Astra's B2 budget report, Files 163cca3d: at most want+1 slots, and P=1
-/// attains it), so a seeded preflight prices that span too.
-fn transient_bytes(c: &TextConfig, l: Limits, seeded: bool) -> Result<usize> {
+/// A multi-boundary seeded Session's suffix reads `k + 1` key runs, which can
+/// need more than the cold span; the worst split places `k = boundaries.min(C - 1)`
+/// one-token segments before the `C - k` suffix, so a seeded preflight prices
+/// that span and late chunk too.
+fn transient_bytes(c: &TextConfig, l: Limits, boundaries: usize) -> Result<usize> {
     let unbounded = Limits {
         max_chunk_bytes: usize::MAX,
         ..l
@@ -443,41 +446,59 @@ fn transient_bytes(c: &TextConfig, l: Limits, seeded: bool) -> Result<usize> {
         .prefill
         .device_working_bytes
         .max(a.max_capacity_chunk_bytes);
-    if seeded && l.capacity > 1 {
+    if boundaries > 0 && l.capacity > 1 {
+        let k = boundaries.min(l.capacity - 1);
+        let segments = vec![1usize; k];
         working = working.max(
-            prefill::admission_with_prefix(c, unbounded, 1, l.capacity - 1, 1)?
+            prefill::admission_with_prefix(c, unbounded, k, l.capacity - k, &segments)?
                 .device_working_bytes,
         );
+        for t in 1..=(l.capacity - k).min(MAX_CHUNK) {
+            working = working.max(planned_prefix_chunk_bytes(
+                c,
+                unbounded,
+                l.capacity - t,
+                t,
+                &segments,
+            )?);
+        }
     }
     Ok(working.min(l.max_chunk_bytes))
 }
 
 /// Allocatable memory a load needs: every resident byte, the largest working
 /// set, the host copies of the largest upload window (the same memory on an
-/// integrated GPU), and, when seeded, the sealed Mamba boundary kept beside
-/// the advancing state.
-fn load_requirement(c: &TextConfig, l: Limits, seeded: bool) -> Result<usize> {
-    let p = resident_payload(c, l)?;
-    let n = add(add(p.total, transient_bytes(c, l, seeded)?)?, p.window)?;
-    if seeded {
-        add(n, prefix::mamba_bytes(c)?)
-    } else {
-        Ok(n)
+/// integrated GPU), and `boundaries * (mamba_bytes + logits_bytes)` for sealed
+/// boundary state (0 extra KV bytes across boundaries).
+pub fn load_requirement(c: &TextConfig, l: Limits, boundaries: usize) -> Result<usize> {
+    validate_config(c, l)?;
+    if boundaries > l.capacity {
+        return Err("boundary count exceeds session capacity".into());
     }
+    let p = resident_payload(c, l)?;
+    let n = add(add(p.total, transient_bytes(c, l, boundaries)?)?, p.window)?;
+    let extra = boundaries
+        .checked_mul(prefix::boundary_bytes(c)?)
+        .ok_or("session boundary byte overflow")?;
+    add(n, extra)
 }
 
-/// What one more Session of a loaded model needs: its private state and its
-/// working set, plus the sealed boundary when seeded.
-fn session_requirement(c: &TextConfig, l: Limits, seeded: bool) -> Result<usize> {
+/// What one more Session of a loaded model needs: its private state, its
+/// working set, and `boundaries * (mamba_bytes + logits_bytes)` for sealed
+/// boundary state (0 extra KV bytes across boundaries).
+pub fn session_requirement(c: &TextConfig, l: Limits, boundaries: usize) -> Result<usize> {
+    validate_config(c, l)?;
+    if boundaries > l.capacity {
+        return Err("boundary count exceeds session capacity".into());
+    }
     let n = add(
         resident_payload(c, l)?.private,
-        transient_bytes(c, l, seeded)?,
+        transient_bytes(c, l, boundaries)?,
     )?;
-    if seeded {
-        add(n, prefix::mamba_bytes(c)?)
-    } else {
-        Ok(n)
-    }
+    let extra = boundaries
+        .checked_mul(prefix::boundary_bytes(c)?)
+        .ok_or("session boundary byte overflow")?;
+    add(n, extra)
 }
 
 /// Logical ownership breakdown for ONE Session. For multiple sessions of the
@@ -575,14 +596,14 @@ pub fn admission(config: &TextConfig, limits: Limits, prompt_tokens: usize) -> R
 /// Mamba input [projected,H]/output [H,inner] and each fixed attention/MoE shape
 /// before constructing a Session, so these are the uploaded operand extents.
 fn planned_chunk_bytes(c: &TextConfig, l: Limits, start: usize, t: usize) -> Result<usize> {
-    planned_prefix_chunk_bytes(c, l, start, t, 0)
+    planned_prefix_chunk_bytes(c, l, start, t, &[])
 }
 fn planned_prefix_chunk_bytes(
     c: &TextConfig,
     l: Limits,
     start: usize,
     t: usize,
-    prefix: usize,
+    prefix_segments: &[usize],
 ) -> Result<usize> {
     if !(1..=MAX_CHUNK).contains(&t)
         || start
@@ -601,7 +622,7 @@ fn planned_prefix_chunk_bytes(
         total = add(total, bytes(&[t, H], 6)?)?;
         total = add(
             total,
-            layer_prefix_working_bytes(c, l, start, t, kind, prefix)?,
+            layer_prefix_working_bytes(c, l, start, t, kind, prefix_segments)?,
         )?;
     }
     if total > l.max_chunk_bytes {
@@ -616,14 +637,14 @@ fn layer_prefix_working_bytes(
     start: usize,
     t: usize,
     kind: &LayerKind,
-    prefix: usize,
+    prefix_segments: &[usize],
 ) -> Result<usize> {
     Ok(match kind {
         LayerKind::Attention => attention::Attention::planned_prefix_working_bytes(
             start,
             t,
             attention_limits(c, l),
-            prefix,
+            prefix_segments,
         )?,
         LayerKind::Moe => moe::working_bytes(t)?,
         LayerKind::Mamba => {
@@ -768,29 +789,36 @@ impl<S: BlobStoreGet> Session<S> {
     /// Sharing does not certify CUDA health or drain another failed Session;
     /// a lost device context may affect every Session using this model.
     pub fn from_device_model(model: Arc<DeviceModel<S>>, limits: Limits) -> Result<Self> {
-        Self::from_state(model, limits, None, None)
+        Self::from_state(model, limits, None, None, 0)
     }
     fn from_state(
         model: Arc<DeviceModel<S>>,
         limits: Limits,
-        seed: Option<(Arc<[u32]>, Arc<[RenderedImageSpan]>)>,
+        seed: Option<(Arc<[u32]>, Arc<[RenderedImageSpan]>, Vec<usize>)>,
         prefix: Option<Arc<Prefix<S>>>,
+        max_boundaries: usize,
     ) -> Result<Self> {
         validate_config(&model.config, limits)?;
         prefix::validate_initial(
             &model,
             limits,
-            seed.as_ref().map(|(ids, _)| ids.as_ref()),
+            seed.as_ref()
+                .map(|(ids, imgs, seals)| (ids.as_ref(), imgs.as_ref(), seals.as_slice())),
             prefix.as_deref(),
+            max_boundaries,
         )?;
-        if let Some((ids, imgs)) = &seed {
-            validate_image_spans(ids, imgs, !imgs.is_empty())?;
-        }
-        let reseedable = seed.is_some();
-        source::fits(
-            session_requirement(&model.config, limits, reseedable)?,
-            source::allocatable_bytes(&model.device)?,
-        )?;
+        let required = if let Some(p) = &prefix {
+            let segs = p.segment_lengths().len();
+            add(
+                resident_payload(&model.config, limits)?.private,
+                transient_bytes(&model.config, limits, segs)?,
+            )?
+        } else {
+            session_requirement(&model.config, limits, max_boundaries)?
+        };
+        source::fits(required, source::allocatable_bytes(&model.device)?)?;
+        let reseedable = max_boundaries > 0;
+        let priced_boundaries = max_boundaries;
         let stream = prefix.as_ref().map_or_else(StreamId::current, |p| p.stream);
         stream.executes(|| {
             // KV and state at their own sizes, not in quarter-device pages.
@@ -805,8 +833,8 @@ impl<S: BlobStoreGet> Session<S> {
                         }),
                         MixerWeights::Attention(weights) => {
                             let mut al = attention_limits(&model.config, limits);
-                            if let Some((seed_ids, _)) = &seed {
-                                al.capacity = seed_ids.len();
+                            if let Some((_, _, seals)) = &seed {
+                                al.capacity = seals[0];
                             }
                             Mixer::Attention(if let Some(p) = &prefix {
                                 attention::Attention::from_prefix(
@@ -833,9 +861,13 @@ impl<S: BlobStoreGet> Session<S> {
             let committed = prefix.as_ref().map_or_else(Vec::new, |p| p.ids.to_vec());
             let committed_images = prefix.as_ref().map_or_else(Vec::new, |p| p.images.to_vec());
             let logits = prefix.as_ref().map_or_else(Vec::new, |p| p.logits.to_vec());
-            let (seed, seed_images) = match seed {
-                Some((ids, imgs)) => (Some(ids), Some(imgs)),
-                None => (None, None),
+            let (seed, seed_images, pending_seals) = match seed {
+                Some((ids, imgs, seals)) => (Some(ids), Some(imgs), seals),
+                None => (None, None, Vec::new()),
+            };
+            let prefixes = match prefix {
+                Some(p) => vec![p],
+                None => Vec::new(),
             };
             let session = Self {
                 model,
@@ -850,15 +882,18 @@ impl<S: BlobStoreGet> Session<S> {
                 span_pending: None,
                 seed,
                 seed_images,
-                prefix,
+                pending_seals,
+                prefixes,
+                publishing: None,
                 reseedable,
+                priced_boundaries,
                 #[cfg(test)]
                 fault: None,
                 deferred_decode: true,
             };
             // Prefix publication has already fenced the origin. Observe allocation
             // errors here too before a fork advertises a usable boundary.
-            if session.prefix.is_some() {
+            if !session.prefixes.is_empty() {
                 session.fence()?;
             }
             Ok(session)
@@ -890,6 +925,7 @@ impl<S: BlobStoreGet> Session<S> {
             device,
             limits,
             None,
+            0,
             #[cfg(test)]
             |_, _, _| {},
         )
@@ -962,6 +998,11 @@ impl<S: BlobStoreGet> Session<S> {
         }
         true
     }
+    pub(super) fn current_prefix_segments(&self) -> Vec<usize> {
+        self.prefixes
+            .last()
+            .map_or_else(Vec::new, |p| p.segment_lengths())
+    }
     /// Exact committed length that `turn_multimodal` will land at after
     /// reusing or calling `reset_for_multimodal_prompt` for `(rendered_ids, images)`.
     pub(in crate::models::nemotron_h) fn planned_multimodal_from(
@@ -971,10 +1012,11 @@ impl<S: BlobStoreGet> Session<S> {
     ) -> usize {
         if self.can_reuse_multimodal_prefix(rendered_ids, images) {
             self.committed.len()
-        } else if self.seed.is_none() {
-            self.prefix
-                .as_ref()
-                .filter(|p| {
+        } else if self.publishing.is_none() {
+            self.prefixes
+                .iter()
+                .rev()
+                .find(|p| {
                     rendered_ids.starts_with(&p.ids)
                         && image_spans_match_prefix(images, p.ids.len(), &p.images)
                 })
@@ -984,12 +1026,13 @@ impl<S: BlobStoreGet> Session<S> {
         }
     }
     fn chunk_bytes(&self, t: usize) -> Result<usize> {
+        let segments = self.current_prefix_segments();
         planned_prefix_chunk_bytes(
             &self.model.config,
             self.limits,
             self.committed.len(),
             t,
-            self.prefix.as_ref().map_or(0, |p| p.ids.len()),
+            &segments,
         )
     }
     pub(super) fn validate_image_embeddings(
@@ -1066,15 +1109,20 @@ impl<S: BlobStoreGet> Session<S> {
         }
         let spans = self.validate_image_embeddings(ids, images, require_complete_coverage)?;
         self.chunk_bytes(ids.len())?;
-        if let Some(seed) = &self.seed {
+        if let Some(&next_seal) = self.pending_seals.first() {
+            let seed = self
+                .seed
+                .as_deref()
+                .ok_or("pending seal missing prepared prefix tokens")?;
             let start = self.committed.len();
-            if seed.get(start..start + ids.len()) != Some(ids) {
+            let end = start + ids.len();
+            if end > next_seal || seed.get(start..end) != Some(ids) {
                 return Err("append differs from or crosses the prepared prefix".into());
             }
             check_seed_image_window(
                 self.seed_images.as_deref().unwrap_or(&[]),
                 start,
-                start + ids.len(),
+                end,
                 &spans,
             )?;
         }
@@ -1450,7 +1498,11 @@ impl<S: BlobStoreGet> Session<S> {
             self.invalidate();
             return Err(errors.join("; "));
         }
-        if self.seed.is_some() || self.prefix.is_some() {
+        if self.seed.is_some()
+            || !self.prefixes.is_empty()
+            || self.publishing.is_some()
+            || !self.pending_seals.is_empty()
+        {
             self.fence()?;
         }
         for layer in &mut self.layers {
@@ -1462,7 +1514,9 @@ impl<S: BlobStoreGet> Session<S> {
         self.pending.clear();
         self.seed = None;
         self.seed_images = None;
-        self.prefix = None;
+        self.pending_seals.clear();
+        self.prefixes.clear();
+        self.publishing = None;
         self.span_pending = None;
         self.committed.clear();
         self.committed_images.clear();

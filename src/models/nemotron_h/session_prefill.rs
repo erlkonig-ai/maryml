@@ -37,8 +37,8 @@ mod tests {
     #[test]
     fn session_host_prefill_progress_is_not_disabled_by_span_only_filter() {
         use std::sync::{
-            Arc,
             atomic::{AtomicUsize, Ordering},
+            Arc,
         };
         #[derive(Clone, Default)]
         struct Capture(Arc<AtomicUsize>);
@@ -156,22 +156,34 @@ pub fn admission(
     start: usize,
     tokens: usize,
 ) -> Result<PrefillAllocation> {
-    admission_with_prefix(c, l, start, tokens, 0)
+    admission_with_prefix(c, l, start, tokens, &[])
 }
 pub(super) fn admission_with_prefix(
     c: &TextConfig,
     l: Limits,
     start: usize,
     tokens: usize,
-    prefix: usize,
+    prefix_segments: &[usize],
 ) -> Result<PrefillAllocation> {
     validate_config(c, l)?;
+    let mut prefix_total = 0usize;
+    for &seg in prefix_segments {
+        if seg == 0 {
+            return Err("prefill prefix segment must be positive".into());
+        }
+        prefix_total = prefix_total
+            .checked_add(seg)
+            .ok_or("prefill prefix length overflow")?;
+    }
+    if prefix_total > start {
+        return Err("prefill prefix exceeds start position".into());
+    }
     let end = start
         .checked_add(tokens)
         .filter(|&n| tokens > 0 && n <= l.capacity)
         .ok_or("prefill empty suffix or capacity exceeded")?;
     if tokens <= MAX_CHUNK {
-        let working = planned_prefix_chunk_bytes(c, l, start, tokens, prefix)?;
+        let working = planned_prefix_chunk_bytes(c, l, start, tokens, prefix_segments)?;
         return Ok(PrefillAllocation {
             tokens,
             layer_major: false,
@@ -224,7 +236,7 @@ pub(super) fn admission_with_prefix(
                 end - width,
                 width,
                 kind,
-                prefix,
+                prefix_segments,
             )?);
         }
     }
@@ -243,7 +255,7 @@ pub(super) fn admission_with_prefix(
                 start + offset,
                 width,
                 &LayerKind::Attention,
-                prefix,
+                prefix_segments,
             )?);
         }
     }
@@ -651,88 +663,130 @@ impl<S: BlobStoreGet> Session<S> {
         }
         if let Some(seed) = self.seed.clone() {
             let start = self.committed.len();
-            let count = seed
+            let final_end = start
+                .checked_add(ids.len())
+                .filter(|&n| !ids.is_empty() && n <= self.limits.capacity)
+                .ok_or("prefill empty suffix or capacity exceeded")?;
+            let pending_seals = self.pending_seals.clone();
+            if pending_seals.is_empty()
+                || !pending_seals.windows(2).all(|w| w[0] < w[1])
+                || pending_seals[0] <= start
+                || *pending_seals.last().unwrap() != seed.len()
+            {
+                return Err("inconsistent pending prefix seal schedule".into());
+            }
+            let seed_overlap = seed
                 .len()
                 .checked_sub(start)
                 .ok_or("prefix seed position exceeded")?
                 .min(ids.len());
             if self.status != Status::Ready
-                || ids.is_empty()
+                || self.span_pending.is_some()
                 || ids.iter().any(|&id| id as usize >= self.vocab_size())
-                || seed.get(start..start + count) != Some(&ids[..count])
+                || seed.get(start..start + seed_overlap) != Some(&ids[..seed_overlap])
             {
                 return Err("invalid prefill or prepared prefix mismatch".into());
             }
             let spans = self.validate_image_embeddings(ids, images, require_complete_coverage)?;
-            let mut seed_images = Vec::new();
-            let mut seed_spans = Vec::new();
-            let mut suffix_images = Vec::new();
+            let mut cuts = Vec::new();
+            let mut rel_pos = 0usize;
+            for &seal in &pending_seals {
+                if seal > final_end {
+                    break;
+                }
+                let rel_end = seal - start;
+                cuts.push((rel_pos, rel_end, true));
+                rel_pos = rel_end;
+            }
+            if rel_pos < ids.len() {
+                cuts.push((rel_pos, ids.len(), false));
+            }
+            let mut per_cut_images: Vec<Vec<ImageEmbedding<'_>>> = vec![Vec::new(); cuts.len()];
+            let mut seed_window_spans = Vec::new();
             for (img, span) in images.iter().zip(spans) {
-                let end = span.start + span.len;
-                if span.start < count && end > count {
+                let span_end = span.start + span.len;
+                let mut placed = false;
+                for (cut_idx, &(rel_start, rel_end, _)) in cuts.iter().enumerate() {
+                    if span.start < rel_end && span_end > rel_end {
+                        return Err("image span crosses prepared prefix boundary".into());
+                    }
+                    if span.start >= rel_start && span_end <= rel_end {
+                        per_cut_images[cut_idx].push(ImageEmbedding {
+                            start: img.start - rel_start,
+                            digest: img.digest,
+                            embeddings: img.embeddings,
+                        });
+                        placed = true;
+                        break;
+                    }
+                }
+                if !placed {
                     return Err("image span crosses prepared prefix boundary".into());
                 }
-                if span.start < count {
-                    seed_images.push(*img);
-                    seed_spans.push(span);
-                } else {
-                    suffix_images.push(ImageEmbedding {
-                        start: img.start - count,
-                        digest: img.digest,
-                        embeddings: img.embeddings,
-                    });
+                if span.start < seed_overlap {
+                    if span_end > seed_overlap {
+                        return Err("image span crosses prepared prefix boundary".into());
+                    }
+                    seed_window_spans.push(span);
                 }
             }
             check_seed_image_window(
                 self.seed_images.as_deref().unwrap_or(&[]),
                 start,
-                start + count,
-                &seed_spans,
+                start + seed_overlap,
+                &seed_window_spans,
             )?;
-            // Admit BOTH actual spans before changing either. The suffix uses
-            // two key runs even though its prefix has not yet been published.
-            if count > 0 {
-                admission(&self.model.config, self.limits, start, count)?;
-            }
-            if count < ids.len() {
+            // Admit EVERY actual segment and suffix span upfront with its exact
+            // cumulative prefix segments (k + 1 runs) before mutating anything.
+            let mut sim_segments = self.current_prefix_segments();
+            let mut sim_prefix_end: usize = sim_segments.iter().sum();
+            for &(rel_start, rel_end, publishes_seal) in &cuts {
+                let seg_start = start + rel_start;
+                let seg_tokens = rel_end - rel_start;
                 admission_with_prefix(
                     &self.model.config,
                     self.limits,
-                    seed.len(),
-                    ids.len() - count,
-                    seed.len(),
+                    seg_start,
+                    seg_tokens,
+                    &sim_segments,
                 )?;
+                if publishes_seal {
+                    let seg_end = start + rel_end;
+                    let new_seg_len = seg_end
+                        .checked_sub(sim_prefix_end)
+                        .filter(|&n| n > 0)
+                        .ok_or("sealed segment must have positive length")?;
+                    sim_segments.push(new_seg_len);
+                    sim_prefix_end = seg_end;
+                }
             }
             if cancelled() {
                 return Ok(PrefillOutcome::Cancelled);
             }
-            if count > 0
-                && self.prefill_span(
-                    &ids[..count],
-                    &seed_images,
+            for (&(rel_start, rel_end, publishes_seal), cut_images) in
+                cuts.iter().zip(&per_cut_images)
+            {
+                if self.prefill_span(
+                    &ids[rel_start..rel_end],
+                    cut_images,
                     require_complete_coverage,
                     cancelled,
                 )? == PrefillOutcome::Cancelled
-            {
-                return Ok(PrefillOutcome::Cancelled);
+                {
+                    return Ok(PrefillOutcome::Cancelled);
+                }
+                if publishes_seal {
+                    self.publish_seed_if_complete()?;
+                    // A completed long seed segment must finish the same ownership
+                    // transition as short append before cancellation can expose Ready.
+                    // Cancellation remains Cancelled; publication describes only the
+                    // completed boundary.
+                    if cancelled() {
+                        return Ok(PrefillOutcome::Cancelled);
+                    }
+                }
             }
-            self.publish_seed_if_complete()?;
-            // A completed long seed must finish the same ownership transition
-            // as short append before cancellation can expose Ready. Otherwise
-            // exact-seed reuse can skip prefill but still lack suffix storage.
-            // Cancellation remains Cancelled; publication describes only P.
-            if cancelled() {
-                return Ok(PrefillOutcome::Cancelled);
-            }
-            if count == ids.len() {
-                return Ok(PrefillOutcome::Completed);
-            }
-            return self.prefill_span(
-                &ids[count..],
-                &suffix_images,
-                require_complete_coverage,
-                cancelled,
-            );
+            return Ok(PrefillOutcome::Completed);
         }
         self.prefill_span(ids, images, require_complete_coverage, cancelled)
     }
@@ -753,12 +807,13 @@ impl<S: BlobStoreGet> Session<S> {
             return Err("prefill unavailable session or invalid token ID".into());
         }
         let spans = self.validate_image_embeddings(ids, images, require_complete_coverage)?;
+        let prefix_segments = self.current_prefix_segments();
         let plan = admission_with_prefix(
             &self.model.config,
             self.limits,
             self.committed.len(),
             ids.len(),
-            self.prefix.as_ref().map_or(0, |p| p.ids.len()),
+            &prefix_segments,
         )?;
         self.check_boundary(self.committed.len())?;
         if cancelled() {

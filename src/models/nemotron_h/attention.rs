@@ -21,8 +21,8 @@
 //! layer states if any commit/reset fails. Mamba state and the common attended
 //! count must be reset together; this component cannot enforce that externally.
 
-use super::fp8::{CudaTensor, Projection};
 use super::attention_mma;
+use super::fp8::{CudaTensor, Projection};
 use crate::models::inkling::{flash::KeyRun, fp4quant};
 use burn::tensor::DType;
 use cubecl::{
@@ -174,10 +174,17 @@ impl Rows {
     fn rows(&self, start: usize, rows: usize) -> Result<Self> {
         let slice = |h: &Handle, width: usize| -> Result<Handle> {
             let hi = checked_elements(&[start + rows, width], 1)?;
-            if h.size_in_used() < hi as u64 { return Err("short KV backing".into()); }
-            Ok(h.clone().offset_start((start * width) as u64).offset_end(h.size_in_used() - hi as u64))
+            if h.size_in_used() < hi as u64 {
+                return Err("short KV backing".into());
+            }
+            Ok(h.clone()
+                .offset_start((start * width) as u64)
+                .offset_end(h.size_in_used() - hi as u64))
         };
-        Ok(Self { codes: slice(&self.codes, CODE_ROW_BYTES)?, scales: slice(&self.scales, SCALE_ROW_BYTES)? })
+        Ok(Self {
+            codes: slice(&self.codes, CODE_ROW_BYTES)?,
+            scales: slice(&self.scales, SCALE_ROW_BYTES)?,
+        })
     }
 }
 
@@ -192,34 +199,118 @@ pub struct Attention {
     sequence: Sequence,
 }
 
-/// Sealed contiguous NVFP4 K/V rows at a completed boundary. Never writable
-/// through a Session. The exact uploaded projection owner is part of
-/// compatibility.
-pub(super) struct KvPrefix {
-    weights: Arc<Weights>,
+/// One immutable contiguous chunk of sealed NVFP4 K/V rows, shared by `Arc`
+/// across every nested `KvPrefix` boundary that includes it.
+pub(super) struct KvSegment {
     keys: Rows,
     values: Rows,
     rows: usize,
 }
 
+/// Sealed NVFP4 K/V rows as a chain of immutable segments covering `[0, rows)`.
+/// Nested boundaries share all prior `Arc<KvSegment>`s with zero duplicate KV
+/// rows. Never writable through a Session. The exact uploaded projection owner
+/// is part of compatibility.
+pub(super) struct KvPrefix {
+    weights: Arc<Weights>,
+    segments: Vec<Arc<KvSegment>>,
+    rows: usize,
+}
+
 impl KvPrefix {
-    /// Owning handles over one exact contiguous token range, `[keys, values]`.
-    /// The caller keeps this immutable prefix alive and reads on its fenced
-    /// origin stream.
-    pub(super) fn range(&self, start: usize, rows: usize) -> Result<[Rows; 2]> {
+    #[cfg(test)]
+    pub(super) fn segments(&self) -> &[Arc<KvSegment>] {
+        &self.segments
+    }
+
+    pub(super) fn segment_lengths(&self) -> Vec<usize> {
+        self.segments.iter().map(|s| s.rows).collect()
+    }
+
+    /// Append one newly sealed segment onto this prefix, sharing every prior
+    /// segment by `Arc` with zero duplicate KV rows.
+    pub(super) fn extend(&self, segment: Arc<KvSegment>) -> Result<Arc<Self>> {
+        if segment.rows == 0 {
+            return Err("KV segment must have positive row count".into());
+        }
+        let rows = self
+            .rows
+            .checked_add(segment.rows)
+            .ok_or("KV prefix row count overflow")?;
+        let mut segments = Vec::with_capacity(self.segments.len() + 1);
+        segments.extend(self.segments.iter().cloned());
+        segments.push(segment);
+        Ok(Arc::new(Self {
+            weights: self.weights.clone(),
+            segments,
+            rows,
+        }))
+    }
+
+    /// Owning handles over one exact logical token range `[start, start + rows)`,
+    /// split along immutable segment boundaries. The caller keeps this prefix
+    /// alive and reads on its fenced origin stream.
+    pub(super) fn export_slices(
+        &self,
+        start: usize,
+        rows: usize,
+    ) -> Result<Vec<([Rows; 2], usize)>> {
         let end = start.checked_add(rows).ok_or("KV export range overflow")?;
-        if rows == 0 || end > self.rows { return Err("KV export outside prefix".into()); }
-        Ok([self.keys.rows(start, rows)?, self.values.rows(start, rows)?])
+        if rows == 0 || end > self.rows {
+            return Err("KV export outside prefix".into());
+        }
+        let mut slices = Vec::new();
+        let mut pos = 0usize;
+        for seg in &self.segments {
+            let seg_end = pos + seg.rows;
+            let ov_start = start.max(pos);
+            let ov_end = end.min(seg_end);
+            if ov_start < ov_end {
+                let take = ov_end - ov_start;
+                let rel = ov_start - pos;
+                slices.push((
+                    [seg.keys.rows(rel, take)?, seg.values.rows(rel, take)?],
+                    take,
+                ));
+            }
+            pos = seg_end;
+        }
+        Ok(slices)
+    }
+
+    /// Owning handles over one contiguous token range of a single-segment
+    /// imported prefix, `[keys, values]`.
+    pub(super) fn import_range(&self, start: usize, rows: usize) -> Result<[Rows; 2]> {
+        let [seg] = self.segments.as_slice() else {
+            return Err("KV import requires a single contiguous target segment".into());
+        };
+        let end = start.checked_add(rows).ok_or("KV import range overflow")?;
+        if rows == 0 || end > self.rows {
+            return Err("KV import outside prefix".into());
+        }
+        Ok([seg.keys.rows(start, rows)?, seg.values.rows(start, rows)?])
     }
 
     /// The hybrid importer owns/fences every upload before publishing Prefix.
-    pub(super) fn imported(weights: Arc<Weights>, rows: usize, keys: Rows, values: Rows) -> Result<Arc<Self>> {
+    pub(super) fn imported(
+        weights: Arc<Weights>,
+        rows: usize,
+        keys: Rows,
+        values: Rows,
+    ) -> Result<Arc<Self>> {
         let codes = checked_elements(&[rows, CODE_ROW_BYTES], 1)? as u64;
         let scales = checked_elements(&[rows, SCALE_ROW_BYTES], 1)? as u64;
-        if [&keys, &values].iter().any(|r| r.codes.size_in_used() != codes || r.scales.size_in_used() != scales) {
+        if [&keys, &values]
+            .iter()
+            .any(|r| r.codes.size_in_used() != codes || r.scales.size_in_used() != scales)
+        {
             return Err("imported KV backing differs from prefix extent".into());
         }
-        Ok(Arc::new(Self { weights, rows, keys, values }))
+        Ok(Arc::new(Self {
+            weights,
+            segments: vec![Arc::new(KvSegment { keys, values, rows })],
+            rows,
+        }))
     }
 }
 
@@ -279,9 +370,14 @@ struct Plan {
 }
 #[cfg(test)]
 fn plan(start: usize, tokens: usize, limits: Limits) -> Result<Plan> {
-    plan_with_prefix(start, tokens, limits, 0)
+    plan_with_prefix(start, tokens, limits, &[])
 }
-fn plan_with_prefix(start: usize, tokens: usize, limits: Limits, prefix: usize) -> Result<Plan> {
+fn plan_with_prefix(
+    start: usize,
+    tokens: usize,
+    limits: Limits,
+    prefix_segments: &[usize],
+) -> Result<Plan> {
     if !(1..=MAX_CHUNK).contains(&tokens) {
         return Err("attention requires B1 and T in 1..=256".into());
     }
@@ -291,10 +387,23 @@ fn plan_with_prefix(start: usize, tokens: usize, limits: Limits, prefix: usize) 
     if end > limits.capacity || end > u32::MAX as usize {
         return Err("attention append exceeds reserved capacity/position range".into());
     }
-    if prefix > start { return Err("attention prefix exceeds committed position".into()); }
-    // The launcher's actual per-run split rounding, including the extra
-    // partial slot a second run can require. No full-capacity tail is counted.
-    let spans = if prefix == 0 { vec![end] } else { vec![prefix, end - prefix] };
+    let mut prefix_total = 0usize;
+    for &seg in prefix_segments {
+        if seg == 0 {
+            return Err("attention prefix segment must be positive".into());
+        }
+        prefix_total = prefix_total
+            .checked_add(seg)
+            .ok_or("attention prefix length overflow")?;
+    }
+    if prefix_total > start {
+        return Err("attention prefix exceeds committed position".into());
+    }
+    // The launcher's actual per-run split rounding across all sealed segments
+    // plus the active/private suffix run. No full-capacity tail is counted.
+    let mut spans = Vec::with_capacity(prefix_segments.len() + 1);
+    spans.extend_from_slice(prefix_segments);
+    spans.push(end - prefix_total);
     // K and V are quantized straight into the reserved rows: no staging copy.
     let mma = attention_mma::Plan::new(&spans, tokens, start)?;
     let mut working = mma.working_bytes;
@@ -336,8 +445,13 @@ fn validate_operations(operations: &[Operation<'_>; 4]) -> Result<()> {
 }
 
 impl Attention {
-    pub(super) fn planned_prefix_working_bytes(start: usize, tokens: usize, limits: Limits, prefix: usize) -> Result<usize> {
-        Ok(plan_with_prefix(start, tokens, limits, prefix)?.working_bytes)
+    pub(super) fn planned_prefix_working_bytes(
+        start: usize,
+        tokens: usize,
+        limits: Limits,
+        prefix_segments: &[usize],
+    ) -> Result<usize> {
+        Ok(plan_with_prefix(start, tokens, limits, prefix_segments)?.working_bytes)
     }
     /// Upload each operation once onto ONE client/device and reserve KV once.
     /// All host geometry, scale and aggregate resident checks precede device
@@ -372,7 +486,12 @@ impl Attention {
         let keys = Rows::reserve(&client, limits.capacity);
         let values = Rows::reserve(&client, limits.capacity);
         Ok(Self {
-            weights: Arc::new(Weights { source, client, device, projections }),
+            weights: Arc::new(Weights {
+                source,
+                client,
+                device,
+                projections,
+            }),
             keys,
             values,
             private_rows: limits.capacity,
@@ -388,20 +507,51 @@ impl Attention {
         let admission = admission(limits)?;
         let keys = Rows::reserve(&weights.client, limits.capacity);
         let values = Rows::reserve(&weights.client, limits.capacity);
-        Ok(Self { weights, keys, values, private_rows: limits.capacity, prefix: None,
-            limits, admission, sequence: Sequence::default() })
+        Ok(Self {
+            weights,
+            keys,
+            values,
+            private_rows: limits.capacity,
+            prefix: None,
+            limits,
+            admission,
+            sequence: Sequence::default(),
+        })
     }
     /// Caller fences the whole hybrid before publication. Requiring a full
-    /// seed buffer prevents accidentally retaining an unused full-C tail.
+    /// private segment buffer prevents accidentally retaining an unused tail.
+    /// Works both for the first sealed segment and for extending an existing
+    /// segmented prefix (sharing all prior segments by `Arc`, zero duplicate KV).
     pub(super) fn seal_kv(&self) -> Result<Arc<KvPrefix>> {
-        if self.sequence.phase != Phase::Ready || self.prefix.is_some()
-            || self.sequence.attended != self.private_rows || self.private_rows == 0 {
+        let prefix_len = self.prefix_len();
+        let expected = prefix_len
+            .checked_add(self.private_rows)
+            .ok_or("attention sealed row count overflow")?;
+        if self.sequence.phase != Phase::Ready
+            || self.private_rows == 0
+            || self.sequence.attended != expected
+        {
             return Err("attention prefix needs a completed exact-size seed".into());
         }
-        Ok(Arc::new(KvPrefix { weights: self.weights.clone(), keys: self.keys.clone(),
-            values: self.values.clone(), rows: self.private_rows }))
+        let segment = Arc::new(KvSegment {
+            keys: self.keys.clone(),
+            values: self.values.clone(),
+            rows: self.private_rows,
+        });
+        match &self.prefix {
+            Some(prev) => prev.extend(segment),
+            None => Ok(Arc::new(KvPrefix {
+                weights: self.weights.clone(),
+                segments: vec![segment],
+                rows: self.private_rows,
+            })),
+        }
     }
-    pub(super) fn from_prefix(weights: Arc<Weights>, prefix: Arc<KvPrefix>, limits: Limits) -> Result<Self> {
+    pub(super) fn from_prefix(
+        weights: Arc<Weights>,
+        prefix: Arc<KvPrefix>,
+        limits: Limits,
+    ) -> Result<Self> {
         let admission = admission(limits)?;
         if !Arc::ptr_eq(&weights, &prefix.weights) || prefix.rows > limits.capacity {
             return Err("attention prefix owner or capacity differs".into());
@@ -409,24 +559,100 @@ impl Attention {
         let private_rows = limits.capacity - prefix.rows;
         // At P=C no append is possible. These owning placeholders are never
         // passed as writable bindings; no zero-byte allocation is manufactured.
-        let keys = if private_rows == 0 { prefix.keys.clone() }
-            else { Rows::reserve(&weights.client, private_rows) };
-        let values = if private_rows == 0 { prefix.values.clone() }
-            else { Rows::reserve(&weights.client, private_rows) };
-        let sequence = Sequence { attended: prefix.rows, phase: Phase::Ready };
-        Ok(Self { weights, keys, values, private_rows, prefix: Some(prefix), limits, admission, sequence })
+        let placeholder = prefix
+            .segments
+            .last()
+            .ok_or("attention prefix has no sealed KV segments")?;
+        let keys = if private_rows == 0 {
+            placeholder.keys.clone()
+        } else {
+            Rows::reserve(&weights.client, private_rows)
+        };
+        let values = if private_rows == 0 {
+            placeholder.values.clone()
+        } else {
+            Rows::reserve(&weights.client, private_rows)
+        };
+        let sequence = Sequence {
+            attended: prefix.rows,
+            phase: Phase::Ready,
+        };
+        Ok(Self {
+            weights,
+            keys,
+            values,
+            private_rows,
+            prefix: Some(prefix),
+            limits,
+            admission,
+            sequence,
+        })
     }
-    pub(super) fn prefix_len(&self) -> usize { self.prefix.as_ref().map_or(0, |p| p.rows) }
-    pub(super) fn private_kv_bytes(&self) -> usize { self.private_rows * KV_ROW_BYTES }
-    pub(super) fn restore_prefix(&mut self) -> Result<()> {
-        let position = self.prefix.as_ref().ok_or("attention has no saved prefix")?.rows;
+    pub(super) fn prefix_len(&self) -> usize {
+        self.prefix.as_ref().map_or(0, |p| p.rows)
+    }
+    pub(super) fn prefix_segments(&self) -> Vec<usize> {
+        self.prefix
+            .as_ref()
+            .map_or_else(Vec::new, |p| p.segment_lengths())
+    }
+    pub(super) fn private_kv_bytes(&self) -> usize {
+        self.private_rows * KV_ROW_BYTES
+    }
+    pub(super) fn restore_to_prefix(
+        &mut self,
+        prefix: Arc<KvPrefix>,
+        limits: Limits,
+    ) -> Result<()> {
+        if !Arc::ptr_eq(&self.weights, &prefix.weights) || prefix.rows > limits.capacity {
+            return Err("attention prefix owner or capacity differs".into());
+        }
+        let admission = admission(limits)?;
         self.reset()?;
-        self.sequence.attended = position;
+        let target_private = limits.capacity - prefix.rows;
+        if self
+            .prefix
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &prefix))
+            && self.private_rows == target_private
+        {
+            self.limits = limits;
+            self.admission = admission;
+            self.sequence.attended = prefix.rows;
+            return Ok(());
+        }
+        let placeholder = prefix
+            .segments
+            .last()
+            .ok_or("attention prefix has no sealed KV segments")?;
+        // Drain succeeded; poison until replacement backing is completely installed.
+        self.sequence.phase = Phase::Poisoned;
+        self.keys = if target_private == 0 {
+            placeholder.keys.clone()
+        } else {
+            Rows::reserve(&self.weights.client, target_private)
+        };
+        self.values = if target_private == 0 {
+            placeholder.values.clone()
+        } else {
+            Rows::reserve(&self.weights.client, target_private)
+        };
+        self.private_rows = target_private;
+        self.prefix = Some(prefix.clone());
+        self.limits = limits;
+        self.admission = admission;
+        self.sequence = Sequence {
+            attended: prefix.rows,
+            phase: Phase::Ready,
+        };
         Ok(())
     }
     pub(super) fn reset_capacity(&mut self, capacity: usize) -> Result<()> {
         self.reset()?;
-        let limits = Limits { capacity, ..self.limits };
+        let limits = Limits {
+            capacity,
+            ..self.limits
+        };
         let admission = admission(limits)?;
         if self.prefix.is_some() || self.private_rows != capacity {
             // The old state is drained. Partial allocation failure/unwind must
@@ -476,7 +702,8 @@ impl Attention {
                 "attention needs contiguous BF16 [1,T,4096] on its owning client/device".into(),
             );
         }
-        let p = plan_with_prefix(expected_start, dims[1], self.limits, self.prefix_len())?;
+        let prefix_segments = self.prefix_segments();
+        let p = plan_with_prefix(expected_start, dims[1], self.limits, &prefix_segments)?;
         let elements = checked_elements(dims, 2)?;
         let mut stride = 1usize;
         if input.meta.strides().len() != 3 {
@@ -518,14 +745,33 @@ impl Attention {
         let at = expected_start - self.prefix_len();
         for (rows, x) in [(&self.keys, &k), (&self.values, &v)] {
             let tail = rows.rows(at, p.tokens)?;
-            fp4quant::quantize_nvfp4_bf16_into(&self.weights.client, &x.handle, p.tokens, KV_WIDTH,
-                &tail.codes, &tail.scales);
+            fp4quant::quantize_nvfp4_bf16_into(
+                &self.weights.client,
+                &x.handle,
+                p.tokens,
+                KV_WIDTH,
+                &tail.codes,
+                &tail.scales,
+            );
         }
-        let mut runs = Vec::with_capacity(2);
+        let seg_count = self.prefix.as_ref().map_or(0, |p| p.segments.len());
+        let mut runs = Vec::with_capacity(seg_count + 1);
         if let Some(prefix) = &self.prefix {
-            runs.push(KeyRun { k: &prefix.keys.codes, v: &prefix.values.codes,
-                k_scales: Some(&prefix.keys.scales), v_scales: Some(&prefix.values.scales),
-                rows: prefix.rows, base: 0, lo: 0, hi: prefix.rows, row0: 0 });
+            let mut base = 0usize;
+            for seg in &prefix.segments {
+                runs.push(KeyRun {
+                    k: &seg.keys.codes,
+                    v: &seg.values.codes,
+                    k_scales: Some(&seg.keys.scales),
+                    v_scales: Some(&seg.values.scales),
+                    rows: seg.rows,
+                    base,
+                    lo: 0,
+                    hi: seg.rows,
+                    row0: 0,
+                });
+                base += seg.rows;
+            }
         }
         runs.push(KeyRun {
             k: &self.keys.codes,
@@ -538,8 +784,13 @@ impl Attention {
             hi: p.end - self.prefix_len(),
             row0: 0,
         });
-        let handle = attention_mma::launch_planned(&self.weights.client, &q.handle, &runs,
-            1.0 / (HEAD_DIM as f32).sqrt(), &p.mma)?;
+        let handle = attention_mma::launch_planned(
+            &self.weights.client,
+            &q.handle,
+            &runs,
+            1.0 / (HEAD_DIM as f32).sqrt(),
+            &p.mma,
+        )?;
         let attention = burn_cubecl::kernel::cast(
             CudaTensor::new_contiguous(
                 self.weights.client.clone(),
@@ -550,7 +801,8 @@ impl Attention {
             ),
             DType::BF16,
         );
-        let values = self.weights.projections[3].project(&attention, self.limits.max_working_bytes)?;
+        let values =
+            self.weights.projections[3].project(&attention, self.limits.max_working_bytes)?;
         self.sequence.phase = Phase::Pending(p.end);
         Ok(Output {
             values,
@@ -593,11 +845,17 @@ impl Attention {
             return Err("diagnostic KV read requires committed ready state".into());
         }
         let read = |h: &Handle, bytes: usize| -> Result<Vec<u8>> {
-            self.weights.client.read_one(h.clone()).map(|v| v[..bytes].to_vec())
+            self.weights
+                .client
+                .read_one(h.clone())
+                .map(|v| v[..bytes].to_vec())
                 .map_err(|e| format!("diagnostic KV read: {e:?}"))
         };
         let planes = |r: &Rows, rows: usize| -> Result<[Vec<u8>; 2]> {
-            Ok([read(&r.codes, rows * CODE_ROW_BYTES)?, read(&r.scales, rows * SCALE_ROW_BYTES)?])
+            Ok([
+                read(&r.codes, rows * CODE_ROW_BYTES)?,
+                read(&r.scales, rows * SCALE_ROW_BYTES)?,
+            ])
         };
         let mut result: [Vec<u8>; 4] = Default::default();
         let mut push = |keys: [Vec<u8>; 2], values: [Vec<u8>; 2]| {
@@ -606,7 +864,9 @@ impl Attention {
             }
         };
         if let Some(prefix) = &self.prefix {
-            push(planes(&prefix.keys, prefix.rows)?, planes(&prefix.values, prefix.rows)?);
+            for seg in &prefix.segments {
+                push(planes(&seg.keys, seg.rows)?, planes(&seg.values, seg.rows)?);
+            }
         }
         let suffix = self.sequence.attended - self.prefix_len();
         if suffix > 0 {

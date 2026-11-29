@@ -19,11 +19,12 @@ struct Script {
     fail_append: Option<usize>,
     cancel_after_append: Option<(usize, Rc<Cell<bool>>)>,
     cancel_inside_prefill: Option<Rc<Cell<bool>>>,
-    saved_prefix: Option<Vec<u32>>,
+    saved_prefixes: Vec<Vec<u32>>,
     restored: usize,
-    // Sealed-replacement model of Session: a pending seed publishes as the
-    // saved prefix once committed IDs cover it, as `publish_seed_if_complete`.
+    // Multi-boundary sealed-replacement model of Session: pending boundaries
+    // publish in order once committed IDs cover them, as `publish_seed_if_complete`.
     seed: Option<Vec<u32>>,
+    pending_seals: Vec<usize>,
     reseedable: bool,
 }
 fn row(id: u32) -> Vec<f32> {
@@ -45,61 +46,66 @@ impl Script {
             fail_append: None,
             cancel_after_append: None,
             cancel_inside_prefill: None,
-            saved_prefix: None,
+            saved_prefixes: Vec::new(),
             restored: 0,
             seed: None,
+            pending_seals: Vec::new(),
             reseedable: true,
         }
     }
 }
 impl Runtime for Script {
-    fn reset_for_prompt_sealed(&mut self, ids: &[u32], seal: usize) -> Result<PromptReset> {
-        if seal == 0 && self.seed.is_none() {
-            let restored = self.restored;
-            self.reset_for_prompt(ids)?;
-            return Ok(if self.restored > restored {
-                PromptReset::Restored {
-                    tokens: self.committed.len(),
-                }
-            } else {
-                PromptReset::Cleared
-            });
-        }
+    fn reset_for_prompt_sealed(&mut self, ids: &[u32], seals: &[usize]) -> Result<PromptReset> {
+        let saved: Vec<&[u32]> = self.saved_prefixes.iter().map(|p| p.as_slice()).collect();
         let plan = super::super::session::reseal_plan(
-            self.saved_prefix.as_deref(),
-            self.seed.is_some(),
+            &saved,
+            false,
             self.reseedable,
             ids,
-            seal,
-            |_, _| true,
+            seals,
+            |_, _, _| true,
         );
-        match plan {
-            PromptReset::Restored { .. } => self.reset_for_prompt(ids)?,
-            PromptReset::Resealed { tokens } => {
+        match &plan {
+            PromptReset::Restored { tokens, seals } => {
+                let idx = self
+                    .saved_prefixes
+                    .iter()
+                    .position(|p| p.len() == *tokens)
+                    .unwrap();
+                self.status = Status::Poisoned;
+                ensure!(!self.fail_reset, "scripted restore failure");
+                self.saved_prefixes.truncate(idx + 1);
+                self.committed = self.saved_prefixes[idx].clone();
+                self.logits = row(11);
+                self.restored += 1;
+                if seals.is_empty() {
+                    self.seed = None;
+                    self.pending_seals.clear();
+                } else {
+                    let last = *seals.last().unwrap();
+                    self.seed = Some(ids[..last].to_vec());
+                    self.pending_seals = seals.clone();
+                }
+                self.status = Status::Ready;
+            }
+            PromptReset::Resealed { seals } => {
                 self.reset()?;
-                self.saved_prefix = None;
-                self.seed = Some(ids[..tokens].to_vec());
+                self.saved_prefixes.clear();
+                let last = *seals.last().unwrap();
+                self.seed = Some(ids[..last].to_vec());
+                self.pending_seals = seals.clone();
             }
             PromptReset::Cleared => {
                 self.reset()?;
-                self.saved_prefix = None;
+                self.saved_prefixes.clear();
                 self.seed = None;
+                self.pending_seals.clear();
             }
         }
         Ok(plan)
     }
     fn reset_for_prompt(&mut self, ids: &[u32]) -> Result<()> {
-        if let Some(prefix) = self.saved_prefix.clone().filter(|p| ids.starts_with(p)) {
-            self.status = Status::Poisoned;
-            ensure!(!self.fail_reset, "scripted restore failure");
-            self.committed = prefix;
-            self.logits = row(11); // Saved boundary predicts EOS, unlike the tail.
-            self.restored += 1;
-            self.status = Status::Ready;
-            Ok(())
-        } else {
-            self.reset()
-        }
+        self.reset_for_prompt_sealed(ids, &[]).map(|_| ())
     }
     fn prefill(
         &mut self,
@@ -158,12 +164,22 @@ impl Runtime for Script {
             .expect("script needs next logits"));
         self.committed.extend_from_slice(ids);
         self.status = Status::Ready;
-        if self
-            .seed
-            .as_ref()
-            .is_some_and(|seed| self.committed.starts_with(seed))
-        {
-            self.saved_prefix = self.seed.take();
+        while let Some(&target) = self.pending_seals.first() {
+            if self.committed.len() < target {
+                break;
+            }
+            let Some(seed) = &self.seed else {
+                break;
+            };
+            if self.committed.starts_with(&seed[..target]) {
+                self.saved_prefixes.push(seed[..target].to_vec());
+                self.pending_seals.remove(0);
+            } else {
+                break;
+            }
+        }
+        if self.pending_seals.is_empty() {
+            self.seed = None;
         }
         if let Some((count, signal)) = &self.cancel_after_append {
             if *count == self.appends.len() {
@@ -577,9 +593,9 @@ fn generation_long_prefill_cancel_is_not_reusable_and_never_publishes_completion
 fn generation_timing_counts_include_failed_attempts_without_state_changes() {
     use std::sync::{Arc, Mutex};
     use tracing::{
-        Event, Metadata, Subscriber,
         field::Visit,
         span::{Attributes, Id, Record},
+        Event, Metadata, Subscriber,
     };
 
     #[derive(Clone, Default)]
@@ -1066,7 +1082,7 @@ fn generation_replacement_rejects_full_prompt_and_render_failure_before_reset() 
         s.committed = vec![9];
         let admission = admit_prompt(&s, rendered(&ids), 1);
         assert!(matches!(
-            replace_admitted(&mut s, admission, 0),
+            replace_admitted(&mut s, admission, &[]),
             ReplacementOutcome::RejectedUnchanged { .. }
         ));
         assert_eq!(s.committed, [9]);
@@ -1075,7 +1091,7 @@ fn generation_replacement_rejects_full_prompt_and_render_failure_before_reset() 
     }
     let mut s = Script::new(&[]);
     s.committed = vec![9];
-    let outcome = replace_admitted(&mut s, Err(anyhow::anyhow!("scripted render failure")), 0);
+    let outcome = replace_admitted(&mut s, Err(anyhow::anyhow!("scripted render failure")), &[]);
     assert!(
         matches!(outcome, ReplacementOutcome::RejectedUnchanged { error } if error.contains("render failure"))
     );
@@ -1089,7 +1105,7 @@ fn generation_replacement_rejects_reserve_and_overflow_before_reset() {
         let mut s = Script::new(&[]);
         s.committed = vec![9];
         let admission = admit_prompt(&s, rendered(&[1]), budget);
-        let outcome = replace_admitted(&mut s, admission, 0);
+        let outcome = replace_admitted(&mut s, admission, &[]);
         let ReplacementOutcome::RejectedUnchanged { error } = outcome else {
             panic!("must reject")
         };
@@ -1111,7 +1127,7 @@ fn generation_replacement_success_is_empty_ready_not_prefilled() {
     s.logits = row(5);
     let admission = admit_prompt(&s, rendered(&[1]), 0);
     let ReplacementOutcome::ReadyForAssignment { admission, .. } =
-        replace_admitted(&mut s, admission, 0)
+        replace_admitted(&mut s, admission, &[])
     else {
         panic!("reset must succeed")
     };
@@ -1124,7 +1140,7 @@ fn generation_replacement_success_is_empty_ready_not_prefilled() {
 #[test]
 fn generation_saved_prefix_uses_boundary_logits_and_only_prefills_suffix() {
     let mut s = Script::new(&[]);
-    s.saved_prefix = Some(vec![1, 2]);
+    s.saved_prefixes = vec![vec![1, 2]];
     s.committed = vec![1, 2, 9];
     s.logits = row(5);
     let output = run(&mut s, &[1, 2], 1, DecodeScript::default());
@@ -1153,13 +1169,13 @@ fn generation_saved_prefix_uses_boundary_logits_and_only_prefills_suffix() {
 #[test]
 fn generation_saved_prefix_refusal_cancel_and_restore_failure_preserve_control_contract() {
     let mut s = Script::new(&[]);
-    s.saved_prefix = Some(vec![1, 2]);
+    s.saved_prefixes = vec![vec![1, 2]];
     s.committed = vec![1, 2, 9];
     s.logits = row(5);
     s.capacity = 3;
     let invalid = admit_prompt(&s, rendered(&[1, 2]), 2);
     assert!(matches!(
-        replace_admitted(&mut s, invalid, 0),
+        replace_admitted(&mut s, invalid, &[]),
         ReplacementOutcome::RejectedUnchanged { .. }
     ));
     assert_eq!(s.restored, 0);
@@ -1177,7 +1193,7 @@ fn generation_saved_prefix_refusal_cancel_and_restore_failure_preserve_control_c
     s.fail_reset = true;
     let admitted = admit_prompt(&s, rendered(&[1, 2]), 1);
     assert!(matches!(
-        replace_admitted(&mut s, admitted, 0),
+        replace_admitted(&mut s, admitted, &[]),
         ReplacementOutcome::ResetFailedTerminal { .. }
     ));
     assert_eq!(s.status, Status::Poisoned);
@@ -1190,7 +1206,7 @@ fn generation_replacement_reset_failure_is_terminal_not_rejected_unchanged() {
     s.committed = vec![9];
     s.fail_reset = true;
     let admission = admit_prompt(&s, rendered(&[1]), 2);
-    let outcome = replace_admitted(&mut s, admission, 0);
+    let outcome = replace_admitted(&mut s, admission, &[]);
     assert!(matches!(outcome, ReplacementOutcome::ResetFailedTerminal {
             error, session_status: Status::Poisoned, committed_tokens: 1
         } if error.contains("reset failure")));
@@ -1538,7 +1554,7 @@ fn generation_multimodal_dedup_missing_and_prefix_reuse_control_flow() {
     ));
     let admission = admit_multimodal_prompt(&script, followup.clone(), 1);
     assert!(matches!(
-        replace_admitted_multimodal(&mut script, admission, 0),
+        replace_admitted_multimodal(&mut script, admission, &[]),
         ReplacementOutcome::ReadyForAssignment { .. }
     ));
     assert_eq!(script.restored, 1);
@@ -1546,7 +1562,7 @@ fn generation_multimodal_dedup_missing_and_prefix_reuse_control_flow() {
 
     let mismatch_admission = admit_multimodal_prompt(&script, changed, 1);
     assert!(matches!(
-        replace_admitted_multimodal(&mut script, mismatch_admission, 0),
+        replace_admitted_multimodal(&mut script, mismatch_admission, &[]),
         ReplacementOutcome::ReadyForAssignment { .. }
     ));
     assert_eq!(
@@ -1641,9 +1657,9 @@ fn synthetic_vision_tokenizer_bytes() -> Vec<u8> {
 fn generation_gpu_end_to_end_vision_tower_generator_multimodal_turn() {
     use super::super::{
         chat::{ContentPart, MultimodalHistory, MultimodalMessage},
-        session::{Limits, tests::fixture_hybrid_no_moe},
+        session::{tests::fixture_hybrid_no_moe, Limits},
         vision::tests::synthetic_tower_for_llm_hidden,
-        vision_input::{Pixels, Raster, prepare_image},
+        vision_input::{prepare_image, Pixels, Raster},
     };
     use cubecl::cuda::CudaDevice;
 
@@ -1802,118 +1818,213 @@ fn generation_gpu_end_to_end_vision_tower_generator_multimodal_turn() {
     assert!(matches!(
         rep,
         ReplacementOutcome::ReadyForAssignment {
-            offered_seal: 0,
+            offered_seals,
             ..
-        }
+        } if offered_seals.is_empty()
     ));
     assert!(generator.session().committed_ids().is_empty());
     assert!(generator.session().committed_images().is_empty());
 }
 
-/// The three cover sequences, over the scripted runtime's model of a Session
-/// (restore wins; a reseal installs a seed that publishes on the next prefill).
-/// Tokens stand for a rendered wake: head, young region, then the rest.
+/// Multi-boundary cover sequences over the scripted runtime's model of a Session:
+/// restore deepest matching boundary first, drop invalidated deeper boundaries,
+/// and schedule forward sealing for deeper offered boundaries.
 #[test]
-fn sealed_replacement_reuses_the_head_reseals_once_and_reuses_again() {
-    let mut s = Script::new(&[11; 8]);
-    let wake = |s: &mut Script, prompt: &[u32], seal: usize| {
+fn sealed_replacement_reuses_deepest_level_and_reseals_forward() {
+    let mut s = Script::new(&[11; 16]);
+    let wake = |s: &mut Script, prompt: &[u32], seals: &[usize]| {
         let admission = admit_prompt(s, rendered(prompt), 1);
         let ReplacementOutcome::ReadyForAssignment {
-            offered_seal,
+            offered_seals,
             reset,
             ..
-        } = replace_admitted(s, admission, seal)
+        } = replace_admitted(s, admission, seals)
         else {
             panic!("replacement must succeed")
         };
-        assert_eq!(offered_seal, seal);
+        assert_eq!(offered_seals, seals);
         let reused = s.committed.len();
         let output = run(s, prompt, 1, DecodeScript::default());
         assert_eq!(output.session_status, Status::Ready);
         assert_eq!(s.committed, prompt, "the whole prompt is attended");
         (reset, reused)
     };
-    // First wake: nothing saved yet; reseal at the head [1, 2, 3].
+    // First wake: nothing saved yet; reseal at [2, 4, 6].
     assert_eq!(
-        wake(&mut s, &[1, 2, 3, 4, 5, 6], 3),
-        (PromptReset::Resealed { tokens: 3 }, 0)
+        wake(&mut s, &[1, 2, 3, 4, 5, 6, 7, 8], &[2, 4, 6]),
+        (
+            PromptReset::Resealed {
+                seals: vec![2, 4, 6]
+            },
+            0
+        )
     );
     assert_eq!(
-        s.saved_prefix.as_deref(),
-        Some(&[1, 2, 3][..]),
-        "the prefill published the seal"
+        s.saved_prefixes,
+        vec![vec![1, 2], vec![1, 2, 3, 4], vec![1, 2, 3, 4, 5, 6]]
     );
-    // (1) append-only: the head is unchanged, so its prefix is restored and
-    // only the young suffix is prefilled.
+    // (1) append-only past B2: deepest boundary 6 restores, no forward seals.
     assert_eq!(
-        wake(&mut s, &[1, 2, 3, 4, 5, 7, 6], 3),
-        (PromptReset::Restored { tokens: 3 }, 3)
+        wake(&mut s, &[1, 2, 3, 4, 5, 6, 9, 10], &[2, 4, 6]),
+        (
+            PromptReset::Restored {
+                tokens: 6,
+                seals: vec![]
+            },
+            6
+        )
     );
-    assert_eq!(s.appends.last().unwrap(), &[4, 5, 7, 6]);
-    // (2) a late summary inside the head: one reseal at the NEW head ...
+    assert_eq!(s.appends.last().unwrap(), &[9, 10]);
+    // (2) young-bucket edit between B1=4 and B2=6: restores 4, reseals 7 forward.
     assert_eq!(
-        wake(&mut s, &[1, 8, 3, 4, 5, 7, 6], 3),
-        (PromptReset::Resealed { tokens: 3 }, 0)
+        wake(&mut s, &[1, 2, 3, 4, 12, 13, 14, 15], &[2, 4, 7]),
+        (
+            PromptReset::Restored {
+                tokens: 4,
+                seals: vec![7]
+            },
+            4
+        )
     );
-    assert_eq!(s.saved_prefix.as_deref(), Some(&[1, 8, 3][..]));
-    // (3) ... after which a young-region change reuses that head again.
+    assert_eq!(s.appends.last().unwrap(), &[12, 13, 14, 15]);
     assert_eq!(
-        wake(&mut s, &[1, 8, 3, 9, 6], 3),
-        (PromptReset::Restored { tokens: 3 }, 3)
+        s.saved_prefixes,
+        vec![vec![1, 2], vec![1, 2, 3, 4], vec![1, 2, 3, 4, 12, 13, 14]]
     );
-    assert_eq!(s.appends.last().unwrap(), &[9, 6]);
-    // A head that grew past the saved one still restores the saved, exact,
-    // shorter prefix: reuse never waits for a reseal.
+    // (3) mid-bucket edit between B0=2 and B1=4: restores 2, drops 4/7, reseals [5, 7].
     assert_eq!(
-        wake(&mut s, &[1, 8, 3, 9, 6], 4),
-        (PromptReset::Restored { tokens: 3 }, 3)
+        wake(&mut s, &[1, 2, 8, 9, 10, 11, 12, 13], &[2, 5, 7]),
+        (
+            PromptReset::Restored {
+                tokens: 2,
+                seals: vec![5, 7]
+            },
+            2
+        )
     );
-    // An owner not admitted as seeded clears, exactly as before sealing.
+    assert_eq!(s.appends.last().unwrap(), &[8, 9, 10, 11, 12, 13]);
+    assert_eq!(
+        s.saved_prefixes,
+        vec![
+            vec![1, 2],
+            vec![1, 2, 8, 9, 10],
+            vec![1, 2, 8, 9, 10, 11, 12]
+        ]
+    );
+    // (4) old-bucket edit before B0=2: clears all, reseals [2, 5, 7].
+    assert_eq!(
+        wake(&mut s, &[9, 2, 8, 9, 10, 11, 12, 13], &[2, 5, 7]),
+        (
+            PromptReset::Resealed {
+                seals: vec![2, 5, 7]
+            },
+            0
+        )
+    );
+    assert_eq!(s.saved_prefixes[0], vec![9, 2]);
+    // An owner not admitted as seeded clears on miss.
     s.reseedable = false;
-    assert_eq!(wake(&mut s, &[2, 2, 2, 6], 3), (PromptReset::Cleared, 0));
-    assert!(s.saved_prefix.is_none() && s.seed.is_none());
+    assert_eq!(
+        wake(&mut s, &[3, 3, 3, 6], &[2, 3]),
+        (PromptReset::Cleared, 0)
+    );
+    assert!(s.saved_prefixes.is_empty() && s.seed.is_none());
 }
 
 #[test]
-fn reseal_plan_restores_first_and_reseals_only_when_admitted() {
+fn reseal_plan_restores_deepest_first_and_reseals_only_when_admitted() {
     use super::super::session::reseal_plan;
-    let yes = |_: usize, _: usize| true;
-    let ids = [1, 2, 3, 4];
+    let yes = |_: usize, _: usize, _: &[usize]| true;
+    let ids = [1, 2, 3, 4, 5, 6];
+    let saved: [&[u32]; 3] = [&[1, 2], &[1, 2, 3, 4], &[1, 2, 3, 4, 9, 9]];
+    // Deepest matching boundary is 4; forward seal 5 > 4 is scheduled.
     assert_eq!(
-        reseal_plan(Some(&[1, 2]), false, true, &ids, 3, yes),
-        PromptReset::Restored { tokens: 2 }
+        reseal_plan(&saved, false, true, &ids, &[2, 4, 5], yes),
+        PromptReset::Restored {
+            tokens: 4,
+            seals: vec![5]
+        }
     );
+    // All offered seals <= restored boundary: restore with no forward seals.
     assert_eq!(
-        reseal_plan(Some(&[1, 9]), false, true, &ids, 3, yes),
-        PromptReset::Resealed { tokens: 3 }
+        reseal_plan(&saved, false, true, &ids, &[2, 4], yes),
+        PromptReset::Restored {
+            tokens: 4,
+            seals: vec![]
+        }
     );
-    // A pending seed is not a saved prefix.
-    assert_eq!(
-        reseal_plan(Some(&[1, 2]), true, true, &ids, 3, yes),
-        PromptReset::Resealed { tokens: 3 }
-    );
-    assert_eq!(
-        reseal_plan(None, false, true, &ids, 0, yes),
-        PromptReset::Cleared
-    );
-    assert_eq!(
-        reseal_plan(None, false, true, &ids, 5, yes),
-        PromptReset::Cleared
-    );
-    assert_eq!(
-        reseal_plan(None, false, false, &ids, 3, yes),
-        PromptReset::Cleared
-    );
-    // The admission is asked for this prompt at this boundary, and obeyed.
+    // Invalid / duplicate / unsorted / out-of-range offered seals still restore
+    // matching prefix without scheduling forward seals, and clear on miss.
+    for bad in [&[0, 5][..], &[4, 4][..], &[5, 3][..], &[2, 7][..]] {
+        assert_eq!(
+            reseal_plan(&saved, false, true, &ids, bad, yes),
+            PromptReset::Restored {
+                tokens: 4,
+                seals: vec![]
+            }
+        );
+        assert_eq!(
+            reseal_plan(&[&[9, 9]], false, true, &ids, bad, yes),
+            PromptReset::Cleared
+        );
+    }
+    // Unadmitted forward seal still restores the matching prefix (seals: []).
     let mut asked = None;
     assert_eq!(
-        reseal_plan(None, false, true, &ids, 3, |prompt, seal| {
-            asked = Some((prompt, seal));
+        reseal_plan(
+            &saved,
+            false,
+            true,
+            &ids,
+            &[2, 4, 5],
+            |prompt, restored, fwd| {
+                asked = Some((prompt, restored, fwd.to_vec()));
+                false
+            }
+        ),
+        PromptReset::Restored {
+            tokens: 4,
+            seals: vec![]
+        }
+    );
+    assert_eq!(asked, Some((6, 4, vec![5])));
+    // Miss reseals when admitted.
+    assert_eq!(
+        reseal_plan(&[&[1, 9]], false, true, &ids, &[2, 4], yes),
+        PromptReset::Resealed { seals: vec![2, 4] }
+    );
+    // Incomplete publication (seed_pending = true) refuses to restore.
+    assert_eq!(
+        reseal_plan(&saved, true, true, &ids, &[2, 4], yes),
+        PromptReset::Resealed { seals: vec![2, 4] }
+    );
+    // Empty seals on miss -> Cleared.
+    assert_eq!(
+        reseal_plan(&[], false, true, &ids, &[], yes),
+        PromptReset::Cleared
+    );
+    // Non-reseedable owner restores on hit (without forward seals) and clears on miss.
+    assert_eq!(
+        reseal_plan(&saved, false, false, &ids, &[2, 4, 5], yes),
+        PromptReset::Restored {
+            tokens: 4,
+            seals: vec![]
+        }
+    );
+    assert_eq!(
+        reseal_plan(&[], false, false, &ids, &[2, 4], yes),
+        PromptReset::Cleared
+    );
+    // Unadmitted miss -> Cleared.
+    let mut miss_asked = None;
+    assert_eq!(
+        reseal_plan(&[], false, true, &ids, &[2, 4], |prompt, restored, fwd| {
+            miss_asked = Some((prompt, restored, fwd.to_vec()));
             false
         }),
         PromptReset::Cleared
     );
-    assert_eq!(asked, Some((4, 3)));
+    assert_eq!(miss_asked, Some((6, 0, vec![2, 4])));
 }
 
 #[test]
@@ -2006,4 +2117,39 @@ fn prefix_token_ids_zero_messages_renders_system_frame_with_tool_schemas() {
     let mm_one = prefix_multimodal_token_ids(&codec, &mm_history, &mm_full, 1, true, true).unwrap();
     assert!(mm_one.len() > mm_frame.len());
     assert!(mm_full.token_ids.starts_with(&mm_one));
+
+    // Explicit distinction: &[0] seals the system frame; &[] offers no seals.
+    assert_eq!(
+        collect_text_seals(&codec, &history, &full.token_ids, &[0], true, true),
+        vec![frame_with_tools.len()]
+    );
+    assert!(collect_text_seals(&codec, &history, &full.token_ids, &[], true, true).is_empty());
+    assert_eq!(
+        collect_multimodal_seals(&codec, &mm_history, &mm_full, &[0], true, true),
+        vec![mm_frame.len()]
+    );
+    assert!(collect_multimodal_seals(&codec, &mm_history, &mm_full, &[], true, true).is_empty());
+
+    // Multi-boundary seal collection accepts strictly increasing message counts
+    // and rejects unsorted/duplicate slices cleanly.
+    assert_eq!(
+        collect_text_seals(&codec, &history, &full.token_ids, &[0, 1, 2], true, true),
+        vec![
+            frame_with_tools.len(),
+            one_msg.len(),
+            prefix_token_ids(&codec, &history, &full.token_ids, 2, true, true)
+                .unwrap()
+                .len()
+        ]
+    );
+    assert!(collect_text_seals(&codec, &history, &full.token_ids, &[1, 0], true, true).is_empty());
+    assert!(collect_text_seals(&codec, &history, &full.token_ids, &[1, 1], true, true).is_empty());
+    assert!(collect_text_seals(&codec, &history, &full.token_ids, &[99], true, true).is_empty());
+    assert_eq!(
+        collect_multimodal_seals(&codec, &mm_history, &mm_full, &[0, 1], true, true),
+        vec![mm_frame.len(), mm_one.len()]
+    );
+    assert!(
+        collect_multimodal_seals(&codec, &mm_history, &mm_full, &[1, 0], true, true).is_empty()
+    );
 }

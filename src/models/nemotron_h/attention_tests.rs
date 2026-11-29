@@ -18,35 +18,86 @@ fn limits(capacity: usize) -> Limits {
 /// Peer projection working bytes for T tokens: FP8 input, F32 accumulator and
 /// BF16 output of the four fixed projections.
 fn projection_bytes(tokens: usize) -> usize {
-    SHAPES.iter().map(|[n, k]| tokens * k + tokens * n * 6).sum()
+    SHAPES
+        .iter()
+        .map(|[n, k]| tokens * k + tokens * n * 6)
+        .sum()
 }
 
 #[test]
 fn attention_every_width_plans_tensor_cores_with_exact_budget() {
     assert_eq!(EXECUTION, "mma-b2-nvfp4-kv-fp4-qk-hilo-p-v1");
-    for retired in ["scalar-f32-v1", "mma-bf16-p-v1", "mma-hilo-p-v1", "mma-hilo-p-t1-v1"] {
+    for retired in [
+        "scalar-f32-v1",
+        "mma-bf16-p-v1",
+        "mma-hilo-p-v1",
+        "mma-hilo-p-t1-v1",
+    ] {
         assert_ne!(EXECUTION, retired);
     }
-    let l = Limits { max_working_bytes: usize::MAX, max_resident_bytes: 2 << 30, ..limits(1 << 20) };
+    let l = Limits {
+        max_working_bytes: usize::MAX,
+        max_resident_bytes: 2 << 30,
+        ..limits(1 << 20)
+    };
     for start in [0, 3, 257, 65_279, 65_280, 524_032, (1 << 20) - 256] {
         for prefix in [0, start.min(8192), start] {
+            let prefix_segs = if prefix == 0 { vec![] } else { vec![prefix] };
             for tokens in 1..=MAX_CHUNK {
-                let p = plan_with_prefix(start, tokens, l, prefix).unwrap();
+                let p = plan_with_prefix(start, tokens, l, &prefix_segs).unwrap();
                 let end = start + tokens;
-                assert_eq!((p.tokens, p.end), (tokens, end),
-                    "start={start}, prefix={prefix}, tokens={tokens}");
-                let spans = if prefix == 0 { vec![end] } else { vec![prefix, end - prefix] };
+                assert_eq!(
+                    (p.tokens, p.end),
+                    (tokens, end),
+                    "start={start}, prefix={prefix}, tokens={tokens}"
+                );
+                let spans = if prefix == 0 {
+                    vec![end]
+                } else {
+                    vec![prefix, end - prefix]
+                };
                 // No append staging: K and V are quantized into the cache rows.
-                assert_eq!(p.working_bytes, projection_bytes(tokens)
-                    + attention_mma::Plan::new(&spans, tokens, start).unwrap().working_bytes);
+                assert_eq!(
+                    p.working_bytes,
+                    projection_bytes(tokens)
+                        + attention_mma::Plan::new(&spans, tokens, start)
+                            .unwrap()
+                            .working_bytes
+                );
             }
         }
     }
-    for (start, t, prefix) in [(0, 1, 0), ((1 << 20) - 1, 1, 8192), (0, 3, 0), (65535 - 256, 256, 8192),
-        (65536 - 256, 256, 8192), (130560, 256, 8192), (131072, 17, 8192)] {
-        let p = plan_with_prefix(start, t, l, prefix).unwrap();
-        assert!(plan_with_prefix(start, t, Limits { max_working_bytes: p.working_bytes - 1, ..l }, prefix).is_err());
-        assert!(plan_with_prefix(start, t, Limits { max_working_bytes: p.working_bytes, ..l }, prefix).is_ok());
+    for (start, t, prefix) in [
+        (0, 1, 0),
+        ((1 << 20) - 1, 1, 8192),
+        (0, 3, 0),
+        (65535 - 256, 256, 8192),
+        (65536 - 256, 256, 8192),
+        (130560, 256, 8192),
+        (131072, 17, 8192),
+    ] {
+        let prefix_segs = if prefix == 0 { vec![] } else { vec![prefix] };
+        let p = plan_with_prefix(start, t, l, &prefix_segs).unwrap();
+        assert!(plan_with_prefix(
+            start,
+            t,
+            Limits {
+                max_working_bytes: p.working_bytes - 1,
+                ..l
+            },
+            &prefix_segs
+        )
+        .is_err());
+        assert!(plan_with_prefix(
+            start,
+            t,
+            Limits {
+                max_working_bytes: p.working_bytes,
+                ..l
+            },
+            &prefix_segs
+        )
+        .is_ok());
     }
 }
 
@@ -55,17 +106,25 @@ fn attention_every_width_plans_tensor_cores_with_exact_budget() {
 fn gpu_attention_mma_prefix_decode_and_pending_ownership() {
     let mut evidence = Evidence::new("NEMOTRON_MMA_INTEGRATION_EVIDENCE");
     let named = 2 * admission(limits(6)).unwrap().resident_bytes
-        + 2 * plan_with_prefix(3, 2, limits(6), 3).unwrap().working_bytes;
+        + 2 * plan_with_prefix(3, 2, limits(6), &[3])
+            .unwrap()
+            .working_bytes;
     assert!(named < 128 << 20); // before any upload; runtime overhead is external
     let weights: [Vec<u8>; 4] = std::array::from_fn(|i| {
         let [n, k] = SHAPES[i];
         let mut bytes = vec![0; n * k];
-        for row in 0..n { bytes[row * k + row % k] = 0x38; }
+        for row in 0..n {
+            bytes[row * k + row % k] = 0x38;
+        }
         bytes
     });
-    let operations = || std::array::from_fn(|i| Operation {
-        e4m3fn: weights[i].as_slice(), input_scale: 0.125, weight_scale: 0.5,
-    });
+    let operations = || {
+        std::array::from_fn(|i| Operation {
+            e4m3fn: weights[i].as_slice(),
+            input_scale: 0.125,
+            weight_scale: 0.5,
+        })
+    };
     let device = CudaDevice { index: 0 };
     let mut seed = Attention::upload(device.clone(), source(), operations(), limits(3)).unwrap();
     let client = seed.weights.client.clone();
@@ -99,8 +158,10 @@ fn gpu_attention_mma_prefix_decode_and_pending_ownership() {
     assert_eq!(fork.attended(), 0);
     assert!(!fork.is_poisoned());
     cubecl::future::block_on(client.sync()).unwrap();
-    evidence.finish(serde_json::json!({"scope":"ownership and finite outputs, not capability",
-        "execution":EXECUTION,"named_bytes":named}));
+    evidence.finish(
+        serde_json::json!({"scope":"ownership and finite outputs, not capability",
+        "execution":EXECUTION,"named_bytes":named}),
+    );
 }
 
 #[test]
@@ -119,13 +180,11 @@ fn attention_geometry_budgets_and_positions_before_device() {
     for capacity in [0, (1 << 20) + 1, usize::MAX] {
         assert!(admission(limits(capacity)).is_err());
     }
-    assert!(
-        admission(Limits {
-            max_resident_bytes: a.resident_bytes - 1,
-            ..limits(1024)
-        })
-        .is_err()
-    );
+    assert!(admission(Limits {
+        max_resident_bytes: a.resident_bytes - 1,
+        ..limits(1024)
+    })
+    .is_err());
     assert!(plan(usize::MAX, 1, limits(1024)).is_err());
     assert!(plan(1023, 2, limits(1024)).is_err());
     for tokens in [0, MAX_CHUNK + 1, usize::MAX] {
@@ -134,34 +193,34 @@ fn attention_geometry_budgets_and_positions_before_device() {
     for (start, tokens) in [(0, 1), (0, 3), (511, 3), (1021, 3), (0, 256)] {
         let p = plan(start, tokens, limits(1024)).unwrap();
         assert_eq!(p.end, start + tokens);
-        assert!(
-            plan(
-                start,
-                tokens,
-                Limits {
-                    max_working_bytes: p.working_bytes - 1,
-                    ..limits(1024)
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            plan(
-                start,
-                tokens,
-                Limits {
-                    max_working_bytes: p.working_bytes,
-                    ..limits(1024)
-                }
-            )
-            .is_ok()
-        );
+        assert!(plan(
+            start,
+            tokens,
+            Limits {
+                max_working_bytes: p.working_bytes - 1,
+                ..limits(1024)
+            }
+        )
+        .is_err());
+        assert!(plan(
+            start,
+            tokens,
+            Limits {
+                max_working_bytes: p.working_bytes,
+                ..limits(1024)
+            }
+        )
+        .is_ok());
     }
 }
 
 #[test]
 fn attention_budget_counts_prefix_and_private_run_rounding_at_t1_and_full_tiles() {
-    let l = Limits { max_resident_bytes: 2 << 30, max_working_bytes: usize::MAX, ..limits(1 << 20) };
+    let l = Limits {
+        max_resident_bytes: 2 << 30,
+        max_working_bytes: usize::MAX,
+        ..limits(1 << 20)
+    };
     // T tokens: projections 68,608 T + Q 24,576 T = 93,184 T B; every
     // reduction slot adds 16,640 T B of F32 partials and statistics.
     // Splits: TARGET_CUBES 1024 over (query tiles x 2 KV heads), shared by
@@ -176,15 +235,39 @@ fn attention_budget_counts_prefix_and_private_run_rounding_at_t1_and_full_tiles(
         (0, last, 1, vec![512], 8_612_864),
         (1_048_560, last, 1, vec![512, 1], 8_629_504),
     ] {
-        let p = plan_with_prefix(start, tokens, l, prefix).unwrap();
-        let spans = if prefix == 0 { vec![p.end] } else { vec![prefix, p.end - prefix] };
+        let prefix_segs = if prefix == 0 { vec![] } else { vec![prefix] };
+        let p = plan_with_prefix(start, tokens, l, &prefix_segs).unwrap();
+        let spans = if prefix == 0 {
+            vec![p.end]
+        } else {
+            vec![prefix, p.end - prefix]
+        };
         let tiles = attention_mma::query_tiles(tokens);
-        assert_eq!(flash::key_run_splits(&spans, tiles, KV_HEADS), expected_splits);
+        assert_eq!(
+            flash::key_run_splits(&spans, tiles, KV_HEADS),
+            expected_splits
+        );
         assert_eq!(p.working_bytes, expected_bytes);
-        assert!(plan_with_prefix(start, tokens,
-            Limits { max_working_bytes: expected_bytes - 1, ..l }, prefix).is_err());
-        assert!(plan_with_prefix(start, tokens,
-            Limits { max_working_bytes: expected_bytes, ..l }, prefix).is_ok());
+        assert!(plan_with_prefix(
+            start,
+            tokens,
+            Limits {
+                max_working_bytes: expected_bytes - 1,
+                ..l
+            },
+            &prefix_segs
+        )
+        .is_err());
+        assert!(plan_with_prefix(
+            start,
+            tokens,
+            Limits {
+                max_working_bytes: expected_bytes,
+                ..l
+            },
+            &prefix_segs
+        )
+        .is_ok());
     }
 }
 
@@ -192,19 +275,17 @@ fn attention_budget_counts_prefix_and_private_run_rounding_at_t1_and_full_tiles(
 fn attention_pending_failure_cancel_and_reset_protocol() {
     let mut s = Sequence::default();
     assert!(s.ready(1).is_err());
-    assert!(
-        s.commit(|| panic!("no fence without pending work"))
-            .is_err()
-    );
+    assert!(s
+        .commit(|| panic!("no fence without pending work"))
+        .is_err());
     s.phase = Phase::Poisoned; // Set immediately before first dispatch.
     assert!(s.ready(0).is_err());
     s.phase = Phase::Pending(3);
     assert!(s.ready(0).is_err());
     assert_eq!(s.attended, 0);
-    assert!(
-        s.commit(|| Err("injected completion error".into()))
-            .is_err()
-    );
+    assert!(s
+        .commit(|| Err("injected completion error".into()))
+        .is_err());
     assert_eq!(s.phase, Phase::Poisoned);
     assert_eq!(s.attended, 0);
     assert!(s.reset(|| Err("injected reset error".into())).is_err());
@@ -228,21 +309,51 @@ fn attention_prefix_split_admission_uses_actual_runs_and_absolute_positions() {
     // prefix plus one new row therefore needs two, not ceil(129/128) by luck:
     // use the small 3+1 witness where one contiguous run has only one slot.
     let one = plan(3, 1, l).unwrap();
-    let two = plan_with_prefix(3, 1, l, 3).unwrap();
+    let two = plan_with_prefix(3, 1, l, &[3]).unwrap();
+    let multi = plan_with_prefix(3, 1, l, &[1, 1, 1]).unwrap();
     assert_eq!(flash::key_run_splits(&[4], 1, KV_HEADS), [1]);
     assert_eq!(flash::key_run_splits(&[3, 1], 1, KV_HEADS), [1, 1]);
-    assert_eq!(two.working_bytes - one.working_bytes, (HEADS * HEAD_DIM + HEADS * 2) * 4);
+    assert_eq!(
+        flash::key_run_splits(&[1, 1, 1, 1], 1, KV_HEADS),
+        [1, 1, 1, 1]
+    );
+    let slot_bytes = (HEADS * HEAD_DIM + HEADS * 2) * 4;
+    assert_eq!(two.working_bytes - one.working_bytes, slot_bytes);
+    assert_eq!(multi.working_bytes - one.working_bytes, 3 * slot_bytes);
     assert_eq!(two.end, 4);
-    assert!(plan_with_prefix(2, 1, l, 3).is_err());
-    assert!(plan_with_prefix(1024, 1, l, 1024).is_err());
+    assert!(plan_with_prefix(2, 1, l, &[3]).is_err());
+    assert!(plan_with_prefix(3, 1, l, &[0, 3]).is_err());
+    assert!(plan_with_prefix(1024, 1, l, &[1024]).is_err());
     for (prefix, start, count) in [(3, 3, 1), (3, 4, 7), (257, 511, 256), (1023, 1023, 1)] {
-        let exact = plan_with_prefix(start, count, l, prefix).unwrap();
-        assert!(plan_with_prefix(start, count, Limits { max_working_bytes: exact.working_bytes - 1, ..l }, prefix).is_err());
-        assert!(plan_with_prefix(start, count, Limits { max_working_bytes: exact.working_bytes, ..l }, prefix).is_ok());
+        let exact = plan_with_prefix(start, count, l, &[prefix]).unwrap();
+        assert!(plan_with_prefix(
+            start,
+            count,
+            Limits {
+                max_working_bytes: exact.working_bytes - 1,
+                ..l
+            },
+            &[prefix]
+        )
+        .is_err());
+        assert!(plan_with_prefix(
+            start,
+            count,
+            Limits {
+                max_working_bytes: exact.working_bytes,
+                ..l
+            },
+            &[prefix]
+        )
+        .is_ok());
     }
     for (start, count) in [(0, 1), (0, 256), (511, 5)] {
-        assert_eq!(plan(start, count, l).unwrap().working_bytes,
-            plan_with_prefix(start, count, l, 0).unwrap().working_bytes);
+        assert_eq!(
+            plan(start, count, l).unwrap().working_bytes,
+            plan_with_prefix(start, count, l, &[])
+                .unwrap()
+                .working_bytes
+        );
     }
 }
 
@@ -263,15 +374,13 @@ fn attention_invalid_upload_has_no_device_work() {
         weight_scale: 1.0,
     };
     // All lengths are rejected before Projection::upload/CudaRuntime::client.
-    assert!(
-        Attention::upload(
-            CudaDevice { index: 0 },
-            source(),
-            [op(), op(), op(), op()],
-            limits(8)
-        )
-        .is_err()
-    );
+    assert!(Attention::upload(
+        CudaDevice { index: 0 },
+        source(),
+        [op(), op(), op(), op()],
+        limits(8)
+    )
+    .is_err());
 }
 
 fn tensor(
@@ -355,12 +464,29 @@ impl Evidence {
         for (label, rows) in [("k", &a.keys), ("v", &a.values)] {
             // Discard uninitialized/previous-context tail bytes, never export.
             for (plane, handle, width, dtype, shape) in [
-                ("codes", &rows.codes, CODE_ROW_BYTES, "E2M1X2_LOW_NIBBLE_FIRST", [a.attended(), KV_HEADS, HEAD_DIM / 2]),
-                ("scales", &rows.scales, SCALE_ROW_BYTES, "E4M3", [a.attended(), KV_HEADS, HEAD_DIM / 16]),
+                (
+                    "codes",
+                    &rows.codes,
+                    CODE_ROW_BYTES,
+                    "E2M1X2_LOW_NIBBLE_FIRST",
+                    [a.attended(), KV_HEADS, HEAD_DIM / 2],
+                ),
+                (
+                    "scales",
+                    &rows.scales,
+                    SCALE_ROW_BYTES,
+                    "E4M3",
+                    [a.attended(), KV_HEADS, HEAD_DIM / 16],
+                ),
             ] {
                 let bytes = a.weights.client.read_one(handle.clone()).unwrap();
                 let live = a.attended() * width;
-                self.raw(&format!("{prefix}-{label}-cache-{plane}.bin"), &bytes[..live], dtype, &shape);
+                self.raw(
+                    &format!("{prefix}-{label}-cache-{plane}.bin"),
+                    &bytes[..live],
+                    dtype,
+                    &shape,
+                );
             }
         }
     }
@@ -566,7 +692,10 @@ fn gpu_online_attention_514_keys() {
         let (codes, scales) = fp4quant::quantize_nvfp4_bf16(&client, &t.handle, capacity, KV_WIDTH);
         let mut bytes = client.read_one(scales).unwrap()[..capacity * SCALE_ROW_BYTES].to_vec();
         bytes[keys * SCALE_ROW_BYTES..].fill(0x7f);
-        Rows { codes, scales: client.create_from_slice(&bytes) }
+        Rows {
+            codes,
+            scales: client.create_from_slice(&bytes),
+        }
     };
     let (k, v) = (nvfp4(&k), nvfp4(&v));
     let run = KeyRun {
@@ -586,8 +715,14 @@ fn gpu_online_attention_514_keys() {
     for (tokens, q0) in [(2, 512), (1, 0), (1, 512), (1, 513)] {
         {
             let plan = attention_mma::Plan::new(&[keys], tokens, q0).unwrap();
-            let out = attention_mma::launch_planned(&client, &q.handle, &[run],
-                1.0 / (HEAD_DIM as f32).sqrt(), &plan).unwrap();
+            let out = attention_mma::launch_planned(
+                &client,
+                &q.handle,
+                &[run],
+                1.0 / (HEAD_DIM as f32).sqrt(),
+                &plan,
+            )
+            .unwrap();
             let out = CudaTensor::new_contiguous(
                 client.clone(),
                 device.clone(),
