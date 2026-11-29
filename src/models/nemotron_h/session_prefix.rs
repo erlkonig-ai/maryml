@@ -821,6 +821,9 @@ impl<S: BlobStoreGet> Session<S> {
             {
                 return Err("prefix publication needs a completed hybrid boundary".into());
             }
+            if self.logits.len() != self.model.config.vocab_size {
+                return Err("prefix publication requires next logits at seal boundary".into());
+            }
             self.check_boundary(target)?;
             self.status = Status::Poisoned;
             #[cfg(test)]

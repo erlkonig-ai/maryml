@@ -597,6 +597,34 @@ fn zero_rows(output: &mut Array<f32>, offset: usize, len: usize) {
 }
 
 impl<S: BlobStoreGet> Session<S> {
+    /// Maximum token count for the next bounded prefill chunk, clamped to
+    /// `MAX_CHUNK`, `max_chunk`, `remaining`, and any next pending seal
+    /// boundary so a chunk never crosses `pending_seals[0]`. Returns `0` when
+    /// `remaining == 0`, `max_chunk == 0`, or a pending seal is not ahead of
+    /// `committed_ids().len()`.
+    pub fn next_prefill_chunk_len(&self, remaining: usize, max_chunk: usize) -> usize {
+        let mut take = remaining.min(max_chunk).min(MAX_CHUNK);
+        if let Some(&next_seal) = self.pending_seals.first() {
+            take = take.min(next_seal.saturating_sub(self.committed.len()));
+        }
+        take
+    }
+
+    /// Append one bounded prefill chunk (`1..=MAX_CHUNK` tokens) through all
+    /// layers on the session's stream and return to `Status::Ready` at the
+    /// synchronized committed boundary so control can yield cleanly between
+    /// chunks (e.g., to interleave grouped decode for active peers or cancel).
+    ///
+    /// When `compute_logits` is `false` and the chunk does not land on a
+    /// pending seal boundary, `lm_head` projection and logits readback are
+    /// skipped and `last_logits()` is cleared until a later chunk computes
+    /// logits. Landing on a pending seal boundary automatically computes logits
+    /// and publishes the sealed `Prefix`.
+    pub fn prefill_chunk_ids(&mut self, ids: &[u32], compute_logits: bool) -> Result<()> {
+        self.stream
+            .executes(|| self.append_on_stream(ids, &[], false, compute_logits))
+    }
+
     /// Append the known prompt suffix by layers. No other operation can use a
     /// partly advanced Session. Cancellation is checked between fenced tiles;
     /// no single CUDA call/source read/fence has a host-time bound here.
@@ -823,7 +851,7 @@ impl<S: BlobStoreGet> Session<S> {
         }
         if !plan.layer_major {
             self.stream
-                .executes(|| self.append_on_stream(ids, images, require_complete_coverage))?;
+                .executes(|| self.append_on_stream(ids, images, require_complete_coverage, true))?;
             return Ok(PrefillOutcome::Completed);
         }
         self.status = Status::Poisoned;

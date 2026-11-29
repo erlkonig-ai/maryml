@@ -14,7 +14,7 @@
 //! Available with BOTH nemotron-cuda and tokenizer. Runtime failures preserve
 //! the Session's actual state; a failed synchronization is not a drainage claim.
 
-pub use super::session::MAX_GROUPED_BATCH;
+pub use super::session::{MAX_CHUNK, MAX_GROUPED_BATCH};
 use super::{
     chat::{
         ChatCodec, Completion, History, MultimodalHistory, OutputParser, PartialOutput,
@@ -506,10 +506,91 @@ impl<S: BlobStoreGet> Generator<S> {
         }
     }
 
+    /// Begin a cooperative grouped-decode turn whose uncommitted prompt suffix
+    /// prefills in bounded chunks of at most `chunk_size` tokens
+    /// (`1..=MAX_CHUNK`), yielding control between chunks so active peers on
+    /// the shared `DeviceModel` can continue stepping via [`step_grouped`].
+    ///
+    /// Renders and validates the complete prompt and `chunk_size` upfront,
+    /// verifies `Status::Ready`, and runs prefix reuse or `reset_for_prompt`
+    /// without executing any prefill chunk yet. Call
+    /// [`GroupedTurn::step_prefill_chunk`] to advance one chunk at a time until
+    /// [`GroupedTurn::is_prefilling`] becomes `false`, then include the turn in
+    /// [`step_grouped`] alongside peers.
+    ///
+    /// Pre-dispatch render, prompt validation, invalid `chunk_size`, or
+    /// already-poisoned errors finish the returned [`GroupedTurn`] immediately
+    /// with `StopReason::Error` without mutating the `Session` or latching
+    /// `DeviceModel` health.
+    pub fn begin_grouped_turn_chunked<'a>(
+        &'a mut self,
+        history: &History,
+        options: TurnOptions,
+        chunk_size: usize,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> GroupedTurn<'a, S> {
+        #[cfg(feature = "nemotron-timing")]
+        let render_started =
+            tracing::enabled!(target: "mary.nemotron.timing", tracing::Level::INFO)
+                .then(std::time::Instant::now);
+        let rendered = self.render_prompt(history, options);
+        #[cfg(feature = "nemotron-timing")]
+        if let Some(started) = render_started {
+            tracing::info!(target: "mary.nemotron.timing", phase = "render",
+                wall_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                ok = rendered.is_ok(),
+                prompt_tokens = rendered.as_ref().map_or(0, |p| p.token_ids.len()));
+        }
+        let prompt = match rendered {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                let output = rejected(&self.session, format!("render: {error:#}"));
+                return GroupedTurn {
+                    inner: GroupedTurnState::already_finished(
+                        &mut self.session,
+                        &mut self.sampler,
+                        output,
+                    ),
+                };
+            }
+        };
+        let parser =
+            OutputParser::new(&self.codec, options.enable_thinking, options.max_new_tokens);
+        GroupedTurn {
+            inner: begin_grouped_turn_chunked_inner(
+                &mut self.session,
+                &mut self.sampler,
+                &prompt.token_ids,
+                options.max_new_tokens,
+                options.tools_enabled,
+                chunk_size,
+                &mut cancelled,
+                parser,
+            ),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn session_mut(&mut self) -> &mut Session<S> {
         &mut self.session
     }
+}
+
+/// Outcome of one bounded [`GroupedTurn::step_prefill_chunk`] call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefillChunkOutcome {
+    /// Committed `committed_tokens` of the prompt; `remaining_tokens` still
+    /// remain before this turn is ready to join [`step_grouped`].
+    Progressed {
+        committed_tokens: usize,
+        remaining_tokens: usize,
+    },
+    /// Final prefill chunk committed (or the prompt was already fully reused);
+    /// `last_logits()` is populated and the turn is ready to join
+    /// [`step_grouped`].
+    ReadyForDecode { committed_tokens: usize },
+    /// The turn is already finished (completed, cancelled, or errored).
+    Finished,
 }
 
 /// Summary of one cooperative [`step_grouped`] invocation across the
@@ -536,6 +617,30 @@ pub struct GroupedTurn<'a, S> {
 impl<'a, S: BlobStoreGet> GroupedTurn<'a, S> {
     pub fn is_finished(&self) -> bool {
         self.inner.is_finished()
+    }
+
+    pub fn is_prefilling(&self) -> bool {
+        self.inner.is_prefilling()
+    }
+
+    pub fn is_ready_to_decode(&self) -> bool {
+        !self.is_finished() && !self.is_prefilling()
+    }
+
+    pub fn prefill_remaining(&self) -> usize {
+        self.inner.prefill_remaining()
+    }
+
+    /// Advance this turn's chunked prompt prefill by one bounded chunk (up to
+    /// `chunk_size` tokens, clamped to `MAX_CHUNK` and any pending prefix seal
+    /// boundary), leaving the `Session` in `Status::Ready` between chunks so
+    /// peers can interleave [`step_grouped`] decode or this turn can cancel
+    /// cleanly without poisoning its committed prefix.
+    pub fn step_prefill_chunk(
+        &mut self,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> PrefillChunkOutcome {
+        self.inner.step_prefill_chunk(&mut cancelled)
     }
 
     pub fn emitted_ids(&self) -> &[u32] {
@@ -668,6 +773,12 @@ trait Runtime {
     }
     fn observe_reuse(&self) {}
     fn append(&mut self, ids: &[u32]) -> Result<()>;
+    fn next_prefill_chunk_len(&self, remaining: usize, max_chunk: usize) -> usize {
+        remaining.min(max_chunk).min(MAX_CHUNK)
+    }
+    fn prefill_chunk(&mut self, ids: &[u32], _compute_logits: bool) -> Result<()> {
+        self.append(ids)
+    }
     fn prefill(
         &mut self,
         ids: &[u32],
@@ -707,6 +818,13 @@ impl<S: BlobStoreGet> Runtime for Session<S> {
     }
     fn append(&mut self, ids: &[u32]) -> Result<()> {
         self.append_ids(ids).map(|_| ()).map_err(anyhow::Error::msg)
+    }
+    fn next_prefill_chunk_len(&self, remaining: usize, max_chunk: usize) -> usize {
+        Session::next_prefill_chunk_len(self, remaining, max_chunk)
+    }
+    fn prefill_chunk(&mut self, ids: &[u32], compute_logits: bool) -> Result<()> {
+        self.prefill_chunk_ids(ids, compute_logits)
+            .map_err(anyhow::Error::msg)
     }
     fn prefill(
         &mut self,
@@ -1140,6 +1258,38 @@ fn append_with_progress(
     result
 }
 
+fn append_prefill_chunk_with_progress(
+    runtime: &mut impl Runtime,
+    ids: &[u32],
+    prompt_tokens: usize,
+    compute_logits: bool,
+) -> Result<()> {
+    let span = tracing::info_span!(
+        target: "mary.nemotron.progress", "native_append",
+        role = "prompt_chunk", committed_before = runtime.committed_ids().len(),
+        attempted_tokens = ids.len(), prompt_tokens,
+        append_returned = tracing::field::Empty, append_ok = tracing::field::Empty,
+        append_cancelled = tracing::field::Empty,
+        completed_tokens = tracing::field::Empty, committed_after = tracing::field::Empty,
+        session_ready = tracing::field::Empty, append_wall_ns = tracing::field::Empty,
+    );
+    let started = (!span.is_disabled()).then(std::time::Instant::now);
+    let _entered = span.enter();
+    let result = runtime.prefill_chunk(ids, compute_logits);
+    if let Some(started) = started {
+        let wall_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        span.record("append_returned", true);
+        let completed = result.is_ok();
+        span.record("append_ok", completed);
+        span.record("append_cancelled", false);
+        span.record("completed_tokens", if completed { ids.len() } else { 0 });
+        span.record("committed_after", runtime.committed_ids().len());
+        span.record("session_ready", runtime.status() == Status::Ready);
+        span.record("append_wall_ns", wall_ns);
+    }
+    result
+}
+
 fn append_with_progress_multimodal<R: MultimodalRuntime>(
     runtime: &mut R,
     ids: &[u32],
@@ -1351,10 +1501,16 @@ fn finish_turn_observed(
     }
 }
 
+struct PendingPrefill {
+    prompt_ids: Vec<u32>,
+    chunk_size: usize,
+}
+
 struct ActiveTurnState<D> {
     prompt_len: usize,
     max_new: usize,
     tools_enabled: bool,
+    prefill: Option<PendingPrefill>,
     emitted: Vec<u32>,
     partial: PartialOutput,
     decoded_complete: bool,
@@ -1365,6 +1521,7 @@ struct ActiveTurnState<D> {
 
 trait TurnProgress {
     fn is_finished(&self) -> bool;
+    fn is_prefilling(&self) -> bool;
     fn push_emitted(&mut self, id: u32) -> Result<bool>;
     fn finish_with(
         &mut self,
@@ -1386,6 +1543,10 @@ struct TurnProgressState<D> {
 impl<D: Decoder> TurnProgress for TurnProgressState<D> {
     fn is_finished(&self) -> bool {
         self.finished.is_some()
+    }
+
+    fn is_prefilling(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.prefill.is_some())
     }
 
     fn push_emitted(&mut self, id: u32) -> Result<bool> {
@@ -1471,6 +1632,148 @@ impl<'a, R: Runtime, D: Decoder> GroupedTurnState<'a, R, D> {
 
     fn is_finished(&self) -> bool {
         self.progress.is_finished()
+    }
+
+    fn is_prefilling(&self) -> bool {
+        self.progress.is_prefilling()
+    }
+
+    fn prefill_remaining(&self) -> usize {
+        let Some(active) = &self.progress.active else {
+            return 0;
+        };
+        let Some(prefill) = &active.prefill else {
+            return 0;
+        };
+        prefill
+            .prompt_ids
+            .len()
+            .saturating_sub(self.runtime.committed_ids().len())
+    }
+
+    fn step_prefill_chunk(&mut self, cancelled: &mut impl FnMut() -> bool) -> PrefillChunkOutcome {
+        if self.is_finished() {
+            return PrefillChunkOutcome::Finished;
+        }
+        let Some(active) = self.progress.active.as_ref() else {
+            return PrefillChunkOutcome::Finished;
+        };
+        if active.prefill.is_none() {
+            return PrefillChunkOutcome::ReadyForDecode {
+                committed_tokens: 0,
+            };
+        }
+        let committed = self.runtime.committed_ids().len();
+        let status = self.runtime.status();
+        if cancelled() {
+            self.progress
+                .finish_with(committed, status, Ok((StopReason::Cancelled, None)));
+            return PrefillChunkOutcome::Finished;
+        }
+        if status != Status::Ready {
+            self.progress.finish_with(
+                committed,
+                status,
+                Err(anyhow::anyhow!(
+                    "session poisoned; successful reset required"
+                )),
+            );
+            return PrefillChunkOutcome::Finished;
+        }
+        let (prompt_len, chunk_size, prefix_ok) = {
+            let prefill = self
+                .progress
+                .active
+                .as_ref()
+                .and_then(|a| a.prefill.as_ref())
+                .expect("checked Some");
+            (
+                prefill.prompt_ids.len(),
+                prefill.chunk_size,
+                prefill.prompt_ids.starts_with(self.runtime.committed_ids()),
+            )
+        };
+        if !prefix_ok || committed > prompt_len {
+            self.progress.finish_with(
+                committed,
+                status,
+                Err(anyhow::anyhow!(
+                    "committed session prefix diverged during chunked prefill"
+                )),
+            );
+            return PrefillChunkOutcome::Finished;
+        }
+        if committed == prompt_len {
+            if let Some(active) = self.progress.active.as_mut() {
+                active.prefill = None;
+            }
+            return PrefillChunkOutcome::ReadyForDecode {
+                committed_tokens: 0,
+            };
+        }
+        let remaining = prompt_len - committed;
+        let take = self.runtime.next_prefill_chunk_len(remaining, chunk_size);
+        if take == 0 {
+            self.progress.finish_with(
+                committed,
+                status,
+                Err(anyhow::anyhow!(
+                    "pending prefix seal boundary already passed or empty prefill chunk"
+                )),
+            );
+            return PrefillChunkOutcome::Finished;
+        }
+        let end = committed + take;
+        let is_final = end == prompt_len;
+        let chunk = self
+            .progress
+            .active
+            .as_ref()
+            .and_then(|a| a.prefill.as_ref())
+            .expect("checked Some")
+            .prompt_ids[committed..end]
+            .to_vec();
+        #[cfg(feature = "nemotron-timing")]
+        let started = self.progress.has_timing().then(std::time::Instant::now);
+        let res = append_prefill_chunk_with_progress(self.runtime, &chunk, prompt_len, is_final);
+        #[cfg(feature = "nemotron-timing")]
+        if let Some(started) = started {
+            if let Some(timing) = self
+                .progress
+                .active
+                .as_mut()
+                .and_then(|a| a.timing.as_mut())
+            {
+                timing.prompt.record(started.elapsed(), take, res.is_ok());
+            }
+        }
+        match res {
+            Ok(()) => {
+                if is_final {
+                    if let Some(active) = self.progress.active.as_mut() {
+                        active.prefill = None;
+                    }
+                    PrefillChunkOutcome::ReadyForDecode {
+                        committed_tokens: take,
+                    }
+                } else {
+                    PrefillChunkOutcome::Progressed {
+                        committed_tokens: take,
+                        remaining_tokens: prompt_len - end,
+                    }
+                }
+            }
+            Err(error) => {
+                let committed_after = self.runtime.committed_ids().len();
+                let status_after = self.runtime.status();
+                self.progress.finish_with(
+                    committed_after,
+                    status_after,
+                    Err(error.context("prompt prefill chunk")),
+                );
+                PrefillChunkOutcome::Finished
+            }
+        }
     }
 
     fn emitted_ids(&self) -> &[u32] {
@@ -1604,6 +1907,102 @@ fn begin_grouped_turn_inner<'a, R: GroupedRuntime, D: Decoder>(
                 prompt_len: prompt.len(),
                 max_new,
                 tools_enabled,
+                prefill: None,
+                emitted: Vec::new(),
+                partial: PartialOutput::default(),
+                decoded_complete: true,
+                decoder,
+                #[cfg(feature = "nemotron-timing")]
+                timing,
+            }),
+            finished: None,
+        },
+    };
+    match prep {
+        Ok(None) => state,
+        Ok(Some(stop)) => {
+            state.progress.finish_with(committed, status, Ok(stop));
+            state
+        }
+        Err(error) => {
+            state.progress.finish_with(committed, status, Err(error));
+            state
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn begin_grouped_turn_chunked_inner<'a, R: GroupedRuntime, D: Decoder>(
+    runtime: &'a mut R,
+    sampler: &'a mut Sampler,
+    prompt: &[u32],
+    max_new: usize,
+    tools_enabled: bool,
+    chunk_size: usize,
+    cancelled: &mut impl FnMut() -> bool,
+    decoder: D,
+) -> GroupedTurnState<'a, R, D> {
+    #[cfg(feature = "nemotron-timing")]
+    let mut timing = TurnTiming::start(runtime.committed_ids().len());
+    let prep = (|| -> Result<Option<(StopReason, Option<LimitCause>)>> {
+        ensure!(
+            (1..=MAX_CHUNK).contains(&chunk_size),
+            "chunked prefill requires chunk_size in 1..={MAX_CHUNK}, got {chunk_size}"
+        );
+        // Validate all prompt IDs and capacity BEFORE any mutation.
+        validate_prompt(runtime, prompt)?;
+        // Reject already-poisoned sessions before mutating or dispatching.
+        ensure!(
+            runtime.status() == Status::Ready,
+            "session poisoned; successful reset required"
+        );
+        if max_new == 0 {
+            return Ok(Some((StopReason::Budget, Some(LimitCause::TokenBudget))));
+        }
+        if cancelled() {
+            return Ok(Some((StopReason::Cancelled, None)));
+        }
+        let reuse = runtime.can_reuse(prompt);
+        if !reuse {
+            #[cfg(feature = "nemotron-timing")]
+            let started = timing.as_ref().map(|_| std::time::Instant::now());
+            let reset = runtime.reset_for_prompt(prompt);
+            #[cfg(feature = "nemotron-timing")]
+            if let (Some(timing), Some(started)) = (&mut timing, started) {
+                timing.reset.record(started.elapsed(), 0, reset.is_ok());
+            }
+            reset.context("reset before prefix replacement")?;
+        } else {
+            runtime.observe_reuse();
+        }
+        #[cfg(feature = "nemotron-timing")]
+        if let Some(timing) = &mut timing {
+            timing.reused_tokens = runtime.committed_ids().len();
+        }
+        if cancelled() {
+            return Ok(Some((StopReason::Cancelled, None)));
+        }
+        Ok(None)
+    })();
+
+    let committed = runtime.committed_ids().len();
+    let status = runtime.status();
+    let prefill =
+        (prep.as_ref().is_ok_and(Option::is_none) && committed < prompt.len()).then(|| {
+            PendingPrefill {
+                prompt_ids: prompt.to_vec(),
+                chunk_size,
+            }
+        });
+    let mut state = GroupedTurnState {
+        runtime,
+        sampler,
+        progress: TurnProgressState {
+            active: Some(ActiveTurnState {
+                prompt_len: prompt.len(),
+                max_new,
+                tools_enabled,
+                prefill,
                 emitted: Vec::new(),
                 partial: PartialOutput::default(),
                 decoded_complete: true,
@@ -1635,6 +2034,10 @@ fn step_grouped_inner<R: GroupedRuntime>(
     let mut first_active_idx: Option<usize> = None;
     for (idx, turn) in turns.iter().enumerate() {
         if !turn.progress.is_finished() {
+            ensure!(
+                !turn.progress.is_prefilling(),
+                "grouped decode requires turn {idx} to finish chunked prefill before stepping"
+            );
             active_count += 1;
             if let Some(first_idx) = first_active_idx {
                 ensure!(

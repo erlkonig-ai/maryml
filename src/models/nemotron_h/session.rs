@@ -210,7 +210,10 @@ pub(super) struct ExecutionHealth(std::sync::atomic::AtomicBool);
 impl ExecutionHealth {
     pub(super) fn check(&self) -> Result<()> {
         if self.0.load(std::sync::atomic::Ordering::Acquire) {
-            Err("uploaded model stopped after grouped dispatch failure; stop the whole client".into())
+            Err(
+                "uploaded model stopped after grouped dispatch failure; stop the whole client"
+                    .into(),
+            )
         } else {
             Ok(())
         }
@@ -1024,19 +1027,25 @@ impl<S: BlobStoreGet> Session<S> {
         &self.committed_images
     }
     pub fn last_logits(&self) -> Option<NextLogits<'_>> {
-        (self.status() == Status::Ready && !self.committed.is_empty()).then_some(NextLogits {
-            committed_len: self.committed.len(),
-            values: &self.logits,
-        })
+        (self.status() == Status::Ready && !self.committed.is_empty() && !self.logits.is_empty())
+            .then_some(NextLogits {
+                committed_len: self.committed.len(),
+                values: &self.logits,
+            })
     }
     /// Text-only prefix reuse check. Always returns `false` if any committed
     /// or seeded images exist so a text-only check never falsely reuses a
-    /// multimodal prefix.
+    /// multimodal prefix. A ready partial prefix committed without final logits
+    /// (for example after cancelling a chunked prefill between chunks) can be
+    /// reused by any strictly longer prompt that extends it.
     pub fn can_reuse_prefix(&self, rendered_ids: &[u32]) -> bool {
         self.committed_images.is_empty()
             && self.seed_images.as_ref().is_none_or(|imgs| imgs.is_empty())
             && self.status() == Status::Ready
             && rendered_ids.starts_with(&self.committed)
+            && (self.committed.is_empty()
+                || !self.logits.is_empty()
+                || rendered_ids.len() > self.committed.len())
             && self
                 .seed
                 .as_ref()
@@ -1050,7 +1059,12 @@ impl<S: BlobStoreGet> Session<S> {
         rendered_ids: &[u32],
         images: &[RenderedImageSpan],
     ) -> bool {
-        if self.status() != Status::Ready || !rendered_ids.starts_with(&self.committed) {
+        if self.status() != Status::Ready
+            || !rendered_ids.starts_with(&self.committed)
+            || (!self.committed.is_empty()
+                && self.logits.is_empty()
+                && rendered_ids.len() == self.committed.len())
+        {
             return false;
         }
         if !image_spans_match_prefix(images, self.committed.len(), &self.committed_images) {
@@ -1226,7 +1240,8 @@ impl<S: BlobStoreGet> Session<S> {
     /// a generator must keep emitted versus attended IDs separate.
     pub fn append_ids(&mut self, ids: &[u32]) -> Result<NextLogits<'_>> {
         self.stream
-            .executes(|| self.append_on_stream(ids, &[], false))
+            .executes(|| self.append_on_stream(ids, &[], false, true))?;
+        Ok(self.last_logits().expect("nonempty completed chunk"))
     }
     /// Append up to `MAX_CHUNK` tokens, scattering device-resident BF16 image
     /// embeddings directly into `[rows, H]` hidden states on GPU after token
@@ -1238,15 +1253,21 @@ impl<S: BlobStoreGet> Session<S> {
         images: &[ImageEmbedding<'_>],
     ) -> Result<NextLogits<'_>> {
         self.stream
-            .executes(|| self.append_on_stream(ids, images, true))
+            .executes(|| self.append_on_stream(ids, images, true, true))?;
+        Ok(self.last_logits().expect("nonempty completed chunk"))
     }
     pub(super) fn append_on_stream(
         &mut self,
         ids: &[u32],
         images: &[ImageEmbedding<'_>],
         require_complete_coverage: bool,
-    ) -> Result<NextLogits<'_>> {
+        compute_logits: bool,
+    ) -> Result<()> {
         let spans = self.preflight(ids, images, require_complete_coverage)?;
+        // A chunk landing on a pending seal boundary must project last_logits
+        // so publish_seed_if_complete can archive a complete Prefix boundary.
+        let compute_logits = compute_logits
+            || self.pending_seals.first().copied() == Some(self.committed.len() + ids.len());
         // Poison BEFORE dispatch: even unwinding cannot expose a Ready prefix.
         self.status = Status::Poisoned;
         #[cfg(feature = "nemotron-timing")]
@@ -1254,6 +1275,7 @@ impl<S: BlobStoreGet> Session<S> {
         let result = self.run(
             ids,
             images,
+            compute_logits,
             #[cfg(feature = "nemotron-timing")]
             timing.as_mut().map(|(_, timing)| timing),
         );
@@ -1282,14 +1304,17 @@ impl<S: BlobStoreGet> Session<S> {
                         digest: span.digest,
                     });
                 }
-                self.logits = logits;
+                match logits {
+                    Some(values) => self.logits = values,
+                    None => self.logits.clear(),
+                }
                 self.pending.clear();
                 self.status = Status::Ready;
                 if let Err(error) = self.publish_seed_if_complete() {
                     self.invalidate();
                     return Err(error);
                 }
-                Ok(self.last_logits().expect("nonempty completed chunk"))
+                Ok(())
             }
             Err(error) => {
                 self.invalidate();
@@ -1301,8 +1326,9 @@ impl<S: BlobStoreGet> Session<S> {
         &mut self,
         ids: &[u32],
         images: &[ImageEmbedding<'_>],
+        compute_logits: bool,
         #[cfg(feature = "nemotron-timing")] mut timing: Option<&mut super::host_timing::Timings>,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<Option<Vec<f32>>> {
         let t = ids.len();
         let h = self.model.client.create_from_slice(u32::as_bytes(ids));
         self.pending.push(CudaTensor::new_contiguous(
@@ -1339,7 +1365,7 @@ impl<S: BlobStoreGet> Session<S> {
         // and before any commit, and the owners are released only after the
         // final fence. Any error after such launches settles the queued work
         // (a fence) before returning; every intermediate is in `pending`.
-        let decode = t == 1 && self.deferred_decode;
+        let decode = compute_logits && t == 1 && self.deferred_decode;
         #[cfg(feature = "nemotron-timing")]
         let decode = decode && timing.is_none();
         let moe_layers = self
@@ -1365,6 +1391,7 @@ impl<S: BlobStoreGet> Session<S> {
             x,
             checks.as_ref(),
             moe_layers,
+            compute_logits,
             #[cfg(feature = "nemotron-timing")]
             timing,
         );
@@ -1384,8 +1411,9 @@ impl<S: BlobStoreGet> Session<S> {
         mut x: CudaTensor,
         checks: Option<&Handle>,
         moe_layers: usize,
+        compute_logits: bool,
         #[cfg(feature = "nemotron-timing")] mut timing: Option<&mut super::host_timing::Timings>,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<Option<Vec<f32>>> {
         let mut slot = 0usize;
         for (_index, layer) in self.layers.iter_mut().enumerate() {
             #[cfg(test)]
@@ -1432,29 +1460,33 @@ impl<S: BlobStoreGet> Session<S> {
                 }
             }
         }
-        let logits = self.enqueue_last_logits(&x)?;
-        let data = self
-            .model
-            .client
-            .read_one(logits)
-            .map_err(|e| format!("session logits read: {e:?}"))?;
-        if let Some(c) = checks {
-            // Already complete: the logits read above waited for everything.
-            let raw = self
+        let values = if compute_logits {
+            let logits = self.enqueue_last_logits(&x)?;
+            let data = self
                 .model
                 .client
-                .read_one(c.clone())
-                .map_err(|e| format!("deferred MoE readback: {e:?}"))?;
-            for (index, record) in raw
-                .chunks(moe::DEFERRED_SLOT_BYTES)
-                .take(moe_layers)
-                .enumerate()
-            {
-                moe::check_deferred(record)
-                    .map_err(|e| format!("MoE layer {index} of this token: {e}"))?;
+                .read_one(logits)
+                .map_err(|e| format!("session logits read: {e:?}"))?;
+            if let Some(c) = checks {
+                // Already complete: the logits read above waited for everything.
+                let raw = self
+                    .model
+                    .client
+                    .read_one(c.clone())
+                    .map_err(|e| format!("deferred MoE readback: {e:?}"))?;
+                for (index, record) in raw
+                    .chunks(moe::DEFERRED_SLOT_BYTES)
+                    .take(moe_layers)
+                    .enumerate()
+                {
+                    moe::check_deferred(record)
+                        .map_err(|e| format!("MoE layer {index} of this token: {e}"))?;
+                }
             }
-        }
-        let values = self.decode_logits(&data)?;
+            Some(self.decode_logits(&data)?)
+        } else {
+            None
+        };
         for (_index, layer) in self.layers.iter_mut().enumerate() {
             if let Mixer::Attention(a) = &mut layer.mixer {
                 a.commit()?;

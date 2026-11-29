@@ -36,6 +36,9 @@ struct GroupedScript {
     predictions: VecDeque<Vec<f32>>,
     logits: Vec<f32>,
     prefills: Vec<Vec<u32>>,
+    chunk_calls: Vec<(Vec<u32>, bool)>,
+    pending_seals: Vec<usize>,
+    published_seals: Vec<usize>,
     grouped_tokens: Vec<u32>,
     resets: usize,
 }
@@ -58,6 +61,9 @@ impl GroupedScript {
             predictions: predictions.iter().map(|&id| one_hot(vocab, id)).collect(),
             logits: Vec::new(),
             prefills: Vec::new(),
+            chunk_calls: Vec::new(),
+            pending_seals: Vec::new(),
+            published_seals: Vec::new(),
             grouped_tokens: Vec::new(),
             resets: 0,
         }
@@ -82,7 +88,15 @@ impl Runtime for GroupedScript {
         }
     }
     fn last_logits(&self) -> Option<&[f32]> {
-        (self.status() == Status::Ready && !self.committed.is_empty()).then_some(&self.logits)
+        (self.status() == Status::Ready && !self.committed.is_empty() && !self.logits.is_empty())
+            .then_some(&self.logits)
+    }
+    fn can_reuse(&self, ids: &[u32]) -> bool {
+        self.status() == Status::Ready
+            && ids.starts_with(&self.committed)
+            && (self.committed.is_empty()
+                || !self.logits.is_empty()
+                || ids.len() > self.committed.len())
     }
     fn reset(&mut self) -> Result<()> {
         ensure!(
@@ -92,10 +106,21 @@ impl Runtime for GroupedScript {
         self.resets += 1;
         self.committed.clear();
         self.logits.clear();
+        self.pending_seals.clear();
         self.status = Status::Ready;
         Ok(())
     }
     fn append(&mut self, ids: &[u32]) -> Result<()> {
+        self.prefill_chunk(ids, true)
+    }
+    fn next_prefill_chunk_len(&self, remaining: usize, max_chunk: usize) -> usize {
+        let mut take = remaining.min(max_chunk).min(MAX_CHUNK);
+        if let Some(&next_seal) = self.pending_seals.first() {
+            take = take.min(next_seal.saturating_sub(self.committed.len()));
+        }
+        take
+    }
+    fn prefill_chunk(&mut self, ids: &[u32], compute_logits: bool) -> Result<()> {
         ensure!(
             !self.bank.stopped.get(),
             "uploaded model stopped after grouped dispatch failure"
@@ -104,12 +129,27 @@ impl Runtime for GroupedScript {
             self.status == Status::Ready,
             "session poisoned; successful reset required"
         );
+        let end = self.committed.len() + ids.len();
+        if let Some(&next_seal) = self.pending_seals.first() {
+            ensure!(end <= next_seal, "chunk crosses pending seal boundary");
+        }
+        let hits_seal = self.pending_seals.first().copied() == Some(end);
+        let effective_logits = compute_logits || hits_seal;
         self.prefills.push(ids.to_vec());
-        self.logits = self
-            .predictions
-            .pop_front()
-            .expect("scripted prediction row");
+        self.chunk_calls.push((ids.to_vec(), effective_logits));
+        if effective_logits {
+            self.logits = self
+                .predictions
+                .pop_front()
+                .expect("scripted prediction row");
+        } else {
+            self.logits.clear();
+        }
         self.committed.extend_from_slice(ids);
+        if hits_seal {
+            let sealed = self.pending_seals.remove(0);
+            self.published_seals.push(sealed);
+        }
         Ok(())
     }
     fn prefill(
@@ -925,6 +965,326 @@ fn grouped_host_n2_postdispatch_fatal_stop_poisons_all_and_blocks_subsequent_tur
         assert!(matches!(out.completion.stop, StopReason::Error(ref e) if e.contains("poisoned")));
         assert_eq!(out.session_status, Status::Poisoned);
     }
+}
+
+#[test]
+fn grouped_host_chunked_prefill_interleaves_with_peer_and_skips_nonfinal_logits() {
+    // 1. Invalid chunk sizes (0 and MAX_CHUNK + 1) reject pre-dispatch without mutating.
+    for bad_chunk in [0usize, MAX_CHUNK + 1] {
+        let bank = Rc::new(SharedBank::default());
+        let mut s = GroupedScript::new(bank.clone(), &[5, 11]);
+        s.committed = vec![3];
+        s.logits = one_hot(16, 4);
+        let mut smp = greedy_sampler();
+        let turn = begin_grouped_turn_chunked_inner(
+            &mut s,
+            &mut smp,
+            &[1, 2, 3],
+            4,
+            false,
+            bad_chunk,
+            &mut || false,
+            ScriptDecoder::default(),
+        );
+        assert!(turn.is_finished());
+        let out = turn.into_output().unwrap();
+        assert!(
+            matches!(out.completion.stop, StopReason::Error(ref e) if e.contains("chunk_size"))
+        );
+        assert_eq!(out.session_status, Status::Ready);
+        assert_eq!(s.committed, vec![3]);
+        assert_eq!(s.resets, 0);
+        assert!(!bank.stopped.get());
+    }
+
+    // 2. Uneven 10-token prompt on peer B with chunk_size = 3 interleaved with active peer A.
+    {
+        let bank = Rc::new(SharedBank::default());
+        let mut sa = GroupedScript::new(bank.clone(), &[3, 4, 5, 6, 7, 8, 9, 11]);
+        let mut sb = GroupedScript::new(bank.clone(), &[10, 12, 11]);
+        let mut smpa = greedy_sampler();
+        let mut smpb = greedy_sampler();
+
+        let mut ta = begin_grouped_turn_inner(
+            &mut sa,
+            &mut smpa,
+            &[1, 2],
+            10,
+            false,
+            &mut || false,
+            ScriptDecoder::default(),
+        );
+        // A steps once alone before B arrives.
+        {
+            let mut s0 = ta.as_slot();
+            assert_eq!(
+                step_grouped_inner(&mut [&mut s0], &mut |_| false)
+                    .unwrap()
+                    .dispatched,
+                1
+            );
+        }
+
+        let prompt_b: Vec<u32> = (1..=10).collect();
+        let mut tb = begin_grouped_turn_chunked_inner(
+            &mut sb,
+            &mut smpb,
+            &prompt_b,
+            5,
+            false,
+            3,
+            &mut || false,
+            ScriptDecoder::default(),
+        );
+        assert!(tb.is_prefilling());
+        assert_eq!(tb.prefill_remaining(), 10);
+
+        // Passing a still-prefilling turn into step_grouped refuses pre-dispatch with zero mutation.
+        {
+            let mut s0 = ta.as_slot();
+            let mut s1 = tb.as_slot();
+            let err = step_grouped_inner(&mut [&mut s0, &mut s1], &mut |_| false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("chunked prefill"));
+        }
+        assert_eq!(ta.emitted_ids(), &[3]);
+        assert_eq!(tb.prefill_remaining(), 10);
+
+        // Interleave 1 chunk of B with 1 N=1 decode step of A until B is ready.
+        let mut outcomes = Vec::new();
+        while tb.is_prefilling() {
+            let outcome = tb.step_prefill_chunk(&mut || false);
+            outcomes.push(outcome);
+            if tb.is_prefilling() {
+                // Non-final chunk skips logits and leaves Session Ready!
+                assert_eq!(tb.runtime.status(), Status::Ready);
+                assert!(tb.runtime.last_logits().is_none());
+                let mut s0 = ta.as_slot();
+                let step = step_grouped_inner(&mut [&mut s0], &mut |_| false).unwrap();
+                assert_eq!(step.dispatched, 1);
+            }
+        }
+        assert_eq!(
+            outcomes,
+            vec![
+                PrefillChunkOutcome::Progressed {
+                    committed_tokens: 3,
+                    remaining_tokens: 7
+                },
+                PrefillChunkOutcome::Progressed {
+                    committed_tokens: 3,
+                    remaining_tokens: 4
+                },
+                PrefillChunkOutcome::Progressed {
+                    committed_tokens: 3,
+                    remaining_tokens: 1
+                },
+                PrefillChunkOutcome::ReadyForDecode {
+                    committed_tokens: 1
+                },
+            ]
+        );
+        assert!(tb.runtime.last_logits().is_some());
+
+        // Now B joins A at N=2 until both finish!
+        let joined_steps = drive_pair(&mut ta, &mut tb, |_| false).unwrap();
+        assert_eq!(joined_steps[0].dispatched, 2);
+        assert_eq!(joined_steps[1].dispatched, 2);
+        let out_a = ta.into_output().unwrap();
+        let out_b = tb.into_output().unwrap();
+        assert_eq!(out_a.emitted_ids, vec![3, 4, 5, 6, 7, 8, 9, 11]);
+        assert_eq!(out_b.emitted_ids, vec![10, 12, 11]);
+        assert_eq!(
+            sb.chunk_calls,
+            vec![
+                (vec![1, 2, 3], false),
+                (vec![4, 5, 6], false),
+                (vec![7, 8, 9], false),
+                (vec![10], true),
+            ]
+        );
+        assert_eq!(*bank.batch_sizes.borrow(), vec![1, 1, 1, 1, 2, 2, 1]);
+    }
+
+    // 3. Pending seals clamp chunks and force logits at each seal boundary.
+    {
+        let bank = Rc::new(SharedBank::default());
+        // Predictions: seal@4, seal@7, final@10, then decode 11 (EOS).
+        let mut sb = GroupedScript::new(bank, &[1, 2, 11]);
+        sb.pending_seals = vec![4, 7];
+        let mut smpb = greedy_sampler();
+        let prompt: Vec<u32> = (1..=10).collect();
+        let mut tb = begin_grouped_turn_chunked_inner(
+            &mut sb,
+            &mut smpb,
+            &prompt,
+            4,
+            false,
+            3,
+            &mut || false,
+            ScriptDecoder::default(),
+        );
+        while tb.is_prefilling() {
+            tb.step_prefill_chunk(&mut || false);
+        }
+        {
+            let mut s1 = tb.as_slot();
+            step_grouped_inner(&mut [&mut s1], &mut |_| false).unwrap();
+        }
+        let out = tb.into_output().unwrap();
+        assert_eq!(out.emitted_ids, vec![11]);
+        assert_eq!(sb.published_seals, vec![4, 7]);
+        assert_eq!(
+            sb.chunk_calls,
+            vec![
+                (vec![1, 2, 3], false),
+                (vec![4], true),
+                (vec![5, 6, 7], true),
+                (vec![8, 9, 10], true),
+            ]
+        );
+    }
+}
+
+#[test]
+fn grouped_host_chunked_prefill_cancel_at_yield_preserves_prefix_and_reuses() {
+    let bank = Rc::new(SharedBank::default());
+    let mut sa = GroupedScript::new(bank.clone(), &[3, 4, 5, 11]);
+    let mut sb = GroupedScript::new(bank.clone(), &[9, 11, 10, 11, 12, 11]);
+    let mut smpa = greedy_sampler();
+    let mut smpb = greedy_sampler();
+
+    let mut ta = begin_grouped_turn_inner(
+        &mut sa,
+        &mut smpa,
+        &[1],
+        6,
+        false,
+        &mut || false,
+        ScriptDecoder::default(),
+    );
+    let prompt_b = vec![2, 3, 4, 5, 6, 7, 8];
+    let out_b_cancel = {
+        let mut tb = begin_grouped_turn_chunked_inner(
+            &mut sb,
+            &mut smpb,
+            &prompt_b,
+            4,
+            false,
+            3,
+            &mut || false,
+            ScriptDecoder::default(),
+        );
+        assert_eq!(
+            tb.step_prefill_chunk(&mut || false),
+            PrefillChunkOutcome::Progressed {
+                committed_tokens: 3,
+                remaining_tokens: 4
+            }
+        );
+        // Peer A advances while B yields.
+        {
+            let mut s0 = ta.as_slot();
+            assert_eq!(
+                step_grouped_inner(&mut [&mut s0], &mut |_| false)
+                    .unwrap()
+                    .dispatched,
+                1
+            );
+        }
+        // Cancel B at yield boundary via cancelled() == true.
+        assert_eq!(
+            tb.step_prefill_chunk(&mut || true),
+            PrefillChunkOutcome::Finished
+        );
+        assert!(tb.is_finished());
+        tb.into_output().unwrap()
+    };
+    assert_eq!(out_b_cancel.completion.stop, StopReason::Cancelled);
+    assert_eq!(out_b_cancel.session_status, Status::Ready);
+    assert_eq!(out_b_cancel.committed_tokens, 3);
+    assert!(out_b_cancel.emitted_ids.is_empty());
+    assert_eq!(sb.committed, vec![2, 3, 4]);
+    assert!(sb.last_logits().is_none());
+
+    // Peer A finishes cleanly on healthy shared bank.
+    while !ta.is_finished() {
+        let mut s0 = ta.as_slot();
+        step_grouped_inner(&mut [&mut s0], &mut |_| false).unwrap();
+    }
+    let out_a = ta.into_output().unwrap();
+    assert_eq!(out_a.emitted_ids, vec![3, 4, 5, 11]);
+    assert!(!bank.stopped.get());
+
+    // Follow-up turn on B with the SAME prompt reuses the 3 committed tokens with zero reset!
+    assert!(sb.can_reuse(&prompt_b));
+    assert!(!sb.can_reuse(&prompt_b[..3]));
+    let mut tb_resume = begin_grouped_turn_chunked_inner(
+        &mut sb,
+        &mut smpb,
+        &prompt_b,
+        4,
+        false,
+        3,
+        &mut || false,
+        ScriptDecoder::default(),
+    );
+    assert_eq!(tb_resume.prefill_remaining(), 4);
+    while tb_resume.is_prefilling() {
+        tb_resume.step_prefill_chunk(&mut || false);
+    }
+    while !tb_resume.is_finished() {
+        let mut s1 = tb_resume.as_slot();
+        step_grouped_inner(&mut [&mut s1], &mut |_| false).unwrap();
+    }
+    let out_resume = tb_resume.into_output().unwrap();
+    assert_eq!(out_resume.emitted_ids, vec![9, 11]);
+    assert_eq!(sb.resets, 0, "resumed same prompt without resetting");
+
+    // Cancel via cancel_and_finish() mid-prefill on a fresh prompt, then follow up with an
+    // exact-length match of the logit-less prefix: must cleanly reset and produce logits.
+    let prompt_c = vec![6, 7, 8, 9, 10];
+    {
+        let mut tc = begin_grouped_turn_chunked_inner(
+            &mut sb,
+            &mut smpb,
+            &prompt_c,
+            4,
+            false,
+            2,
+            &mut || false,
+            ScriptDecoder::default(),
+        );
+        assert_eq!(
+            tc.step_prefill_chunk(&mut || false),
+            PrefillChunkOutcome::Progressed {
+                committed_tokens: 2,
+                remaining_tokens: 3
+            }
+        );
+        let out_c = tc.cancel_and_finish();
+        assert_eq!(out_c.completion.stop, StopReason::Cancelled);
+        assert_eq!(out_c.session_status, Status::Ready);
+        assert_eq!(out_c.committed_tokens, 2);
+    }
+    assert!(sb.last_logits().is_none());
+    let resets_before = sb.resets;
+    let out_exact = run_turn(
+        &mut sb,
+        &mut smpb,
+        &prompt_c[..2],
+        4,
+        &mut || false,
+        ScriptDecoder::default(),
+    );
+    assert_eq!(out_exact.emitted_ids, vec![10, 11]);
+    assert_eq!(out_exact.completion.stop, StopReason::Eos { id: 11 });
+    assert_eq!(
+        sb.resets,
+        resets_before + 1,
+        "exact-length match on logit-less partial prefix resets cleanly"
+    );
 }
 
 // ============================================================================
@@ -2597,6 +2957,838 @@ mod gpu_tests {
                     "owner_a_during_stall_n1_ms": summarize_ms(&stall_during_a_ms),
                     "owner_a_after_resume_n2_ms": summarize_ms(&stall_resumed_a_ms),
                 },
+                "mem_available_bytes": meminfo_kib("MemAvailable") * 1024,
+            })
+        );
+    }
+
+    /// Build a deterministic multi-word prompt of approximately `approx_chars`
+    /// ASCII bytes (byte-level tokenizer produces ~1 token/byte plus chat template).
+    fn long_user_prompt(tag: &str, approx_chars: usize) -> String {
+        let mut s = format!("{tag} diagnostic payload:");
+        let words = [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+            "juliet", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo",
+            "sierra", "tango", "uniform", "victor", "whiskey", "xray", "yankee", "zulu",
+        ];
+        let mut idx = 0usize;
+        while s.len() < approx_chars {
+            s.push(' ');
+            s.push_str(words[(idx * 7 + tag.len()) % words.len()]);
+            idx += 1;
+        }
+        s.truncate(approx_chars);
+        s
+    }
+
+    fn run_standalone_chunked<S: BlobStoreGet>(
+        generator: &mut Generator<S>,
+        history: &History,
+        options: TurnOptions,
+        chunk_size: usize,
+    ) -> (TurnOutput, Vec<usize>) {
+        let mut chunk_sizes = Vec::new();
+        let mut turn = generator.begin_grouped_turn_chunked(history, options, chunk_size, || false);
+        while turn.is_prefilling() {
+            match turn.step_prefill_chunk(|| false) {
+                PrefillChunkOutcome::Progressed {
+                    committed_tokens, ..
+                } => {
+                    chunk_sizes.push(committed_tokens);
+                    assert_eq!(turn.session().status(), Status::Ready);
+                }
+                PrefillChunkOutcome::ReadyForDecode { committed_tokens } => {
+                    if committed_tokens > 0 {
+                        chunk_sizes.push(committed_tokens);
+                    }
+                    assert!(turn.session().last_logits().is_some());
+                }
+                PrefillChunkOutcome::Finished => break,
+            }
+        }
+        while !turn.is_finished() {
+            step_grouped(&mut [turn.as_step()], |_| false).unwrap();
+        }
+        (turn.into_output().unwrap(), chunk_sizes)
+    }
+
+    fn assert_close_logits(label: &str, actual: &[f32], reference: &[f32]) -> f32 {
+        assert_eq!(actual.len(), reference.len(), "{label}: logits len");
+        let mut max_diff = 0.0f32;
+        for (&a, &b) in actual.iter().zip(reference) {
+            let d = (a - b).abs();
+            if d > max_diff {
+                max_diff = d;
+            }
+            assert!(
+                d <= 0.02 + 0.02 * b.abs(),
+                "{label}: logit drift {d} exceeds tolerance (actual={a}, ref={b})"
+            );
+        }
+        max_diff
+    }
+
+    #[test]
+    #[ignore = "requires GB10/SM121 CUDA GPU"]
+    fn generation_gpu_chunked_prefill_parity_seals_and_interleaving() {
+        let HybridModelFixture {
+            model,
+            limits,
+            config,
+        } = build_hybrid_generator_model(640);
+
+        let hist_a = text_history(
+            "Owner A active decoder",
+            "Keep decoding alpha sequence steadily while peer B prefills.",
+        );
+        // Uneven prompt < MAX_CHUNK (~170 tokens, not divisible by 48).
+        let hist_b_short =
+            text_history("Owner B short uneven", &long_user_prompt("beta-short", 130));
+        // Uneven prompt > MAX_CHUNK (~310 tokens, straddling MAX_CHUNK = 256).
+        let hist_b_long = text_history(
+            "Owner B long straddling",
+            &long_user_prompt("beta-long", 275),
+        );
+
+        let opts_a = TurnOptions {
+            enable_thinking: false,
+            tools_enabled: false,
+            max_new_tokens: 10,
+        };
+        let opts_b = TurnOptions {
+            enable_thinking: false,
+            tools_enabled: false,
+            max_new_tokens: 6,
+        };
+
+        // Independent serial Generator::turn references.
+        let mut ser_a = make_generator(&model, limits);
+        let mut ser_b_short = make_generator(&model, limits);
+        let mut ser_b_long = make_generator(&model, limits);
+        let base_a = ser_a.turn(&hist_a, opts_a, || false);
+        let base_b_short = ser_b_short.turn(&hist_b_short, opts_b, || false);
+        let base_b_long = ser_b_long.turn(&hist_b_long, opts_b, || false);
+        assert_eq!(base_a.emitted_ids.len(), opts_a.max_new_tokens);
+        assert_eq!(base_b_short.emitted_ids.len(), opts_b.max_new_tokens);
+        assert_eq!(base_b_long.emitted_ids.len(), opts_b.max_new_tokens);
+        assert_ne!(
+            &base_a.emitted_ids[..opts_b.max_new_tokens],
+            base_b_short.emitted_ids.as_slice(),
+            "Owner A and B_short must have distinct trajectories"
+        );
+        assert_ne!(
+            &base_a.emitted_ids[..opts_b.max_new_tokens],
+            base_b_long.emitted_ids.as_slice(),
+            "Owner A and B_long must have distinct trajectories"
+        );
+
+        let prompt_b_short_len = ser_b_short
+            .preflight(&hist_b_short, opts_b)
+            .unwrap()
+            .prompt()
+            .token_ids
+            .len();
+        let prompt_b_long_len = ser_b_long
+            .preflight(&hist_b_long, opts_b)
+            .unwrap()
+            .prompt()
+            .token_ids
+            .len();
+        assert!(
+            prompt_b_short_len < MAX_CHUNK && prompt_b_short_len % 48 != 0,
+            "expected uneven short prompt < MAX_CHUNK, got {prompt_b_short_len}"
+        );
+        assert!(
+            prompt_b_long_len > MAX_CHUNK && prompt_b_long_len % 64 != 0,
+            "expected uneven long prompt > MAX_CHUNK, got {prompt_b_long_len}"
+        );
+
+        let mut case_reports = Vec::new();
+        for (case_name, hist_b, base_b, ser_b, chunk_size) in [
+            (
+                "short_chunk48",
+                &hist_b_short,
+                &base_b_short,
+                &ser_b_short,
+                48usize,
+            ),
+            (
+                "long_straddle_chunk64",
+                &hist_b_long,
+                &base_b_long,
+                &ser_b_long,
+                64usize,
+            ),
+            (
+                "long_straddle_chunk256",
+                &hist_b_long,
+                &base_b_long,
+                &ser_b_long,
+                256usize,
+            ),
+        ] {
+            // (a) Standalone chunked prefill on B.
+            let mut gen_standalone = make_generator(&model, limits);
+            let (out_standalone, standalone_chunks) =
+                run_standalone_chunked(&mut gen_standalone, hist_b, opts_b, chunk_size);
+            let diff_standalone_vs_serial = assert_close_logits(
+                &format!("{case_name}_standalone_vs_serial"),
+                gen_standalone.session().last_logits().unwrap().values,
+                ser_b.session().last_logits().unwrap().values,
+            );
+            let standalone_state_eq_serial =
+                state_bytes(gen_standalone.session()) == state_bytes(ser_b.session());
+            assert_eq!(
+                out_standalone.emitted_ids, base_b.emitted_ids,
+                "{case_name}: standalone chunked emitted_ids vs serial"
+            );
+
+            // (b) Interleaved: A actively decodes N=1 while B prefills in chunks,
+            //     then B seamlessly joins A in N=2 grouped decode.
+            let mut ga = make_generator(&model, limits);
+            let mut gb = make_generator(&model, limits);
+            let mut interleave_chunks = Vec::new();
+            let mut interleave_dispatches = Vec::new();
+            let mut nonfinal_logits_skipped = 0usize;
+            let (out_a, out_b) = {
+                let mut ta = ga.begin_grouped_turn(&hist_a, opts_a, || false);
+                // 2 decode steps of A before B arrives.
+                for _ in 0..2 {
+                    let s = step_grouped(&mut [ta.as_step()], |_| false).unwrap();
+                    interleave_dispatches.push(s.dispatched);
+                }
+                let mut tb = gb.begin_grouped_turn_chunked(hist_b, opts_b, chunk_size, || false);
+                assert!(tb.is_prefilling());
+                while tb.is_prefilling() {
+                    match tb.step_prefill_chunk(|| false) {
+                        PrefillChunkOutcome::Progressed {
+                            committed_tokens, ..
+                        } => {
+                            interleave_chunks.push(committed_tokens);
+                            assert_eq!(tb.session().status(), Status::Ready);
+                            assert!(
+                                tb.session().last_logits().is_none(),
+                                "{case_name}: non-final chunk should skip lm_head"
+                            );
+                            nonfinal_logits_skipped += 1;
+                            if !ta.is_finished() {
+                                let s = step_grouped(&mut [ta.as_step()], |_| false).unwrap();
+                                interleave_dispatches.push(s.dispatched);
+                            }
+                        }
+                        PrefillChunkOutcome::ReadyForDecode { committed_tokens } => {
+                            interleave_chunks.push(committed_tokens);
+                            assert!(tb.session().last_logits().is_some());
+                        }
+                        PrefillChunkOutcome::Finished => {
+                            panic!("{case_name}: unexpected finish during prefill");
+                        }
+                    }
+                }
+                // Seamless N=2 join until both finish.
+                while !ta.is_finished() || !tb.is_finished() {
+                    let s = step_grouped(&mut [ta.as_step(), tb.as_step()], |_| false).unwrap();
+                    interleave_dispatches.push(s.dispatched);
+                }
+                (ta.into_output().unwrap(), tb.into_output().unwrap())
+            };
+
+            // Owner A matches serial bit-identically (max_abs_diff == 0.0, state bytes equal).
+            let diff_a = assert_exact_turn_parity(
+                &format!("{case_name}_owner_a"),
+                &out_a,
+                &base_a,
+                &ga,
+                &ser_a,
+            );
+            // Interleaved B matches standalone chunked B bit-identically!
+            let diff_b_vs_standalone = assert_exact_turn_parity(
+                &format!("{case_name}_b_interleaved_vs_standalone"),
+                &out_b,
+                &out_standalone,
+                &gb,
+                &gen_standalone,
+            );
+            // Interleaved B vs serial Generator::turn.
+            let diff_b_vs_serial = assert_close_logits(
+                &format!("{case_name}_b_interleaved_vs_serial"),
+                gb.session().last_logits().unwrap().values,
+                ser_b.session().last_logits().unwrap().values,
+            );
+            let b_state_eq_serial = state_bytes(gb.session()) == state_bytes(ser_b.session());
+            assert_eq!(out_b.emitted_ids, base_b.emitted_ids);
+            assert_eq!(interleave_chunks, standalone_chunks);
+            assert!(
+                interleave_dispatches.contains(&2),
+                "{case_name}: B must join A in N=2 grouped decode"
+            );
+
+            case_reports.push(json!({
+                "case": case_name,
+                "chunk_size": chunk_size,
+                "chunks": interleave_chunks,
+                "nonfinal_logits_skipped": nonfinal_logits_skipped,
+                "dispatches": interleave_dispatches,
+                "owner_a_max_abs_diff_vs_serial": diff_a,
+                "owner_a_state_bytes_equal": true,
+                "owner_b_max_abs_diff_interleaved_vs_standalone": diff_b_vs_standalone,
+                "owner_b_state_bytes_equal_interleaved_vs_standalone": true,
+                "owner_b_max_abs_diff_standalone_vs_serial": diff_standalone_vs_serial,
+                "owner_b_max_abs_diff_interleaved_vs_serial": diff_b_vs_serial,
+                "owner_b_emitted_equal_vs_serial": out_b.emitted_ids == base_b.emitted_ids,
+                "owner_b_state_bytes_equal_vs_serial": b_state_eq_serial,
+                "standalone_state_bytes_equal_vs_serial": standalone_state_eq_serial,
+            }));
+        }
+
+        // (c) Pending seals straddled by chunk_size: seals [50, 110] with chunk_size = 64
+        //     (chunk 1 clamps to 50 -> seals Prefix(50) with logits; chunk 2 clamps to 60 ->
+        //      seals Prefix(110) with logits; chunk 3 takes remainder) AND [100] with chunk_size = 64
+        //     (chunk 1 = 64 skips logits; chunk 2 clamps to 36 -> seals Prefix(100) with logits).
+        let short_ids = ser_b_short
+            .preflight(&hist_b_short, opts_b)
+            .unwrap()
+            .prompt()
+            .token_ids
+            .clone();
+        let seal_cases = [(vec![50usize, 110], 64usize), (vec![100usize], 64usize)];
+        let mut seal_reports = Vec::new();
+        for (seals, chunk_size) in seal_cases {
+            let last_seal = *seals.last().unwrap();
+            let seeded_sess = Session::from_device_model_seeds(
+                model.clone(),
+                limits,
+                &short_ids[..last_seal],
+                &seals,
+            )
+            .unwrap();
+            let mut gb_seed = Generator::new_with_tools(seeded_sess, Tools::exec_only()).unwrap();
+            let mut ga_seed = make_generator(&model, limits);
+
+            let mut seal_chunks = Vec::new();
+            let mut observed_saved_counts = Vec::new();
+            let mut observed_has_logits = Vec::new();
+            let (out_a_s, out_b_s) = {
+                let mut ta = ga_seed.begin_grouped_turn(&hist_a, opts_a, || false);
+                let mut tb =
+                    gb_seed.begin_grouped_turn_chunked(&hist_b_short, opts_b, chunk_size, || false);
+                while tb.is_prefilling() {
+                    match tb.step_prefill_chunk(|| false) {
+                        PrefillChunkOutcome::Progressed {
+                            committed_tokens, ..
+                        } => {
+                            seal_chunks.push(committed_tokens);
+                            observed_saved_counts.push(tb.session().saved_prefixes().len());
+                            observed_has_logits.push(tb.session().last_logits().is_some());
+                            if !ta.is_finished() {
+                                step_grouped(&mut [ta.as_step()], |_| false).unwrap();
+                            }
+                        }
+                        PrefillChunkOutcome::ReadyForDecode { committed_tokens } => {
+                            seal_chunks.push(committed_tokens);
+                            observed_saved_counts.push(tb.session().saved_prefixes().len());
+                            observed_has_logits.push(tb.session().last_logits().is_some());
+                        }
+                        PrefillChunkOutcome::Finished => {
+                            panic!("unexpected finish during seeded chunked prefill");
+                        }
+                    }
+                }
+                while !ta.is_finished() || !tb.is_finished() {
+                    step_grouped(&mut [ta.as_step(), tb.as_step()], |_| false).unwrap();
+                }
+                (ta.into_output().unwrap(), tb.into_output().unwrap())
+            };
+            assert_exact_turn_parity("seeded_owner_a", &out_a_s, &base_a, &ga_seed, &ser_a);
+            assert_eq!(out_b_s.emitted_ids, base_b_short.emitted_ids);
+            assert_eq!(gb_seed.session().saved_prefixes().len(), seals.len());
+            let seal_diff = assert_close_logits(
+                "seeded_owner_b_vs_serial",
+                gb_seed.session().last_logits().unwrap().values,
+                ser_b_short.session().last_logits().unwrap().values,
+            );
+            seal_reports.push(json!({
+                "seals": seals,
+                "chunk_size": chunk_size,
+                "chunks": seal_chunks,
+                "saved_prefix_counts_after_chunk": observed_saved_counts,
+                "has_logits_after_chunk": observed_has_logits,
+                "emitted_equal_vs_serial": out_b_s.emitted_ids == base_b_short.emitted_ids,
+                "max_abs_diff_vs_serial": seal_diff,
+            }));
+        }
+
+        println!(
+            "GENERATION_GPU_CHUNKED_PARITY {}",
+            json!({
+                "geometry": {
+                    "layers": ["Mamba", "Moe", "Attention", "Mamba", "Moe", "Attention"],
+                    "experts": moe::EXPERTS,
+                    "top_k": moe::TOP_K,
+                    "vocab_size": config.vocab_size,
+                    "capacity": limits.capacity,
+                },
+                "prompt_lengths": {
+                    "short": prompt_b_short_len,
+                    "long": prompt_b_long_len,
+                },
+                "cases": case_reports,
+                "pending_seals": seal_reports,
+                "mem_available_bytes": meminfo_kib("MemAvailable") * 1024,
+            })
+        );
+    }
+
+    #[test]
+    #[ignore = "requires GB10/SM121 CUDA GPU"]
+    fn generation_gpu_chunked_prefill_cancel_at_yield_and_followup() {
+        let HybridModelFixture { model, limits, .. } = build_hybrid_generator_model(512);
+
+        let hist_a = text_history("Owner A cancel test", "Steady active decode stream alpha.");
+        let hist_b = text_history("Owner B cancel test", &long_user_prompt("beta-cancel", 160));
+        let hist_b_other = text_history(
+            "Owner B fresh prompt",
+            "Completely different follow-up prompt after cancel.",
+        );
+        let opts_a = TurnOptions {
+            enable_thinking: false,
+            tools_enabled: false,
+            max_new_tokens: 8,
+        };
+        let opts_b = TurnOptions {
+            enable_thinking: false,
+            tools_enabled: false,
+            max_new_tokens: 6,
+        };
+
+        let mut ser_a = make_generator(&model, limits);
+        let mut ser_b = make_generator(&model, limits);
+        let mut ser_b_other = make_generator(&model, limits);
+        let base_a = ser_a.turn(&hist_a, opts_a, || false);
+        let base_b = ser_b.turn(&hist_b, opts_b, || false);
+        let base_b_other = ser_b_other.turn(&hist_b_other, opts_b, || false);
+
+        // 1. Cancel B via step_prefill_chunk(|| true) after 2 chunks (96 tokens) while A decodes.
+        let mut ga1 = make_generator(&model, limits);
+        let mut gb1 = make_generator(&model, limits);
+        let (out_a1, out_b1_cancel) = {
+            let mut ta = ga1.begin_grouped_turn(&hist_a, opts_a, || false);
+            step_grouped(&mut [ta.as_step()], |_| false).unwrap();
+
+            let mut tb = gb1.begin_grouped_turn_chunked(&hist_b, opts_b, 48, || false);
+            for _ in 0..2 {
+                assert!(matches!(
+                    tb.step_prefill_chunk(|| false),
+                    PrefillChunkOutcome::Progressed {
+                        committed_tokens: 48,
+                        ..
+                    }
+                ));
+                assert_eq!(tb.session().status(), Status::Ready);
+                assert!(tb.session().last_logits().is_none());
+                step_grouped(&mut [ta.as_step()], |_| false).unwrap();
+            }
+            assert_eq!(
+                tb.step_prefill_chunk(|| true),
+                PrefillChunkOutcome::Finished
+            );
+            let out_b = tb.into_output().unwrap();
+            while !ta.is_finished() {
+                step_grouped(&mut [ta.as_step()], |_| false).unwrap();
+            }
+            (ta.into_output().unwrap(), out_b)
+        };
+        assert_exact_turn_parity("cancel_yield_owner_a", &out_a1, &base_a, &ga1, &ser_a);
+        assert_eq!(out_b1_cancel.completion.stop, StopReason::Cancelled);
+        assert_eq!(out_b1_cancel.session_status, Status::Ready);
+        assert_eq!(out_b1_cancel.committed_tokens, 96);
+        assert!(out_b1_cancel.emitted_ids.is_empty());
+        assert_eq!(gb1.session().committed_ids().len(), 96);
+        assert!(gb1.session().last_logits().is_none());
+        assert!(Session::from_device_model(model.clone(), limits).is_ok());
+
+        // Exact-length match on logit-less prefix must NOT falsely advertise reuse,
+        // while strictly longer full prompt DOES reuse the 96 committed tokens!
+        let partial_copy = gb1.session().committed_ids().to_vec();
+        let full_b_ids = gb1
+            .preflight(&hist_b, opts_b)
+            .unwrap()
+            .prompt()
+            .token_ids
+            .clone();
+        assert!(!gb1.session().can_reuse_prefix(&partial_copy));
+        assert!(gb1.session().can_reuse_prefix(&full_b_ids));
+
+        // Follow-up turn on B with the SAME prompt via ordinary Generator::turn reuses 0..96!
+        let out_b1_resume = gb1.turn(&hist_b, opts_b, || false);
+        assert_eq!(out_b1_resume.emitted_ids, base_b.emitted_ids);
+        assert_eq!(out_b1_resume.session_status, Status::Ready);
+        let resume_diff = assert_close_logits(
+            "cancel_followup_resume_vs_serial",
+            gb1.session().last_logits().unwrap().values,
+            ser_b.session().last_logits().unwrap().values,
+        );
+
+        // 2. Cancel B via cancel_and_finish() at a yield point, then run a DIFFERENT prompt.
+        let mut ga2 = make_generator(&model, limits);
+        let mut gb2 = make_generator(&model, limits);
+        let (out_a2, out_b2_cancel) = {
+            let mut ta = ga2.begin_grouped_turn(&hist_a, opts_a, || false);
+            let mut tb = gb2.begin_grouped_turn_chunked(&hist_b, opts_b, 48, || false);
+            assert!(matches!(
+                tb.step_prefill_chunk(|| false),
+                PrefillChunkOutcome::Progressed {
+                    committed_tokens: 48,
+                    ..
+                }
+            ));
+            step_grouped(&mut [ta.as_step()], |_| false).unwrap();
+            let out_b = tb.cancel_and_finish();
+            while !ta.is_finished() {
+                step_grouped(&mut [ta.as_step()], |_| false).unwrap();
+            }
+            (ta.into_output().unwrap(), out_b)
+        };
+        assert_exact_turn_parity("cancel_finish_owner_a", &out_a2, &base_a, &ga2, &ser_a);
+        assert_eq!(out_b2_cancel.completion.stop, StopReason::Cancelled);
+        assert_eq!(out_b2_cancel.session_status, Status::Ready);
+        assert_eq!(out_b2_cancel.committed_tokens, 48);
+
+        let out_b2_other = gb2.turn(&hist_b_other, opts_b, || false);
+        assert_exact_turn_parity(
+            "cancel_followup_different_prompt",
+            &out_b2_other,
+            &base_b_other,
+            &gb2,
+            &ser_b_other,
+        );
+
+        // 3. Ordinary uninterrupted begin_grouped_turn regression on the same model.
+        let mut ga3 = make_generator(&model, limits);
+        let mut gb3 = make_generator(&model, limits);
+        let outs_uninterrupted = turn_grouped(
+            &mut [
+                GroupedTurnRequest {
+                    generator: &mut ga3,
+                    history: &hist_a,
+                    options: opts_a,
+                },
+                GroupedTurnRequest {
+                    generator: &mut gb3,
+                    history: &hist_b,
+                    options: opts_b,
+                },
+            ],
+            |_| false,
+        )
+        .unwrap();
+        assert_exact_turn_parity(
+            "uninterrupted_regression_a",
+            &outs_uninterrupted[0],
+            &base_a,
+            &ga3,
+            &ser_a,
+        );
+        assert_exact_turn_parity(
+            "uninterrupted_regression_b",
+            &outs_uninterrupted[1],
+            &base_b,
+            &gb3,
+            &ser_b,
+        );
+
+        println!(
+            "GENERATION_GPU_CHUNKED_CANCEL {}",
+            json!({
+                "cancel_via_predicate_committed": out_b1_cancel.committed_tokens,
+                "cancel_via_predicate_status": format!("{:?}", out_b1_cancel.session_status),
+                "followup_same_prompt_reused_prefix": true,
+                "followup_same_prompt_max_abs_diff": resume_diff,
+                "cancel_via_finish_committed": out_b2_cancel.committed_tokens,
+                "followup_different_prompt_exact_parity": true,
+                "owner_a_exact_parity_both_cases": true,
+                "ordinary_uninterrupted_regression_exact_parity": true,
+                "device_model_healthy": true,
+                "mem_available_bytes": meminfo_kib("MemAvailable") * 1024,
+            })
+        );
+    }
+
+    #[test]
+    #[ignore = "requires GB10/SM121 CUDA GPU"]
+    fn generation_gpu_chunked_prefill_interleaved_timing() {
+        let HybridModelFixture {
+            model,
+            limits,
+            config,
+        } = build_hybrid_generator_model(768);
+        let alloc_cfg =
+            std::env::var("CUBECL_MEMORY_CONFIG").unwrap_or_else(|_| "default".to_string());
+
+        let hist_a = text_history(
+            "Timing Active Owner A",
+            "Decode a continuous alpha sequence across peer B late arrival.",
+        );
+        // ~512-token prompt for late-arriving Peer B so chunk sizes 32, 64, 128, 256
+        // execute 16, 8, 4, and 2 chunks cleanly.
+        let hist_b = text_history(
+            "Timing Late Peer B",
+            &long_user_prompt("beta-512-timing", 475),
+        );
+
+        let gen_a = 28usize;
+        let gen_b = 8usize;
+        let pre_steps_a = 3usize;
+        let opts_a = TurnOptions {
+            enable_thinking: false,
+            tools_enabled: false,
+            max_new_tokens: gen_a,
+        };
+        let opts_b = TurnOptions {
+            enable_thinking: false,
+            tools_enabled: false,
+            max_new_tokens: gen_b,
+        };
+        let pre_opts = TurnOptions {
+            enable_thinking: false,
+            tools_enabled: false,
+            max_new_tokens: 1,
+        };
+
+        let mut gen_owner_a = make_generator(&model, limits);
+        let mut gen_owner_b = make_generator(&model, limits);
+
+        let prompt_a_len = gen_owner_a
+            .preflight(&hist_a, opts_a)
+            .unwrap()
+            .prompt()
+            .token_ids
+            .len();
+        let prompt_b_len = gen_owner_b
+            .preflight(&hist_b, opts_b)
+            .unwrap()
+            .prompt()
+            .token_ids
+            .len();
+        assert!(
+            prompt_b_len >= 500 && prompt_b_len <= 540,
+            "expected ~512-token peer B prompt, got {prompt_b_len}"
+        );
+
+        // Reference trajectories (must be distinct and hit full token budgets).
+        let ref_a = gen_owner_a.turn(&hist_a, opts_a, || false);
+        let ref_b = gen_owner_b.turn(&hist_b, opts_b, || false);
+        assert_eq!(ref_a.emitted_ids.len(), gen_a);
+        assert_eq!(ref_b.emitted_ids.len(), gen_b);
+        assert_ne!(
+            &ref_a.emitted_ids[..gen_b],
+            ref_b.emitted_ids.as_slice(),
+            "timing owners A and B must have distinct trajectories"
+        );
+
+        let reset_a_ready_b_cold = |ga: &mut Generator<_>, gb: &mut Generator<_>| {
+            ga.session_mut().reset().unwrap();
+            gb.session_mut().reset().unwrap();
+            let _ = ga.turn(&hist_a, pre_opts, || false);
+        };
+
+        struct RunSample {
+            a_all_gaps_ms: Vec<f64>,
+            a_max_gap_ms: f64,
+            a_p95_gap_ms: f64,
+            b_ttft_ms: f64,
+            pair_wall_ms: f64,
+            pair_tok_per_s: f64,
+            chunks: usize,
+        }
+
+        let run_arm = |ga: &mut Generator<_>,
+                       gb: &mut Generator<_>,
+                       chunk_size: Option<usize>|
+         -> RunSample {
+            reset_a_ready_b_cold(ga, gb);
+            let pair_t0 = Instant::now();
+            let mut ta = ga.begin_grouped_turn(&hist_a, opts_a, || false);
+            let mut a_emit_ts = Vec::with_capacity(gen_a);
+
+            // Owner A decodes `pre_steps_a` tokens alone before Peer B arrives.
+            for _ in 0..pre_steps_a {
+                let s = step_grouped(&mut [ta.as_step()], |_| false).unwrap();
+                assert_eq!(s.dispatched, 1);
+                a_emit_ts.push(Instant::now());
+            }
+
+            // Peer B arrives now.
+            let b_arrive_t = Instant::now();
+            let mut chunks = 0usize;
+            let mut tb = match chunk_size {
+                None => {
+                    chunks = 1;
+                    gb.begin_grouped_turn(&hist_b, opts_b, || false)
+                }
+                Some(cs) => {
+                    let mut tb = gb.begin_grouped_turn_chunked(&hist_b, opts_b, cs, || false);
+                    while tb.is_prefilling() {
+                        match tb.step_prefill_chunk(|| false) {
+                            PrefillChunkOutcome::Progressed { .. } => {
+                                chunks += 1;
+                                // Interleave one N=1 decode step for active Owner A!
+                                if !ta.is_finished() {
+                                    let _ = step_grouped(&mut [ta.as_step()], |_| false).unwrap();
+                                    a_emit_ts.push(Instant::now());
+                                }
+                            }
+                            PrefillChunkOutcome::ReadyForDecode { .. } => {
+                                chunks += 1;
+                            }
+                            PrefillChunkOutcome::Finished => {
+                                panic!("unexpected finish during timing prefill");
+                            }
+                        }
+                    }
+                    tb
+                }
+            };
+
+            let mut b_first_tok_t: Option<Instant> = None;
+            while !ta.is_finished() || !tb.is_finished() {
+                let a_before = ta.emitted_ids().len();
+                let b_before = tb.emitted_ids().len();
+                let _ = step_grouped(&mut [ta.as_step(), tb.as_step()], |_| false).unwrap();
+                let now = Instant::now();
+                if ta.emitted_ids().len() > a_before {
+                    a_emit_ts.push(now);
+                }
+                if b_first_tok_t.is_none() && tb.emitted_ids().len() > b_before {
+                    b_first_tok_t = Some(now);
+                }
+            }
+            let pair_wall_ms = pair_t0.elapsed().as_secs_f64() * 1e3;
+            let oa = ta.into_output().unwrap();
+            let ob = tb.into_output().unwrap();
+            assert_eq!(oa.emitted_ids, ref_a.emitted_ids);
+            assert_eq!(ob.emitted_ids, ref_b.emitted_ids);
+            assert_eq!(a_emit_ts.len(), gen_a);
+
+            let mut gaps = Vec::with_capacity(gen_a - 1);
+            for w in a_emit_ts.windows(2) {
+                gaps.push(w[1].duration_since(w[0]).as_secs_f64() * 1e3);
+            }
+            let mut sorted_gaps = gaps.clone();
+            sorted_gaps.sort_by(|a, b| a.total_cmp(b));
+            let n = sorted_gaps.len();
+            let p95_idx = ((n as f64) * 0.95).ceil() as usize;
+            let a_p95_gap_ms = sorted_gaps[p95_idx.saturating_sub(1).min(n - 1)];
+            let a_max_gap_ms = sorted_gaps[n - 1];
+            let b_ttft_ms = b_first_tok_t
+                .expect("B emitted first token")
+                .duration_since(b_arrive_t)
+                .as_secs_f64()
+                * 1e3;
+            let pair_tok_per_s = ((gen_a + gen_b) as f64) * 1000.0 / pair_wall_ms;
+
+            RunSample {
+                a_all_gaps_ms: gaps,
+                a_max_gap_ms,
+                a_p95_gap_ms,
+                b_ttft_ms,
+                pair_wall_ms,
+                pair_tok_per_s,
+                chunks,
+            }
+        };
+
+        let arms_forward: [(&str, Option<usize>); 5] = [
+            ("sync_baseline", None),
+            ("chunk_256", Some(256)),
+            ("chunk_128", Some(128)),
+            ("chunk_64", Some(64)),
+            ("chunk_32", Some(32)),
+        ];
+        let arms_reverse: [(&str, Option<usize>); 5] = [
+            ("chunk_32", Some(32)),
+            ("chunk_64", Some(64)),
+            ("chunk_128", Some(128)),
+            ("chunk_256", Some(256)),
+            ("sync_baseline", None),
+        ];
+
+        let warmup = 2usize;
+        let iters = 8usize;
+        for _ in 0..warmup {
+            for &(_, cs) in &arms_forward {
+                let _ = run_arm(&mut gen_owner_a, &mut gen_owner_b, cs);
+            }
+        }
+
+        let mut order_reports = Vec::new();
+        for (order_name, schedule) in [
+            ("sync_to_small", &arms_forward),
+            ("small_to_sync", &arms_reverse),
+        ] {
+            let mut per_arm: Vec<(&str, Option<usize>, Vec<RunSample>)> = schedule
+                .iter()
+                .map(|&(name, cs)| (name, cs, Vec::with_capacity(iters)))
+                .collect();
+            for _ in 0..iters {
+                for (_, cs, samples) in &mut per_arm {
+                    samples.push(run_arm(&mut gen_owner_a, &mut gen_owner_b, *cs));
+                }
+            }
+            let mut arm_json = Vec::new();
+            for (name, cs, samples) in per_arm {
+                let all_gaps: Vec<f64> = samples
+                    .iter()
+                    .flat_map(|s| s.a_all_gaps_ms.iter().copied())
+                    .collect();
+                let max_gaps: Vec<f64> = samples.iter().map(|s| s.a_max_gap_ms).collect();
+                let p95_gaps: Vec<f64> = samples.iter().map(|s| s.a_p95_gap_ms).collect();
+                let ttfts: Vec<f64> = samples.iter().map(|s| s.b_ttft_ms).collect();
+                let walls: Vec<f64> = samples.iter().map(|s| s.pair_wall_ms).collect();
+                let tps: Vec<f64> = samples.iter().map(|s| s.pair_tok_per_s).collect();
+                let chunks = samples[0].chunks;
+                arm_json.push(json!({
+                    "arm": name,
+                    "chunk_size": cs,
+                    "prefill_chunks": chunks,
+                    "owner_a_inter_token_gap_all_ms": summarize_ms(&all_gaps),
+                    "owner_a_per_iter_max_gap_ms": summarize_ms(&max_gaps),
+                    "owner_a_per_iter_p95_gap_ms": summarize_ms(&p95_gaps),
+                    "peer_b_ttft_ms": summarize_ms(&ttfts),
+                    "pair_wall_ms": summarize_ms(&walls),
+                    "pair_decode_tok_per_s": summarize_ms(&tps),
+                }));
+            }
+            order_reports.push(json!({
+                "order": order_name,
+                "iterations": iters,
+                "arms": arm_json,
+            }));
+        }
+
+        println!(
+            "GENERATION_GPU_CHUNKED_TIMING {}",
+            json!({
+                "boundary": "Mary Generator chunked prefill + grouped decode on 6-layer synthetic hybrid",
+                "allocator": alloc_cfg,
+                "geometry": {
+                    "layers": ["Mamba", "Moe", "Attention", "Mamba", "Moe", "Attention"],
+                    "experts": moe::EXPERTS,
+                    "top_k": moe::TOP_K,
+                    "vocab_size": config.vocab_size,
+                    "capacity": limits.capacity,
+                },
+                "workload": {
+                    "prompt_a_tokens": prompt_a_len,
+                    "prompt_b_tokens": prompt_b_len,
+                    "gen_a_tokens": gen_a,
+                    "gen_b_tokens": gen_b,
+                    "pre_arrival_steps_a": pre_steps_a,
+                    "distinct_trajectories": true,
+                    "owner_a_emitted_ids": ref_a.emitted_ids,
+                    "owner_b_emitted_ids": ref_b.emitted_ids,
+                },
+                "orders": order_reports,
                 "mem_available_bytes": meminfo_kib("MemAvailable") * 1024,
             })
         );
