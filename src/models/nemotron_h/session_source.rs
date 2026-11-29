@@ -488,6 +488,7 @@ pub(super) fn load<S: BlobStoreGet>(
         head,
         layers: fixed_layers,
     });
+    let reseedable = seed.is_some();
     let (seed, seed_images) = match seed {
         Some((ids, imgs)) => (Some(ids), Some(imgs)),
         None => (None, None),
@@ -506,6 +507,7 @@ pub(super) fn load<S: BlobStoreGet>(
         seed,
         seed_images,
         prefix: None,
+        reseedable,
         #[cfg(test)]
         fault: None,
         deferred_decode: true,
