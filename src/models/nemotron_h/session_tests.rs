@@ -1213,7 +1213,9 @@ fn session_gpu_layer_major_prefill_publication_and_failure_owners() {
     }
 }
 
-pub(super) fn state_bytes<S: BlobStoreGet>(session: &Session<S>) -> Vec<Vec<u8>> {
+pub(in crate::models::nemotron_h) fn state_bytes<S: BlobStoreGet>(
+    session: &Session<S>,
+) -> Vec<Vec<u8>> {
     session.stream.executes(|| {
         let mut result = Vec::new();
         for layer in &session.layers {
@@ -1237,6 +1239,13 @@ pub(super) fn state_bytes<S: BlobStoreGet>(session: &Session<S>) -> Vec<Vec<u8>>
         }
         result
     })
+}
+
+pub(in crate::models::nemotron_h) fn inject_nan_before_layer<S>(
+    session: &mut Session<S>,
+    layer: usize,
+) {
+    session.fault = Some(Fault::NanBefore(layer));
 }
 
 #[test]

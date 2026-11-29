@@ -14,12 +14,16 @@
 //! Available with BOTH nemotron-cuda and tokenizer. Runtime failures preserve
 //! the Session's actual state; a failed synchronization is not a drainage claim.
 
+pub use super::session::MAX_GROUPED_BATCH;
 use super::{
     chat::{
         ChatCodec, Completion, History, MultimodalHistory, OutputParser, PartialOutput,
         RenderOptions, RenderedImageSpan, RenderedPrompt, StopReason, Tools,
     },
-    session::{validate_image_spans, ImageEmbedding, PrefillOutcome, PromptReset, Session, Status},
+    session::{
+        decode_grouped, validate_image_spans, ImageEmbedding, PrefillOutcome, PromptReset, Session,
+        Status,
+    },
     vision::{CudaTensor, NemotronVisionTower},
     vision_input::PreparedVisionImage,
 };
@@ -448,6 +452,199 @@ impl<S: BlobStoreGet> Generator<S> {
         }
         output
     }
+
+    /// Begin a cooperative grouped-decode turn on this owner without starting
+    /// decode yet. Renders and validates the complete prompt, verifies this
+    /// session is `Status::Ready`, and runs prefix reuse/reset + prompt prefill.
+    ///
+    /// Pre-dispatch render, prompt validation, or already-poisoned errors
+    /// finish the returned [`GroupedTurn`] immediately with `StopReason::Error`
+    /// without mutating the `Session` or latching `DeviceModel` health.
+    pub fn begin_grouped_turn<'a>(
+        &'a mut self,
+        history: &History,
+        options: TurnOptions,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> GroupedTurn<'a, S> {
+        #[cfg(feature = "nemotron-timing")]
+        let render_started =
+            tracing::enabled!(target: "mary.nemotron.timing", tracing::Level::INFO)
+                .then(std::time::Instant::now);
+        let rendered = self.render_prompt(history, options);
+        #[cfg(feature = "nemotron-timing")]
+        if let Some(started) = render_started {
+            tracing::info!(target: "mary.nemotron.timing", phase = "render",
+                wall_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                ok = rendered.is_ok(),
+                prompt_tokens = rendered.as_ref().map_or(0, |p| p.token_ids.len()));
+        }
+        let prompt = match rendered {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                let output = rejected(&self.session, format!("render: {error:#}"));
+                return GroupedTurn {
+                    inner: GroupedTurnState::already_finished(
+                        &mut self.session,
+                        &mut self.sampler,
+                        output,
+                    ),
+                };
+            }
+        };
+        let parser =
+            OutputParser::new(&self.codec, options.enable_thinking, options.max_new_tokens);
+        GroupedTurn {
+            inner: begin_grouped_turn_inner(
+                &mut self.session,
+                &mut self.sampler,
+                &prompt.token_ids,
+                options.max_new_tokens,
+                options.tools_enabled,
+                &mut cancelled,
+                parser,
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn session_mut(&mut self) -> &mut Session<S> {
+        &mut self.session
+    }
+}
+
+/// Summary of one cooperative [`step_grouped`] invocation across the
+/// caller-selected turns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupedStepOutcome {
+    /// Active turns that sampled a token in this step.
+    pub sampled: usize,
+    /// Turns dispatched together in `decode_grouped` for successor logits.
+    pub dispatched: usize,
+    /// Turns that transitioned to finished during this step.
+    pub newly_finished: usize,
+    /// Turns in the slice still active after this step.
+    pub still_active: usize,
+}
+
+/// One in-flight cooperative turn borrowing its owning [`Generator`].
+/// `Session<S>` remains the sole source of truth for committed tokens, logits,
+/// and device health; no shadow state or background thread exists.
+pub struct GroupedTurn<'a, S> {
+    inner: GroupedTurnState<'a, Session<S>, OutputParser<'a>>,
+}
+
+impl<'a, S: BlobStoreGet> GroupedTurn<'a, S> {
+    pub fn is_finished(&self) -> bool {
+        self.inner.is_finished()
+    }
+
+    pub fn emitted_ids(&self) -> &[u32] {
+        self.inner.emitted_ids()
+    }
+
+    pub fn partial(&self) -> &PartialOutput {
+        self.inner.partial()
+    }
+
+    pub fn session(&self) -> &Session<S> {
+        self.inner.runtime
+    }
+
+    pub fn output(&self) -> Option<&TurnOutput> {
+        self.inner.output()
+    }
+
+    pub fn into_output(self) -> Option<TurnOutput> {
+        self.inner.into_output()
+    }
+
+    /// Finalize immediately with `StopReason::Cancelled` if still active, or
+    /// return the already-finished [`TurnOutput`].
+    pub fn cancel_and_finish(self) -> TurnOutput {
+        self.inner.cancel_and_finish()
+    }
+
+    /// Reborrow this turn for one [`step_grouped`] call, allowing turns with
+    /// staggered or overlapping lifetimes to participate together.
+    pub fn as_step(&mut self) -> GroupedTurnStep<'_, S> {
+        GroupedTurnStep {
+            inner: self.inner.as_slot(),
+        }
+    }
+}
+
+/// Short-lived step handle produced by [`GroupedTurn::as_step`] for one
+/// [`step_grouped`] call.
+pub struct GroupedTurnStep<'step, S> {
+    inner: GroupedStepSlot<'step, Session<S>>,
+}
+
+/// Advance the caller-selected subset of active [`GroupedTurn`]s by one decode
+/// step, batching all turns that still need successor logits into a single
+/// unfenced [`decode_grouped`] pass on their shared `DeviceModel`.
+///
+/// Pre-dispatch validation errors (too many active turns, mismatched
+/// `DeviceModel`) return `Err` without mutating any turn or latching health.
+/// Individual pre-dispatch readiness or logit failures reject only that turn
+/// with `StopReason::Error` without blocking healthy peers. Post-dispatch
+/// device failures preserve `decode_grouped`'s fatal-stop contract: the shared
+/// `DeviceModel` stops terminally and all participating turns finish with
+/// `StopReason::Error`, retaining already-emitted IDs and `Status::Poisoned`.
+pub fn step_grouped<S: BlobStoreGet>(
+    turns: &mut [GroupedTurnStep<'_, S>],
+    mut cancelled: impl FnMut(usize) -> bool,
+) -> Result<GroupedStepOutcome> {
+    let mut slots: Vec<&mut GroupedStepSlot<'_, Session<S>>> =
+        turns.iter_mut().map(|t| &mut t.inner).collect();
+    step_grouped_inner(&mut slots, &mut cancelled)
+}
+
+/// One owner's input for [`turn_grouped`].
+pub struct GroupedTurnRequest<'a, S> {
+    pub generator: &'a mut Generator<S>,
+    pub history: &'a History,
+    pub options: TurnOptions,
+}
+
+/// Batch convenience over [`Generator::begin_grouped_turn`] and
+/// [`step_grouped`] for `1..=MAX_GROUPED_BATCH` independent [`Generator`]
+/// owners sharing one `DeviceModel` that start ready together.
+pub fn turn_grouped<S: BlobStoreGet>(
+    requests: &mut [GroupedTurnRequest<'_, S>],
+    mut cancelled: impl FnMut(usize) -> bool,
+) -> Result<Vec<TurnOutput>> {
+    ensure!(
+        !requests.is_empty() && requests.len() <= MAX_GROUPED_BATCH,
+        "grouped generation requires 1..={MAX_GROUPED_BATCH} requests, got {}",
+        requests.len()
+    );
+    let model0 = requests[0].generator.session().device_model();
+    ensure!(
+        requests
+            .iter()
+            .all(|req| Arc::ptr_eq(req.generator.session().device_model(), model0)),
+        "grouped generation requires all requests to share one uploaded DeviceModel"
+    );
+    let mut turns: Vec<GroupedTurn<'_, S>> = requests
+        .iter_mut()
+        .enumerate()
+        .map(|(idx, req)| {
+            req.generator
+                .begin_grouped_turn(req.history, req.options, || cancelled(idx))
+        })
+        .collect();
+    while turns.iter().any(|turn| !turn.is_finished()) {
+        let mut steps: Vec<GroupedTurnStep<'_, S>> =
+            turns.iter_mut().map(GroupedTurn::as_step).collect();
+        step_grouped(&mut steps, &mut cancelled)?;
+    }
+    Ok(turns
+        .into_iter()
+        .map(|turn| {
+            turn.into_output()
+                .expect("grouped turn finished before return")
+        })
+        .collect())
 }
 
 // Private control-loop seams solely for scripted host tests; not a model,
@@ -517,6 +714,20 @@ impl<S: BlobStoreGet> Runtime for Session<S> {
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<PrefillOutcome> {
         self.prefill_ids(ids, cancelled).map_err(anyhow::Error::msg)
+    }
+}
+trait GroupedRuntime: Runtime + Sized {
+    fn shares_device_model(&self, other: &Self) -> bool;
+    fn decode_grouped_batch(runtimes: &mut [&mut Self], tokens: &[u32]) -> Result<()>;
+}
+impl<S: BlobStoreGet> GroupedRuntime for Session<S> {
+    fn shares_device_model(&self, other: &Self) -> bool {
+        Arc::ptr_eq(self.device_model(), other.device_model())
+    }
+    fn decode_grouped_batch(runtimes: &mut [&mut Self], tokens: &[u32]) -> Result<()> {
+        decode_grouped(runtimes, tokens)
+            .map(|_| ())
+            .map_err(anyhow::Error::msg)
     }
 }
 trait MultimodalRuntime: Runtime {
@@ -1046,6 +1257,32 @@ fn finish_turn(
     run: Result<(StopReason, Option<LimitCause>)>,
     emitted: Vec<u32>,
     partial: PartialOutput,
+    decoded_complete: bool,
+    decoder: impl Decoder,
+    #[cfg(feature = "nemotron-timing")] timing: Option<TurnTiming>,
+) -> TurnOutput {
+    finish_turn_observed(
+        runtime.committed_ids().len(),
+        runtime.status(),
+        prompt_len,
+        run,
+        emitted,
+        partial,
+        decoded_complete,
+        decoder,
+        #[cfg(feature = "nemotron-timing")]
+        timing,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_turn_observed(
+    committed_tokens: usize,
+    session_status: Status,
+    prompt_len: usize,
+    run: Result<(StopReason, Option<LimitCause>)>,
+    emitted: Vec<u32>,
+    partial: PartialOutput,
     mut decoded_complete: bool,
     decoder: impl Decoder,
     #[cfg(feature = "nemotron-timing")] timing: Option<TurnTiming>,
@@ -1099,7 +1336,7 @@ fn finish_turn(
         timing.emit(
             prompt_len,
             emitted.len(),
-            runtime.committed_ids().len(),
+            committed_tokens,
             matches!(completion.stop, StopReason::Error(_)),
         );
     }
@@ -1109,9 +1346,471 @@ fn finish_turn(
         completion,
         decoded_complete,
         limit,
-        committed_tokens: runtime.committed_ids().len(),
-        session_status: runtime.status(),
+        committed_tokens,
+        session_status,
     }
+}
+
+struct ActiveTurnState<D> {
+    prompt_len: usize,
+    max_new: usize,
+    tools_enabled: bool,
+    emitted: Vec<u32>,
+    partial: PartialOutput,
+    decoded_complete: bool,
+    decoder: D,
+    #[cfg(feature = "nemotron-timing")]
+    timing: Option<TurnTiming>,
+}
+
+trait TurnProgress {
+    fn is_finished(&self) -> bool;
+    fn push_emitted(&mut self, id: u32) -> Result<bool>;
+    fn finish_with(
+        &mut self,
+        committed_tokens: usize,
+        session_status: Status,
+        run: Result<(StopReason, Option<LimitCause>)>,
+    );
+    #[cfg(feature = "nemotron-timing")]
+    fn has_timing(&self) -> bool;
+    #[cfg(feature = "nemotron-timing")]
+    fn record_generated(&mut self, elapsed: std::time::Duration, ok: bool);
+}
+
+struct TurnProgressState<D> {
+    active: Option<ActiveTurnState<D>>,
+    finished: Option<TurnOutput>,
+}
+
+impl<D: Decoder> TurnProgress for TurnProgressState<D> {
+    fn is_finished(&self) -> bool {
+        self.finished.is_some()
+    }
+
+    fn push_emitted(&mut self, id: u32) -> Result<bool> {
+        let active = self.active.as_mut().expect("active turn");
+        active.emitted.push(id); // Retain even if parser/decoder or decode fails.
+        match active.decoder.push(id) {
+            Ok(value) => {
+                active.partial = value;
+                if let Some(error) = &active.partial.protocol_error {
+                    anyhow::bail!("output protocol: {error}");
+                }
+                Ok(active.emitted.len() == active.max_new)
+            }
+            Err(error) => {
+                active.decoded_complete = false;
+                Err(error.context("decode emission"))
+            }
+        }
+    }
+
+    fn finish_with(
+        &mut self,
+        committed_tokens: usize,
+        session_status: Status,
+        run: Result<(StopReason, Option<LimitCause>)>,
+    ) {
+        if let Some(state) = self.active.take() {
+            let mut output = finish_turn_observed(
+                committed_tokens,
+                session_status,
+                state.prompt_len,
+                run,
+                state.emitted,
+                state.partial,
+                state.decoded_complete,
+                state.decoder,
+                #[cfg(feature = "nemotron-timing")]
+                state.timing,
+            );
+            if !state.tools_enabled {
+                output.completion.proposals.clear();
+            }
+            self.finished = Some(output);
+        }
+    }
+
+    #[cfg(feature = "nemotron-timing")]
+    fn has_timing(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.timing.is_some())
+    }
+
+    #[cfg(feature = "nemotron-timing")]
+    fn record_generated(&mut self, elapsed: std::time::Duration, ok: bool) {
+        if let Some(timing) = self.active.as_mut().and_then(|a| a.timing.as_mut()) {
+            timing.generated.record(elapsed, 1, ok);
+        }
+    }
+}
+
+struct GroupedStepSlot<'step, R> {
+    runtime: &'step mut R,
+    sampler: &'step mut Sampler,
+    progress: &'step mut (dyn TurnProgress + 'step),
+}
+
+struct GroupedTurnState<'a, R, D> {
+    runtime: &'a mut R,
+    sampler: &'a mut Sampler,
+    progress: TurnProgressState<D>,
+}
+
+impl<'a, R: Runtime, D: Decoder> GroupedTurnState<'a, R, D> {
+    fn already_finished(runtime: &'a mut R, sampler: &'a mut Sampler, output: TurnOutput) -> Self {
+        Self {
+            runtime,
+            sampler,
+            progress: TurnProgressState {
+                active: None,
+                finished: Some(output),
+            },
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.progress.is_finished()
+    }
+
+    fn emitted_ids(&self) -> &[u32] {
+        if let Some(output) = &self.progress.finished {
+            &output.emitted_ids
+        } else if let Some(active) = &self.progress.active {
+            &active.emitted
+        } else {
+            &[]
+        }
+    }
+
+    fn partial(&self) -> &PartialOutput {
+        if let Some(output) = &self.progress.finished {
+            &output.completion.partial
+        } else if let Some(active) = &self.progress.active {
+            &active.partial
+        } else {
+            unreachable!("GroupedTurnState always holds active or finished state")
+        }
+    }
+
+    fn output(&self) -> Option<&TurnOutput> {
+        self.progress.finished.as_ref()
+    }
+
+    fn into_output(self) -> Option<TurnOutput> {
+        self.progress.finished
+    }
+
+    fn cancel_and_finish(mut self) -> TurnOutput {
+        if !self.is_finished() {
+            self.progress.finish_with(
+                self.runtime.committed_ids().len(),
+                self.runtime.status(),
+                Ok((StopReason::Cancelled, None)),
+            );
+        }
+        self.progress
+            .finished
+            .expect("finished after cancel_and_finish")
+    }
+
+    fn as_slot<'step>(&'step mut self) -> GroupedStepSlot<'step, R>
+    where
+        D: 'step,
+    {
+        GroupedStepSlot {
+            runtime: &mut *self.runtime,
+            sampler: &mut *self.sampler,
+            progress: &mut self.progress,
+        }
+    }
+}
+
+fn begin_grouped_turn_inner<'a, R: GroupedRuntime, D: Decoder>(
+    runtime: &'a mut R,
+    sampler: &'a mut Sampler,
+    prompt: &[u32],
+    max_new: usize,
+    tools_enabled: bool,
+    cancelled: &mut impl FnMut() -> bool,
+    decoder: D,
+) -> GroupedTurnState<'a, R, D> {
+    #[cfg(feature = "nemotron-timing")]
+    let mut timing = TurnTiming::start(runtime.committed_ids().len());
+    let prep = (|| -> Result<Option<(StopReason, Option<LimitCause>)>> {
+        // Validate all prompt IDs and capacity BEFORE any mutation.
+        validate_prompt(runtime, prompt)?;
+        // Reject already-poisoned sessions before mutating or dispatching.
+        ensure!(
+            runtime.status() == Status::Ready,
+            "session poisoned; successful reset required"
+        );
+        if max_new == 0 {
+            return Ok(Some((StopReason::Budget, Some(LimitCause::TokenBudget))));
+        }
+        if cancelled() {
+            return Ok(Some((StopReason::Cancelled, None)));
+        }
+        let reuse = runtime.can_reuse(prompt);
+        if !reuse {
+            #[cfg(feature = "nemotron-timing")]
+            let started = timing.as_ref().map(|_| std::time::Instant::now());
+            let reset = runtime.reset_for_prompt(prompt);
+            #[cfg(feature = "nemotron-timing")]
+            if let (Some(timing), Some(started)) = (&mut timing, started) {
+                timing.reset.record(started.elapsed(), 0, reset.is_ok());
+            }
+            reset.context("reset before prefix replacement")?;
+        } else {
+            runtime.observe_reuse();
+        }
+        let from = runtime.committed_ids().len();
+        #[cfg(feature = "nemotron-timing")]
+        if let Some(timing) = &mut timing {
+            timing.reused_tokens = from;
+        }
+        if from < prompt.len() {
+            #[cfg(feature = "nemotron-timing")]
+            let started = timing.as_ref().map(|_| std::time::Instant::now());
+            let append = append_with_progress(
+                runtime,
+                &prompt[from..],
+                "prompt",
+                prompt.len(),
+                Some(&mut *cancelled),
+            );
+            #[cfg(feature = "nemotron-timing")]
+            if let (Some(timing), Some(started)) = (&mut timing, started) {
+                timing.prompt.record(
+                    started.elapsed(),
+                    prompt.len() - from,
+                    matches!(&append, Ok(PrefillOutcome::Completed)),
+                );
+            }
+            if append.context("prompt prefill")? == PrefillOutcome::Cancelled {
+                return Ok(Some((StopReason::Cancelled, None)));
+            }
+        }
+        Ok(None)
+    })();
+
+    let committed = runtime.committed_ids().len();
+    let status = runtime.status();
+    let mut state = GroupedTurnState {
+        runtime,
+        sampler,
+        progress: TurnProgressState {
+            active: Some(ActiveTurnState {
+                prompt_len: prompt.len(),
+                max_new,
+                tools_enabled,
+                emitted: Vec::new(),
+                partial: PartialOutput::default(),
+                decoded_complete: true,
+                decoder,
+                #[cfg(feature = "nemotron-timing")]
+                timing,
+            }),
+            finished: None,
+        },
+    };
+    match prep {
+        Ok(None) => state,
+        Ok(Some(stop)) => {
+            state.progress.finish_with(committed, status, Ok(stop));
+            state
+        }
+        Err(error) => {
+            state.progress.finish_with(committed, status, Err(error));
+            state
+        }
+    }
+}
+
+fn step_grouped_inner<R: GroupedRuntime>(
+    turns: &mut [&mut GroupedStepSlot<'_, R>],
+    cancelled: &mut impl FnMut(usize) -> bool,
+) -> Result<GroupedStepOutcome> {
+    let mut active_count = 0usize;
+    let mut first_active_idx: Option<usize> = None;
+    for (idx, turn) in turns.iter().enumerate() {
+        if !turn.progress.is_finished() {
+            active_count += 1;
+            if let Some(first_idx) = first_active_idx {
+                ensure!(
+                    turns[first_idx].runtime.shares_device_model(turn.runtime),
+                    "grouped generation requires all active turns to share one uploaded DeviceModel"
+                );
+            } else {
+                first_active_idx = Some(idx);
+            }
+        }
+    }
+    ensure!(
+        active_count <= MAX_GROUPED_BATCH,
+        "grouped generation supports at most {MAX_GROUPED_BATCH} active turns per step, got {active_count}"
+    );
+    if active_count == 0 {
+        return Ok(GroupedStepOutcome {
+            sampled: 0,
+            dispatched: 0,
+            newly_finished: 0,
+            still_active: 0,
+        });
+    }
+
+    let mut sampled = 0usize;
+    let mut newly_finished = 0usize;
+    let mut dispatch_flags = vec![false; turns.len()];
+    let mut dispatch_tokens = Vec::with_capacity(active_count);
+
+    for (idx, turn) in turns.iter_mut().enumerate() {
+        if turn.progress.is_finished() {
+            continue;
+        }
+        let committed = turn.runtime.committed_ids().len();
+        let status = turn.runtime.status();
+        if cancelled(idx) {
+            turn.progress
+                .finish_with(committed, status, Ok((StopReason::Cancelled, None)));
+            newly_finished += 1;
+            continue;
+        }
+        if status != Status::Ready {
+            turn.progress.finish_with(
+                committed,
+                status,
+                Err(anyhow::anyhow!(
+                    "session poisoned; successful reset required"
+                )),
+            );
+            newly_finished += 1;
+            continue;
+        }
+        let sampled_id = (|| -> Result<u32> {
+            let logits = turn
+                .runtime
+                .last_logits()
+                .context("ready prefix has no next logits")?;
+            // Preserve Session's strict finite-row contract rather than letting
+            // Sampler's general nonfinite-exclusion policy hide a runtime fault.
+            ensure!(
+                logits.len() == turn.runtime.vocabulary_size()
+                    && logits.iter().all(|v| v.is_finite()),
+                "invalid native next-logit row"
+            );
+            u32::try_from(turn.sampler.token(logits)?).context("sampled ID exceeds u32")
+        })();
+        let id = match sampled_id {
+            Ok(id) => id,
+            Err(error) => {
+                turn.progress.finish_with(committed, status, Err(error));
+                newly_finished += 1;
+                continue;
+            }
+        };
+        sampled += 1;
+
+        let hit_budget = match turn.progress.push_emitted(id) {
+            Ok(hit_budget) => hit_budget,
+            Err(error) => {
+                turn.progress.finish_with(committed, status, Err(error));
+                newly_finished += 1;
+                continue;
+            }
+        };
+
+        // EOS at the last emission slot is EOS, not Budget. No EOS feedback.
+        if matches!(id, 2 | 11) {
+            turn.progress
+                .finish_with(committed, status, Ok((StopReason::Eos { id }, None)));
+            newly_finished += 1;
+            continue;
+        }
+        if hit_budget {
+            turn.progress.finish_with(
+                committed,
+                status,
+                Ok((StopReason::Budget, Some(LimitCause::TokenBudget))),
+            );
+            newly_finished += 1;
+            continue;
+        }
+        if cancelled(idx) {
+            turn.progress
+                .finish_with(committed, status, Ok((StopReason::Cancelled, None)));
+            newly_finished += 1;
+            continue;
+        }
+        if committed == turn.runtime.context_capacity() {
+            turn.progress.finish_with(
+                committed,
+                status,
+                Ok((StopReason::Budget, Some(LimitCause::Context))),
+            );
+            newly_finished += 1;
+            continue;
+        }
+
+        // Only request a successor when another emission is allowed.
+        dispatch_flags[idx] = true;
+        dispatch_tokens.push(id);
+    }
+
+    let dispatched = dispatch_tokens.len();
+    if dispatched > 0 {
+        #[cfg(feature = "nemotron-timing")]
+        let started = turns
+            .iter()
+            .zip(&dispatch_flags)
+            .any(|(t, &d)| d && t.progress.has_timing())
+            .then(std::time::Instant::now);
+
+        let batch_result = {
+            let mut batch_runtimes: Vec<&mut R> = Vec::with_capacity(dispatched);
+            for (turn, &should_dispatch) in turns.iter_mut().zip(&dispatch_flags) {
+                if should_dispatch {
+                    batch_runtimes.push(&mut *turn.runtime);
+                }
+            }
+            R::decode_grouped_batch(&mut batch_runtimes, &dispatch_tokens)
+        };
+
+        #[cfg(feature = "nemotron-timing")]
+        if let Some(started) = started {
+            let elapsed = started.elapsed();
+            let ok = batch_result.is_ok();
+            for (turn, &should_dispatch) in turns.iter_mut().zip(&dispatch_flags) {
+                if should_dispatch {
+                    turn.progress.record_generated(elapsed, ok);
+                }
+            }
+        }
+
+        if let Err(error) = batch_result {
+            let msg = format!("grouped generated-token decode: {error:#}");
+            for (turn, &should_dispatch) in turns.iter_mut().zip(&dispatch_flags) {
+                if should_dispatch {
+                    let committed = turn.runtime.committed_ids().len();
+                    let status = turn.runtime.status();
+                    turn.progress.finish_with(
+                        committed,
+                        status,
+                        Err(anyhow::Error::msg(msg.clone())),
+                    );
+                    newly_finished += 1;
+                }
+            }
+        }
+    }
+
+    let still_active = turns.iter().filter(|t| !t.progress.is_finished()).count();
+    Ok(GroupedStepOutcome {
+        sampled,
+        dispatched,
+        newly_finished,
+        still_active,
+    })
 }
 
 fn run_turn(
@@ -1445,3 +2144,7 @@ impl TurnTiming {
 #[cfg(test)]
 #[path = "generation_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "generation_grouped_tests.rs"]
+mod grouped_tests;
