@@ -168,11 +168,9 @@ fn session_gpu_grouped_prefill_parity() {
                 "expert_tiles":s.expert_tiles,"cross_session_tiles":s.cross_session_tiles})
                 })
                 .collect();
-            assert!(
-                stats
-                    .iter()
-                    .all(|s| s.shared_experts > 0 && s.cross_session_tiles > 0)
-            );
+            assert!(stats
+                .iter()
+                .all(|s| s.shared_experts > 0 && s.cross_session_tiles > 0));
             for i in 0..2 {
                 let compare = drift(&refs[i].logits, &pair[i].logits);
                 let state = state_comparison(&refs[i], &pair[i]);
@@ -502,5 +500,387 @@ fn session_gpu_grouped_prefill_memory() {
         json!({"grouped":grouped,"reverse":reverse,"peer":peer,
         "asymmetric":asymmetric,"before_kib":before,"minimum_kib":minimum,"after_kib":available_kib(),
         "host_available_peak_delta_kib":before.saturating_sub(minimum),"sample":sample})
+    );
+}
+
+// Four private histories, one immutable DeviceModel. Keep this driver usable
+// against the original N<=2 implementation as the independent baseline.
+fn four_prompts(reverse: bool) -> Vec<Vec<u32>> {
+    let mut p = vec![
+        prompt(768, 123),
+        prompt(512, 999),
+        prompt(384, 456),
+        prompt(256, 789),
+    ];
+    if reverse {
+        p.reverse();
+    }
+    p
+}
+
+fn four_tick<S: BlobStoreGet>(
+    sessions: &mut [Session<S>],
+    prompts: &[Vec<u32>],
+    width: usize,
+    cursor: &mut usize,
+) -> (Vec<usize>, Vec<usize>, GroupedPrefillStats, usize) {
+    let mut selected: Vec<_> = (0..sessions.len())
+        .map(|offset| (*cursor + offset) % sessions.len())
+        .filter(|&i| sessions[i].committed.len() < prompts[i].len())
+        .take(width)
+        .collect();
+    assert!(!selected.is_empty());
+    *cursor = (selected.last().unwrap() + 1) % sessions.len();
+    selected.sort_unstable();
+    let starts: Vec<_> = selected
+        .iter()
+        .map(|&i| sessions[i].committed.len())
+        .collect();
+    let chunks: Vec<_> = selected
+        .iter()
+        .zip(&starts)
+        .map(|(&i, &start)| {
+            let take = sessions[i].next_prefill_chunk_len(prompts[i].len() - start, 256);
+            &prompts[i][start..start + take]
+        })
+        .collect();
+    let flags: Vec<_> = selected
+        .iter()
+        .zip(&starts)
+        .zip(&chunks)
+        .map(|((&i, &start), chunk)| start + chunk.len() == prompts[i].len())
+        .collect();
+    let budget = selected
+        .iter()
+        .map(|&i| sessions[i].limits.max_chunk_bytes)
+        .sum();
+    let mut owners: Vec<_> = sessions
+        .iter_mut()
+        .enumerate()
+        .filter(|(i, _)| selected.contains(i))
+        .map(|(_, s)| s)
+        .collect();
+    // Report the unchanged reservation equation even on a settling refusal.
+    let private: usize = owners
+        .iter()
+        .zip(&chunks)
+        .map(|(s, ids)| s.chunk_bytes(ids.len()).unwrap())
+        .sum();
+    let rows: usize = chunks.iter().map(|c| c.len()).sum();
+    let predicted = if owners.len() == 1 {
+        private
+    } else {
+        let padded_slots = rows * moe::TOP_K + moe::EXPERTS * 15;
+        let row_bytes = 4 * moe::LATENT
+            + 4 * moe::INTERMEDIATE
+            + 9 * (moe::LATENT + moe::INTERMEDIATE) / 16
+            + 8;
+        private + padded_slots * row_bytes + rows * moe::LATENT * 12
+    };
+    let stats = prefill_grouped(&mut owners, &chunks, &flags).unwrap_or_else(|error| {
+        println!(
+            "FOUR_REFUSAL {}",
+            json!({"owners":selected,"working_bytes":predicted,"budget":budget,"error":error})
+        );
+        panic!("four-owner experiment refused: {error}");
+    });
+    assert_eq!(stats.working_bytes, predicted);
+    (selected, starts, stats, budget)
+}
+
+fn four_pending<S: BlobStoreGet>(sessions: &[Session<S>], prompts: &[Vec<u32>]) -> bool {
+    sessions
+        .iter()
+        .zip(prompts)
+        .any(|(s, p)| s.committed.len() < p.len())
+}
+
+fn four_trial<S: BlobStoreGet>(
+    model: &Arc<DeviceModel<S>>,
+    limits: Limits,
+    prompts: &[Vec<u32>],
+    width: usize,
+) -> Value {
+    let mut sessions: Vec<_> = (0..4)
+        .map(|_| Session::from_device_model(model.clone(), limits).unwrap())
+        .collect();
+    let mut ttft = vec![None; 4];
+    let mut cursor = 0;
+    let mut ticks = Vec::new();
+    let start = Instant::now();
+    while four_pending(&sessions, prompts) {
+        let (owners, starts, stats, budget) = four_tick(&mut sessions, prompts, width, &mut cursor);
+        for (i, s) in sessions.iter().enumerate() {
+            if s.committed.len() == prompts[i].len() && ttft[i].is_none() {
+                let _token = argmax(&s.logits);
+                ttft[i] = Some(start.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        ticks.push((owners, starts, stats, budget));
+    }
+    let wall = start.elapsed().as_secs_f64() * 1e3;
+    // Serialization is outside the measured interval.
+    let ticks: Vec<_> = ticks.into_iter().map(|(owners, starts, stats, budget)| json!({
+        "owners":owners,"starts":starts,"tokens":stats.tokens,
+        "working_bytes":stats.working_bytes,"budget":budget,
+        "layers":stats.layers.iter().map(|s| json!({"layer":s.layer,"routed_rows":s.routed_rows,
+            "active_experts":s.active_experts,"shared_experts":s.shared_experts,
+            "expert_tiles":s.expert_tiles,"cross_session_tiles":s.cross_session_tiles})).collect::<Vec<_>>()
+    })).collect();
+    json!({"width":width,"lengths":prompts.iter().map(Vec::len).collect::<Vec<_>>(),
+        "ttft_ms":ttft,"all_four_ms":wall,"ticks":ticks})
+}
+
+fn four_parity<S: BlobStoreGet>(
+    model: &Arc<DeviceModel<S>>,
+    limits: Limits,
+    prompts: &[Vec<u32>],
+    width: usize,
+    seals: Option<&[Vec<usize>]>,
+) {
+    let make = || {
+        (0..4)
+            .map(|i| match seals {
+                Some(seals) => Session::from_device_model_seeds_with_budget(
+                    model.clone(),
+                    limits,
+                    &prompts[i][..*seals[i].last().unwrap()],
+                    &seals[i],
+                    2,
+                )
+                .unwrap(),
+                None => Session::from_device_model(model.clone(), limits).unwrap(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut refs = make();
+    let mut group = make();
+    for (s, p) in refs.iter_mut().zip(prompts) {
+        serial(s, p);
+    }
+    let mut cursor = 0;
+    while four_pending(&group, prompts) {
+        let (owners, starts, stats, budget) = four_tick(&mut group, prompts, width, &mut cursor);
+        assert!(stats.working_bytes <= budget);
+        // Counts are measured membership, including N=3 tails.
+        if owners.len() > 1 {
+            assert!(stats.layers.iter().any(|s| s.shared_experts > 0));
+            assert!(stats.layers.iter().any(|s| s.cross_session_tiles > 0));
+        }
+        println!(
+            "FOUR_DISPATCH {}",
+            json!({"width":width,"seals":seals.is_some(),
+            "owners":owners,"starts":starts,"tokens":stats.tokens,"working_bytes":stats.working_bytes,"budget":budget})
+        );
+    }
+    for i in 0..4 {
+        if let Some(seals) = seals {
+            assert_eq!(
+                group[i]
+                    .saved_prefixes()
+                    .iter()
+                    .map(|p| p.token_ids().len())
+                    .collect::<Vec<_>>(),
+                seals[i]
+            );
+        }
+        for step in 0..=4 {
+            let logits = drift(&refs[i].logits, &group[i].logits);
+            let state = state_comparison(&refs[i], &group[i]);
+            println!(
+                "FOUR_PARITY {}",
+                json!({"width":width,"lengths":prompts.iter().map(Vec::len).collect::<Vec<_>>(),
+                "seals":seals.is_some(),"owner":i,"continuation_steps":step,"logits":logits,"state":state})
+            );
+            assert_eq!(logits["exact"], json!(true));
+            assert_eq!(state["byte_equal"], json!(true));
+            if step < 4 {
+                let a = argmax(&refs[i].logits) as u32;
+                let b = argmax(&group[i].logits) as u32;
+                assert_eq!(a, b);
+                refs[i].append_ids(&[a]).unwrap();
+                group[i].append_ids(&[b]).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "CUDA four-owner numerical baseline/candidate, no sampled turns"]
+fn session_gpu_four_prefill_parity() {
+    let width: usize = std::env::var("PREFILL_WIDTH").unwrap().parse().unwrap();
+    let (snapshot, source, layers, config) =
+        seeded_hybrid_fixture(1024, RouterBiasProfile::Baseline);
+    let limits = fixture_limits(&config, 1024);
+    let first =
+        Session::from_snapshot(snapshot, source, &layers, CudaDevice { index: 0 }, limits).unwrap();
+    let model = first.device_model().clone();
+    drop(first);
+    for reverse in [false, true] {
+        four_parity(&model, limits, &four_prompts(reverse), width, None);
+    }
+    let prompts = vec![
+        prompt(410, 55),
+        prompt(333, 66),
+        prompt(390, 77),
+        prompt(299, 88),
+    ];
+    let seals = [vec![50, 300], vec![110, 301], vec![81, 257], vec![129, 277]];
+    four_parity(&model, limits, &prompts, width, Some(&seals));
+}
+
+#[test]
+#[ignore = "CUDA four-owner isolated per-arm process memory"]
+fn session_gpu_four_prefill_memory() {
+    let width: usize = std::env::var("PREFILL_WIDTH").unwrap().parse().unwrap();
+    let reverse = std::env::var("PREFILL_REVERSE").unwrap() == "1";
+    let before = available_kib();
+    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = running.clone();
+    let sampler = std::thread::spawn(move || {
+        let mut minimum = before;
+        while flag.load(std::sync::atomic::Ordering::Relaxed) {
+            minimum = minimum.min(available_kib());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        minimum
+    });
+    let (snapshot, source, layers, config) =
+        seeded_hybrid_fixture(1024, RouterBiasProfile::Baseline);
+    let limits = fixture_limits(&config, 1024);
+    let first =
+        Session::from_snapshot(snapshot, source, &layers, CudaDevice { index: 0 }, limits).unwrap();
+    let model = first.device_model().clone();
+    drop(first);
+    let prompts = four_prompts(reverse);
+    let _warmup = four_trial(&model, limits, &prompts, width);
+    let sample = four_trial(&model, limits, &prompts, width);
+    drop(model);
+    running.store(false, std::sync::atomic::Ordering::Relaxed);
+    let minimum = sampler.join().unwrap();
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+    let relative = cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .unwrap();
+    let peak: u64 = std::fs::read_to_string(format!("/sys/fs/cgroup{relative}/memory.peak"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    println!(
+        "FOUR_MEMORY {}",
+        json!({"width":width,"reverse":reverse,"sample":sample,
+        "before_kib":before,"minimum_kib":minimum,"host_available_peak_delta_kib":before.saturating_sub(minimum),
+        "sampling_interval_ms":2,"cgroup":relative,"cgroup_memory_peak_bytes":peak,
+        "max_chunk_bytes":limits.max_chunk_bytes,
+        "fixed_model_bytes":resident_ownership(&config,limits).unwrap().fixed_model_bytes})
+    );
+}
+
+#[test]
+#[ignore = "CUDA four-owner warmed alternating timing"]
+fn session_gpu_four_prefill_timing() {
+    let (snapshot, source, layers, config) =
+        seeded_hybrid_fixture(1024, RouterBiasProfile::Baseline);
+    let limits = fixture_limits(&config, 1024);
+    let first =
+        Session::from_snapshot(snapshot, source, &layers, CudaDevice { index: 0 }, limits).unwrap();
+    let model = first.device_model().clone();
+    drop(first);
+    let iters: usize = std::env::var("PREFILL_ITERS").unwrap().parse().unwrap();
+    assert!(iters >= 4);
+    for reverse in [false, true] {
+        let prompts = four_prompts(reverse);
+        for width in [2, 4] {
+            let _ = four_trial(&model, limits, &prompts, width);
+        }
+        for iteration in 0..iters {
+            let widths = if iteration % 2 == 0 { [2, 4] } else { [4, 2] };
+            for width in widths {
+                let sample = four_trial(&model, limits, &prompts, width);
+                println!(
+                    "FOUR_TIMING {}",
+                    json!({"reverse":reverse,"iteration":iteration,"arm_order":widths,"sample":sample})
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "CUDA four-owner preflight and shared-bank fault controls"]
+fn session_gpu_four_prefill_controls() {
+    let (snapshot, source, layers, config) =
+        seeded_hybrid_fixture(1024, RouterBiasProfile::Baseline);
+    let limits = fixture_limits(&config, 1024);
+    let first =
+        Session::from_snapshot(snapshot, source, &layers, CudaDevice { index: 0 }, limits).unwrap();
+    let model = first.device_model().clone();
+    drop(first);
+    let mut group: Vec<_> = (0..5)
+        .map(|_| Session::from_device_model(model.clone(), limits).unwrap())
+        .collect();
+    let chunks: Vec<&[u32]> = vec![&[1, 2]; 4];
+    let pristine = |group: &[Session<_>]| {
+        assert!(group.iter().all(|s| s.status() == Status::Ready
+            && s.committed.is_empty()
+            && s.pending.is_empty()));
+    };
+    let mut owners: Vec<_> = group.iter_mut().collect();
+    let error = prefill_grouped(&mut owners, &[&[1][..]; 5], &[true; 5]).unwrap_err();
+    println!(
+        "FOUR_CONTROL {}",
+        json!({"case":"five owners","error":error})
+    );
+    pristine(&group);
+    for (label, bad_chunks, flags) in [
+        ("mismatched flags", chunks.clone(), vec![true; 3]),
+        ("mismatched chunks", vec![&[1][..]; 3], vec![true; 4]),
+        (
+            "empty fourth",
+            vec![&[1][..], &[2], &[3], &[]],
+            vec![true; 4],
+        ),
+        (
+            "invalid fourth token",
+            vec![&[1][..], &[2], &[3], &[32]],
+            vec![true; 4],
+        ),
+    ] {
+        let mut owners: Vec<_> = group[..4].iter_mut().collect();
+        let error = prefill_grouped(&mut owners, &bad_chunks, &flags).unwrap_err();
+        println!("FOUR_CONTROL {}", json!({"case":label,"error":error}));
+        pristine(&group);
+    }
+    // Each chunk is valid under its own bound, yet extra pooled temporaries
+    // exceed their sum. Refusal must happen before any owner is dispatched.
+    let mut budget = 0;
+    for s in &mut group[..4] {
+        s.limits.max_chunk_bytes = s.chunk_bytes(2).unwrap();
+        budget += s.limits.max_chunk_bytes;
+    }
+    let mut owners: Vec<_> = group[..4].iter_mut().collect();
+    let error = prefill_grouped(&mut owners, &chunks, &[true; 4]).unwrap_err();
+    assert_eq!(
+        error,
+        "grouped prefill exceeds aggregate transient allowance"
+    );
+    println!(
+        "FOUR_CONTROL {}",
+        json!({"case":"aggregate allowance","budget":budget,"error":error})
+    );
+    pristine(&group);
+    for s in &mut group[..4] {
+        s.limits = limits;
+    }
+    group[3].fault = Some(Fault::AfterLayer(1));
+    let mut owners: Vec<_> = group[..4].iter_mut().collect();
+    let error = prefill_grouped(&mut owners, &chunks, &[true; 4]).unwrap_err();
+    assert!(group.iter().all(|s| s.status() == Status::Poisoned));
+    assert!(group.iter().all(|s| s.committed.is_empty()));
+    println!(
+        "FOUR_CONTROL {}",
+        json!({"case":"fourth-owner fault poisons all five","error":error})
     );
 }

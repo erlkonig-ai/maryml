@@ -1,4 +1,4 @@
-//! Two private prompt chunks meet only at their shared expert bank.
+//! Up to four private prompt chunks meet only at their shared expert bank.
 use super::*;
 
 /// Observed dispatch membership, not a prediction from the prompt lengths.
@@ -19,9 +19,9 @@ pub struct GroupedPrefillStats {
     pub working_bytes: usize,
 }
 
-/// Advance one or two text-only prompt chunks. Each chunk is independently
+/// Advance one to four text-only prompt chunks. Each chunk is independently
 /// bounded by `next_prefill_chunk_len`, including its next pending seal.
-/// One owner uses the unchanged single-session path. Two owners share expert
+/// One owner uses the unchanged single-session path. Multiple owners share expert
 /// tiles, while attention positions, KV, recurrent state and seals stay private.
 /// Cancellation belongs between completed calls. Preflight errors mutate
 /// nothing; any error or unwind after dispatch terminally stops the shared bank.
@@ -31,8 +31,8 @@ pub fn prefill_grouped<S: BlobStoreGet>(
     compute_logits: &[bool],
 ) -> Result<GroupedPrefillStats> {
     let n = sessions.len();
-    if !(1..=2).contains(&n) || chunks.len() != n || compute_logits.len() != n {
-        return Err("grouped prefill requires one or two matching owners/chunks/flags".into());
+    if !(1..=4).contains(&n) || chunks.len() != n || compute_logits.len() != n {
+        return Err("grouped prefill requires one to four matching owners/chunks/flags".into());
     }
     let model = sessions[0].model.clone();
     model.health.check()?;
@@ -76,7 +76,7 @@ pub fn prefill_grouped<S: BlobStoreGet>(
         for s in sessions.iter_mut() {
             s.status = Status::Poisoned;
         }
-        let result = run_pair(sessions, chunks, compute_logits, &mut stats);
+        let result = run_group(sessions, chunks, compute_logits, &mut stats);
         match result {
             Ok(()) => {
                 health.complete();
@@ -96,7 +96,7 @@ pub fn prefill_grouped<S: BlobStoreGet>(
     })
 }
 
-fn run_pair<S: BlobStoreGet>(
+fn run_group<S: BlobStoreGet>(
     sessions: &mut [&mut Session<S>],
     chunks: &[&[u32]],
     logits: &[bool],
@@ -158,7 +158,7 @@ fn run_pair<S: BlobStoreGet>(
         }
         sessions[0].fence()?;
         // Keep the next layer's inputs owned even through unwind. Private
-        // state remains staged and unavailable until the whole pair succeeds.
+        // state remains staged and unavailable until the whole group succeeds.
         for (s, x) in sessions.iter_mut().zip(&hidden) {
             s.pending.clear();
             s.pending.push(x.clone());
@@ -276,13 +276,10 @@ fn shared_moe<S: BlobStoreGet>(
             continue;
         }
         layer_stats.active_experts += 1;
-        let cross = |tile: &[(i32, f32)]| {
-            tile.first().unwrap().0 < counts[0] as i32 && tile.last().unwrap().0 >= counts[0] as i32
-        };
-        layer_stats.shared_experts += usize::from(cross(&rows));
+        layer_stats.shared_experts += usize::from(crosses_owner_boundary(&rows, &counts));
         for tile in rows.chunks(MAX_CHUNK) {
             layer_stats.expert_tiles += 1;
-            layer_stats.cross_session_tiles += usize::from(cross(tile));
+            layer_stats.cross_session_tiles += usize::from(crosses_owner_boundary(tile, &counts));
             m.prefill_expert_tile(expert, &latent, &accumulator, tile, &mut s.pending)?;
         }
     }
@@ -306,4 +303,31 @@ fn shared_moe<S: BlobStoreGet>(
     }
     stats.layers.push(layer_stats);
     Ok(result)
+}
+
+// Routes yields strictly increasing pooled row indices. A tile spans owners
+// exactly when some private chunk boundary lies between its first and last row.
+fn crosses_owner_boundary(rows: &[(i32, f32)], counts: &[usize]) -> bool {
+    let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+        return false;
+    };
+    let mut boundary = 0;
+    counts
+        .iter()
+        .take(counts.len().saturating_sub(1))
+        .any(|&count| {
+            boundary += count;
+            (first.0 as usize) < boundary && (last.0 as usize) >= boundary
+        })
+}
+
+#[test]
+fn later_owner_boundaries_count_without_the_first_owner() {
+    let counts = [256, 128, 256, 64];
+    assert!(crosses_owner_boundary(&[(383, 1.0), (384, 1.0)], &counts));
+    assert!(crosses_owner_boundary(&[(639, 1.0), (640, 1.0)], &counts));
+    assert!(crosses_owner_boundary(&[(255, 1.0), (640, 1.0)], &counts));
+    assert!(!crosses_owner_boundary(&[(384, 1.0), (639, 1.0)], &counts));
+    assert!(!crosses_owner_boundary(&[(640, 1.0)], &counts));
+    assert!(!crosses_owner_boundary(&[], &counts));
 }
