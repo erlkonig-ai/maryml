@@ -310,14 +310,19 @@ impl FullLayer {
 
     /// `[t, 1, 1]`: upstream's `Inkling2LoopLogScale` at absolute positions
     /// `first ..`.
-    fn log_scale(&self, first: usize, t: usize, dev: &Dev) -> Tensor<Bk, 3> {
+    fn log_scale(&self, first: usize, t: usize, dev: &Dev) -> Option<Tensor<Bk, 3>> {
+        // Below the trained floor every scale is exactly one. Avoid uploading
+        // an identity and launching two broadcast multiplies on every visit.
+        if log_scale_is_identity(first, t, self.log_floor, self.log_alpha) {
+            return None;
+        }
         let v: Vec<f32> = (0..t)
             .map(|i| {
                 let p = (first + i + 1) as f32 / self.log_floor;
                 1.0 + self.log_alpha * p.max(1.0).ln()
             })
             .collect();
-        Tensor::from_data(TensorData::new(v, [t, 1, 1]), dev)
+        Some(Tensor::from_data(TensorData::new(v, [t, 1, 1]), dev))
     }
 
     fn attention(&self, [qn, kn, vn]: [Tensor<Bk, 2>; 3], state: &mut State, origin: usize) -> Tensor<Bk, 2> {
@@ -328,7 +333,8 @@ impl FullLayer {
         let tau = self.log_scale(origin + state.pos, t, &dev);
 
         let q = linear_bf16(qn.clone(), &self.wq).reshape([t, heads, hd]) * self.q_scale.clone();
-        let q = l2_clip(q, d.qk_clip) * tau.clone();
+        let q = l2_clip(q, d.qk_clip);
+        let q = match &tau { Some(tau) => q * tau.clone(), None => q };
 
         let k = linear_bf16(kn.clone(), &self.wk);
         let k = dyn_conv_step(&mut state.conv[0], k, linear_bf16(kn, &self.k_proj), &self.k_static, kvh, d.kernel);
@@ -339,7 +345,8 @@ impl FullLayer {
         state.kv.append(k, v);
 
         let rel = linear_bf16(qn.clone(), &self.wr).reshape([t, heads, d.d_rel]) * self.rel_scale.clone();
-        let rel = (l2_clip(rel, d.rel_clip) * tau).reshape([t * heads, d.d_rel]);
+        let rel = l2_clip(rel, d.rel_clip);
+        let rel = match tau { Some(tau) => rel * tau, None => rel }.reshape([t * heads, d.d_rel]);
         let sinks = linear_bf16(qn.clone(), &self.sink);
         let shape = AttnShape { heads, kv_heads: kvh, head_dim: hd, rel_extent: d.rel_extent, window: None };
         let o = attend(&shape, q, rel, &self.rel_proj, sinks, &state.kv, state.pos, QUERY_TILE);
@@ -378,4 +385,37 @@ fn dyn_conv_step(
         acc = acc + rows.clone() * ws + rows * wd;
     }
     (acc.reshape([t, c]) + x).div_scalar(((2 * k + 1) as f32).sqrt())
+}
+
+// `first` is zero based; the final scale uses first + tokens, not first +
+// tokens - 1. A batch crossing the floor must retain its nonuniform scales.
+fn log_scale_is_identity(first: usize, tokens: usize, floor: f32, alpha: f32) -> bool {
+    alpha.is_finite() && (first + tokens) as f32 <= floor
+}
+
+#[cfg(test)]
+mod log_scale_tests {
+    use super::log_scale_is_identity;
+
+    #[test]
+    fn floor_endpoint_and_crossing_batch() {
+        let floor = 8192.0;
+        let alpha = 0.1;
+        for (first, tokens, identity) in [
+            (0, 40, true),
+            (1000, 40, true),
+            (8191, 1, true),
+            (8192, 1, false),
+            (8191, 2, false),
+            (8180, 40, false),
+        ] {
+            assert_eq!(log_scale_is_identity(first, tokens, floor, alpha), identity);
+            let scales: Vec<_> = (first..first + tokens)
+                .map(|i| 1.0 + alpha * (((i + 1) as f32 / floor).max(1.0)).ln())
+                .collect();
+            assert_eq!(scales.iter().all(|&v| v == 1.0), identity);
+        }
+        // An invalid infinite coefficient previously produced NaN, not identity.
+        assert!(!log_scale_is_identity(0, 40, floor, f32::INFINITY));
+    }
 }
