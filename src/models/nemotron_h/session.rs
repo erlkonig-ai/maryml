@@ -13,7 +13,7 @@
 pub use super::chat::RenderedImageSpan as SessionImageSpan;
 use super::{
     attention,
-    chat::{RenderedImageSpan, IMG_CONTEXT_TOKEN_ID},
+    chat::{IMG_CONTEXT_TOKEN_ID, RenderedImageSpan},
     fp8::{CudaTensor, Projection},
     ingress::config::{LayerKind, TextConfig},
     mamba2::{contract, gpu},
@@ -37,22 +37,25 @@ mod source;
 #[path = "session_prefix.rs"]
 mod prefix;
 pub use prefix::{
-    prefix_admission, reseal_plan, Prefix, PrefixAllocation, PrefixOwnership, PromptReset,
+    Prefix, PrefixAllocation, PrefixOwnership, PromptReset, prefix_admission, reseal_plan,
 };
 #[path = "session_checkpoint.rs"]
 mod checkpoint;
 pub use checkpoint::{
-    export_prefix_stack, KvChunk, PrefixCheckpoint, PrefixExecution, PrefixLayer, PrefixProvenance,
-    PrefixStackBoundary, PrefixStackCheckpoint, RestoredPrefixStack,
+    KvChunk, PrefixCheckpoint, PrefixExecution, PrefixLayer, PrefixProvenance, PrefixStackBoundary,
+    PrefixStackCheckpoint, RestoredPrefixStack, export_prefix_stack,
 };
 #[path = "session_checkpoint_manifest.rs"]
 pub mod checkpoint_manifest;
 #[path = "session_prefill.rs"]
 mod prefill;
-pub use prefill::{admission as prefill_admission, PrefillAllocation, PrefillOutcome};
+pub use prefill::{
+    GroupedPrefillStats, PrefillAllocation, PrefillLayerStats, PrefillOutcome,
+    admission as prefill_admission, prefill_grouped,
+};
 #[path = "session_grouped_decode.rs"]
 mod grouped_decode;
-pub use grouped_decode::{decode_grouped, MAX_GROUPED_BATCH};
+pub use grouped_decode::{MAX_GROUPED_BATCH, decode_grouped};
 
 type Result<T> = std::result::Result<T, String>;
 const H: usize = 4096;

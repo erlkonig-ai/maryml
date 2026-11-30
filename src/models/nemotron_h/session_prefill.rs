@@ -2,6 +2,10 @@
 //! scratch only: no model catalogue, scheduler, independent stream or runner.
 use super::*;
 
+#[path = "session_grouped_prefill.rs"]
+mod grouped;
+pub use grouped::{GroupedPrefillStats, PrefillLayerStats, prefill_grouped};
+
 // Four pages cover the supported 1M-token window. A full hidden tensor would
 // have 2^32 elements; U32 CubeCL metadata must never receive that extent.
 pub(super) const PAGE_ROWS: usize = 262_144;
@@ -37,8 +41,8 @@ mod tests {
     #[test]
     fn session_host_prefill_progress_is_not_disabled_by_span_only_filter() {
         use std::sync::{
-            atomic::{AtomicUsize, Ordering},
             Arc,
+            atomic::{AtomicUsize, Ordering},
         };
         #[derive(Clone, Default)]
         struct Capture(Arc<AtomicUsize>);

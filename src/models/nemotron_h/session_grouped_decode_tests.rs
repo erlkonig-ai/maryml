@@ -961,3 +961,6 @@ fn session_gpu_grouped_crossover_sweep() {
 fn session_gpu_grouped_skewed_overlap_sweep() {
     run_crossover_sweep("GROUPED_SWEEP_SKEWED32", RouterBiasProfile::Skewed32, 3, 12);
 }
+
+#[path = "session_grouped_prefill_tests.rs"]
+mod grouped_prefill;
