@@ -116,3 +116,6 @@ pub mod inkling {
     #[path = "telemetry.rs"]
     pub mod telemetry;
 }
+
+#[cfg(feature = "yunet")]
+pub mod yunet;

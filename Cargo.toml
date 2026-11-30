@@ -146,7 +146,19 @@ cpal = { version = "0.17", optional = true }
 # On-disk pile persistence (mary::persist) needs a Repository signing key.
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 
+# YuNet's importer and probe are optional; the model has no camera/HTTP dependency.
+prost = { version = "0.13", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"], optional = true }
+soma-client = { version = "0.1.0", path = "../soma/soma-client", default-features = false, optional = true }
+
+nvtx = { version = "2.1", default-features = false, features = ["std"], optional = true }
+
 [features]
+yunet = ["dep:image"]
+yunet-import = ["yunet", "import", "dep:prost", "dep:sha2"]
+yunet-profile = ["yunet-probe", "dep:nvtx"]
+yunet-probe = ["yunet", "dep:clap", "dep:reqwest", "dep:soma-client", "burn/cuda"]
+
 # Breeze-TTS-2 exact mixed-dtype native assets; runtime is explicitly opt-in.
 breeze = ["tokenizer", "dep:sha2"]
 breeze-cuda = ["breeze", "qwen3_5-cuda", "qwen3tts"]
@@ -1369,3 +1381,11 @@ required-features = ["qwen3_5-gpu", "tokenizer"]
 [[bin]]
 name = "flint_tokenizer_gate"
 required-features = ["import", "tokenizer"]
+
+[[bin]]
+name = "yunet_import"
+required-features = ["yunet-import"]
+
+[[bin]]
+name = "yunet_probe"
+required-features = ["yunet-probe"]
