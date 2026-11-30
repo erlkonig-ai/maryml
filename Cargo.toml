@@ -1389,3 +1389,7 @@ required-features = ["yunet-import"]
 [[bin]]
 name = "yunet_probe"
 required-features = ["yunet-probe"]
+
+[[bin]]
+name = "gaze_reflex"
+required-features = ["yunet-probe"]
