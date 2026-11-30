@@ -203,13 +203,16 @@ impl Core {
                 }
                 hs = out;
             }
-            // upstream: previous_block_states = block_states[..., num_pre_loop_blocks + 1:, :]
-            prof::at(usize::MAX, pass);
-            let prev_t0 = prof::enabled().then(std::time::Instant::now);
-            let keep = &bs[(n_pre + 1).min(bs.len())..];
-            prev = Some(MessageSources::new(keep, hs.clone()));
-            if let Some(t0) = prev_t0 {
-                prof::add("pass_sources", t0.elapsed().as_secs_f64());
+            // Only a following pass can read these normalized sources.
+            if pass + 1 < self.passes {
+                // upstream: previous_block_states = block_states[..., num_pre_loop_blocks + 1:, :]
+                prof::at(usize::MAX, pass);
+                let prev_t0 = prof::enabled().then(std::time::Instant::now);
+                let keep = &bs[(n_pre + 1).min(bs.len())..];
+                prev = Some(MessageSources::new(keep, hs.clone()));
+                if let Some(t0) = prev_t0 {
+                    prof::add("pass_sources", t0.elapsed().as_secs_f64());
+                }
             }
             passes.push(PassOut { hidden: hs, blocks: bs });
         }
