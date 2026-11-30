@@ -11,6 +11,10 @@ repository = "https://github.com/erlkonig-ai/maryml"
 name = "mary"
 path = "src/lib.rs"
 
+[[bin]]
+name = "inkling2_import"
+required-features = ["inkling2-import"]
+
 [dependencies]
 # `madvise(MADV_DONTNEED)` + `posix_fadvise(POSIX_FADV_DONTNEED)` for the startup copy: on a unified-memory part the
 # source page cache and the anonymous arena are the same pool, so the copy has
@@ -162,6 +166,8 @@ yunet-probe = ["yunet", "dep:clap", "dep:reqwest", "dep:soma-client", "burn/cuda
 # Breeze-TTS-2 exact mixed-dtype native assets; runtime is explicitly opt-in.
 breeze = ["tokenizer", "dep:sha2"]
 breeze-cuda = ["breeze", "qwen3_5-cuda", "qwen3tts"]
+inkling2-import = ["import", "tokenizer", "dep:sha2", "dep:clap"]
+inkling2-session = ["inkling-cuda", "tokenizer"]
 breeze-cli = ["breeze-cuda", "dep:clap"]
 # Step-Audio2 Mini's pile assets and text/speech token codec. No model runtime.
 step-audio2 = ["tokenizer"]
@@ -1006,6 +1012,8 @@ burn = { version = "0.21.0", default-features = false, features = ["wgpu", "meta
 cubecl = { version = "0.10.0", default-features = false, features = ["std", "cuda"], optional = true, package = "maryml-cubecl", path = "../cubecl-fork/crates/cubecl" }
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+sha2 = "0.10"
 ciborium = "0.2"
 burn-ndarray = { version = "0.21.0", package = "maryml-burn-ndarray", path = "../burn-fork/crates/burn-ndarray" }
 
