@@ -30,10 +30,15 @@ struct Args {
     /// Explicit Soma origin. No default robot, proxies, redirects, or retries.
     #[arg(long)]
     soma: String,
+    /// Linear-FOV fallback, full horizontal and vertical degrees: used only
+    /// when Soma serves no camera calibration (or `--ignore-calibration`).
     #[arg(long)]
-    horizontal_fov: f64,
+    horizontal_fov: Option<f64>,
     #[arg(long)]
-    vertical_fov: f64,
+    vertical_fov: Option<f64>,
+    /// Use the linear FOV even when Soma serves a calibration (comparisons).
+    #[arg(long)]
+    ignore_calibration: bool,
     #[arg(long, default_value_t = 10.0)]
     hz: f64,
     /// Expected face speed; the predictor is capped at twice this value.
@@ -126,6 +131,76 @@ fn client(timeout: Option<Duration>) -> anyhow::Result<reqwest::blocking::Client
         .build()?)
 }
 
+/// The lens: Soma's calibration of its camera when it serves one, else the
+/// linear FOV flags. Said once on stderr (and as a trace event), because a
+/// silent fallback would make every bearing quietly a different model.
+fn lens(a: &Args, base: &str) -> anyhow::Result<control::Lens> {
+    let linear = || -> anyhow::Result<control::Lens> {
+        match (a.horizontal_fov, a.vertical_fov) {
+            (Some(h), Some(v)) => Ok(control::Lens::Linear([h.to_radians(), v.to_radians()])),
+            _ => anyhow::bail!(
+                "no camera calibration to use, and no --horizontal-fov/--vertical-fov to fall back to"
+            ),
+        }
+    };
+    let (lens, why) = if a.ignore_calibration {
+        (linear()?, "--ignore-calibration".to_string())
+    } else {
+        let url = format!("{base}{}", soma_client::camera_model::CALIBRATION_PATH);
+        let http = client(Some(Duration::from_secs(5)))?;
+        let began = Instant::now();
+        loop {
+            let response = http
+                .get(&url)
+                .send()
+                .with_context(|| format!("GET {url}"))?;
+            match response.status() {
+                reqwest::StatusCode::OK => {
+                    let c: soma_client::camera_model::CameraCalibration =
+                        serde_json::from_slice(&response.bytes()?)
+                            .context("camera calibration JSON")?;
+                    c.validate().map_err(anyhow::Error::msg)?;
+                    break (control::Lens::Calibrated(c), String::new());
+                }
+                // Soma has no calibration for this camera: say why, fall back.
+                reqwest::StatusCode::NOT_FOUND => break (linear()?, response.text()?),
+                // The camera has not produced a frame yet, so no size.
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    if began.elapsed() < Duration::from_secs(15) =>
+                {
+                    thread::sleep(Duration::from_millis(250));
+                }
+                status => anyhow::bail!(
+                    "GET {url}: {status}: {}",
+                    response.text().unwrap_or_default()
+                ),
+            }
+        }
+    };
+    let said = match &lens {
+        control::Lens::Calibrated(c) => format!(
+            "calibrated {}x{} fx {:.2} fy {:.2} cx {:.2} cy {:.2}, {} distortion coefficients ({})",
+            c.width,
+            c.height,
+            c.fx,
+            c.fy,
+            c.cx,
+            c.cy,
+            c.distortion.len(),
+            c.source
+        ),
+        control::Lens::Linear(fov) => format!(
+            "linear FOV {:.1} x {:.1} deg (no calibration: {})",
+            fov[0].to_degrees(),
+            fov[1].to_degrees(),
+            why.trim()
+        ),
+    };
+    eprintln!("gaze_reflex lens: {said}");
+    emit(a, serde_json::json!({"event":"lens","lens":said}));
+    Ok(lens)
+}
+
 fn detect(
     model: &YuNet<B>,
     device: &burn::backend::cuda::CudaDevice,
@@ -152,7 +227,7 @@ fn run(a: &Args) -> anyhow::Result<()> {
         ("vertical FOV", a.vertical_fov),
     ] {
         ensure!(
-            v.is_finite() && v > 0. && v < 180.,
+            v.is_none_or(|v| v.is_finite() && v > 0. && v < 180.),
             "{n} must be in (0,180)"
         );
     }
@@ -187,6 +262,7 @@ fn run(a: &Args) -> anyhow::Result<()> {
         "--soma must be an HTTP(S) origin"
     );
     let base = a.soma.trim_end_matches('/').to_string();
+    let lens = lens(a, &base)?;
     let device = Default::default();
     let model = YuNet::<B>::from_pile(
         &a.pile,
@@ -367,17 +443,11 @@ fn run(a: &Args) -> anyhow::Result<()> {
                             (f.bbox[0] + f.bbox[2] * 0.5) as f64,
                             (f.bbox[1] + f.bbox[3] * 0.5) as f64,
                         ];
-                        (
-                            f,
-                            control::bearing(
-                                &pose,
-                                xy,
-                                [frame.header.width, frame.header.height],
-                                [a.horizontal_fov.to_radians(), a.vertical_fov.to_radians()],
-                            ),
-                        )
+                        let ray = lens.head_ray(xy, [frame.header.width, frame.header.height])?;
+                        Ok(ray.map(|ray| (f, control::bearing(&pose, ray))))
                     })
-                    .collect();
+                    .filter_map(Result::transpose)
+                    .collect::<anyhow::Result<_>>()?;
                 if last_seen.is_none_or(|seen: f64| now() - seen > a.lost_after) {
                     predictor.clear();
                 }

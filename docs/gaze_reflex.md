@@ -20,6 +20,9 @@ target/release/gaze_reflex --pile /scratch/yunet.pile \
   --hz 10 --seconds 12.1 --trace
 ```
 
+The FOV flags are only the fallback for a Soma that serves no calibration (see
+"The lens" below).
+
 JPEG decoding, suppression, face selection and control arithmetic run on the CPU.
 Every learned convolution/matrix operation runs on CUDA (`Cuda<f32, i32>`).
 There is no CPU model fallback. The binary uses the existing `yunet-probe` feature
@@ -29,11 +32,39 @@ The held stream is drained independently into a latest-only slot. A separate
 100 Hz state reader keeps a bounded pose history. The camera ray is rotated into
 the world using an interpolated pose at capture time; otherwise the moving head
 would masquerade as a moving face. The convention is camera forward +X, image
-right -Y, image down -Z, with a pinhole field of view specified by the caller.
+right -Y, image down -Z.
 Pose samples use Soma's own encoder-read timestamp (`joints.t`), not the
 client request midpoint. Interpolation between samples remains an approximation. Cross-host use
-requires synchronized wall clocks. Real camera extrinsics and lens distortion
-have not been calibrated by the mock run.
+requires synchronized wall clocks. Real camera extrinsics (the camera's offset
+and tilt in the head) are not modelled: the camera ray is treated as the head's.
+
+## The lens
+
+At startup the reflex reads `GET /camera/calibration` from Soma
+(`soma_client::camera_model`): OpenCV's pinhole `K` and up to twelve distortion
+coefficients, already carried onto the stream's frame size. A face's pixel centre
+is turned into a ray by iterative undistortion (damped Newton, checked against
+the model's fold), so bearings follow the real lens. It prints which lens it uses
+on one stderr line (`gaze_reflex lens: ...`) and as a `lens` trace event:
+
+- 200: the calibration. Every frame's size must equal the calibration's, or the
+  reflex stops: a calibration is never rescaled silently.
+- 404: Soma has none (its body says why). The reflex falls back to a linear
+  field of view, `--horizontal-fov` and `--vertical-fov`, and says so. Without
+  those flags it refuses to start.
+- 503 means no frame has fixed the size yet; the reflex retries for 15 s.
+- `--ignore-calibration` forces the linear model, for comparisons.
+
+A face whose pixel has no trustworthy ray (beyond the distortion model's fold,
+possible only in the corners of a view wider than the calibration image) is not
+an observation.
+
+On the Reachy Mini Wireless at 1280x720, libcamera streams the IMX708's 2x2-binned
+mode cropped to the sensor's central 3072x1728. A linear FOV there is off by up to
+1.2 degrees at the frame's corners, most of it the principal point sitting 13.7 px
+below the centre. Getting the sensor mode wrong costs far more: the binned
+full-field reading differs by up to 13 degrees at the edges. See Soma's
+`deploy/reachy-mini-wireless/README.md`.
 
 At each command period, the reflex fits world angular velocity over the last
 three detections. It aims 1.5 periods ahead, including observed capture age, and
