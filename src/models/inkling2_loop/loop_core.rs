@@ -184,6 +184,8 @@ impl Core {
         // the previous pass's message sources, normed, on the device
         let mut prev: Option<MessageSources> = None;
         for pass in 0..self.passes {
+            #[cfg(feature = "mini-gaze-bench")]
+            let _range = prof::pass_range(pass, &x.device());
             let (mut hs, mut bs) = match (plant, passes.last()) {
                 (Some(Plant::NoReset), Some(p)) => (p.hidden.clone(), p.blocks.clone()),
                 _ => (x.clone(), blocks.to_vec()),

@@ -74,7 +74,11 @@ pub fn span<T>(name: &str, dev: &Dev, f: impl FnOnce() -> T) -> T {
 
 fn key(name: &str) -> String {
     let (l, p) = *CTX.lock().unwrap();
-    if l == usize::MAX { format!("-.-.{name}") } else { format!("{l:02}.{p}.{name}") }
+    if l == usize::MAX {
+        format!("-.-.{name}")
+    } else {
+        format!("{l:02}.{p}.{name}")
+    }
 }
 
 /// Add `secs` measured elsewhere to phase `name`.
@@ -106,7 +110,10 @@ pub fn report(label: &str) {
     }
     let tab = std::mem::take(&mut *TABLE.lock().unwrap());
     for (k, (sum, n)) in std::mem::take(&mut *COUNTS.lock().unwrap()) {
-        eprintln!("PROFILE {label} count {k} sum={sum} n={n} mean={:.1}", sum as f64 / n.max(1) as f64);
+        eprintln!(
+            "PROFILE {label} count {k} sum={sum} n={n} mean={:.1}",
+            sum as f64 / n.max(1) as f64
+        );
     }
     let total: f64 = tab.values().map(|v| v.0).sum();
     eprintln!("PROFILE {label} total_in_phases {total:.3} s");
@@ -123,6 +130,59 @@ pub fn report(label: &str) {
     let mut v: Vec<_> = by.into_iter().collect();
     v.sort_by(|a, b| b.1.0.partial_cmp(&a.1.0).unwrap());
     for (name, (s, n)) in v {
-        eprintln!("PROFILE {label} phase {name} {s:.3} s ({:.1}%) n={n}", 100.0 * s / total.max(1e-9));
+        eprintln!(
+            "PROFILE {label} phase {name} {s:.3} s ({:.1}%) n={n}",
+            100.0 * s / total.max(1e-9)
+        );
+    }
+}
+
+/// Optional Nsight host ranges; the normal model path performs no calls.
+#[cfg(feature = "mini-gaze-bench")]
+pub fn pass_range(pass: usize, dev: &Dev) -> impl Drop + use<> {
+    struct Range(bool, Dev);
+    impl Drop for Range {
+        fn drop(&mut self) {
+            if self.0 {
+                sync(&self.1);
+                unsafe {
+                    nvtx(false, std::ptr::null());
+                }
+            }
+        }
+    }
+    let on = std::env::var_os("MINI_NVTX").is_some();
+    if on {
+        sync(dev);
+        let name = std::ffi::CString::new(format!("core_pass_{pass}")).unwrap();
+        unsafe {
+            nvtx(true, name.as_ptr());
+        }
+    }
+    Range(on, dev.clone())
+}
+#[cfg(feature = "mini-gaze-bench")]
+unsafe fn nvtx(push: bool, name: *const libc::c_char) {
+    static LIB: OnceLock<usize> = OnceLock::new();
+    let lib = *LIB.get_or_init(|| {
+        let h = unsafe { libc::dlopen(c"libnvtx3interop.so.1".as_ptr(), libc::RTLD_NOW) };
+        assert!(!h.is_null(), "NVTX library");
+        h as usize
+    }) as *mut libc::c_void;
+    let symbol = if push {
+        c"nvtxRangePushA"
+    } else {
+        c"nvtxRangePop"
+    };
+    let ptr = unsafe { libc::dlsym(lib, symbol.as_ptr()) };
+    assert!(!ptr.is_null(), "NVTX symbol");
+    unsafe {
+        if push {
+            let f: unsafe extern "C" fn(*const libc::c_char) -> i32 = std::mem::transmute(ptr);
+            f(name);
+        } else {
+            let f: unsafe extern "C" fn() -> i32 = std::mem::transmute(ptr);
+            f();
+        }
     }
 }

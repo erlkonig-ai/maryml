@@ -1,20 +1,20 @@
 //! Fixed-input latency only. No sampling, conversations, or gaze-accuracy claim.
 //! `--preflight` validates every expected tensor without creating a CUDA device.
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{Result, anyhow, ensure};
 use burn::backend::cuda::CudaDevice as Dev;
-use burn::tensor::{backend::Backend, Tensor, TensorData};
-use image::{codecs::jpeg::JpegEncoder, ImageEncoder, RgbImage};
+use burn::tensor::{Tensor, TensorData, backend::Backend};
+use image::{ImageEncoder, RgbImage, codecs::jpeg::JpegEncoder};
 use mary::model_collection::parse_collection_handle;
 use mary::models::inkling::seam::Bk;
 use mary::models::inkling2_loop::pile::MiniRoot;
 use mary::models::inkling2_loop::session::{MiniModel, MiniSession};
 use mary::models::inkling2_loop::vision::VisionTower;
 use mary::models::inkling2_loop::vision_input::{
-    preprocess, Geometry, ImageTokens, Pixels, Raster,
+    Geometry, ImageTokens, Pixels, Raster, preprocess,
 };
 use mary::models::inkling2_loop::{
-    layout::{self, Precisions},
     Inkling2LoopConfig,
+    layout::{self, Precisions},
 };
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 use triblespace::prelude::Id;
@@ -242,6 +242,65 @@ fn stages(
     session.timing_check_fault();
     Ok(times)
 }
+// Nsight capture ranges bracket exactly one synchronized core call. The
+// CUDA driver is loaded only in this measurement mode, after ordinary warmup.
+fn profiler(start: bool) {
+    // CubeCL submits on a worker thread. The profiler API also needs that
+    // primary CUDA context current on this calling thread.
+    static CONTEXT: std::sync::OnceLock<Arc<cudarc::driver::CudaContext>> =
+        std::sync::OnceLock::new();
+    CONTEXT
+        .get_or_init(|| cudarc::driver::CudaContext::new(0).expect("retain primary context"))
+        .bind_to_thread()
+        .expect("bind profiler context");
+    if start {
+        cudarc::driver::profiler_start().expect("profiler start");
+    } else {
+        cudarc::driver::profiler_stop().expect("profiler stop");
+    }
+}
+
+fn profile_core(
+    base: &MiniSession,
+    tower: &VisionTower,
+    g: Geometry,
+    passes: usize,
+    prior: usize,
+) -> Result<()> {
+    let image = prep(g, &synthetic(320, 200, false));
+    let (features, _) = roundtrip(projected(tower, &image, None));
+    let ids = vec![base.model().image_token_id(); image.tokens()];
+    for rep in 0..3 {
+        let mut session = base.fork()?;
+        sync();
+        if rep == 2 {
+            println!(
+                "CAPTURE p={passes} prior={prior} image_prefill rows={}",
+                ids.len()
+            );
+            profiler(true);
+        }
+        let logits = session.timing_append(&ids, Some(features.clone()))?;
+        sync();
+        if rep == 2 {
+            profiler(false);
+        }
+        finite(&read(logits));
+        sync();
+        if rep == 2 {
+            println!("CAPTURE p={passes} prior={prior} fixed_token rows=1");
+            profiler(true);
+        }
+        let logits = session.timing_append(&[42], None)?;
+        sync();
+        if rep == 2 {
+            profiler(false);
+        }
+        finite(&read(logits));
+        session.timing_check_fault();
+    }
+    Ok(())
+}
 fn preflight(root: &MiniRoot) -> Result<Inkling2LoopConfig> {
     let cfg = Inkling2LoopConfig::from_json(&root.config()?.to_string()).map_err(|e| anyhow!(e))?;
     let precisions = Precisions::from_hf_quant_config(&root.document("hf_quant_config.json")?)
@@ -263,17 +322,25 @@ fn preflight(root: &MiniRoot) -> Result<Inkling2LoopConfig> {
         }
     }
     ensure!(n > 0, "no vision tensors checked");
-    println!("PREFLIGHT_OK root={:X} collection={:?} vision_named_tensors={} layers={} passes={} read_only=true zero_cuda=true",root.root(),root.collection(),n,cfg.vision_config.num_hidden_layers,cfg.text_config.loop_config.num_passes);
+    println!(
+        "PREFLIGHT_OK root={:X} collection={:?} vision_named_tensors={} layers={} passes={} read_only=true zero_cuda=true",
+        root.root(),
+        root.collection(),
+        n,
+        cfg.vision_config.num_hidden_layers,
+        cfg.text_config.loop_config.num_passes
+    );
     Ok(cfg)
 }
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     ensure!(
         args.len() >= 4
-            && args[4..]
-                .iter()
-                .all(|s| s == "--preflight" || s == "--two-passes"),
-        "usage: inkling2_gaze_latency PILE COLLECTION ROOT [--preflight] [--two-passes]"
+            && args[4..].iter().all(|s| matches!(
+                s.as_str(),
+                "--preflight" | "--two-passes" | "--core-profile" | "--core-bench"
+            )),
+        "usage: inkling2_gaze_latency PILE COLLECTION ROOT [--preflight] [--two-passes] [--core-profile | --core-bench]"
     );
     ensure!(
         std::env::var_os("MINI_PROFILE").is_none(),
@@ -288,7 +355,9 @@ fn main() -> Result<()> {
     if args.iter().any(|s| s == "--preflight") {
         return Ok(());
     }
-    println!("FRAMING {LABEL}; Stars GB10; weights bound outside timing; cold=first call of each cell, shared JIT/pool may already be warm; warm=next five; prior=1000 fixed IDs prepared outside timing in 64-token chunks; image rows in one call; final fixed ID=42; no sampled IDs; no gaze localization. End-to-end has outer sync only plus inherent vision host readback; logits read/check outside timer. RGB starts at full decoded source (crop included); JPEG starts at encoded source (1280x720 for crop). CPU JPEG encoder outside timing. Geometry cached arm caches only per-resolution position/rotary; no content cached.");
+    println!(
+        "FRAMING {LABEL}; Stars GB10; weights bound outside timing; cold=first call of each cell, shared JIT/pool may already be warm; warm=next five; prior=1000 fixed IDs prepared outside timing in 64-token chunks; image rows in one call; final fixed ID=42; no sampled IDs; no gaze localization. End-to-end has outer sync only plus inherent vision host readback; logits read/check outside timer. RGB starts at full decoded source (crop included); JPEG starts at encoded source (1280x720 for crop). CPU JPEG encoder outside timing. Geometry cached arm caches only per-resolution position/rotary; no content cached."
+    );
     let g = Geometry::of(&cfg.vision_config).map_err(|e| anyhow!(e))?;
     let t = Instant::now();
     let mut model = MiniModel::from_root(root)?;
@@ -309,7 +378,14 @@ fn main() -> Result<()> {
         let shared = Arc::new(model);
         for prior in [0, 1000] {
             let base = seed(&shared, prior)?;
+            if args.iter().any(|s| s == "--core-profile") {
+                profile_core(&base, &tower, g, passes, prior)?;
+                continue;
+            }
             for &(w, h) in sizes {
+                if args.iter().any(|s| s == "--core-bench") && w != 320 {
+                    continue;
+                }
                 let source = if w == 448 {
                     synthetic(1280, 720, false)
                 } else {
@@ -367,7 +443,9 @@ fn main() -> Result<()> {
                     vd == 0. && ld == 0.,
                     "cached factoring changed results: vision={vd} logits={ld}"
                 );
-                println!("CACHE_PARITY {w}x{h} p={passes} prior={prior} vision_max_abs={vd} logits_max_abs={ld} {LABEL}");
+                println!(
+                    "CACHE_PARITY {w}x{h} p={passes} prior={prior} vision_max_abs={vd} logits_max_abs={ld} {LABEL}"
+                );
                 for from_jpeg in [false, true] {
                     let mut values = Vec::new();
                     for _ in 0..REPS {
@@ -429,14 +507,18 @@ fn main() -> Result<()> {
                 let ld = diff(&baseline.logits, &alt.logits);
                 let pd = diff(&baseline.prefill, &alt.prefill);
                 ensure!(vd > 0. && ld > 0. && pd > 0., "image non-vacuity");
-                println!("CONTROL_IMAGES {w}x{h} p={passes} prior={prior} vision_max_abs={vd} prefill_logits_max_abs={pd} fixed_logits_max_abs={ld} finite=true {LABEL}");
+                println!(
+                    "CONTROL_IMAGES {w}x{h} p={passes} prior={prior} vision_max_abs={vd} prefill_logits_max_abs={pd} fixed_logits_max_abs={ld} finite=true {LABEL}"
+                );
                 let key = (w, h, prior);
                 if passes == 1 {
                     previous.insert(key, baseline.logits);
                 } else if let Some(previous) = previous.get(&key) {
                     let d = diff(previous, &baseline.logits);
                     ensure!(d > 0., "depth non-vacuity");
-                    println!("CONTROL_DEPTH {w}x{h} prior={prior} fixed_logits_max_abs={d} finite=true {LABEL}");
+                    println!(
+                        "CONTROL_DEPTH {w}x{h} prior={prior} fixed_logits_max_abs={d} finite=true {LABEL}"
+                    );
                 }
             }
         }
