@@ -1466,3 +1466,7 @@ required-features = ["import", "tokenizer"]
 [[bin]]
 name = "inkling2_gaze_latency"
 required-features = ["mini-gaze-bench"]
+
+[[bin]]
+name = "inkling2_cue_score"
+required-features = ["mini-gaze-bench"]
