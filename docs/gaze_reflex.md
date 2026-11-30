@@ -45,15 +45,26 @@ The reflex preserves translation, body yaw and antenna position; it owns head
 orientation, including setting roll to zero. Soma still checks reachability.
 
 Soma's goto reply waits for completion. The reflex keeps at most four requests
-in flight, accepting only successful responses and the specific expected 409
-interruption response. Unexpected errors stop the process. It never retries a
-motion request. It stops issuing commands after `--lost-after` seconds without
-a face (default 0.3); the last bounded goto settles, then the head holds. Frames
+in flight, accepting only successful responses and the two expected 409s: an
+interruption by a newer goto, and a refusal at admission (below). Unexpected
+errors stop the process. It never retries a motion request. A goto is sent only
+when an observation newer than the last sent one exists, so while the face is
+missing the last bounded goto settles and the head holds; after `--lost-after`
+seconds without a face (default 0.3) the predictor starts over. Frames
 older than `--max-frame-age` (default 0.25 seconds), future frames and stale state
 cannot command motion. A failed/ended camera or state stream ends the process;
 there is no automatic reconnection. A stalled camera stops movement through the
 frame-age limit. Application shutdown finishes pending requests; stream-reader
 threads end with the process.
+
+Every goto names its `basis`, the `epoch` and `capture_mono_ns` of the frame it
+was derived from, and `max_age_ms` (`--max-frame-age`, 250 ms by default). Soma
+admits it only if that frame is newer, on the robot's monotonic clock, than the
+frame of the last admitted goto, and no older than `max_age_ms` when Soma's
+control loop takes it; a refused goto changes no motion and answers 409 with a
+`rejected` reason (`soma_client::motion`). So a goto delayed on the network
+behind a newer one cannot pull the head back, and the freshness check needs no
+clock synchronisation. With `--trace`, refusals appear as `refused` events.
 
 `--trace` emits scalar observations and command targets only. The optional
 `camera_seq`, `capture_mono_ns`, and `capture_unix_ns` fields on each goto carry
@@ -79,9 +90,9 @@ The current shared model loader opens the file with append permission, even
 though this reader performs no writes. It therefore needs a writable file;
 this is not an operating-system read-only capability.
 
-Concurrent gotos are not an ordered, freshness-checked command protocol. On a
-network with asymmetric delay, an older request could reach Soma after a newer
-one and supersede it, or arrive after the reflex stops issuing commands. The
-mock run exercises loopback only. Ordered command admission with capture-age
-checks at Soma remains necessary before relying on this across a physical
-network. The current per-request timeout bounds waiting, not server admission.
+Ordering and freshness are checked by Soma at admission, as described above;
+Soma's `gaze_mock` has a seam (`--delay-at-s`, `--delay-ms`) that holds one goto
+so newer ones overtake it, and a control (`--delay-strip-basis`) that shows the
+pull-back without admission. A request that is delayed past `max_age_ms` is
+refused even when nothing newer arrived. This is loopback evidence, not a
+measurement of a physical network.

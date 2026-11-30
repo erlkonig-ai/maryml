@@ -9,6 +9,7 @@ use control::{Pose, Predictor};
 use mary::models::yunet::{self, Face, YuNet};
 use serde::Deserialize;
 use soma_client::camera::{CameraDecoder, CameraRecord};
+use soma_client::motion::{GotoBasis, Rejection};
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -45,6 +46,9 @@ struct Args {
     #[arg(long, default_value_t = 0.3)]
     lost_after: f64,
     /// Reject old/future frames; cross-host clocks must be synchronized.
+    /// The same budget goes with every goto as `max_age_ms`, which Soma checks
+    /// on the robot's own monotonic clock, where no synchronisation is needed:
+    /// an observation too old to act on here is too old when it lands, too.
     #[arg(long, default_value_t = 0.25)]
     max_frame_age: f64,
     /// Bounded run after detector warmup; omit for continuous operation.
@@ -304,6 +308,11 @@ fn run(a: &Args) -> anyhow::Result<()> {
         let mut consumed = None;
         let mut last_seen = None;
         let mut last_header = None;
+        // The observation the last goto was derived from. Soma refuses a goto
+        // whose observation is not newer than the last admitted one, so a goto
+        // is sent only when a newer observation exists: while the face is
+        // missing, the last goto settles and holds instead of coasting.
+        let mut last_sent: Option<u64> = None;
         let mut commands = 0;
         loop {
             if a.seconds
@@ -403,6 +412,9 @@ fn run(a: &Args) -> anyhow::Result<()> {
                 continue;
             }
             let header = last_header.context("no observation header")?;
+            if last_sent.is_some_and(|sent| header.capture_mono_ns <= sent) {
+                continue;
+            }
             let capture_age = now() - header.capture_unix_ns as f64 * 1e-9;
             // Clock intervals for the fit are camera monotonic time; only this
             // age compensation crosses machines and assumes synchronized clocks.
@@ -418,9 +430,11 @@ fn run(a: &Args) -> anyhow::Result<()> {
                 requests.len() < 4,
                 "four unacknowledged gotos; stop rather than queue stale movement"
             );
-            let command = serde_json::json!({"target":{"head":control::orient(current.1.head_pose,aim),"body_yaw":current.1.joints.body_yaw,"antennas":current.1.joints.antennas},"duration_s":2./a.hz,"camera_seq":header.seq,"capture_mono_ns":header.capture_mono_ns,"capture_unix_ns":header.capture_unix_ns});
+            let command = serde_json::json!({"target":{"head":control::orient(current.1.head_pose,aim),"body_yaw":current.1.joints.body_yaw,"antennas":current.1.joints.antennas},"duration_s":2./a.hz,"basis":GotoBasis{epoch:header.epoch,capture_mono_ns:header.capture_mono_ns},"max_age_ms":(a.max_frame_age*1000.).round() as u64,"camera_seq":header.seq,"capture_mono_ns":header.capture_mono_ns,"capture_unix_ns":header.capture_unix_ns});
+            last_sent = Some(header.capture_mono_ns);
             let client = http.clone();
             let endpoint = format!("{base}/motion/goto");
+            let (trace, seq) = (a.trace, header.seq);
             requests.push(thread::spawn(move || {
                 let response = client
                     .post(endpoint)
@@ -429,10 +443,21 @@ fn run(a: &Args) -> anyhow::Result<()> {
                     .send()?;
                 if response.status() == reqwest::StatusCode::CONFLICT {
                     let body: serde_json::Value = serde_json::from_slice(&response.bytes()?)?;
-                    ensure!(
-                        body["error"].as_str() == Some("motion cancelled by a newer command"),
-                        "unexpected motion conflict: {body}"
-                    );
+                    // Refused at admission (an older or too old observation):
+                    // no motion changed, which is the point. Cancelled: a newer
+                    // goto took over. Anything else is unexpected.
+                    if let Some(reason) = body.get("rejected") {
+                        let reason: Rejection = serde_json::from_value(reason.clone())
+                            .with_context(|| format!("unknown goto refusal: {body}"))?;
+                        if trace {
+                            println!("{}", serde_json::json!({"event":"refused","seq":seq,"reason":reason.as_str()}));
+                        }
+                    } else {
+                        ensure!(
+                            body["error"].as_str() == Some("motion cancelled by a newer command"),
+                            "unexpected motion conflict: {body}"
+                        );
+                    }
                 } else {
                     response.error_for_status()?;
                 }
