@@ -258,7 +258,7 @@ fn preflight(root: &MiniRoot) -> Result<Inkling2LoopConfig> {
             ensure!(shape == want, "{name}: shape {shape:?} != {want:?}");
         }
         ensure!(!bytes.is_empty(), "{name}: empty");
-        if name.contains("vision") || name.contains("projector") {
+        if matches!(slot, layout::Slot::Vision(_)) {
             n += 1;
         }
     }
