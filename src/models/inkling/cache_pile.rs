@@ -224,7 +224,7 @@ impl CacheStore {
     pub fn candidates(&mut self, compatibility: [u8; 32], limit: usize) -> Result<Vec<Candidate>> {
         self.pile.refresh()?;
         let snapshot = self.pile.snapshot()?;
-        let facts = self.collection.read::<TribleSet, _>(&snapshot)?;
+        let facts = snapshot.collection(self.collection)?.view::<TribleSet>()?;
         let mut candidates: Vec<Candidate> = find!(
             (position: u128, prefix: Inline<Hash<Blake3>>, manifest: Inline<Handle<UTF8String>>),
             and!(
