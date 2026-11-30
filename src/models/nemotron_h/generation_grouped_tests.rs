@@ -216,6 +216,108 @@ impl GroupedRuntime for GroupedScript {
     }
 }
 
+impl GroupedPrefillRuntime for GroupedScript {
+    fn prefill_grouped_batch(
+        runtimes: &mut [&mut Self],
+        chunks: &[&[u32]],
+        logits: &[bool],
+    ) -> Result<()> {
+        let bank = runtimes[0].bank.clone();
+        if bank.predispatch_fail_on.get().is_some() {
+            anyhow::bail!("aggregate allowance refused");
+        }
+        bank.dispatches.set(bank.dispatches.get() + 1);
+        bank.batch_sizes.borrow_mut().push(runtimes.len());
+        if bank.fail_on_dispatch.get().is_some() {
+            bank.stopped.set(true);
+            anyhow::bail!("device dispatch failed");
+        }
+        for ((runtime, chunk), logits) in runtimes.iter_mut().zip(chunks).zip(logits) {
+            runtime.prefill_chunk(chunk, *logits)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn grouped_host_prefill_pair_progress_cancel_and_failure_isolation() {
+    for case in 0..6 {
+        let bank = Rc::new(SharedBank::default());
+        let mut runtimes = [
+            GroupedScript::new(bank.clone(), &[5, 6, 7]),
+            GroupedScript::new(bank.clone(), &[8, 9, 10]),
+        ];
+        let mut progress: Vec<_> = runtimes
+            .iter_mut()
+            .map(|r| {
+                init_grouped_turn_chunked_progress(
+                    r,
+                    &[1, 2, 3, 4, 5],
+                    2,
+                    false,
+                    3,
+                    &mut || false,
+                    ScriptDecoder::default(),
+                )
+            })
+            .collect();
+        if case == 1 {
+            runtimes[0].committed.push(9);
+        }
+        if case == 2 {
+            bank.predispatch_fail_on.set(Some(1));
+        }
+        if case == 3 {
+            bank.fail_on_dispatch.set(Some(1));
+        }
+        if case == 5 {
+            runtimes[0].pending_seals = vec![2, 4];
+            runtimes[1].pending_seals = vec![3];
+        }
+        let mut slots: Vec<_> = runtimes
+            .iter_mut()
+            .zip(progress.iter_mut())
+            .map(|(r, p)| (r, Some(p)))
+            .collect();
+        let out = step_grouped_prefill_inner(&mut slots, &mut |i| case == 4 && i == 0).unwrap();
+        drop(slots);
+        match case {
+            0 | 5 => {
+                assert_eq!(out.dispatched, 2);
+                assert_eq!(runtimes[0].committed.len(), if case == 5 { 2 } else { 3 });
+                assert_eq!(runtimes[1].committed.len(), 3);
+                while progress.iter().any(|p| p.is_prefilling()) {
+                    let mut slots: Vec<_> = runtimes
+                        .iter_mut()
+                        .zip(progress.iter_mut())
+                        .map(|(r, p)| (r, Some(p)))
+                        .collect();
+                    step_grouped_prefill_inner(&mut slots, &mut |_| false).unwrap();
+                }
+                assert!(runtimes.iter().all(|r| r.committed == [1, 2, 3, 4, 5]));
+                if case == 5 {
+                    assert_eq!(runtimes[0].published_seals, [2, 4]);
+                    assert_eq!(runtimes[1].published_seals, [3]);
+                }
+            }
+            1 | 4 => {
+                assert_eq!(out.dispatched, 1);
+                assert_eq!(out.outcomes[0], PrefillChunkOutcome::Finished);
+                assert_eq!(runtimes[1].committed, [1, 2, 3]);
+                assert!(!bank.stopped.get());
+                assert_eq!(runtimes[0].committed.len(), usize::from(case == 1));
+            }
+            2 | 3 => {
+                assert_eq!(out.dispatched, 0);
+                assert!(runtimes.iter().all(|r| r.committed.is_empty()));
+                assert!(progress.iter().all(|p| p.is_finished()));
+                assert_eq!(bank.stopped.get(), case == 3);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ScriptDecoder {
     ids: Vec<u32>,
@@ -1501,7 +1603,7 @@ mod gpu_tests {
         moe, pile,
         session::{
             DeviceModel, Limits, Session, Source, admission, resident_ownership,
-            tests::{inject_nan_before_layer, state_bytes},
+            tests::{inject_error_after_layer, inject_nan_before_layer, state_bytes},
         },
     };
     use super::*;
@@ -4188,5 +4290,250 @@ mod gpu_tests {
         assert_eq!(cancelled.completion.stop, StopReason::Cancelled);
         assert!(!gens[0].has_active_grouped_turn());
         assert_eq!(gens[0].session().status(), Status::Ready);
+    }
+    #[test]
+    #[ignore = "CUDA: paired Generator prefill exact state, seals and completion orders"]
+    fn generation_gpu_paired_prefill_exact_state_and_seals() {
+        let fixture = build_hybrid_generator_model(2048);
+        let options = TurnOptions {
+            enable_thinking: false,
+            tools_enabled: false,
+            max_new_tokens: 6,
+        };
+        for (a_len, b_len) in [(24, 24), (24, 60), (60, 24)] {
+            let histories = [
+                text_history("pair", &"alpha ".repeat(a_len)),
+                text_history("pair", &"beta! ".repeat(b_len)),
+            ];
+            let mut serial: Vec<_> = (0..2)
+                .map(|_| make_generator(&fixture.model, fixture.limits))
+                .collect();
+            let prompts: Vec<_> = serial
+                .iter()
+                .zip(&histories)
+                .map(|(g, h)| g.render_prompt(h, options).unwrap().token_ids)
+                .collect();
+            let seals = [vec![17, 80], vec![29, 96]];
+            for (i, g) in serial.iter_mut().enumerate() {
+                *g = Generator::new_with_tools(
+                    Session::from_device_model_seeds(
+                        fixture.model.clone(),
+                        fixture.limits,
+                        &prompts[i][..seals[i][1]],
+                        &seals[i],
+                    )
+                    .unwrap(),
+                    Tools::exec_only(),
+                )
+                .unwrap();
+                g.start_grouped_turn_chunked(&histories[i], options, 64, || false)
+                    .unwrap();
+            }
+            let mut grouped: Vec<_> = (0..2)
+                .map(|i| {
+                    let mut g = Generator::new_with_tools(
+                        Session::from_device_model_seeds(
+                            fixture.model.clone(),
+                            fixture.limits,
+                            &prompts[i][..seals[i][1]],
+                            &seals[i],
+                        )
+                        .unwrap(),
+                        Tools::exec_only(),
+                    )
+                    .unwrap();
+                    g.start_grouped_turn_chunked(&histories[i], options, 64, || false)
+                        .unwrap();
+                    g
+                })
+                .collect();
+            let mut pair_calls = 0;
+            while grouped.iter().any(|g| g.is_grouped_turn_prefilling()) {
+                let indices: Vec<_> = grouped
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| g.is_grouped_turn_prefilling())
+                    .map(|(i, _)| i)
+                    .collect();
+                let expected: Vec<_> = indices
+                    .iter()
+                    .map(|&i| serial[i].step_grouped_prefill_chunk(|| false))
+                    .collect();
+                let mut refs: Vec<_> = grouped
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(i, _)| indices.contains(i))
+                    .map(|(_, g)| g)
+                    .collect();
+                let actual = step_grouped_prefill(&mut refs, |_| false).unwrap();
+                pair_calls += usize::from(actual.dispatched == 2);
+                assert_eq!(expected, actual.outcomes);
+                for i in 0..2 {
+                    assert_eq!(
+                        grouped[i].session().committed_ids(),
+                        serial[i].session().committed_ids()
+                    );
+                    assert_eq!(
+                        state_bytes(grouped[i].session()),
+                        state_bytes(serial[i].session())
+                    );
+                    assert_eq!(
+                        grouped[i].session().saved_prefixes().len(),
+                        serial[i].session().saved_prefixes().len()
+                    );
+                    if let Some(a) = grouped[i].session().last_logits() {
+                        assert_eq!(
+                            max_abs_diff(
+                                a.values,
+                                serial[i].session().last_logits().unwrap().values
+                            ),
+                            0.0
+                        );
+                    }
+                }
+            }
+            assert!(pair_calls > 0);
+            for i in 0..2 {
+                let mut a = triblespace::core::blob::MemoryBlobStore::new();
+                let mut b = triblespace::core::blob::MemoryBlobStore::new();
+                let a = grouped[i]
+                    .session()
+                    .export_prefix_stack(&mut a, 64)
+                    .unwrap();
+                let b = serial[i].session().export_prefix_stack(&mut b, 64).unwrap();
+                assert_eq!(a.tokens, b.tokens);
+                for (x, y) in a.boundaries.iter().zip(&b.boundaries) {
+                    assert_eq!(x.position, y.position);
+                    assert_eq!(x.last_logits, y.last_logits);
+                    use super::super::super::session::PrefixLayer;
+                    for (x, y) in x.layers.iter().zip(&y.layers) {
+                        match (x, y) {
+                            (PrefixLayer::Stateless, PrefixLayer::Stateless) => {}
+                            (
+                                PrefixLayer::Mamba {
+                                    position: a,
+                                    conv: b,
+                                    recurrent: c,
+                                },
+                                PrefixLayer::Mamba {
+                                    position: x,
+                                    conv: y,
+                                    recurrent: z,
+                                },
+                            ) => {
+                                assert_eq!(a, x);
+                                assert_eq!(b, y);
+                                assert_eq!(c, z);
+                            }
+                            (PrefixLayer::Attention(a), PrefixLayer::Attention(b)) => {
+                                assert_eq!(a.len(), b.len());
+                                for (a, b) in a.iter().zip(b) {
+                                    assert_eq!(a.start, b.start);
+                                    assert_eq!(a.rows, b.rows);
+                                    assert_eq!(a.keys, b.keys);
+                                    assert_eq!(a.values, b.values);
+                                }
+                            }
+                            _ => panic!("checkpoint kind mismatch"),
+                        }
+                    }
+                }
+            }
+            for gs in [&mut serial, &mut grouped] {
+                while gs.iter().any(|g| g.is_grouped_turn_ready_to_decode()) {
+                    let mut steps: Vec<_> = gs
+                        .iter_mut()
+                        .filter_map(Generator::as_grouped_step)
+                        .collect();
+                    step_grouped(&mut steps, |_| false).unwrap();
+                }
+            }
+            for i in 0..2 {
+                let a = grouped[i].take_grouped_turn_output().unwrap();
+                let b = serial[i].take_grouped_turn_output().unwrap();
+                assert_exact_turn_parity("paired prefill", &a, &b, &grouped[i], &serial[i]);
+            }
+            println!(
+                "PAIRED_GENERATOR_PARITY {}",
+                json!({"lengths":[a_len,b_len],"paired_calls":pair_calls,"max_abs_diff":0.0,"state_bytes_equal":true,"sealed_hashes_equal":true})
+            );
+        }
+        // Cancelling one member between chunks leaves the healthy peer on N=1.
+        let h = text_history("pair", &"cancel ".repeat(40));
+        let mut a = make_generator(&fixture.model, fixture.limits);
+        let mut b = make_generator(&fixture.model, fixture.limits);
+        for g in [&mut a, &mut b] {
+            g.start_grouped_turn_chunked(&h, options, 64, || false)
+                .unwrap();
+        }
+        let out = step_grouped_prefill(&mut [&mut a, &mut b], |i| i == 0).unwrap();
+        assert_eq!(out.dispatched, 1);
+        assert!(a.session().committed_ids().is_empty());
+        assert!(matches!(
+            a.take_grouped_turn_output().unwrap().completion.stop,
+            StopReason::Cancelled
+        ));
+        assert_eq!(b.session().committed_ids().len(), 64);
+        b.cancel_grouped_turn();
+        // Admission rejects arithmetic overflow; turn startup separately rejects
+        // a prompt exceeding capacity without sacrificing the healthy peer.
+        let mut a = make_generator(&fixture.model, fixture.limits);
+        let mut b = make_generator(&fixture.model, fixture.limits);
+        assert!(
+            a.preflight(
+                &h,
+                TurnOptions {
+                    max_new_tokens: usize::MAX,
+                    ..options
+                }
+            )
+            .is_err()
+        );
+        let oversized = text_history("pair", &"x".repeat(4096));
+        a.start_grouped_turn_chunked(&oversized, options, 64, || false)
+            .unwrap();
+        b.start_grouped_turn_chunked(&h, options, 64, || false)
+            .unwrap();
+        let out = step_grouped_prefill(&mut [&mut a, &mut b], |_| false).unwrap();
+        assert_eq!(out.dispatched, 1);
+        assert!(matches!(
+            a.take_grouped_turn_output().unwrap().completion.stop,
+            StopReason::Error(_)
+        ));
+        assert_eq!(b.session().committed_ids().len(), 64);
+        b.cancel_grouped_turn();
+        let mut a = make_generator(&fixture.model, fixture.limits);
+        let mut b = make_generator(&fixture.model, fixture.limits);
+        for g in [&mut a, &mut b] {
+            g.start_grouped_turn_chunked(&h, options, 64, || false)
+                .unwrap();
+        }
+        // Count and model validation leave both queued turns untouched.
+        {
+            let other = build_hybrid_generator_model(2048);
+            let mut foreign = make_generator(&other.model, other.limits);
+            foreign
+                .start_grouped_turn_chunked(&h, options, 64, || false)
+                .unwrap();
+            assert!(step_grouped_prefill(&mut [&mut a, &mut b, &mut foreign], |_| false).is_err());
+            assert!(step_grouped_prefill(&mut [&mut a, &mut foreign], |_| false).is_err());
+            assert!(a.is_grouped_turn_prefilling() && foreign.is_grouped_turn_prefilling());
+            assert!(
+                a.session().committed_ids().is_empty()
+                    && foreign.session().committed_ids().is_empty()
+            );
+        }
+        // A failure after a layer cannot publish either member's staged state.
+        inject_error_after_layer(a.session_mut(), 1);
+        let out = step_grouped_prefill(&mut [&mut a, &mut b], |_| false).unwrap();
+        assert_eq!(out.dispatched, 0);
+        for g in [&mut a, &mut b] {
+            let out = g.take_grouped_turn_output().unwrap();
+            assert!(matches!(out.completion.stop, StopReason::Error(_)));
+            assert_eq!(out.session_status, Status::Poisoned);
+            assert!(g.session().committed_ids().is_empty());
+            assert!(g.session().saved_prefixes().is_empty());
+        }
+        assert!(Session::from_device_model(fixture.model.clone(), fixture.limits).is_err());
     }
 }

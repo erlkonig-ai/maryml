@@ -1241,6 +1241,13 @@ pub(in crate::models::nemotron_h) fn state_bytes<S: BlobStoreGet>(
     })
 }
 
+pub(in crate::models::nemotron_h) fn inject_error_after_layer<S>(
+    session: &mut Session<S>,
+    layer: usize,
+) {
+    session.fault = Some(Fault::AfterLayer(layer));
+}
+
 pub(in crate::models::nemotron_h) fn inject_nan_before_layer<S>(
     session: &mut Session<S>,
     layer: usize,
