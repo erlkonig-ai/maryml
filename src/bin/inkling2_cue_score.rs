@@ -18,6 +18,9 @@ const SYSTEM: &str = "Report the side of the object named in the latest instruct
 const SIDES: [&str; 2] = ["left", "right"];
 const COLORS: [&str; 2] = ["red", "blue"];
 
+#[path = "inkling2_cue_score/two_view.rs"]
+mod two_view;
+
 fn fixture(swapped: bool) -> RgbImage {
     // Entire objects are translated, retaining shape, colour and vertical position.
     RgbImage::from_fn(320, 200, |x, y| {
@@ -109,8 +112,8 @@ fn main() -> Result<()> {
         args.len() >= 5
             && args[5..]
                 .iter()
-                .all(|s| s == "--preflight" || s == "--two-passes"),
-        "usage: inkling2_cue_score PILE COLLECTION ROOT OUTPUT_DIR [--preflight] [--two-passes]"
+                .all(|s| s == "--preflight" || s == "--two-passes" || s == "--two-view"),
+        "usage: inkling2_cue_score PILE COLLECTION ROOT OUTPUT_DIR [--preflight] [--two-passes | --two-view]"
     );
     ensure!(
         std::env::var_os("MINI_PROFILE").is_none(),
@@ -147,6 +150,20 @@ fn main() -> Result<()> {
         count += 1;
     }
     let g = Geometry::of(&cfg.vision_config).map_err(|e| anyhow!(e))?;
+    if args[5..].iter().any(|s| s == "--two-view") {
+        ensure!(
+            !args[5..].iter().any(|s| s == "--two-passes"),
+            "two-view uses three passes"
+        );
+        return two_view::run(
+            root,
+            codec,
+            g,
+            output,
+            count,
+            args[5..].iter().any(|s| s == "--preflight"),
+        );
+    }
     let rgbs = [fixture(false), fixture(true)];
     let images = [image(g, &rgbs[0])?, image(g, &rgbs[1])?];
     let parts = [
