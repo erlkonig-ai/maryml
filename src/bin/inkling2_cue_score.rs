@@ -106,8 +106,11 @@ fn score(base: &MiniSession, initial: &Logits, ids: &[u32]) -> Result<Vec<f64>> 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     ensure!(
-        args.len() == 5 || (args.len() == 6 && args[5] == "--preflight"),
-        "usage: inkling2_cue_score PILE COLLECTION ROOT OUTPUT_DIR [--preflight]"
+        args.len() >= 5
+            && args[5..]
+                .iter()
+                .all(|s| s == "--preflight" || s == "--two-passes"),
+        "usage: inkling2_cue_score PILE COLLECTION ROOT OUTPUT_DIR [--preflight] [--two-passes]"
     );
     ensure!(
         std::env::var_os("MINI_PROFILE").is_none(),
@@ -188,7 +191,7 @@ fn main() -> Result<()> {
         "PREFLIGHT_OK tensors={count} prompts={} answer_ids={answers:?} zero_cuda=true",
         manifest.len()
     );
-    if args.len() == 6 {
+    if args[5..].iter().any(|s| s == "--preflight") {
         return Ok(());
     }
     println!("FRAMING conditional scoring only; no sampling; fixed fixture history; text-answer header forced; content and complete reply scores both reported; ordinary mixed-image append API; same precision as source model");
@@ -196,7 +199,12 @@ fn main() -> Result<()> {
     let features = model.project_images(&images)?;
     ensure!(features.len() == 2, "feature count");
     let mut rows = 0;
-    for passes in [1, 3] {
+    let depths: &[usize] = if args[5..].iter().any(|s| s == "--two-passes") {
+        &[2]
+    } else {
+        &[1, 3]
+    };
+    for &passes in depths {
         model.timing_passes(passes);
         let shared = Arc::new(model);
         for layout in 0..2 {
@@ -235,7 +243,7 @@ fn main() -> Result<()> {
         }
         model = Arc::try_unwrap(shared).map_err(|_| anyhow!("outstanding model owner"))?;
     }
-    ensure!(rows == 24, "row count");
+    ensure!(rows == 12 * depths.len(), "row count");
     println!("SCORING_COMPLETE rows={rows} sampled_tokens=0");
     Ok(())
 }

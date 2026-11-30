@@ -588,7 +588,7 @@ impl MiniModel {
     /// Measurement only: change depth with exclusive ownership, before creating caches.
     #[cfg(feature = "mini-gaze-bench")]
     pub fn timing_passes(&mut self, passes: usize) {
-        assert!(passes == 1 || passes == 3);
+        assert!((1..=3).contains(&passes));
         self.cfg.text_config.loop_config.num_passes = passes;
         self.core.passes = passes;
     }

@@ -269,8 +269,11 @@ fn preflight(root: &MiniRoot) -> Result<Inkling2LoopConfig> {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     ensure!(
-        args.len() >= 4,
-        "usage: inkling2_gaze_latency PILE COLLECTION ROOT [--preflight]"
+        args.len() >= 4
+            && args[4..]
+                .iter()
+                .all(|s| s == "--preflight" || s == "--two-passes"),
+        "usage: inkling2_gaze_latency PILE COLLECTION ROOT [--preflight] [--two-passes]"
     );
     ensure!(
         std::env::var_os("MINI_PROFILE").is_none(),
@@ -293,12 +296,20 @@ fn main() -> Result<()> {
     sync();
     println!("BIND_MS {:.6}", ms(t));
     let mut previous: BTreeMap<(u32, u32, usize), Vec<f32>> = BTreeMap::new();
-    for passes in [1, 3] {
+    // A bounded extension of the original matrix, using identical timers.
+    let two_passes = args[4..].iter().any(|s| s == "--two-passes");
+    let depths: &[usize] = if two_passes { &[2] } else { &[1, 3] };
+    let sizes: &[(u32, u32)] = if two_passes {
+        &[(320, 200)]
+    } else {
+        &[(320, 200), (448, 252), (640, 360), (1280, 720)]
+    };
+    for &passes in depths {
         model.timing_passes(passes);
         let shared = Arc::new(model);
         for prior in [0, 1000] {
             let base = seed(&shared, prior)?;
-            for (w, h) in [(320, 200), (448, 252), (640, 360), (1280, 720)] {
+            for &(w, h) in sizes {
                 let source = if w == 448 {
                     synthetic(1280, 720, false)
                 } else {
@@ -422,8 +433,8 @@ fn main() -> Result<()> {
                 let key = (w, h, prior);
                 if passes == 1 {
                     previous.insert(key, baseline.logits);
-                } else {
-                    let d = diff(&previous[&key], &baseline.logits);
+                } else if let Some(previous) = previous.get(&key) {
+                    let d = diff(previous, &baseline.logits);
                     ensure!(d > 0., "depth non-vacuity");
                     println!("CONTROL_DEPTH {w}x{h} prior={prior} fixed_logits_max_abs={d} finite=true {LABEL}");
                 }
