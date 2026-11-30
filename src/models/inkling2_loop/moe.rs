@@ -103,8 +103,10 @@ const CUBE: u32 = 256;
 
 /// One projection of every expert of a layer, stacked `[E, n, k]`.
 pub(super) enum Stack {
-    /// NVFP4: codes `[E * n, k / 2]` bytes, E4M3 scales `[E * n, k / 16]`,
-    /// and each expert's second-level scale `[E]` f32. `off` is `[2E]` u64:
+    /// NVFP4: codes `E` planes of `[n, k / 2]` bytes, E4M3 scales `E` planes
+    /// of `[n, k / 16]`, each plane in MMA-fragment order
+    /// ([`crate::models::inkling::fp4gemm::swizzle_b_codes`]), and each
+    /// expert's second-level scale `[E]` f32. `off` is `[2E]` u64:
     /// expert `e`'s first code byte and first scale byte, the table
     /// [`fp4_linear_grouped_planes_launch_as`] reads.
     Nvfp4 { codes: Handle, scales: Handle, scale2: Handle, off: Handle },
@@ -622,7 +624,7 @@ impl Bank {
         let e = self.experts;
         fp4_linear_grouped_planes_launch_as::<f32, cubecl::cuda::CudaRuntime>(
             client,
-            false,
+            true,
             codes,
             scales,
             (wc, e * p.n * p.k / 2),
@@ -663,7 +665,65 @@ fn scale_rows(client: &Client, w: &Handle, alpha: &Handle, m: usize) -> Handle {
     out
 }
 
-/// Bind helpers: one projection's stack from per-expert host bytes.
+/// One NVFP4 projection's planes, permuted on the device from row order into
+/// the order the grouped GEMM's B fragments read them in: the same bytes in
+/// the layout of [`crate::models::inkling::fp4gemm::swizzle_b_codes`] and
+/// `swizzle_b_scales`, a whole stack of `[n, k]` planes in one launch. `words`
+/// is a plane's 32-bit words (`n * k / 8` codes, `n * k / 64` scales) and
+/// `row_words` those of one weight row of one 64-wide `k` tile (8 codes, 1
+/// scales).
+#[cube(launch_unchecked)]
+fn fragment_order(
+    src: &Array<u32>,
+    dst: &mut Array<u32>,
+    words: u32,
+    k_tiles: u32,
+    #[comptime] row_words: u32,
+) {
+    let p = ABSOLUTE_POS as u32;
+    if p < dst.len() as u32 {
+        let plane = p / words;
+        let at = p % words;
+        let block = comptime!(8 * row_words);
+        let tile = at / block;
+        let o = at % block;
+        // four words of a row per load, 32 words (the whole warp) a load
+        let per = comptime!(if row_words == 8 { 4u32 } else { 1u32 });
+        let load = o / (8u32 * per);
+        let lane = o % (8u32 * per);
+        let row = (tile / k_tiles) * 8u32 + lane / per;
+        let word = load * per + lane % per;
+        dst[p as usize] = src[(plane * words + (row * k_tiles + tile % k_tiles) * row_words + word) as usize];
+    }
+}
+
+/// `bytes` (`planes` of `[n, k]`, `per_word` weights to a 32-bit word: 8 for
+/// E2M1 codes, 64 for E4M3 scales of 16) on the device in fragment order.
+fn fragment_ordered(client: &Client, bytes: &[u8], planes: usize, n: usize, k: usize, per_word: usize) -> Handle {
+    assert!(n % 8 == 0 && k % 64 == 0, "[{n}, {k}] is not whole fragments");
+    let words = n * k / per_word;
+    assert_eq!(bytes.len(), planes * words * 4);
+    let total = planes * words;
+    assert!(total <= u32::MAX as usize, "{total} words are past the 32-bit index");
+    let src = client.create_from_slice(bytes);
+    let dst = client.empty(bytes.len());
+    unsafe {
+        fragment_order::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+            client,
+            CubeCount::Static(total.div_ceil(CUBE as usize).div_ceil(1 << 12) as u32, 1 << 12, 1),
+            CubeDim::new_1d(CUBE),
+            ArrayArg::from_raw_parts(src, total),
+            ArrayArg::from_raw_parts(dst.clone(), total),
+            words as u32,
+            (k / 64) as u32,
+            (64 / per_word) as u32,
+        );
+    }
+    dst
+}
+
+/// Bind helpers: one projection's stack from per-expert host bytes, in row
+/// order.
 pub(super) fn nvfp4_proj(client: &Client, codes: &[u8], scales: &[u8], scale2: Vec<f32>, n: usize, k: usize) -> Proj {
     let experts = scale2.len();
     assert_eq!(codes.len(), experts * n * k / 2);
@@ -671,8 +731,8 @@ pub(super) fn nvfp4_proj(client: &Client, codes: &[u8], scales: &[u8], scale2: V
     let off: Vec<u64> = (0..experts).flat_map(|e| [(e * n * k / 2) as u64, (e * n * k / GROUP) as u64]).collect();
     Proj {
         stack: Stack::Nvfp4 {
-            codes: client.create_from_slice(codes),
-            scales: client.create_from_slice(scales),
+            codes: fragment_ordered(client, codes, experts, n, k, 8),
+            scales: fragment_ordered(client, scales, experts, n, k, 64),
             scale2: client.create_from_slice(f32::as_bytes(&scale2)),
             off: client.create_from_slice(u64::as_bytes(&off)),
         },
@@ -1236,6 +1296,26 @@ mod tests {
         assert_eq!(bad, 0);
     }
 
+    /// The device permutation against the host one, per plane, byte for byte.
+    #[test]
+    fn the_stack_is_in_fragment_order() {
+        use crate::models::inkling::fp4gemm::{swizzle_b_codes, swizzle_b_scales};
+        let client = client_of(&Tensor::<Bk, 1>::zeros([1], &dev()));
+        let mut r = Rng(0x5172);
+        for (e, n, k) in [(1, 8, 64), (3, 24, 128), (5, 1152, 256), (2, 256, 1152)] {
+            let codes: Vec<u8> = (0..e * n * k / 2).map(|_| r.byte()).collect();
+            let scales: Vec<u8> = (0..e * n * k / GROUP).map(|_| r.byte()).collect();
+            let p = nvfp4_proj(&client, &codes, &scales, vec![1.0; e], n, k);
+            let Stack::Nvfp4 { codes: c, scales: s, .. } = &p.stack else { unreachable!() };
+            let read = |h: &Handle| client.read_one(h.clone()).expect("read").to_vec();
+            let want_c: Vec<u8> = codes.chunks(n * k / 2).flat_map(|x| swizzle_b_codes(x, n, k)).collect();
+            let want_s: Vec<u8> = scales.chunks(n * k / GROUP).flat_map(|x| swizzle_b_scales(x, n, k)).collect();
+            assert!(read(c) == want_c, "codes of {e} planes of [{n}, {k}]");
+            assert!(read(s) == want_s, "scales of {e} planes of [{n}, {k}]");
+            assert!(want_c != codes && (e * n * k == 512 || want_s != scales), "the order is the row order: the check sees nothing");
+        }
+    }
+
     /// Expert `e` of `p` against `x`, alone: the dense GEMM on the expert's
     /// slice of the stacked weights.
     fn linear(b: &Bank, p: &Proj, e: usize, x: Tensor<Bk, 2>) -> Tensor<Bk, 2> {
@@ -1245,9 +1325,17 @@ mod tests {
         };
         match &p.stack {
             Stack::Nvfp4 { codes, scales, scale2, .. } => {
+                // back to row order, which the one-expert GEMM reads
+                use crate::models::inkling::fp4gemm::{unswizzle_b_codes_into, unswizzle_b_scales_into};
+                let client = b.client();
+                let rows = |h: Handle, per: usize, undo: fn(&[u8], &mut [u8], usize, usize)| {
+                    let mut out = vec![0u8; per];
+                    undo(&client.read_one(slice(&h, per)).expect("read"), &mut out, p.n, p.k);
+                    client.create_from_slice(&out)
+                };
                 let w = PackedW {
-                    codes: slice(codes, p.n * p.k / 2),
-                    scales: slice(scales, p.n * p.k / GROUP),
+                    codes: rows(codes.clone(), p.n * p.k / 2, unswizzle_b_codes_into),
+                    scales: rows(scales.clone(), p.n * p.k / GROUP, unswizzle_b_scales_into),
                     n: p.n,
                     k: p.k,
                     scale2: f32s_of(&b.client(), scale2)[e],
