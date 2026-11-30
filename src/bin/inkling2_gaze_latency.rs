@@ -1,13 +1,13 @@
 //! Fixed-input latency only. No sampling, conversations, or gaze-accuracy claim.
 //! `--preflight` validates every expected tensor without creating a CUDA device.
 use anyhow::{anyhow, ensure, Result};
+use burn::backend::cuda::CudaDevice as Dev;
 use burn::tensor::{backend::Backend, Tensor, TensorData};
 use image::{codecs::jpeg::JpegEncoder, ImageEncoder, RgbImage};
 use mary::model_collection::parse_collection_handle;
 use mary::models::inkling::seam::Bk;
 use mary::models::inkling2_loop::pile::MiniRoot;
 use mary::models::inkling2_loop::session::{MiniModel, MiniSession};
-use mary::models::inkling2_loop::sliding::Dev;
 use mary::models::inkling2_loop::vision::VisionTower;
 use mary::models::inkling2_loop::vision_input::{
     preprocess, Geometry, ImageTokens, Pixels, Raster,
