@@ -327,10 +327,15 @@ fn run(a: &Args) -> anyhow::Result<()> {
                         "nonfinite body state"
                     );
                     let end = now();
-                    ensure!(
-                        end >= t && end - t < 0.1,
-                        "state timing outside 100 ms budget or wall clock stepped"
-                    );
+                    ensure!(end >= t, "wall clock stepped backwards around a state read");
+                    // The pose is stamped with soma's own encoder-read time
+                    // (`joints.t`), so a slow round trip is a late sample, not a
+                    // wrong one. Over a real network (the Wireless on Wi-Fi) some
+                    // reads take longer than 100 ms: skip such a sample rather
+                    // than stop the reflex, and keep reading.
+                    if end - t >= 0.1 {
+                        continue;
+                    }
                     let mut data = shared.lock().unwrap();
                     let measured = state.joints.t;
                     ensure!(
