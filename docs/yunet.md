@@ -85,10 +85,13 @@ this measures a warm fixed-shape workload, not accuracy over a video sequence.
 For kernel-only measurements, build with `yunet-profile` instead of
 `yunet-probe`. This adds NVTX ranges around the synchronized resident-input frames.
 Run the same probe under `nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none`,
-export its report as SQLite, then use `scripts/yunet-profile.py`. That script sums
-CUDA activity durations inside each frame range and reports median/p95. It reads
-profiler timestamps only. It does not execute model arithmetic. Profiler-enabled
-wall time is not the unprofiled end-to-end timing.
+then read `nsys stats --report nvtx_gpu_proj_sum` on its report. That gives, per
+`yunet_device_frame` range, the GPU span from the first to the last device activity,
+which includes any gaps between kernels and so bounds the summed kernel time from
+above. The kernel figures below were taken with a small trace reader that summed
+CUDA activity durations inside each range instead; it stays on the branch
+`lane/yunet-gaze-20261130` (commit c9dd64e4, `scripts/yunet-profile.py`) and is not
+part of main. Profiler-enabled wall time is not the unprofiled end-to-end timing.
 
 Upstream repository HEAD observed on 30 November 2026:
 `48b10fa505aeb51fbd127fc60a5c660040e823b7`. The importer pins file bytes rather
