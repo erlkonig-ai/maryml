@@ -58,6 +58,23 @@ impl CudaReconstructedScorer4096 {
             score_kernel: RawCudaKernel::new("reconstructed_cosines_4096", SOURCE, CubeDim::new_1d(1)) })
     }
 
+    /// Upload one cached BF16 [1,4096] query without changing its values.
+    /// Preparation uses this scorer's existing device/client; normalization,
+    /// rotation and validation still run through `prepare` on that device.
+    pub fn prepare_bf16_bytes(&self, bytes: &[u8]) -> Result<CudaPreparedQuery4096, Error> {
+        if bytes.len() != DIMENSION * 2 {
+            return Err(Error::new("cached query requires 8192 BF16 bytes"));
+        }
+        let handle = self.client.create_from_slice(bytes);
+        let input = CubeTensor::new_contiguous(
+            self.client.clone(),
+            self.device.clone(),
+            [1, DIMENSION].as_slice().into(),
+            handle,
+            DType::BF16,
+        );
+        self.prepare(&input)
+    }
     fn check_device(&self, client: &ComputeClient<CudaRuntime>, device: &CudaDevice) -> Result<(), Error> {
         if device != &self.device || !std::ptr::eq(client.properties(), self.client.properties()) {
             return Err(Error::new("NVFP4 object has a different CUDA device/client"));
@@ -252,6 +269,45 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "requires exclusively reserved CUDA device"]
+    fn cached_bf16_upload_preserves_preparation_and_scoring() {
+        let scorer = CudaReconstructedScorer4096::new(CudaDevice { index: 0 }).unwrap();
+        assert!(scorer.prepare_bf16_bytes(&[]).is_err());
+        assert!(scorer.prepare_bf16_bytes(&[0; 8191]).is_err());
+        for values in patterns() {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let cached = scorer.prepare_bf16_bytes(&bytes).unwrap();
+            let direct = prepared(&scorer, &values);
+            assert_eq!(
+                scorer
+                    .client
+                    .read_one(cached.coordinates.clone())
+                    .unwrap()
+                    .to_vec(),
+                scorer
+                    .client
+                    .read_one(direct.coordinates.clone())
+                    .unwrap()
+                    .to_vec()
+            );
+            let rows = HostRows::new(&[QuantizedRow::quantize(&f32s(&values), 4096).unwrap()]);
+            let uploaded = scorer.upload(rows.view()).unwrap();
+            assert_eq!(
+                bits(
+                    &scorer
+                        .score(&cached, std::slice::from_ref(&uploaded))
+                        .unwrap()
+                ),
+                bits(&scorer.score(&direct, &[uploaded]).unwrap())
+            );
+        }
+        for invalid in [0x7f80u16, 0xff80, 0x7fc1] {
+            let mut bytes = vec![0; 8192];
+            bytes[..2].copy_from_slice(&invalid.to_le_bytes());
+            assert!(scorer.prepare_bf16_bytes(&bytes).is_err());
+        }
+    }
     #[test]
     fn geometry_and_eight_lane_rounding_are_pinned() {
         assert_eq!(row_bytes(0).unwrap(), (0, 0));
