@@ -458,3 +458,49 @@ fn session_gpu_grouped_prefill_unwind() {
     assert!(a.committed.is_empty() && b.committed.is_empty());
     assert!(a.reset().is_err() && b.reset().is_err());
 }
+
+#[test]
+#[ignore = "CUDA isolated per-arm memory measurement"]
+fn session_gpu_grouped_prefill_memory() {
+    let grouped = std::env::var("PREFILL_GROUPED").unwrap() == "1";
+    let reverse = std::env::var("PREFILL_REVERSE").unwrap() == "1";
+    let peer = std::env::var("PREFILL_PEER").unwrap() == "1";
+    let asymmetric = std::env::var("PREFILL_ASYMMETRIC").unwrap() == "1";
+    let before = available_kib();
+    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = running.clone();
+    let sampler = std::thread::spawn(move || {
+        let mut minimum = before;
+        while flag.load(std::sync::atomic::Ordering::Relaxed) {
+            minimum = minimum.min(available_kib());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        minimum
+    });
+    let (snapshot, source, layers, config) =
+        seeded_hybrid_fixture(1024, RouterBiasProfile::Baseline);
+    let limits = fixture_limits(&config, 1024);
+    let first =
+        Session::from_snapshot(snapshot, source, &layers, CudaDevice { index: 0 }, limits).unwrap();
+    let model = first.device_model().clone();
+    drop(first);
+    let mut prompts = if asymmetric {
+        vec![prompt(768, 123), prompt(384, 999)]
+    } else {
+        vec![prompt(512, 123), prompt(512, 999)]
+    };
+    if reverse {
+        prompts.reverse();
+    }
+    let _warmup = trial(&model, limits, &prompts, grouped, peer);
+    let sample = trial(&model, limits, &prompts, grouped, peer);
+    drop(model);
+    running.store(false, std::sync::atomic::Ordering::Relaxed);
+    let minimum = sampler.join().unwrap();
+    println!(
+        "PREFILL_MEMORY {}",
+        json!({"grouped":grouped,"reverse":reverse,"peer":peer,
+        "asymmetric":asymmetric,"before_kib":before,"minimum_kib":minimum,"after_kib":available_kib(),
+        "host_available_peak_delta_kib":before.saturating_sub(minimum),"sample":sample})
+    );
+}
