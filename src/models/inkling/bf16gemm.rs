@@ -1629,11 +1629,16 @@ fn narrow_head() -> Option<Lane> {
 
 /// The order to walk for an `m`-row activation.
 ///
-/// Three regimes and two lists: m = 1 is a decode step and wants the gemv,
-/// m >= MTILE is a prefill and wants the tiled lane, and between them is the
-/// verify width, which wants neither. Returned by value because the walk only
-/// runs on a cache MISS -- once per distinct `(m, k, n)` in a process.
+/// Decode, narrow verification, medium rows and long prefill need different
+/// orders. Medium rows favor ordered MMA; the ordinary walk still checks its
+/// stage-K requirements and falls back when it declines. Returned by value:
+/// the walk runs only on a cache MISS, once per distinct `(m, k, n)` in a process.
 fn preference(m: usize) -> Vec<Lane> {
+    if (MTILE + 1..=4 * MTILE).contains(&m) {
+        let mut v = PREFERENCE.to_vec();
+        v.insert(0, Lane::OrderedDoubleMmaPk4);
+        return v;
+    }
     if !(2..MTILE).contains(&m) {
         return PREFERENCE.to_vec();
     }
@@ -2459,6 +2464,12 @@ mod tests {
         for &m in &[1usize, 2, 7] {
             cases.push((m, 1152, 2304, 16));
         }
+        // Medium-row dispatch boundaries, a narrow output, and a long-prefill control.
+        for &m in &[17usize, 40, 64, 65] {
+            cases.push((m, 2304, 24, 16));
+            cases.push((m, 192, 128, 16));
+        }
+        cases.push((512, 128, 128, 16));
         // Unaligned weight control (hand lane).
         for &m in &[2usize, 7] {
             cases.push((m, 64, 128, 4));

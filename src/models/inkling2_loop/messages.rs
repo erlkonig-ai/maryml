@@ -92,7 +92,10 @@ impl MessageQueries {
         core: usize,
         hidden: usize,
     ) -> Result<MessageQueries, String> {
-        for (name, t) in [("cross_pass_queries", queries), ("cross_pass_kv_queries", kv_queries)] {
+        for (name, t) in [
+            ("cross_pass_queries", queries),
+            ("cross_pass_kv_queries", kv_queries),
+        ] {
             if t.len() != 2 * core * hidden {
                 return Err(format!(
                     "{name}: {} values, want [2 * {core}, {hidden}] = {}",
@@ -152,7 +155,11 @@ pub fn read_messages(
             } else {
                 &partial[t * hidden..(t + 1) * hidden]
             };
-            unweighted_rms_norm(src, MESSAGE_NORM_EPS, &mut stacked[k * hidden..(k + 1) * hidden]);
+            unweighted_rms_norm(
+                src,
+                MESSAGE_NORM_EPS,
+                &mut stacked[k * hidden..(k + 1) * hidden],
+            );
         }
         for j in 0..4 {
             let q = &queries[j * hidden..(j + 1) * hidden];
@@ -231,18 +238,33 @@ impl MessageGate {
         precision: DownPrecision,
     ) -> Result<MessageGate, String> {
         if down.len() != rank * 2 * hidden {
-            return Err(format!("down: {} values, want [{rank}, {}]", down.len(), 2 * hidden));
+            return Err(format!(
+                "down: {} values, want [{rank}, {}]",
+                down.len(),
+                2 * hidden
+            ));
         }
         for (name, t) in [("forget", &forget), ("gain", &gain)] {
             if t.len() != hidden * rank {
-                return Err(format!("{name}: {} values, want [{hidden}, {rank}]", t.len()));
+                return Err(format!(
+                    "{name}: {} values, want [{hidden}, {rank}]",
+                    t.len()
+                ));
             }
         }
         let down = match precision {
             DownPrecision::Bf16 => down.into_iter().map(round_bf16).collect(),
             DownPrecision::F32 => down,
         };
-        Ok(MessageGate { hidden, rank, eps, precision, down, forget, gain })
+        Ok(MessageGate {
+            hidden,
+            rank,
+            eps,
+            precision,
+            down,
+            forget,
+            gain,
+        })
     }
 
     /// From the checkpoint's three BF16 tensors.
@@ -331,7 +353,9 @@ mod device {
         pub fn new(q: &MessageQueries, dev: &Dev) -> DeviceQueries {
             let h = q.hidden;
             let layers = (0..q.core)
-                .map(|l| Tensor::<Bk, 3>::from_data(TensorData::new(q.layer(l).to_vec(), [1, 4, h]), dev))
+                .map(|l| {
+                    Tensor::<Bk, 3>::from_data(TensorData::new(q.layer(l).to_vec(), [1, 4, h]), dev)
+                })
                 .collect();
             DeviceQueries { layers }
         }
@@ -344,7 +368,12 @@ mod device {
 
     /// `x / sqrt(mean(x^2) + eps)` over each row of `[t, H]`.
     fn unit_rms_rows(x: Tensor<Bk, 2>, eps: f64) -> Tensor<Bk, 2> {
-        let denom = x.clone().powf_scalar(2.0).mean_dim(1).add_scalar(eps).sqrt();
+        let denom = x
+            .clone()
+            .powf_scalar(2.0)
+            .mean_dim(1)
+            .add_scalar(eps)
+            .sqrt();
         x / denom
     }
 
@@ -369,7 +398,8 @@ mod device {
             all.push(partial);
             let keys = all.len();
             let stacked = Tensor::cat(all.into_iter().map(|b| b.reshape([t, 1, h])).collect(), 1);
-            let normed = unit_rms_rows(stacked.reshape([t * keys, h]), MESSAGE_NORM_EPS as f64).reshape([t, keys, h]);
+            let normed = unit_rms_rows(stacked.reshape([t * keys, h]), MESSAGE_NORM_EPS as f64)
+                .reshape([t, keys, h]);
             MessageSources { normed }
         }
 
@@ -380,7 +410,9 @@ mod device {
         /// matrix multiply: Burn's f32 matmul on this runtime is TF32, and the
         /// queries and normed states are f32 values upstream multiplies in f32.
         pub fn read(&self, queries: Tensor<Bk, 3>) -> Tensor<Bk, 3> {
-            if let Some(m) = crate::models::inkling2_loop::rows::read_messages(&self.normed, queries.clone()) {
+            if let Some(m) =
+                crate::models::inkling2_loop::rows::read_messages(&self.normed, queries.clone())
+            {
                 return m;
             }
             let [t, keys, h] = self.normed.dims();
@@ -388,7 +420,9 @@ mod device {
             let key = |k: usize| self.normed.clone().slice([0..t, k..k + 1, 0..h]); // [t, 1, H]
             // upstream: matmul, then `* scaling`, then a float32 softmax over the keys
             let logits = Tensor::cat(
-                (0..keys).map(|k| (key(k) * queries.clone()).sum_dim(2)).collect(), // each [t, 4, 1]
+                (0..keys)
+                    .map(|k| (key(k) * queries.clone()).sum_dim(2))
+                    .collect(), // each [t, 4, 1]
                 2,
             )
             .mul_scalar(scaling);
@@ -412,7 +446,7 @@ mod device {
         m.clone().slice([0..t, j..j + 1, 0..h]).reshape([t, h])
     }
 
-    /// One message gate on the device, as f32 matrix multiplies.
+    /// One message gate on the device, with f32 accumulators and outputs.
     ///
     /// Burn's f32 matmul on this runtime is TF32, and that is exact here under
     /// [`DownPrecision::Bf16`], the released model: every operand is a bf16
@@ -423,6 +457,9 @@ mod device {
     /// gain, up to summation order. Under [`DownPrecision::F32`] the operands
     /// are full f32 and the products are TF32's; nothing binds that lane.
     /// Forget and gain are one multiply against both, stacked.
+    /// BF16-valued release weights stay BF16 on the device. Short calls use
+    /// the row GEMV; longer calls use the shared BF16 linear dispatch. Neither
+    /// changes the f32 accumulation or forget/gain output precision.
     pub struct DeviceGate {
         pub hidden: usize,
         pub rank: usize,
@@ -437,11 +474,32 @@ mod device {
     impl DeviceGate {
         pub fn new(g: &MessageGate, dev: &Dev) -> DeviceGate {
             let (h, r) = (g.hidden, g.rank);
-            let down = Tensor::<Bk, 2>::from_data(TensorData::new(g.down.clone(), [r, 2 * h]), dev).transpose();
+            let down = Tensor::<Bk, 2>::from_data(TensorData::new(g.down.clone(), [r, 2 * h]), dev);
+            let narrow = g.precision == DownPrecision::Bf16;
+            let down = if narrow {
+                down.cast(burn::tensor::FloatDType::BF16)
+            } else {
+                down
+            };
             let mut fg = g.forget.clone();
             fg.extend_from_slice(&g.gain);
-            let fg = Tensor::<Bk, 2>::from_data(TensorData::new(fg, [2 * h, r]), dev).transpose();
-            DeviceGate { hidden: h, rank: r, eps: g.eps as f64, precision: g.precision, down_t: down, forget_gain_t: fg }
+            // The release stores forget/gain as BF16, though their arithmetic
+            // is f32. Preserve full-f32 callers: DownPrecision governs only down.
+            let narrow_fg = narrow && fg.iter().all(|v| half::bf16::from_f32(*v).to_f32() == *v);
+            let fg = Tensor::<Bk, 2>::from_data(TensorData::new(fg, [2 * h, r]), dev);
+            let fg = if narrow_fg {
+                fg.cast(burn::tensor::FloatDType::BF16)
+            } else {
+                fg
+            };
+            DeviceGate {
+                hidden: h,
+                rank: r,
+                eps: g.eps as f64,
+                precision: g.precision,
+                down_t: down.transpose(),
+                forget_gain_t: fg.transpose(),
+            }
         }
 
         /// `a @ w` for one of the gate's projections, and whether the
@@ -453,6 +511,14 @@ mod device {
                 if let Some(y) = crate::models::inkling2_loop::rows::gemv(a.clone(), w) {
                     return (y, true);
                 }
+                if w.dtype() == burn::tensor::DType::BF16 {
+                    use crate::models::inkling::{
+                        bf16gemm::Bf16W, burn::linear_bf16, seam::handle_of_any,
+                    };
+                    let [k, n] = w.dims();
+                    let (h, _) = handle_of_any(w.clone().transpose());
+                    return (linear_bf16(a, &Bf16W { h, k, n, align: 16 }), false);
+                }
             }
             (a.matmul(w.clone()), false)
         }
@@ -462,23 +528,35 @@ mod device {
         pub fn apply(&self, hidden_states: Tensor<Bk, 2>, message: Tensor<Bk, 2>) -> Tensor<Bk, 2> {
             let [t, h] = hidden_states.dims();
             assert_eq!(h, self.hidden);
-            assert_eq!(message.dims(), [t, h], "a gate's message is [t, H] like its hidden states");
+            assert_eq!(
+                message.dims(),
+                [t, h],
+                "a gate's message is [t, H] like its hidden states"
+            );
             use crate::models::inkling2_loop::rows;
             let bf = self.precision == DownPrecision::Bf16;
             let x = match rows::gate_input(hidden_states.clone(), message.clone(), self.eps, bf) {
                 Some(x) => x,
                 None => {
                     let x = Tensor::cat(
-                        vec![unit_rms_rows(hidden_states.clone(), self.eps), unit_rms_rows(message.clone(), self.eps)],
+                        vec![
+                            unit_rms_rows(hidden_states.clone(), self.eps),
+                            unit_rms_rows(message.clone(), self.eps),
+                        ],
                         1,
                     );
                     if bf { round_bf16_dev(x) } else { x }
                 }
             };
             let d = self.project(x, &self.down_t).0;
-            let d = if bf { rows::round_to_bf16(d.clone()).unwrap_or_else(|| round_bf16_dev(d)) } else { d };
+            let d = if bf {
+                rows::round_to_bf16(d.clone()).unwrap_or_else(|| round_bf16_dev(d))
+            } else {
+                d
+            };
             let fg = self.project(d, &self.forget_gain_t).0;
-            if let Some(out) = rows::gate_output(fg.clone(), hidden_states.clone(), message.clone()) {
+            if let Some(out) = rows::gate_output(fg.clone(), hidden_states.clone(), message.clone())
+            {
                 return out;
             }
             let f = fg.clone().slice([0..t, 0..h]);
@@ -487,8 +565,8 @@ mod device {
         }
     }
 
-    /// The gate projections' dispatch at the GEMV's row limit: 1, 16 and 17
-    /// rows, each precision. Says which path ran, holds it against Burn's
+    /// The gate projections across the GEMV and medium-row dispatch boundaries,
+    /// at each precision. Says which path ran, holds it against Burn's
     /// matmul on the same operands, and the whole gate against the host gate.
     #[cfg(test)]
     mod dispatch {
@@ -503,7 +581,10 @@ mod device {
             assert_eq!(got.len(), want.len());
             assert!(got.iter().all(|v| v.is_finite()), "a non-finite output");
             let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
-            got.iter().zip(want).fold(0f32, |m, (g, w)| m.max((g - w).abs())) / peak
+            got.iter()
+                .zip(want)
+                .fold(0f32, |m, (g, w)| m.max((g - w).abs()))
+                / peak
         }
 
         #[test]
@@ -523,28 +604,59 @@ mod device {
             let gain: Vec<f32> = (0..h * r).map(|_| b(rnd(0.1))).collect();
             for precision in [DownPrecision::Bf16, DownPrecision::F32] {
                 let bf = precision == DownPrecision::Bf16;
-                let g = MessageGate::new(down.clone(), forget.clone(), gain.clone(), h, r, 1e-6, precision).unwrap();
+                let g = MessageGate::new(
+                    down.clone(),
+                    forget.clone(),
+                    gain.clone(),
+                    h,
+                    r,
+                    1e-6,
+                    precision,
+                )
+                .unwrap();
                 let dg = DeviceGate::new(&g, &dev);
-                for t in [1, GEMV_MAX_ROWS, GEMV_MAX_ROWS + 1] {
+                for t in [1, GEMV_MAX_ROWS, GEMV_MAX_ROWS + 1, 40, 64, 65] {
                     let want_gemv = bf && t <= GEMV_MAX_ROWS;
                     // operands as the gate hands them on: bf16 values on the released lane
-                    let x: Vec<f32> = (0..t * 2 * h).map(|_| if bf { b(rnd(1.0)) } else { rnd(1.0) }).collect();
-                    let dv: Vec<f32> = (0..t * r).map(|_| if bf { b(rnd(4.0)) } else { rnd(4.0) }).collect();
+                    let x: Vec<f32> = (0..t * 2 * h)
+                        .map(|_| if bf { b(rnd(1.0)) } else { rnd(1.0) })
+                        .collect();
+                    let dv: Vec<f32> = (0..t * r)
+                        .map(|_| if bf { b(rnd(4.0)) } else { rnd(4.0) })
+                        .collect();
                     for (name, a, w) in [
-                        ("down", Tensor::<Bk, 2>::from_data(TensorData::new(x, [t, 2 * h]), &dev), &dg.down_t),
-                        ("forget/gain", Tensor::<Bk, 2>::from_data(TensorData::new(dv, [t, r]), &dev), &dg.forget_gain_t),
+                        (
+                            "down",
+                            Tensor::<Bk, 2>::from_data(TensorData::new(x, [t, 2 * h]), &dev),
+                            &dg.down_t,
+                        ),
+                        (
+                            "forget/gain",
+                            Tensor::<Bk, 2>::from_data(TensorData::new(dv, [t, r]), &dev),
+                            &dg.forget_gain_t,
+                        ),
                     ] {
                         let (y, gemv) = dg.project(a.clone(), w);
-                        let e = rel_err(&host(y), &host(a.matmul(w.clone())));
-                        eprintln!("{precision:?} {name} {t} rows: {} path, rel err vs Burn matmul {e:e}", if gemv { "gemv" } else { "matmul" });
-                        assert_eq!(gemv, want_gemv, "{precision:?} {name} {t} rows took the wrong path");
+                        let e = rel_err(
+                            &host(y),
+                            &host(a.matmul(w.clone().cast(burn::tensor::FloatDType::F32))),
+                        );
+                        eprintln!(
+                            "{precision:?} {name} {t} rows: {} path, rel err vs Burn matmul {e:e}",
+                            if gemv { "gemv" } else { "matmul" }
+                        );
+                        assert_eq!(
+                            gemv, want_gemv,
+                            "{precision:?} {name} {t} rows took the wrong path"
+                        );
                         // bf16 operands: exact products either way, only the summation order
                         // differs (1.5e-5 measured over k = 4608); a wrong kernel is off by order one
                         assert!(e < 1e-3, "{precision:?} {name} {t} rows: rel err {e}");
                     }
                     let hs: Vec<f32> = (0..t * h).map(|_| rnd(8.0)).collect();
                     let ms: Vec<f32> = (0..t * h).map(|_| rnd(1.0)).collect();
-                    let up = |v: Vec<f32>| Tensor::<Bk, 2>::from_data(TensorData::new(v, [t, h]), &dev);
+                    let up =
+                        |v: Vec<f32>| Tensor::<Bk, 2>::from_data(TensorData::new(v, [t, h]), &dev);
                     let got = host(dg.apply(up(hs.clone()), up(ms.clone())));
                     let e = rel_err(&got, &g.apply(&hs, &ms, t));
                     eprintln!("{precision:?} whole gate {t} rows: rel err vs host gate {e:e}");
@@ -584,7 +696,12 @@ mod tests {
         fn t(&self, k: &str) -> Vec<f32> {
             let v = &self.0["tensors"][k];
             assert!(v.is_object(), "fixture has no tensor {k}");
-            v["bits"].as_array().unwrap().iter().map(|b| f32::from_bits(b.as_u64().unwrap() as u32)).collect()
+            v["bits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| f32::from_bits(b.as_u64().unwrap() as u32))
+                .collect()
         }
     }
 
@@ -598,7 +715,10 @@ mod tests {
     fn rel_err(got: &[f32], want: &[f32]) -> f32 {
         assert_eq!(got.len(), want.len());
         let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let err = got.iter().zip(want).fold(0f32, |m, (g, w)| m.max((g - w).abs()));
+        let err = got
+            .iter()
+            .zip(want)
+            .fold(0f32, |m, (g, w)| m.max((g - w).abs()));
         err / peak
     }
 
@@ -613,8 +733,10 @@ mod tests {
         let q = queries(&fx);
         let want = fx.t("merged");
         // a permutation of stored values: bit for bit
-        assert_eq!(q.as_slice().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                   want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(
+            q.as_slice().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -636,7 +758,10 @@ mod tests {
                         let r = (t * 4 + j) * h..(t * 4 + j + 1) * h;
                         let e = rel_err(&got[r.clone()], &want[r]);
                         worst = worst.max(e);
-                        assert!(e < TOL, "n_blocks {n} layer {l} token {t} message {j}: rel err {e}");
+                        assert!(
+                            e < TOL,
+                            "n_blocks {n} layer {l} token {t} message {j}: rel err {e}"
+                        );
                         checked += 1;
                     }
                 }
@@ -674,7 +799,9 @@ mod tests {
         for (i, (s, gate)) in STREAMS.iter().zip(gates).enumerate() {
             let name = NAMES[i];
             let j = message_slot(*s);
-            let message: Vec<f32> = (0..tokens).flat_map(|t| msgs[(t * 4 + j) * h..(t * 4 + j + 1) * h].to_vec()).collect();
+            let message: Vec<f32> = (0..tokens)
+                .flat_map(|t| msgs[(t * 4 + j) * h..(t * 4 + j + 1) * h].to_vec())
+                .collect();
             let tr = gate.trace(&fx.t(&format!("hidden.{name}")), &message, tokens);
             for (k, (got, tap)) in [
                 (&tr.down, "down_out"),
@@ -719,10 +846,16 @@ mod tests {
         let fx = Fx::load();
         let e = gate_errors(&fx, "bf16", &gates(&fx, DownPrecision::F32));
         eprintln!("f32 gate against bf16 fixture: {e:?}");
-        assert!(e[3] >= 100.0 * TOL, "an all-f32 gate passed the bf16 fixture: {e:?}");
+        assert!(
+            e[3] >= 100.0 * TOL,
+            "an all-f32 gate passed the bf16 fixture: {e:?}"
+        );
         let e = gate_errors(&fx, "f32", &gates(&fx, DownPrecision::Bf16));
         eprintln!("bf16 gate against f32 fixture: {e:?}");
-        assert!(e[3] >= 100.0 * TOL, "a bf16 gate passed the f32 fixture: {e:?}");
+        assert!(
+            e[3] >= 100.0 * TOL,
+            "a bf16 gate passed the f32 fixture: {e:?}"
+        );
     }
 
     /// The device lane against the same upstream taps, at the same tolerance:
@@ -759,7 +892,14 @@ mod tests {
                 let blocks = fx.t(&format!("blocks{n}"));
                 // the fixture's blocks are [t, n, H]; the device lane takes n tensors [t, H]
                 let per_block: Vec<Tensor<Bk, 2>> = (0..n)
-                    .map(|k| up((0..tokens).flat_map(|r| blocks[(r * n + k) * h..(r * n + k + 1) * h].to_vec()).collect(), [tokens, h]))
+                    .map(|k| {
+                        up(
+                            (0..tokens)
+                                .flat_map(|r| blocks[(r * n + k) * h..(r * n + k + 1) * h].to_vec())
+                                .collect(),
+                            [tokens, h],
+                        )
+                    })
                     .collect();
                 let src = MessageSources::new(&per_block, up(partial.clone(), [tokens, h]));
                 for l in [0, 7, fx.meta("core_layers") - 1] {
@@ -770,7 +910,10 @@ mod tests {
                             let r = (t * 4 + j) * h..(t * 4 + j + 1) * h;
                             let e = rel_err(&got[r.clone()], &want[r]);
                             worst = worst.max(e);
-                            assert!(e < TOL, "n_blocks {n} layer {l} token {t} message {j}: rel err {e}");
+                            assert!(
+                                e < TOL,
+                                "n_blocks {n} layer {l} token {t} message {j}: rel err {e}"
+                            );
                         }
                     }
                 }
@@ -785,9 +928,14 @@ mod tests {
             for (i, (s, gate)) in STREAMS.iter().zip(gates(fx, precision)).enumerate() {
                 let name = NAMES[i];
                 let j = message_slot(*s);
-                let message: Vec<f32> = (0..tokens).flat_map(|t| msgs[(t * 4 + j) * h..(t * 4 + j + 1) * h].to_vec()).collect();
+                let message: Vec<f32> = (0..tokens)
+                    .flat_map(|t| msgs[(t * 4 + j) * h..(t * 4 + j + 1) * h].to_vec())
+                    .collect();
                 let g = DeviceGate::new(&gate, &dev());
-                let got = host(g.apply(up(fx.t(&format!("hidden.{name}")), [tokens, h]), up(message, [tokens, h])));
+                let got = host(g.apply(
+                    up(fx.t(&format!("hidden.{name}")), [tokens, h]),
+                    up(message, [tokens, h]),
+                ));
                 let want = fx.t(&format!("{run}.{name}.out"));
                 for t in 0..tokens {
                     let e = rel_err(&got[t * h..(t + 1) * h], &want[t * h..(t + 1) * h]);
@@ -833,9 +981,21 @@ mod tests {
             let hs: Vec<f32> = (0..t * h).map(|_| rnd(8.0)).collect();
             let ms: Vec<f32> = (0..t * h).map(|_| rnd(1.0)).collect();
             for precision in [DownPrecision::Bf16] {
-                let g = MessageGate::new(down.clone(), forget.clone(), gain.clone(), h, r, 1e-6, precision).unwrap();
+                let g = MessageGate::new(
+                    down.clone(),
+                    forget.clone(),
+                    gain.clone(),
+                    h,
+                    r,
+                    1e-6,
+                    precision,
+                )
+                .unwrap();
                 let want = g.apply(&hs, &ms, t);
-                let got = host(DeviceGate::new(&g, &dev()).apply(up(hs.clone(), [t, h]), up(ms.clone(), [t, h])));
+                let got = host(
+                    DeviceGate::new(&g, &dev())
+                        .apply(up(hs.clone(), [t, h]), up(ms.clone(), [t, h])),
+                );
                 let mut worst = 0f32;
                 for row in 0..t {
                     let e = rel_err(&got[row * h..(row + 1) * h], &want[row * h..(row + 1) * h]);
@@ -872,10 +1032,14 @@ mod tests {
             let dg = DeviceGate::new(&g, &dev());
             let host_all = g.apply(&hs, &ms, t);
             let batch = host(dg.apply(up(hs.clone(), [t, h]), up(ms.clone(), [t, h])));
-            let (mut alone_vs_batch, mut alone_vs_host, mut batch_vs_host, mut differing) = (0f32, 0f32, 0f32, 0);
+            let (mut alone_vs_batch, mut alone_vs_host, mut batch_vs_host, mut differing) =
+                (0f32, 0f32, 0f32, 0);
             for row in 0..t {
                 let rr = row * h..(row + 1) * h;
-                let alone = host(dg.apply(up(hs[rr.clone()].to_vec(), [1, h]), up(ms[rr.clone()].to_vec(), [1, h])));
+                let alone = host(dg.apply(
+                    up(hs[rr.clone()].to_vec(), [1, h]),
+                    up(ms[rr.clone()].to_vec(), [1, h]),
+                ));
                 let e = rel_err(&alone, &batch[rr.clone()]);
                 if e > 0.0 {
                     differing += 1;
@@ -888,7 +1052,10 @@ mod tests {
                 "gate rows alone vs in a {t}-row batch: {differing} of {t} differ, worst {alone_vs_batch}; \
                  worst vs host: alone {alone_vs_host}, batch {batch_vs_host}"
             );
-            assert!(alone_vs_host < 1e-2 && batch_vs_host < 1e-2, "a wrong row: alone {alone_vs_host}, batch {batch_vs_host}");
+            assert!(
+                alone_vs_host < 1e-2 && batch_vs_host < 1e-2,
+                "a wrong row: alone {alone_vs_host}, batch {batch_vs_host}"
+            );
         }
 
         /// The numbers behind the release-shape test's 1e-2 bound, on its own
@@ -914,22 +1081,38 @@ mod tests {
             let gain: Vec<f32> = (0..h * r).map(|_| b(rnd(0.1))).collect();
             let hs: Vec<f32> = (0..t * h).map(|_| rnd(8.0)).collect();
             let ms: Vec<f32> = (0..t * h).map(|_| rnd(1.0)).collect();
-            let g16 = MessageGate::new(down.clone(), forget.clone(), gain.clone(), h, r, 1e-6, DownPrecision::Bf16).unwrap();
+            let g16 = MessageGate::new(
+                down.clone(),
+                forget.clone(),
+                gain.clone(),
+                h,
+                r,
+                1e-6,
+                DownPrecision::Bf16,
+            )
+            .unwrap();
             let g32 = MessageGate::new(down, forget, gain, h, r, 1e-6, DownPrecision::F32).unwrap();
             let h16 = g16.apply(&hs, &ms, t);
             let h32 = g32.apply(&hs, &ms, t);
-            let d16 = host(DeviceGate::new(&g16, &dev()).apply(up(hs.clone(), [t, h]), up(ms.clone(), [t, h])));
+            let d16 = host(
+                DeviceGate::new(&g16, &dev()).apply(up(hs.clone(), [t, h]), up(ms.clone(), [t, h])),
+            );
             let mut rows = Vec::new();
             for row in 0..t {
                 let rr = row * h..(row + 1) * h;
                 let dev_host = rel_err(&d16[rr.clone()], &h16[rr.clone()]);
                 let spread = rel_err(&h16[rr.clone()], &h32[rr.clone()]);
                 let dev_f32 = rel_err(&d16[rr.clone()], &h32[rr]);
-                eprintln!("BOUND row {row}: device_vs_host_bf16 {dev_host:.3e} host_bf16_vs_host_f32 {spread:.3e} device_vs_host_f32 {dev_f32:.3e}");
+                eprintln!(
+                    "BOUND row {row}: device_vs_host_bf16 {dev_host:.3e} host_bf16_vs_host_f32 {spread:.3e} device_vs_host_f32 {dev_f32:.3e}"
+                );
                 rows.push((dev_host, spread, dev_f32));
             }
             let worst = |f: fn(&(f32, f32, f32)) -> f32| {
-                rows.iter().enumerate().map(|(i, x)| (i, f(x))).fold((0, 0f32), |a, b| if b.1 > a.1 { b } else { a })
+                rows.iter()
+                    .enumerate()
+                    .map(|(i, x)| (i, f(x)))
+                    .fold((0, 0f32), |a, b| if b.1 > a.1 { b } else { a })
             };
             let median = |f: fn(&(f32, f32, f32)) -> f32| {
                 let mut v: Vec<f32> = rows.iter().map(f).collect();
@@ -940,7 +1123,14 @@ mod tests {
             eprintln!(
                 "BOUND summary over {t} rows: device_vs_host_bf16 worst row {} = {:.3e} (median {:.3e}); \
                  host_bf16_vs_host_f32 worst row {} = {:.3e} (median {:.3e}); device_vs_host_f32 worst row {} = {:.3e}",
-                a.0, a.1, median(|x| x.0), b2.0, b2.1, median(|x| x.1), c.0, c.1
+                a.0,
+                a.1,
+                median(|x| x.0),
+                b2.0,
+                b2.1,
+                median(|x| x.1),
+                c.0,
+                c.1
             );
         }
     }
@@ -948,6 +1138,17 @@ mod tests {
     #[test]
     fn malformed_shapes_are_refused() {
         assert!(MessageQueries::from_checkpoint(&[0.0; 10], &[0.0; 12], 3, 2).is_err());
-        assert!(MessageGate::new(vec![0.0; 7], vec![0.0; 4], vec![0.0; 4], 2, 2, 1e-6, DownPrecision::F32).is_err());
+        assert!(
+            MessageGate::new(
+                vec![0.0; 7],
+                vec![0.0; 4],
+                vec![0.0; 4],
+                2,
+                2,
+                1e-6,
+                DownPrecision::F32
+            )
+            .is_err()
+        );
     }
 }

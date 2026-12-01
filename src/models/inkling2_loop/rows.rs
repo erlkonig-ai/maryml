@@ -82,7 +82,12 @@ fn f32_handle<const D: usize>(x: Tensor<Bk, D>) -> Option<cubecl::server::Handle
     (dt == burn::tensor::DType::F32).then_some(h)
 }
 
-fn launch_scale(x: Tensor<Bk, 2>, gain: Option<Tensor<Bk, 1>>, param: f32, mode: u32) -> Tensor<Bk, 2> {
+fn launch_scale(
+    x: Tensor<Bk, 2>,
+    gain: Option<Tensor<Bk, 1>>,
+    param: f32,
+    mode: u32,
+) -> Tensor<Bk, 2> {
     let [rows, d] = x.dims();
     let client = client_of(&x);
     let dev = x.device();
@@ -122,31 +127,57 @@ fn is_f32<const D: usize>(x: &Tensor<Bk, D>) -> bool {
 // and returns `None` for the Burn path.
 
 fn check_gain(x: [usize; 2], gain: [usize; 1]) {
-    assert_eq!(gain[0], x[1], "row kernels: rms_norm gain is {gain:?}, x is {x:?}");
+    assert_eq!(
+        gain[0], x[1],
+        "row kernels: rms_norm gain is {gain:?}, x is {x:?}"
+    );
 }
 
 fn check_block_attention(query: [usize; 1], blocks: &[[usize; 2]], partial: [usize; 2]) {
-    assert_eq!(query[0], partial[1], "row kernels: block attention query is {query:?}, partial is {partial:?}");
+    assert_eq!(
+        query[0], partial[1],
+        "row kernels: block attention query is {query:?}, partial is {partial:?}"
+    );
     for b in blocks {
-        assert_eq!(*b, partial, "row kernels: block attention block is {b:?}, partial is {partial:?}");
+        assert_eq!(
+            *b, partial,
+            "row kernels: block attention block is {b:?}, partial is {partial:?}"
+        );
     }
 }
 
 fn check_gate_input(hidden: [usize; 2], message: [usize; 2]) {
-    assert_eq!(message, hidden, "row kernels: gate message is {message:?}, hidden is {hidden:?}");
+    assert_eq!(
+        message, hidden,
+        "row kernels: gate message is {message:?}, hidden is {hidden:?}"
+    );
 }
 
 fn check_gate_output(fg: [usize; 2], hidden: [usize; 2], message: [usize; 2]) {
-    assert_eq!(message, hidden, "row kernels: gate message is {message:?}, hidden is {hidden:?}");
-    assert_eq!(fg, [hidden[0], 2 * hidden[1]], "row kernels: gate fg is {fg:?}, hidden is {hidden:?}");
+    assert_eq!(
+        message, hidden,
+        "row kernels: gate message is {message:?}, hidden is {hidden:?}"
+    );
+    assert_eq!(
+        fg,
+        [hidden[0], 2 * hidden[1]],
+        "row kernels: gate fg is {fg:?}, hidden is {hidden:?}"
+    );
 }
 
 fn check_read(normed: [usize; 3], queries: [usize; 3]) {
-    assert_eq!(queries, [1, 4, normed[2]], "row kernels: message queries are {queries:?}, normed is {normed:?}");
+    assert_eq!(
+        queries,
+        [1, 4, normed[2]],
+        "row kernels: message queries are {queries:?}, normed is {normed:?}"
+    );
 }
 
 fn check_devices(devs: &[Dev]) {
-    assert!(devs.windows(2).all(|w| w[0] == w[1]), "row kernels: operands on different devices: {devs:?}");
+    assert!(
+        devs.windows(2).all(|w| w[0] == w[1]),
+        "row kernels: operands on different devices: {devs:?}"
+    );
 }
 
 type Dev = burn::backend::cuda::CudaDevice;
@@ -317,13 +348,21 @@ fn block_attend(
 
 /// [`super::sliding::block_attention`] in one launch, with no concatenation:
 /// each block state is read where it is.
-pub fn block_attention(query: Tensor<Bk, 1>, blocks: &[Tensor<Bk, 2>], partial: Tensor<Bk, 2>) -> Option<Tensor<Bk, 2>> {
+pub fn block_attention(
+    query: Tensor<Bk, 1>,
+    blocks: &[Tensor<Bk, 2>],
+    partial: Tensor<Bk, 2>,
+) -> Option<Tensor<Bk, 2>> {
     let dims: Vec<[usize; 2]> = blocks.iter().map(|b| b.dims()).collect();
     check_block_attention(query.dims(), &dims, partial.dims());
     let mut devs: Vec<Dev> = blocks.iter().map(|b| b.device()).collect();
     devs.extend([query.device(), partial.device()]);
     check_devices(&devs);
-    if blocks.len() > MAX_BLOCKS || !is_f32(&partial) || !is_f32(&query) || blocks.iter().any(|b| !is_f32(b)) {
+    if blocks.len() > MAX_BLOCKS
+        || !is_f32(&partial)
+        || !is_f32(&query)
+        || blocks.iter().any(|b| !is_f32(b))
+    {
         return None;
     }
     let [rows, d] = partial.dims();
@@ -421,14 +460,22 @@ fn round_bf16(x: &Array<f32>, out: &mut Array<f32>, total: u32) {
 /// `(1 - tanh(f)) * hidden + tanh(g) * message` with `fg` `[rows, 2H]`
 /// holding `f` then `g` per row.
 #[cube(launch_unchecked)]
-fn gate_out(fg: &Array<f32>, hs: &Array<f32>, ms: &Array<f32>, out: &mut Array<f32>, total: u32, #[comptime] h: u32) {
+fn gate_out(
+    fg: &Array<f32>,
+    hs: &Array<f32>,
+    ms: &Array<f32>,
+    out: &mut Array<f32>,
+    total: u32,
+    #[comptime] h: u32,
+) {
     let p = ABSOLUTE_POS as u32;
     if p < total {
         let r = p / h;
         let c = p % h;
         let f = fg[(r * 2u32 * h + c) as usize];
         let g = fg[(r * 2u32 * h + h + c) as usize];
-        out[p as usize] = (1.0f32 - Tanh::tanh(f)) * hs[p as usize] + Tanh::tanh(g) * ms[p as usize];
+        out[p as usize] =
+            (1.0f32 - Tanh::tanh(f)) * hs[p as usize] + Tanh::tanh(g) * ms[p as usize];
     }
 }
 
@@ -436,7 +483,12 @@ const ELEMS: u32 = 256;
 
 /// [`super::messages::DeviceGate::apply`]'s input: `[rms(hidden), rms(message)]`,
 /// `[t, 2H]`, bf16-rounded when `round`. One launch.
-pub fn gate_input(hidden: Tensor<Bk, 2>, message: Tensor<Bk, 2>, eps: f64, round: bool) -> Option<Tensor<Bk, 2>> {
+pub fn gate_input(
+    hidden: Tensor<Bk, 2>,
+    message: Tensor<Bk, 2>,
+    eps: f64,
+    round: bool,
+) -> Option<Tensor<Bk, 2>> {
     check_gate_input(hidden.dims(), message.dims());
     check_devices(&[hidden.device(), message.device()]);
     if !is_f32(&hidden) || !is_f32(&message) {
@@ -445,7 +497,10 @@ pub fn gate_input(hidden: Tensor<Bk, 2>, message: Tensor<Bk, 2>, eps: f64, round
     let [rows, h] = hidden.dims();
     let client = client_of(&hidden);
     let dev = hidden.device();
-    let (hh, mh) = (f32_handle(hidden).expect("f32"), f32_handle(message).expect("f32"));
+    let (hh, mh) = (
+        f32_handle(hidden).expect("f32"),
+        f32_handle(message).expect("f32"),
+    );
     let out = client.empty(rows * 2 * h * 4);
     if rows > 0 {
         unsafe {
@@ -494,7 +549,11 @@ pub fn round_to_bf16(x: Tensor<Bk, 2>) -> Option<Tensor<Bk, 2>> {
 
 /// [`super::messages::DeviceGate::apply`]'s output from the stacked forget
 /// and gain pre-activations `fg` (`[t, 2H]`), in one launch.
-pub fn gate_output(fg: Tensor<Bk, 2>, hidden: Tensor<Bk, 2>, message: Tensor<Bk, 2>) -> Option<Tensor<Bk, 2>> {
+pub fn gate_output(
+    fg: Tensor<Bk, 2>,
+    hidden: Tensor<Bk, 2>,
+    message: Tensor<Bk, 2>,
+) -> Option<Tensor<Bk, 2>> {
     check_gate_output(fg.dims(), hidden.dims(), message.dims());
     check_devices(&[fg.device(), hidden.device(), message.device()]);
     if !is_f32(&fg) || !is_f32(&hidden) || !is_f32(&message) {
@@ -504,7 +563,11 @@ pub fn gate_output(fg: Tensor<Bk, 2>, hidden: Tensor<Bk, 2>, message: Tensor<Bk,
     let total = rows * h;
     let client = client_of(&hidden);
     let dev = hidden.device();
-    let (fh, hh, mh) = (f32_handle(fg).expect("f32"), f32_handle(hidden).expect("f32"), f32_handle(message).expect("f32"));
+    let (fh, hh, mh) = (
+        f32_handle(fg).expect("f32"),
+        f32_handle(hidden).expect("f32"),
+        f32_handle(message).expect("f32"),
+    );
     let out = client.empty(total * 4);
     if total > 0 {
         unsafe {
@@ -528,7 +591,14 @@ pub fn gate_output(fg: Tensor<Bk, 2>, hidden: Tensor<Bk, 2>, message: Tensor<Bk,
 /// queries `[4, H]`: per (row, stream), a softmax over the keys of the scaled
 /// dot products, then the weighted sum of the keys. One cube per (row, stream).
 #[cube(launch_unchecked)]
-fn msg_read(normed: &Array<f32>, q: &Array<f32>, out: &mut Array<f32>, cells: u32, keys: u32, #[comptime] h: u32) {
+fn msg_read(
+    normed: &Array<f32>,
+    q: &Array<f32>,
+    out: &mut Array<f32>,
+    cells: u32,
+    keys: u32,
+    #[comptime] h: u32,
+) {
     let cell = CUBE_POS_X;
     if cell < cells {
         let l = UNIT_POS_PLANE;
@@ -601,7 +671,9 @@ pub fn read_messages(normed: &Tensor<Bk, 3>, queries: Tensor<Bk, 3>) -> Option<T
             );
         }
     }
-    Some(crate::models::inkling::seam::tensor_of3(client, dev, out, t, 4, h))
+    Some(crate::models::inkling::seam::tensor_of3(
+        client, dev, out, t, 4, h,
+    ))
 }
 
 /// One short-convolution step over the window `[hist; x]` without building
@@ -662,17 +734,34 @@ fn conv_step_kernel(
 
 /// [`super::sliding::conv_step`] in one launch: the output `[t, c]`, and
 /// `hist` replaced by the new history. `w` is `[c, kernel]`.
-pub fn conv_step(hist: &mut Tensor<Bk, 2>, x: Tensor<Bk, 2>, w: &Tensor<Bk, 2>, scale: f32) -> Option<Tensor<Bk, 2>> {
+pub fn conv_step(
+    hist: &mut Tensor<Bk, 2>,
+    x: Tensor<Bk, 2>,
+    w: &Tensor<Bk, 2>,
+    scale: f32,
+) -> Option<Tensor<Bk, 2>> {
     let [t, c] = x.dims();
     let [keep, hc] = hist.dims();
     let [wc, kernel] = w.dims();
     check_devices(&[x.device(), hist.device(), w.device()]);
-    if !is_f32(&x) || !is_f32(hist) || !is_f32(w) || t == 0 || hc != c || wc != c || kernel != keep + 1 || keep == 0 {
+    if !is_f32(&x)
+        || !is_f32(hist)
+        || !is_f32(w)
+        || t == 0
+        || hc != c
+        || wc != c
+        || kernel != keep + 1
+        || keep == 0
+    {
         return None;
     }
     let client = client_of(&x);
     let dev = x.device();
-    let (hh, xh, wh) = (f32_handle(hist.clone()).expect("f32"), f32_handle(x).expect("f32"), f32_handle(w.clone()).expect("f32"));
+    let (hh, xh, wh) = (
+        f32_handle(hist.clone()).expect("f32"),
+        f32_handle(x).expect("f32"),
+        f32_handle(w.clone()).expect("f32"),
+    );
     let out = client.empty(t * c * 4);
     let next = client.empty(keep * c * 4);
     let span = t.max(keep) * c;
@@ -701,9 +790,17 @@ pub fn conv_step(hist: &mut Tensor<Bk, 2>, x: Tensor<Bk, 2>, w: &Tensor<Bk, 2>, 
 const GEMV_PLANES: u32 = 8;
 
 /// `out[t, j] = sum_k x[t, k] * w[j, k]`, one plane per output, `w`
-/// `[n, k]` row-major (the layout the transposed Burn weight views).
+/// `[n, k]` row-major (the layout the transposed Burn weight views). Weight
+/// storage may be BF16; products and the plane reduction remain f32.
 #[cube(launch_unchecked)]
-fn gemv_rows(x: &Array<f32>, w: &Array<f32>, out: &mut Array<f32>, cells: u32, #[comptime] n: u32, #[comptime] k: u32) {
+fn gemv_rows<W: Float>(
+    x: &Array<f32>,
+    w: &Array<W>,
+    out: &mut Array<f32>,
+    cells: u32,
+    #[comptime] n: u32,
+    #[comptime] k: u32,
+) {
     let cell = CUBE_POS_X * GEMV_PLANES + UNIT_POS_Y;
     if cell < cells {
         let l = UNIT_POS_X;
@@ -714,7 +811,7 @@ fn gemv_rows(x: &Array<f32>, w: &Array<f32>, out: &mut Array<f32>, cells: u32, #
         for s in 0..steps {
             let i = l + s * 32u32;
             if i < k {
-                acc += x[(t * k + i) as usize] * w[(j * k + i) as usize];
+                acc += x[(t * k + i) as usize] * f32::cast_from(w[(j * k + i) as usize]);
             }
         }
         let total = plane_sum(acc);
@@ -724,7 +821,7 @@ fn gemv_rows(x: &Array<f32>, w: &Array<f32>, out: &mut Array<f32>, cells: u32, #
     }
 }
 
-/// The most rows [`gemv`] takes; longer calls keep Burn's matmul.
+/// The most rows [`gemv`] takes; longer calls use the caller's matrix path.
 pub const GEMV_MAX_ROWS: usize = 16;
 
 /// `x @ w_t` for a short call, `x` `[t, k]`, `w_t` `[k, n]` the transpose of
@@ -737,7 +834,8 @@ pub fn gemv(x: Tensor<Bk, 2>, w_t: &Tensor<Bk, 2>) -> Option<Tensor<Bk, 2>> {
     let [t, k] = x.dims();
     let [wk, n] = w_t.dims();
     check_devices(&[x.device(), w_t.device()]);
-    if t == 0 || t > GEMV_MAX_ROWS || wk != k || !is_f32(&x) || !is_f32(w_t) {
+    let bf16_weight = w_t.dtype() == burn::tensor::DType::BF16;
+    if t == 0 || t > GEMV_MAX_ROWS || wk != k || !is_f32(&x) || !(is_f32(w_t) || bf16_weight) {
         return None;
     }
     let w = w_t.clone().transpose();
@@ -753,18 +851,27 @@ pub fn gemv(x: Tensor<Bk, 2>, w_t: &Tensor<Bk, 2>) -> Option<Tensor<Bk, 2>> {
     let xh = f32_handle(x).expect("f32");
     let cells = t * n;
     let out = client.empty(cells * 4);
-    unsafe {
-        gemv_rows::launch_unchecked::<cubecl::cuda::CudaRuntime>(
-            &client,
-            CubeCount::new_1d((cells as u32).div_ceil(GEMV_PLANES)),
-            CubeDim::new_2d(PLANE, GEMV_PLANES),
-            ArrayArg::from_raw_parts(xh, t * k),
-            ArrayArg::from_raw_parts(wc.handle, n * k),
-            ArrayArg::from_raw_parts(out.clone(), cells),
-            cells as u32,
-            n as u32,
-            k as u32,
-        );
+    macro_rules! launch {
+        ($weight:ty) => {
+            unsafe {
+                gemv_rows::launch_unchecked::<$weight, cubecl::cuda::CudaRuntime>(
+                    &client,
+                    CubeCount::new_1d((cells as u32).div_ceil(GEMV_PLANES)),
+                    CubeDim::new_2d(PLANE, GEMV_PLANES),
+                    ArrayArg::from_raw_parts(xh, t * k),
+                    ArrayArg::from_raw_parts(wc.handle, n * k),
+                    ArrayArg::from_raw_parts(out.clone(), cells),
+                    cells as u32,
+                    n as u32,
+                    k as u32,
+                )
+            }
+        };
+    }
+    if bf16_weight {
+        launch!(bf16);
+    } else {
+        launch!(f32);
     }
     Some(tensor_of(client, dev, out, t, n))
 }
@@ -838,7 +945,10 @@ mod tests {
         let refused = |what: &str, f: &mut dyn FnMut()| {
             let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err(what);
             let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
-            assert!(msg.contains("row kernels:"), "{what}: panicked elsewhere: {msg}");
+            assert!(
+                msg.contains("row kernels:"),
+                "{what}: panicked elsewhere: {msg}"
+            );
         };
         refused("rms_norm", &mut || {
             rms_norm(t2(3, 64), t1(63), 1e-6);
@@ -853,11 +963,18 @@ mod tests {
             gate_output(t2(3, 128), t2(3, 64), t2(3, 32));
         });
         refused("read_messages", &mut || {
-            read_messages(&Tensor::<Bk, 3>::ones([3, 4, 64], &dev), Tensor::<Bk, 3>::ones([1, 4, 32], &dev));
+            read_messages(
+                &Tensor::<Bk, 3>::ones([3, 4, 64], &dev),
+                Tensor::<Bk, 3>::ones([1, 4, 32], &dev),
+            );
         });
         let y = rms_norm(t2(3, 64), t1(64), 1e-6).expect("f32 takes the kernel");
         let v = y.into_data().convert::<f32>().to_vec::<f32>().unwrap();
         assert_eq!(v.len(), 3 * 64);
-        assert!(v.iter().all(|&x| (x - 1.0).abs() < 1e-5), "rms_norm of ones is ones: {:?}", &v[..4]);
+        assert!(
+            v.iter().all(|&x| (x - 1.0).abs() < 1e-5),
+            "rms_norm of ones is ones: {:?}",
+            &v[..4]
+        );
     }
 }
