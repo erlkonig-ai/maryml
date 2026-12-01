@@ -51,21 +51,21 @@
 //! Experts bind in their stored format, including the MXFP8 experts in layer 23.
 
 use burn::prelude::*;
-use burn::tensor::activation::sigmoid;
 use burn::tensor::TensorData;
+use burn::tensor::activation::sigmoid;
 
 use crate::models::inkling::bf16gemm::Bf16W;
 use crate::models::inkling::burn::linear_bf16;
 use crate::models::inkling::seam::{Bk, client_of};
-use crate::models::inkling2_loop::attend::{AttnShape, QUERY_TILE, attend};
+use crate::models::inkling2_loop::attend::{AttnShape, QUERY_TILE, RelProj, attend};
 use crate::models::inkling2_loop::config::{AttnKind, Inkling2LoopTextConfig};
 use crate::models::inkling2_loop::layout::{AttnPart, ConvPart, Dtype, LayerPart, Slot};
-use crate::models::inkling2_loop::sliding::{
-    Dev, Dims, STREAMS, State, Taps, Weights, bf16_to_f32, bind_bank, bind_gates,
-    block_attention, conv_step, f32_le, l2_clip, rms_norm, unit_rms, want,
-};
 use crate::models::inkling2_loop::messages::{DeviceGate, message_tensor};
 use crate::models::inkling2_loop::moe::Bank;
+use crate::models::inkling2_loop::sliding::{
+    Dev, Dims, STREAMS, State, Taps, Weights, bf16_to_f32, bind_bank, bind_gates, block_attention,
+    conv_step, f32_le, l2_clip, rms_norm, unit_rms, want,
+};
 
 /// A full-attention layer's weights, bound on the device.
 pub struct FullLayer {
@@ -88,7 +88,7 @@ pub struct FullLayer {
     sink: Bf16W,
     q_scale: Tensor<Bk, 3>,
     rel_scale: Tensor<Bk, 3>,
-    rel_proj: Tensor<Bk, 2>,
+    rel_proj: RelProj,
     /// K and V dynamic convs: `weight_proj` `[kv_heads * k, hidden]` and
     /// `static_w` `[k, kv_dim]`, row `lag` weighting the input `lag` back.
     k_proj: Bf16W,
@@ -114,9 +114,16 @@ pub struct FullTaps {
 
 impl FullLayer {
     /// Bind full-attention layer `layer` from `w`. Only NVFP4 expert layers bind.
-    pub fn bind(w: &dyn Weights, t: &Inkling2LoopTextConfig, layer: usize, dev: &Dev) -> Result<FullLayer, String> {
+    pub fn bind(
+        w: &dyn Weights,
+        t: &Inkling2LoopTextConfig,
+        layer: usize,
+        dev: &Dev,
+    ) -> Result<FullLayer, String> {
         if t.attn_kind(layer) != AttnKind::Global {
-            return Err(format!("layer {layer} is a sliding layer, not a full-attention one"));
+            return Err(format!(
+                "layer {layer} is a sliding layer, not a full-attention one"
+            ));
         }
         let (heads, kv_heads, head_dim) = t.heads(AttnKind::Global);
         let d = Dims {
@@ -134,23 +141,38 @@ impl FullLayer {
         let client = client_of(&probe);
         let vec1 = |s: Slot, dt: Dtype, n: usize| -> Result<Tensor<Bk, 1>, String> {
             let st = want(w, s, dt, &[n])?;
-            let v = if dt == Dtype::F32 { f32_le(st.bytes) } else { bf16_to_f32(st.bytes) };
+            let v = if dt == Dtype::F32 {
+                f32_le(st.bytes)
+            } else {
+                bf16_to_f32(st.bytes)
+            };
             Ok(Tensor::from_data(TensorData::new(v, [n]), dev))
         };
         let mat = |s: Slot, rows: usize, cols: usize| -> Result<Tensor<Bk, 2>, String> {
             let st = want(w, s, Dtype::Bf16, &[rows, cols])?;
-            Ok(Tensor::from_data(TensorData::new(bf16_to_f32(st.bytes), [rows, cols]), dev))
+            Ok(Tensor::from_data(
+                TensorData::new(bf16_to_f32(st.bytes), [rows, cols]),
+                dev,
+            ))
         };
         let conv = |s: Slot, c: usize| -> Result<Tensor<Bk, 2>, String> {
             let st = want(w, s, Dtype::Bf16, &[c, 1, d.kernel])?;
-            Ok(Tensor::from_data(TensorData::new(bf16_to_f32(st.bytes), [c, d.kernel]), dev))
+            Ok(Tensor::from_data(
+                TensorData::new(bf16_to_f32(st.bytes), [c, d.kernel]),
+                dev,
+            ))
         };
         let lin = |s: Slot, n: usize, k: usize| -> Result<Bf16W, String> {
             let st = want(w, s, Dtype::Bf16, &[n, k])?;
             if !Bf16W::tileable(n, k) {
                 return Err(format!("{}: {n}x{k} does not tile", s.tensor_name()));
             }
-            Ok(Bf16W { h: client.create_from_slice(st.bytes), n, k, align: 16 })
+            Ok(Bf16W {
+                h: client.create_from_slice(st.bytes),
+                n,
+                k,
+                align: 16,
+            })
         };
         let (h, q, kv, rel) = (d.hidden, d.q_dim(), d.kv_dim(), d.heads * d.d_rel);
         let per_head = |s: Slot, width: usize| -> Result<Tensor<Bk, 3>, String> {
@@ -161,10 +183,18 @@ impl FullLayer {
         } else {
             let st = want(w, Slot::AttnResQuery(layer), Dtype::F32, &[3, h])?;
             let v = f32_le(st.bytes);
-            let row = |i: usize| Tensor::from_data(TensorData::new(v[i * h..(i + 1) * h].to_vec(), [h]), dev);
+            let row = |i: usize| {
+                Tensor::from_data(TensorData::new(v[i * h..(i + 1) * h].to_vec(), [h]), dev)
+            };
             Some([row(0), row(1), row(2)])
         };
-        let moe = bind_bank(w, &d, layer, &client, lin(l(LayerPart::GateWeight), d.experts, h)?)?;
+        let moe = bind_bank(
+            w,
+            &d,
+            layer,
+            &client,
+            lin(l(LayerPart::GateWeight), d.experts, h)?,
+        )?;
         Ok(FullLayer {
             layer,
             dims: d,
@@ -187,10 +217,29 @@ impl FullLayer {
             sink: lin(a(AttnPart::SinkProj), d.heads, h)?,
             q_scale: per_head(a(AttnPart::QL2Clip), d.head_dim)?,
             rel_scale: per_head(a(AttnPart::RelL2Clip), d.d_rel)?,
-            rel_proj: mat(a(AttnPart::RelLogitsProj), d.d_rel, d.rel_extent)?,
-            k_proj: lin(a(AttnPart::KSconv(ConvPart::WeightProj)), d.kv_heads * d.kernel, h)?,
+            rel_proj: RelProj::new(
+                &client,
+                want(
+                    w,
+                    a(AttnPart::RelLogitsProj),
+                    Dtype::Bf16,
+                    &[d.d_rel, d.rel_extent],
+                )?
+                .bytes,
+                d.d_rel,
+                d.rel_extent,
+            ),
+            k_proj: lin(
+                a(AttnPart::KSconv(ConvPart::WeightProj)),
+                d.kv_heads * d.kernel,
+                h,
+            )?,
             k_static: mat(a(AttnPart::KSconv(ConvPart::StaticW)), d.kernel, kv)?,
-            v_proj: lin(a(AttnPart::VSconv(ConvPart::WeightProj)), d.kv_heads * d.kernel, h)?,
+            v_proj: lin(
+                a(AttnPart::VSconv(ConvPart::WeightProj)),
+                d.kv_heads * d.kernel,
+                h,
+            )?,
             v_static: mat(a(AttnPart::VSconv(ConvPart::StaticW)), d.kernel, kv)?,
             attn_sconv: conv(l(LayerPart::AttnSconv), h)?,
             mlp_sconv: conv(l(LayerPart::MlpSconv), h)?,
@@ -253,7 +302,10 @@ impl FullLayer {
             None => [x.clone(), x.clone(), x.clone()],
         };
         let gated = messages.map(|m| {
-            let g = self.gates.as_ref().unwrap_or_else(|| panic!("layer {} reads no messages", self.layer));
+            let g = self
+                .gates
+                .as_ref()
+                .unwrap_or_else(|| panic!("layer {} reads no messages", self.layer));
             assert_eq!(m.dims(), [t, 4, d.hidden], "messages are [t, 4, H]");
             (g, m)
         });
@@ -261,15 +313,22 @@ impl FullLayer {
         let streams = match gated {
             None => inputs.clone(),
             Some((g, m)) => {
-                let out = [0, 1, 2].map(|j| g[j].apply(inputs[j].clone(), message_tensor(m, STREAMS[j])));
+                let out =
+                    [0, 1, 2].map(|j| g[j].apply(inputs[j].clone(), message_tensor(m, STREAMS[j])));
                 let [q, k, v] = out.clone();
                 gate_out = Some([q.clone(), k, v, q]);
                 out
             }
         };
-        let normed = [0, 1, 2].map(|i| rms_norm(streams[i].clone(), self.in_norm[i].clone(), d.eps));
+        let normed =
+            [0, 1, 2].map(|i| rms_norm(streams[i].clone(), self.in_norm[i].clone(), d.eps));
         let attn = self.attention(normed, state, origin);
-        let attn_conv = conv_step(&mut state.conv[2], attn.clone(), &self.attn_sconv, d.conv_scale());
+        let attn_conv = conv_step(
+            &mut state.conv[2],
+            attn.clone(),
+            &self.attn_sconv,
+            d.conv_scale(),
+        );
 
         let residual = if self.is_block_boundary() {
             blocks.push(block_residual);
@@ -288,7 +347,12 @@ impl FullLayer {
         let mn = rms_norm(mlp_in, self.mlp_norm.clone(), d.eps);
 
         let (acc, route) = self.moe.forward(&mn, state.fault());
-        let mlp_conv = conv_step(&mut state.conv[3], acc.clone(), &self.mlp_sconv, d.conv_scale());
+        let mlp_conv = conv_step(
+            &mut state.conv[3],
+            acc.clone(),
+            &self.mlp_sconv,
+            d.conv_scale(),
+        );
         state.pos += t;
         let out = residual + mlp_conv.clone();
         let rest = Taps {
@@ -315,7 +379,12 @@ impl FullLayer {
         Tensor::from_data(TensorData::new(v, [t, 1, 1]), dev)
     }
 
-    fn attention(&self, [qn, kn, vn]: [Tensor<Bk, 2>; 3], state: &mut State, origin: usize) -> Tensor<Bk, 2> {
+    fn attention(
+        &self,
+        [qn, kn, vn]: [Tensor<Bk, 2>; 3],
+        state: &mut State,
+        origin: usize,
+    ) -> Tensor<Bk, 2> {
         let d = self.dims;
         let [t, _] = qn.dims();
         let dev = qn.device();
@@ -326,18 +395,48 @@ impl FullLayer {
         let q = l2_clip(q, d.qk_clip) * tau.clone();
 
         let k = linear_bf16(kn.clone(), &self.wk);
-        let k = dyn_conv_step(&mut state.conv[0], k, linear_bf16(kn, &self.k_proj), &self.k_static, kvh, d.kernel);
+        let k = dyn_conv_step(
+            &mut state.conv[0],
+            k,
+            linear_bf16(kn, &self.k_proj),
+            &self.k_static,
+            kvh,
+            d.kernel,
+        );
         let k = l2_clip(k.reshape([t, kvh, hd]), d.qk_clip).reshape([t, kvh * hd]);
         let v = linear_bf16(vn.clone(), &self.wv);
-        let v = dyn_conv_step(&mut state.conv[1], v, linear_bf16(vn, &self.v_proj), &self.v_static, kvh, d.kernel);
+        let v = dyn_conv_step(
+            &mut state.conv[1],
+            v,
+            linear_bf16(vn, &self.v_proj),
+            &self.v_static,
+            kvh,
+            d.kernel,
+        );
         let v = unit_rms(v.reshape([t, kvh, hd]), d.eps).reshape([t, kvh * hd]);
         state.kv.append(k, v);
 
-        let rel = linear_bf16(qn.clone(), &self.wr).reshape([t, heads, d.d_rel]) * self.rel_scale.clone();
+        let rel =
+            linear_bf16(qn.clone(), &self.wr).reshape([t, heads, d.d_rel]) * self.rel_scale.clone();
         let rel = (l2_clip(rel, d.rel_clip) * tau).reshape([t * heads, d.d_rel]);
         let sinks = linear_bf16(qn.clone(), &self.sink);
-        let shape = AttnShape { heads, kv_heads: kvh, head_dim: hd, rel_extent: d.rel_extent, window: None };
-        let o = attend(&shape, q, rel, &self.rel_proj, sinks, &state.kv, state.pos, QUERY_TILE);
+        let shape = AttnShape {
+            heads,
+            kv_heads: kvh,
+            head_dim: hd,
+            rel_extent: d.rel_extent,
+            window: None,
+        };
+        let o = attend(
+            &shape,
+            q,
+            rel,
+            &self.rel_proj,
+            sinks,
+            &state.kv,
+            state.pos,
+            QUERY_TILE,
+        );
         let gate = sigmoid(linear_bf16(qn, &self.gate_attn));
         linear_bf16(o * gate, &self.wo)
     }
@@ -365,10 +464,16 @@ fn dyn_conv_step(
     let dynamic = dynamic.reshape([t, heads, k]);
     let mut acc: Tensor<Bk, 3> = Tensor::zeros([t, heads, hd], &x.device());
     for lag in 0..k {
-        let rows = all.clone().slice([keep - lag..keep - lag + t, 0..c]).reshape([t, heads, hd]);
+        let rows = all
+            .clone()
+            .slice([keep - lag..keep - lag + t, 0..c])
+            .reshape([t, heads, hd]);
         // static taps per channel, dynamic taps per row and head: each a
         // one-sided broadcast against the window rows
-        let ws = stat.clone().slice([lag..lag + 1, 0..c]).reshape([1, heads, hd]);
+        let ws = stat
+            .clone()
+            .slice([lag..lag + 1, 0..c])
+            .reshape([1, heads, hd]);
         let wd = dynamic.clone().slice([0..t, 0..heads, lag..lag + 1]);
         acc = acc + rows.clone() * ws + rows * wd;
     }

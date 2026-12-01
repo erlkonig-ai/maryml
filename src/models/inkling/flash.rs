@@ -486,7 +486,13 @@ impl CachedAttentionPolicy {
     /// Eligible tile for a cached query batch, or the existing unfused fallback.
     /// A batch of one always has the same tile as single-token decode. If the
     /// wider tile exceeds the shared-memory limit, keep the decode tile.
-    pub fn tile_rows(self, heads: usize, kv_heads: usize, head_dim: usize, nq: usize) -> Option<usize> {
+    pub fn tile_rows(
+        self,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        nq: usize,
+    ) -> Option<usize> {
         if heads == 0 || kv_heads == 0 || heads % kv_heads != 0 || nq == 0 {
             return None;
         }
@@ -569,6 +575,8 @@ fn nvfp4_at(codes: &Array<u32>, scales: &Array<e4m3>, idx: u32) -> f32 {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn flash_kernel<KV: Numeric>(
+    k_second: &Array<KV>,
+    v_second: &Array<KV>,
     q: &Array<f32>,
     k: &Array<KV>,
     v: &Array<KV>,
@@ -600,8 +608,17 @@ fn flash_kernel<KV: Numeric>(
     #[comptime] rows: u32,
     #[comptime] packed: bool,
     #[comptime] gapped: bool,
+    #[comptime] pair: bool,
 ) {
-    let qt = CUBE_POS_X;
+    // In the paired one-query specialization X selects a page. Both
+    // pages keep the original Z partition and output slots.
+    let mut qt = CUBE_POS_X;
+    if comptime![pair] {
+        qt = 0u32;
+    }
+    let second = comptime![pair] && CUBE_POS_X == 1;
+    let k0 = if second { k0 + khi } else { k0 };
+    let slot0 = if second { slot0 + splits } else { slot0 };
     let kvh = CUBE_POS_Y;
     let split = CUBE_POS_Z;
     let u = UNIT_POS_X;
@@ -722,7 +739,11 @@ fn flash_kernel<KV: Numeric>(
                 if comptime![packed] {
                     val = nvfp4_at(kc, ks, idx);
                 } else {
-                    val = f32::cast_from(k[idx as usize]);
+                    val = if second {
+                        f32::cast_from(k_second[idx as usize])
+                    } else {
+                        f32::cast_from(k[idx as usize])
+                    };
                 }
             }
             sk[(j * skw + d) as usize] = val;
@@ -873,7 +894,11 @@ fn flash_kernel<KV: Numeric>(
                         if comptime![packed] {
                             vv = sk[(j * skw + d) as usize];
                         } else {
-                            vv = f32::cast_from(v[(vbase + d) as usize]);
+                            vv = if second {
+                                f32::cast_from(v_second[(vbase + d) as usize])
+                            } else {
+                                f32::cast_from(v[(vbase + d) as usize])
+                            };
                         }
                         #[unroll]
                         for ri in 0..rpp {
@@ -1062,6 +1087,24 @@ pub struct KeyRun<'a> {
     pub row0: usize,
 }
 
+/// Split counts are per page. Only identical full pages with consecutive
+/// absolute positions can share a grid. The dense address starts at zero
+/// in each handle; `row0` belongs exclusively to the gap table.
+fn paired_full_pages(
+    first: &KeyRun<'_>,
+    second: &KeyRun<'_>,
+    splits: usize,
+    next_splits: usize,
+) -> bool {
+    let full = |r: &KeyRun<'_>| r.rows == 1024 && r.lo == 0 && r.hi == r.rows;
+    (2..=4).contains(&splits)
+        && next_splits == splits
+        && full(first)
+        && full(second)
+        && first.base.checked_add(first.rows) == Some(second.base)
+        && second.base <= (u32::MAX as usize) - (second.rows - 1)
+}
+
 /// Where a cache has EVICTED rows, and how far each gap moves the absolute
 /// position of every key after it.
 ///
@@ -1202,7 +1245,10 @@ pub fn flash_attention_launch<R: Runtime>(
     rows: usize,
     gaps: Option<Gaps<'_>>,
 ) -> Handle {
-    flash_attention_inner(client, q, runs, rel, kv, nq, q0, heads, kv_heads, head_dim, eff, window, scaling, rows, gaps, None)
+    flash_attention_inner(
+        client, q, runs, rel, kv, nq, q0, heads, kv_heads, head_dim, eff, window, scaling, rows,
+        gaps, None,
+    )
 }
 
 /// [`flash_attention_launch`] with an attention sink per row: `sinks` is
@@ -1226,7 +1272,24 @@ pub fn flash_attention_launch_sinked<R: Runtime>(
     scaling: f32,
     rows: usize,
 ) -> Handle {
-    flash_attention_inner(client, q, runs, rel, kv, nq, q0, heads, kv_heads, head_dim, eff, window, scaling, rows, None, Some(sinks))
+    flash_attention_inner(
+        client,
+        q,
+        runs,
+        rel,
+        kv,
+        nq,
+        q0,
+        heads,
+        kv_heads,
+        head_dim,
+        eff,
+        window,
+        scaling,
+        rows,
+        None,
+        Some(sinks),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1275,7 +1338,37 @@ fn flash_attention_inner<R: Runtime>(
     // axis and lands on one split everywhere; a decode step has `q_tiles == 1`
     // and splits until the device is busy. Proportional to the run's span, so a
     // merged 1M-row page and a 128-row tail page do not get the same treatment.
-    let spans: Vec<usize> = runs.iter().map(|r| r.hi.saturating_sub(r.lo)).collect();
+    // Validate every input before dispatch: a grid may consume two runs.
+    let spans: Vec<usize> = runs
+        .iter()
+        .map(|run| {
+            let kv_elems = run.rows * kv_heads * head_dim;
+            assert!(
+                kv_elems <= u32::MAX as usize,
+                "{} key rows x {kv_heads} x {head_dim} is past the 32-bit index",
+                run.rows
+            );
+            assert!(
+                run.lo <= run.hi && run.hi <= run.rows,
+                "a key run's live range {}..{} is not inside its {} rows",
+                run.lo,
+                run.hi,
+                run.rows
+            );
+            assert!(
+                run.k_scales.is_some() == packed && run.v_scales.is_some() == packed,
+                "NVFP4 needs both block-scale handles and no other element type may carry them"
+            );
+            if kv == KvElem::Bf16 {
+                let bytes = kv_elems as u64 * core::mem::size_of::<half::bf16>() as u64;
+                assert!(
+                    run.k.size_in_used() >= bytes && run.v.size_in_used() >= bytes,
+                    "BF16 key/value handle shorter than run extent"
+                );
+            }
+            run.hi - run.lo
+        })
+        .collect();
     let split_of = key_run_splits(&spans, q_tiles, kv_heads);
     let slots: usize = split_of.iter().sum();
 
@@ -1297,25 +1390,20 @@ fn flash_attention_inner<R: Runtime>(
         _ => (rel.clone(), rel.clone(), 0usize),
     };
     let mut slot0 = 0usize;
-    for (run, splits) in runs.iter().zip(split_of.iter().copied()) {
+    let can_pair = (nq, heads, kv_heads, head_dim) == (1, 24, 8, 128)
+        && rows == decode_rows(3)
+        && kv == KvElem::Bf16
+        && sinks.is_some()
+        && window.is_none()
+        && gaps.is_none();
+    let mut pages = runs.iter().zip(split_of).peekable();
+    while let Some((run, splits)) = pages.next() {
+        let neighbor = pages.next_if(|(next, next_splits)| {
+            can_pair && paired_full_pages(run, next, splits, *next_splits)
+        });
+        let pair = neighbor.is_some();
+        let second = neighbor.map_or(run, |(next, _)| next);
         let kv_elems = run.rows * kv_heads * head_dim;
-        assert!(
-            kv_elems <= u32::MAX as usize,
-            "{} key rows x {kv_heads} x {head_dim} is past the 32-bit index",
-            run.rows
-        );
-        assert!(
-            run.lo <= run.hi && run.hi <= run.rows,
-            "a key run's live range {}..{} is not inside its {} rows",
-            run.lo,
-            run.hi,
-            run.rows
-        );
-        assert_eq!(
-            packed,
-            run.k_scales.is_some() && run.v_scales.is_some(),
-            "NVFP4 needs both block-scale handles and no other element type may carry them"
-        );
         // THE TWO READERS' EXTENTS. Exactly one pair is live, and the other is
         // bound to a live handle at length ONE. The kernel's comptime branch
         // never reads the dead pair, and a length-one binding of a buffer that
@@ -1334,7 +1422,11 @@ fn flash_attention_inner<R: Runtime>(
         };
         let ks = run.k_scales.unwrap_or(run.k).clone();
         let vs = run.v_scales.unwrap_or(run.v).clone();
-        let count = CubeCount::Static(q_tiles as u32, kv_heads as u32, splits as u32);
+        let count = CubeCount::Static(
+            if pair { 2 } else { q_tiles as u32 },
+            kv_heads as u32,
+            splits as u32,
+        );
         let dim = CubeDim::new_1d(UNITS);
         macro_rules! go {
             ($e:ty) => {
@@ -1343,6 +1435,8 @@ fn flash_attention_inner<R: Runtime>(
                         client,
                         count.clone(),
                         dim,
+                        ArrayArg::from_raw_parts(second.k.clone(), if pair { kv_elems } else { 1 }),
+                        ArrayArg::from_raw_parts(second.v.clone(), if pair { kv_elems } else { 1 }),
                         ArrayArg::from_raw_parts(q.clone(), q_elems),
                         ArrayArg::from_raw_parts(run.k.clone(), dense_elems),
                         ArrayArg::from_raw_parts(run.v.clone(), dense_elems),
@@ -1376,6 +1470,7 @@ fn flash_attention_inner<R: Runtime>(
                         rows as u32,
                         packed,
                         gapped,
+                        pair,
                     )
                 }
             };
@@ -1388,11 +1483,14 @@ fn flash_attention_inner<R: Runtime>(
             // how to instantiate rather than adding a third instantiation.
             KvElem::Nvfp4 => go!(f32),
         };
-        slot0 += splits;
+        slot0 += if pair { 2 * splits } else { splits };
     }
 
     let out = client.empty(q_elems * core::mem::size_of::<f32>());
-    let (count, dim) = (CubeCount::Static(nq as u32, heads as u32, 1), CubeDim::new_1d(head_dim as u32));
+    let (count, dim) = (
+        CubeCount::Static(nq as u32, heads as u32, 1),
+        CubeDim::new_1d(head_dim as u32),
+    );
     match sinks {
         None => unsafe {
             flash_combine_kernel::launch_unchecked::<R>(
@@ -1432,10 +1530,17 @@ fn flash_attention_inner<R: Runtime>(
 pub(crate) fn key_run_splits(spans: &[usize], q_tiles: usize, kv_heads: usize) -> Vec<usize> {
     let total_span: usize = spans.iter().sum();
     let want = (TARGET_CUBES / (q_tiles * kv_heads)).max(1);
-    spans.iter().map(|span| {
-        let by_span = if total_span == 0 { 1 } else { (want * span).div_ceil(total_span) };
-        by_span.min(span.div_ceil(MIN_KEYS_PER_SPLIT).max(1)).max(1)
-    }).collect()
+    spans
+        .iter()
+        .map(|span| {
+            let by_span = if total_span == 0 {
+                1
+            } else {
+                (want * span).div_ceil(total_span)
+            };
+            by_span.min(span.div_ceil(MIN_KEYS_PER_SPLIT).max(1)).max(1)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1479,8 +1584,11 @@ mod tests {
         assert!(!policy.packed_reader(0));
         for policy in [CachedAttentionPolicy::Legacy, policy] {
             for (heads, kv_heads, head_dim, nq) in [
-                (0, 4, 128, 1), (16, 0, 128, 1), (16, 3, 128, 1),
-                (16, 4, 0, 1), (16, 4, 128, 0),
+                (0, 4, 128, 1),
+                (16, 0, 128, 1),
+                (16, 3, 128, 1),
+                (16, 4, 0, 1),
+                (16, 4, 128, 0),
             ] {
                 assert_eq!(policy.tile_rows(heads, kv_heads, head_dim, nq), None);
             }
@@ -1659,8 +1767,10 @@ mod device_tests {
             .zip(b)
             .enumerate()
             .map(|(i, (x, y))| {
-                assert!(x.is_finite() && y.is_finite(),
-                    "non-finite comparison at {i}: {x} versus {y}");
+                assert!(
+                    x.is_finite() && y.is_finite(),
+                    "non-finite comparison at {i}: {x} versus {y}"
+                );
                 (x - y).abs()
             })
             .fold(0f32, f32::max)
@@ -1694,7 +1804,11 @@ mod device_tests {
         // normal cached batches: a full 512 rows and a short final 90 rows.
         // The last queries a prefix without appending the query itself: the
         // poisoned rows precede it, so causality cannot hide a broken `hi`.
-        for (nq, keys, q0) in [(512usize, 641usize, 129usize), (90, 731, 641), (1, 641, 1023)] {
+        for (nq, keys, q0) in [
+            (512usize, 641usize, 129usize),
+            (90, 731, 641),
+            (1, 641, 1023),
+        ] {
             let sh = Shape {
                 nq,
                 q0,
@@ -1756,9 +1870,15 @@ mod device_tests {
             let expected = launch(&live_k, &live_v, keys);
             let actual = launch(&padded_k, &padded_v, capacity);
             assert_eq!(expected.len(), nq * sh.heads * sh.head_dim);
-            assert!(expected.iter().any(|x| x.abs() > 1e-6), "the reference computed nothing");
-            assert_eq!(worst(&actual, &expected), 0.0,
-                "{nq} queries at {q0}, {keys} live keys in {capacity} physical rows");
+            assert!(
+                expected.iter().any(|x| x.abs() > 1e-6),
+                "the reference computed nothing"
+            );
+            assert_eq!(
+                worst(&actual, &expected),
+                0.0,
+                "{nq} queries at {q0}, {keys} live keys in {capacity} physical rows"
+            );
         }
     }
 
@@ -1820,8 +1940,10 @@ mod device_tests {
         gaps: &[(u32, u32)],
     ) -> (Vec<f32>, Vec<f32>) {
         assert!(live.start <= live.end && live.end <= sh.keys);
-        assert!(gaps.is_empty() || (live.start == 0 && sh.window.is_none()),
-            "only global caches with no dropped prefix carry gaps");
+        assert!(
+            gaps.is_empty() || (live.start == 0 && sh.window.is_none()),
+            "only global caches with no dropped prefix carry gaps"
+        );
         let kv_row = sh.kv_heads * sh.head_dim;
         let client = <CudaRuntime as Runtime>::client(&Default::default());
         let qh = client.create_from_slice(f32::as_bytes(q));
@@ -2028,15 +2150,19 @@ mod device_tests {
             // partitions changes floating-point reduction order.
             for cuts in [vec![], vec![7, 133, 700, 900]] {
                 for tile_rows in [4usize, 8, 16, 32] {
-                    let (dense, packed) = run_both_readers(
-                        &sh, &q, &k, &v, &rel, &cuts, lo..hi, tile_rows, &[],
-                    );
+                    let (dense, packed) =
+                        run_both_readers(&sh, &q, &k, &v, &rel, &cuts, lo..hi, tile_rows, &[]);
                     assert_eq!(dense.len(), nq * sh.heads * sh.head_dim);
-                    assert!(dense.iter().any(|x| x.abs() > 1e-6),
-                        "nq {nq}, q0 {q0}, live {lo}..{hi}: the reference computed nothing");
-                    assert_eq!(worst(&dense, &packed), 0.0,
+                    assert!(
+                        dense.iter().any(|x| x.abs() > 1e-6),
+                        "nq {nq}, q0 {q0}, live {lo}..{hi}: the reference computed nothing"
+                    );
+                    assert_eq!(
+                        worst(&dense, &packed),
+                        0.0,
                         "tile {tile_rows}, nq {nq}, q0 {q0}, live {lo}..{hi}, \
-                         window {window:?}, cuts {cuts:?}");
+                         window {window:?}, cuts {cuts:?}"
+                    );
                 }
             }
         }
@@ -2085,7 +2211,10 @@ mod device_tests {
                     scores.push((koff, dot / sh.head_dim as f64 + bias));
                 }
                 assert!(!scores.is_empty(), "fixture query has no visible key");
-                let max = scores.iter().map(|(_, s)| *s).fold(f64::NEG_INFINITY, f64::max);
+                let max = scores
+                    .iter()
+                    .map(|(_, s)| *s)
+                    .fold(f64::NEG_INFINITY, f64::max);
                 let denom: f64 = scores.iter().map(|(_, s)| (s - max).exp()).sum();
                 for (koff, score) in scores {
                     let p = (score - max).exp() / denom;
@@ -2117,12 +2246,19 @@ mod device_tests {
                 window,
             };
             let actual = cpu_attention(
-                &sh, &[0.0; 3], &[0.0; 4], &[1.0, 10.0, 100.0, 1000.0],
-                &[0.0; 3], &[0, 2, 5, 9],
+                &sh,
+                &[0.0; 3],
+                &[0.0; 4],
+                &[1.0, 10.0, 100.0, 1000.0],
+                &[0.0; 3],
+                &[0, 2, 5, 9],
             );
             assert_eq!(actual.len(), expected.len());
             for (got, want) in actual.into_iter().zip(expected) {
-                assert!((got - want).abs() < 1e-12, "{got} versus {want}, window {window:?}");
+                assert!(
+                    (got - want).abs() < 1e-12,
+                    "{got} versus {want}, window {window:?}"
+                );
             }
         }
     }
@@ -2154,7 +2290,11 @@ mod device_tests {
             // The host codec uses the explicit E2M1 value ladder and E4M3
             // exponent/mantissa decode, not either GPU reader's arithmetic.
             let decode = |packed: &(Vec<u32>, Vec<u8>)| {
-                let bytes: Vec<u8> = packed.0.iter().flat_map(|word| word.to_le_bytes()).collect();
+                let bytes: Vec<u8> = packed
+                    .0
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .collect();
                 let mut values = vec![0.0; packed.0.len() * 8];
                 let count = super::super::nvfp4::decode_row(&bytes, &packed.1, 1.0, &mut values);
                 assert_eq!(count, values.len());
@@ -2166,19 +2306,34 @@ mod device_tests {
             let q = fill(sh.nq * sh.heads * sh.head_dim, 0.1);
             let rel = fill(sh.nq * sh.heads * sh.eff, 0.7);
             let key_positions: Vec<usize> = (0..sh.keys)
-                .map(|row| row + gaps.iter().rev()
-                    .find(|(at, _)| *at as usize <= row)
-                    .map_or(0, |(_, skipped)| *skipped as usize))
+                .map(|row| {
+                    row + gaps
+                        .iter()
+                        .rev()
+                        .find(|(at, _)| *at as usize <= row)
+                        .map_or(0, |(_, skipped)| *skipped as usize)
+                })
                 .collect();
             let expected = cpu_attention(&sh, &q, &kd, &vd, &rel, &key_positions);
             assert!(expected.iter().any(|x| x.abs() > 1e-3));
             for cuts in [vec![], vec![7, 519, 859]] {
                 for tile_rows in [4usize, 8, 16, 32] {
                     let (dense, packed) = run_both_readers(
-                        &sh, &q, &k, &v, &rel, &cuts, 0..sh.keys, tile_rows, &gaps,
+                        &sh,
+                        &q,
+                        &k,
+                        &v,
+                        &rel,
+                        &cuts,
+                        0..sh.keys,
+                        tile_rows,
+                        &gaps,
                     );
-                    assert_eq!(worst(&dense, &packed), 0.0,
-                        "reader mismatch: tile {tile_rows}, window {window:?}, gaps {gaps:?}");
+                    assert_eq!(
+                        worst(&dense, &packed),
+                        0.0,
+                        "reader mismatch: tile {tile_rows}, window {window:?}, gaps {gaps:?}"
+                    );
                     assert_eq!(dense.len(), expected.len());
                     let (mut max_abs, mut max_scaled) = (0.0f64, 0.0f64);
                     for (&actual, &want) in dense.iter().zip(&expected) {
@@ -2197,9 +2352,11 @@ mod device_tests {
                     // operands have |K|, |V| <= 20 and only 897 keys. The
                     // absolute cap also bounds error at large reference values;
                     // scaled error uses a floor of 1 to handle zero crossings.
-                    assert!(max_abs <= 5e-5 && max_scaled <= 1e-5,
+                    assert!(
+                        max_abs <= 5e-5 && max_scaled <= 1e-5,
                         "CPU mismatch: tile {tile_rows}, window {window:?}, gaps {gaps:?}, \
-                         cuts {cuts:?}: max_abs={max_abs:e} max_scaled={max_scaled:e}");
+                         cuts {cuts:?}: max_abs={max_abs:e} max_scaled={max_scaled:e}"
+                    );
                 }
             }
         }

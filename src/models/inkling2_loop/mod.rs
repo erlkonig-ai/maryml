@@ -61,6 +61,8 @@
 
 #[cfg(feature = "inkling-cuda")]
 pub mod attend;
+#[cfg(feature = "inkling-cuda")]
+mod attend_mma;
 pub mod chat;
 pub mod checkpoint;
 pub mod config;
