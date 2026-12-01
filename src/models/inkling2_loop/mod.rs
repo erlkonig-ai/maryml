@@ -16,7 +16,7 @@
 //!   per-tensor precision from `hf_quant_config.json`;
 //! * [`checkpoint`]: a header-only inspection of a checkpoint directory
 //!   against that layout, and the explicit list of what Mary does not run
-//!   natively (vision, drafter, an MXFP8 device GEMM);
+//!   natively (drafter);
 //! * [`experts`]: the NVFP4 (amax / denominator) and MXFP8 weight decodes;
 //! * `sliding` (with `inkling-cuda`): one visit of a sliding layer outside
 //!   the looped core, on the device, with its K/V and conv state. Held to
@@ -59,38 +59,40 @@
 //! 046bdb8cc2cee29d233964bb77fe6fd37cfe4aa3 (`models/inkling2_loop`,
 //! `conversion_mapping.py`, `core_model_loading.py`).
 
+#[cfg(feature = "inkling-cuda")]
+pub mod attend;
 pub mod chat;
 pub mod checkpoint;
 pub mod config;
 pub mod experts;
-pub mod head;
-pub mod layout;
-pub mod messages;
-pub mod pile;
-pub mod release;
-#[cfg(feature = "inkling2-import")]
-pub mod import;
-pub mod schedule;
-pub mod vision_input;
-#[cfg(feature = "inkling-cuda")]
-pub mod attend;
-#[cfg(feature = "inkling-cuda")]
-pub mod loop_core;
 #[cfg(feature = "inkling-cuda")]
 pub mod full;
+pub mod head;
+#[cfg(feature = "inkling2-import")]
+pub mod import;
+pub mod layout;
+#[cfg(feature = "inkling-cuda")]
+pub mod loop_core;
+pub mod messages;
 #[cfg(feature = "inkling-cuda")]
 pub mod moe;
 #[cfg(feature = "inkling-cuda")]
-pub mod one_expert;
+mod mxfp8;
 #[cfg(feature = "inkling-cuda")]
-pub mod sliding;
+pub mod one_expert;
+pub mod pile;
+#[cfg(feature = "inkling-cuda")]
+pub mod prof;
+pub mod release;
+#[cfg(feature = "inkling-cuda")]
+pub mod rows;
+pub mod schedule;
 #[cfg(feature = "inkling2-session")]
 pub mod session;
 #[cfg(feature = "inkling-cuda")]
-pub mod prof;
-#[cfg(feature = "inkling-cuda")]
-pub mod rows;
+pub mod sliding;
 #[cfg(feature = "inkling-cuda")]
 pub mod vision;
+pub mod vision_input;
 
 pub use config::{Family, Inkling2LoopConfig, family_of, family_of_str};

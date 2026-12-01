@@ -289,7 +289,8 @@ pub struct Gap {
 /// Where the native text forward is.
 pub const NATIVE_TEXT: &str = "the text forward (all 24 layers, the three-pass core, the head) runs natively \
      as models::inkling2_loop::session::MiniModel / MiniSession (feature inkling2-session), the experts \
-     with the activation quantisation the release declares (NVFP4 with Four Over Six, MXFP8)";
+     with the activation quantisation the release declares (NVFP4 with Four Over Six, MXFP8); eligible \
+     MXFP8 banks use scaled FP8 MMA on supported CUDA devices and toolchains, otherwise BF16";
 
 /// What the release declares beyond Mary's native text forward
 /// ([`NATIVE_TEXT`]).
@@ -299,27 +300,10 @@ pub const NATIVE_TEXT: &str = "the text forward (all 24 layers, the three-pass c
 /// native (`sliding`, `full`, `loop_core`, `head`, `session`), and so is the
 /// activation quantisation `hf_quant_config.json` declares for the experts
 /// (`moe`). The image front end, tower, and chat placeholders are native.
-/// What remains is the drafter and a device GEMM in MXFP8: those layers multiply MXFP8-rounded
-/// operands as BF16.
-pub fn native_gaps(cfg: &Inkling2LoopConfig, experts: &BTreeMap<usize, Precision>) -> Vec<Gap> {
-    let layers = |p: fn(&Precision) -> bool| -> Vec<usize> {
-        experts
-            .iter()
-            .filter(|(_, q)| p(q))
-            .map(|(i, _)| *i)
-            .collect()
-    };
-    let mxfp8 = layers(|p| matches!(p, Precision::Mxfp8 { .. }));
+/// What remains is the drafter. MXFP8 kernel dispatch is selected at binding;
+/// a header-only inspection cannot select the device kernel.
+pub fn native_gaps(cfg: &Inkling2LoopConfig, _experts: &BTreeMap<usize, Precision>) -> Vec<Gap> {
     let mut gaps = Vec::new();
-    if !mxfp8.is_empty() {
-        gaps.push(Gap {
-            what: "MXFP8 device GEMM",
-            detail: format!(
-                "layers {mxfp8:?}: the weights decode exactly to BF16 on the host, the activations \
-                 round to the declared 'mxfp8_e4m3' and both multiply as BF16; an FP8 MMA is not run"
-            ),
-        });
-    }
     if cfg.mtp_config.is_some() {
         gaps.push(Gap {
             what: "drafter",
@@ -362,7 +346,10 @@ pub fn refuse(gaps: &[Gap]) -> Result<(), String> {
 pub fn refusal_for_config(text: &str) -> String {
     match Inkling2LoopConfig::from_json(text) {
         Ok(cfg) => {
-            let rest = require_native_forward(&cfg).err().map(|e| format!(" ({e})")).unwrap_or_default();
+            let rest = require_native_forward(&cfg)
+                .err()
+                .map(|e| format!(" ({e})"))
+                .unwrap_or_default();
             format!(
                 "Inkling 2 Mini (inkling2_loop) is recognised, but it is not loaded as the original \
                  Inkling: open it with models::inkling2_loop::session::MiniModel (feature \
@@ -507,17 +494,29 @@ mod tests {
     #[test]
     fn the_original_loader_is_pointed_at_the_session_with_the_gaps() {
         let e = refusal_for_config(CONFIG);
-        assert!(e.contains("recognised") && e.contains("session::MiniModel"), "{e}");
+        assert!(
+            e.contains("recognised") && e.contains("session::MiniModel"),
+            "{e}"
+        );
         assert!(e.contains("not loaded as the original Inkling"), "{e}");
         assert!(e.contains("drafter"), "{e}");
         let (cfg, p) = setup();
         let ins = inspect(&cfg, &p, &pinned()).unwrap();
         let what: Vec<&str> = ins.gaps.iter().map(|g| g.what).collect();
-        assert!(what.contains(&"MXFP8 device GEMM"), "{what:?}");
         assert!(!what.contains(&"vision tower"), "{what:?}");
         // the text operators are native now and must not be listed as missing
-        for native in ["activation quantisation", "looped core", "cross-pass messages", "block attention residual", "attention variant"] {
-            assert!(!what.iter().any(|w| w.contains(native)), "{native} listed as missing: {what:?}");
+        for native in [
+            "MXFP8 device GEMM",
+            "activation quantisation",
+            "looped core",
+            "cross-pass messages",
+            "block attention residual",
+            "attention variant",
+        ] {
+            assert!(
+                !what.iter().any(|w| w.contains(native)),
+                "{native} listed as missing: {what:?}"
+            );
         }
         let text = refuse(&ins.gaps).unwrap_err();
         assert!(text.contains("runs natively"), "{text}");

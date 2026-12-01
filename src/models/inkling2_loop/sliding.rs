@@ -49,8 +49,9 @@
 //! last `k - 1` are ever read, and those are what is kept here.
 //!
 //! Experts bind in their stored format ([`bind_bank`]): NVFP4 (layers
-//! 0..19) as packed codes, MXFP8 (layers 20..23) decoded on the host to BF16,
-//! one device buffer per projection with the experts stacked. The router and
+//! 0..19) as packed codes, MXFP8 (layers 20..23) as packed codes and scales
+//! for scaled MMA or register expansion to BF16. Devices without E4M3
+//! conversion bind decoded BF16. Each projection stacks its experts. The router and
 //! the experts run as [`super::moe::Bank`]: routed on the device, one grouped
 //! launch per projection.
 //!
@@ -65,23 +66,25 @@
 //! never share state.
 
 use burn::prelude::*;
-use burn::tensor::activation::{sigmoid, softmax};
 use burn::tensor::TensorData;
+use burn::tensor::activation::{sigmoid, softmax};
 
 use crate::models::inkling::bf16gemm::Bf16W;
-use crate::models::inkling::burn::{
-    linear_bf16, short_conv_window,
-};
+use crate::models::inkling::burn::{linear_bf16, short_conv_window};
 use crate::models::inkling::seam::{Bk, client_of};
-use crate::models::inkling2_loop::prof;
 use crate::models::inkling2_loop::attend::{AttnShape, KEY_TILE, Kv, QUERY_TILE, attend};
 use crate::models::inkling2_loop::config::Inkling2LoopTextConfig;
 use crate::models::inkling2_loop::experts::nvfp4_scale2;
 use crate::models::inkling2_loop::layout::{
     AttnPart, ConvPart, Dtype, ExpertMat, ExpertPart, GatePart, LayerPart, Slot, Stream,
 };
-use crate::models::inkling2_loop::messages::{DeviceGate, DownPrecision, MessageGate, device_gates, message_tensor};
-use crate::models::inkling2_loop::moe::{Bank, FaultCell, Proj, Route, bf16_proj, fault_cell, nvfp4_proj};
+use crate::models::inkling2_loop::messages::{
+    DeviceGate, DownPrecision, MessageGate, device_gates, message_tensor,
+};
+use crate::models::inkling2_loop::moe::{
+    Bank, FaultCell, Proj, Route, bf16_proj, fault_cell, nvfp4_proj,
+};
+use crate::models::inkling2_loop::prof;
 
 pub(super) type Dev = burn::backend::cuda::CudaDevice;
 
@@ -100,7 +103,12 @@ pub trait Weights {
     fn tensor(&self, name: &str) -> Result<Stored<'_>, String>;
 }
 
-pub(super) fn want<'a>(w: &'a dyn Weights, slot: Slot, dtype: Dtype, shape: &[usize]) -> Result<Stored<'a>, String> {
+pub(super) fn want<'a>(
+    w: &'a dyn Weights,
+    slot: Slot,
+    dtype: Dtype,
+    shape: &[usize],
+) -> Result<Stored<'a>, String> {
     let name = slot.tensor_name();
     let t = w.tensor(&name)?;
     if t.dtype != dtype || t.shape != shape {
@@ -238,14 +246,28 @@ pub struct State {
 impl State {
     /// A fresh state with a fault cell of its own.
     pub fn new(d: &Dims, dev: &Dev) -> State {
-        State { pos: 0, kv: Kv::new(KEY_TILE), conv: Self::zero_conv(d, dev), fault: fault_cell(dev) }
+        State {
+            pos: 0,
+            kv: Kv::new(KEY_TILE),
+            conv: Self::zero_conv(d, dev),
+            fault: fault_cell(dev),
+        }
     }
 
     /// A fresh state writing its router faults into `fault`, a cell shared
     /// with the other visits of one sequence, so the sequence reads one cell.
     pub fn sharing_fault(d: &Dims, dev: &Dev, fault: &FaultCell) -> State {
-        assert!(fault.device() == dev, "state: a fault cell on {:?} for a state on {dev:?}", fault.device());
-        State { pos: 0, kv: Kv::new(KEY_TILE), conv: Self::zero_conv(d, dev), fault: fault.clone() }
+        assert!(
+            fault.device() == dev,
+            "state: a fault cell on {:?} for a state on {dev:?}",
+            fault.device()
+        );
+        State {
+            pos: 0,
+            kv: Kv::new(KEY_TILE),
+            conv: Self::zero_conv(d, dev),
+            fault: fault.clone(),
+        }
     }
 
     /// The router fault cell this state's visits write.
@@ -284,7 +306,9 @@ impl SlidingLayer {
     ) -> Result<SlidingLayer, String> {
         let d = Dims::of(t);
         if (layer + 1) % d.block == 0 {
-            return Err(format!("layer {layer} is a full-attention layer, not a sliding one"));
+            return Err(format!(
+                "layer {layer} is a full-attention layer, not a sliding one"
+            ));
         }
         let l = |p: LayerPart| Slot::Layer(layer, p);
         let a = |p: AttnPart| Slot::Layer(layer, LayerPart::Attn(p));
@@ -292,31 +316,52 @@ impl SlidingLayer {
         let client = client_of(&probe);
         let vec1 = |s: Slot, dt: Dtype, n: usize| -> Result<Tensor<Bk, 1>, String> {
             let st = want(w, s, dt, &[n])?;
-            let v = if dt == Dtype::F32 { f32_le(st.bytes) } else { bf16_to_f32(st.bytes) };
+            let v = if dt == Dtype::F32 {
+                f32_le(st.bytes)
+            } else {
+                bf16_to_f32(st.bytes)
+            };
             Ok(Tensor::from_data(TensorData::new(v, [n]), dev))
         };
         let mat = |s: Slot, rows: usize, cols: usize| -> Result<Tensor<Bk, 2>, String> {
             let st = want(w, s, Dtype::Bf16, &[rows, cols])?;
-            Ok(Tensor::from_data(TensorData::new(bf16_to_f32(st.bytes), [rows, cols]), dev))
+            Ok(Tensor::from_data(
+                TensorData::new(bf16_to_f32(st.bytes), [rows, cols]),
+                dev,
+            ))
         };
         // depthwise conv weights are stored [C, 1, k]; Mary's kernel reads [C, k]
         let conv = |s: Slot, c: usize| -> Result<Tensor<Bk, 2>, String> {
             let st = want(w, s, Dtype::Bf16, &[c, 1, d.kernel])?;
-            Ok(Tensor::from_data(TensorData::new(bf16_to_f32(st.bytes), [c, d.kernel]), dev))
+            Ok(Tensor::from_data(
+                TensorData::new(bf16_to_f32(st.bytes), [c, d.kernel]),
+                dev,
+            ))
         };
         let lin = |s: Slot, n: usize, k: usize| -> Result<Bf16W, String> {
             let st = want(w, s, Dtype::Bf16, &[n, k])?;
             if !Bf16W::tileable(n, k) {
                 return Err(format!("{}: {n}x{k} does not tile", s.tensor_name()));
             }
-            Ok(Bf16W { h: client.create_from_slice(st.bytes), n, k, align: 16 })
+            Ok(Bf16W {
+                h: client.create_from_slice(st.bytes),
+                n,
+                k,
+                align: 16,
+            })
         };
         let (h, q, kv, rel) = (d.hidden, d.q_dim(), d.kv_dim(), d.heads * d.d_rel);
         let per_head = |s: Slot, width: usize| -> Result<Tensor<Bk, 3>, String> {
             Ok(mat(s, d.heads, width)?.reshape([1, d.heads, width]))
         };
 
-        let moe = bind_bank(w, &d, layer, &client, lin(l(LayerPart::GateWeight), d.experts, h)?)?;
+        let moe = bind_bank(
+            w,
+            &d,
+            layer,
+            &client,
+            lin(l(LayerPart::GateWeight), d.experts, h)?,
+        )?;
         let gates = bind_gates(w, t, layer, dev)?;
         Ok(SlidingLayer {
             layer,
@@ -384,11 +429,16 @@ impl SlidingLayer {
         let [t, _] = x.dims();
         let block_residual = x.clone();
         let h = match &self.attention_input {
-            Some(q) => prof::span("block_attn", &x.device(), || block_attention(q.clone(), blocks, x.clone())),
+            Some(q) => prof::span("block_attn", &x.device(), || {
+                block_attention(q.clone(), blocks, x.clone())
+            }),
             None => x.clone(),
         };
         let gated = messages.map(|m| {
-            let g = self.gates.as_ref().unwrap_or_else(|| panic!("layer {} reads no messages", self.layer));
+            let g = self
+                .gates
+                .as_ref()
+                .unwrap_or_else(|| panic!("layer {} reads no messages", self.layer));
             assert_eq!(m.dims(), [t, 4, d.hidden], "messages are [t, 4, H]");
             (g, m)
         });
@@ -402,14 +452,20 @@ impl SlidingLayer {
                 [hn.clone(), hn.clone(), hn]
             }
             Some((g, m)) => {
-                let [q, k, v] = [0, 1, 2].map(|j| g[j].apply(h.clone(), message_tensor(m, STREAMS[j])));
+                let [q, k, v] =
+                    [0, 1, 2].map(|j| g[j].apply(h.clone(), message_tensor(m, STREAMS[j])));
                 let qkv = [norm(q.clone()), norm(k.clone()), norm(v.clone())];
                 gate_out = Some([q.clone(), k, v, q]);
                 qkv
             }
         };
         let attn = prof::span("attention", &x.device(), || self.attention(qkv, state));
-        let attn_conv = conv_step(&mut state.conv[2], attn.clone(), &self.attn_sconv, d.conv_scale());
+        let attn_conv = conv_step(
+            &mut state.conv[2],
+            attn.clone(),
+            &self.attn_sconv,
+            d.conv_scale(),
+        );
 
         let residual = if self.is_block_boundary() {
             blocks.push(block_residual);
@@ -428,7 +484,12 @@ impl SlidingLayer {
         let mn = rms_norm(mlp_in, self.mlp_norm.clone(), d.eps);
 
         let (acc, route) = self.moe.forward(&mn, state.fault());
-        let mlp_conv = conv_step(&mut state.conv[3], acc.clone(), &self.mlp_sconv, d.conv_scale());
+        let mlp_conv = conv_step(
+            &mut state.conv[3],
+            acc.clone(),
+            &self.mlp_sconv,
+            d.conv_scale(),
+        );
         state.pos += t;
         let out = residual + mlp_conv.clone();
         let taps = Taps {
@@ -469,14 +530,32 @@ impl SlidingLayer {
         state.kv.append(k, v);
 
         // relative bias: per-token, per-head mix of the trained profiles in `proj`
-        let rel = linear_bf16(hn.clone(), &self.wr).reshape([t, heads, d.d_rel]) * self.rel_scale.clone();
+        let rel =
+            linear_bf16(hn.clone(), &self.wr).reshape([t, heads, d.d_rel]) * self.rel_scale.clone();
         let rel = l2_clip(rel, d.rel_clip).reshape([t * heads, d.d_rel]);
         // the sink: one more logit per query whose value is zero
         let sinks = linear_bf16(hn.clone(), &self.sink);
-        let shape = AttnShape { heads, kv_heads: kvh, head_dim: hd, rel_extent: d.rel_extent, window: Some(d.window) };
-        let o = attend(&shape, q, rel, &self.rel_proj, sinks, &state.kv, state.pos, QUERY_TILE);
+        let shape = AttnShape {
+            heads,
+            kv_heads: kvh,
+            head_dim: hd,
+            rel_extent: d.rel_extent,
+            window: Some(d.window),
+        };
+        let o = attend(
+            &shape,
+            q,
+            rel,
+            &self.rel_proj,
+            sinks,
+            &state.kv,
+            state.pos,
+            QUERY_TILE,
+        );
         // the next call's first query is `pos + t`; it sees keys from `pos + t + 1 - window`
-        state.kv.evict_before((state.pos + t + 1).saturating_sub(d.window));
+        state
+            .kv
+            .evict_before((state.pos + t + 1).saturating_sub(d.window));
         let gate = sigmoid(linear_bf16(hn, &self.gate_attn));
         linear_bf16(o * gate, &self.wo)
     }
@@ -510,13 +589,23 @@ pub(super) fn bind_gates(
             DownPrecision::Bf16,
         )
     };
-    let host = [gate(STREAMS[0])?, gate(STREAMS[1])?, gate(STREAMS[2])?, gate(STREAMS[3])?];
+    let host = [
+        gate(STREAMS[0])?,
+        gate(STREAMS[1])?,
+        gate(STREAMS[2])?,
+        gate(STREAMS[3])?,
+    ];
     Ok(Some(device_gates(&host, dev)))
 }
 
 /// Run one short convolution over `x`'s rows after the carried inputs in
 /// `hist`, and carry the last `k - 1` inputs forward.
-pub(super) fn conv_step(hist: &mut Tensor<Bk, 2>, x: Tensor<Bk, 2>, w: &Tensor<Bk, 2>, scale: f32) -> Tensor<Bk, 2> {
+pub(super) fn conv_step(
+    hist: &mut Tensor<Bk, 2>,
+    x: Tensor<Bk, 2>,
+    w: &Tensor<Bk, 2>,
+    scale: f32,
+) -> Tensor<Bk, 2> {
     if let Some(y) = super::rows::conv_step(hist, x.clone(), w, scale) {
         return y;
     }
@@ -542,7 +631,12 @@ pub(super) fn l2_clip(x: Tensor<Bk, 3>, thr: f32) -> Tensor<Bk, 3> {
         return y;
     }
     let norm = x.clone().powf_scalar(2.0).sum_dim(2).sqrt();
-    let f = norm.clone().ones_like().mul_scalar(thr).div(norm.add_scalar(1e-6)).clamp_max(1.0);
+    let f = norm
+        .clone()
+        .ones_like()
+        .mul_scalar(thr)
+        .div(norm.add_scalar(1e-6))
+        .clamp_max(1.0);
     x * f
 }
 
@@ -551,7 +645,12 @@ pub(super) fn unit_rms(x: Tensor<Bk, 3>, eps: f64) -> Tensor<Bk, 3> {
     if let Some(y) = super::rows::unit_rms(x.clone(), eps) {
         return y;
     }
-    let denom = x.clone().powf_scalar(2.0).mean_dim(2).add_scalar(eps).sqrt();
+    let denom = x
+        .clone()
+        .powf_scalar(2.0)
+        .mean_dim(2)
+        .add_scalar(eps)
+        .sqrt();
     x / denom
 }
 
@@ -559,12 +658,19 @@ pub(super) fn unit_rms(x: Tensor<Bk, 3>, eps: f64) -> Tensor<Bk, 3> {
 /// learned query over the normed `[blocks.., partial]`, whose values are the
 /// same normed states. Upstream builds this norm with its default eps, 1e-6,
 /// not the config's.
-pub(super) fn block_attention(query: Tensor<Bk, 1>, blocks: &[Tensor<Bk, 2>], partial: Tensor<Bk, 2>) -> Tensor<Bk, 2> {
+pub(super) fn block_attention(
+    query: Tensor<Bk, 1>,
+    blocks: &[Tensor<Bk, 2>],
+    partial: Tensor<Bk, 2>,
+) -> Tensor<Bk, 2> {
     if let Some(y) = super::rows::block_attention(query.clone(), blocks, partial.clone()) {
         return y;
     }
     let [t, h] = partial.dims();
-    let mut all: Vec<Tensor<Bk, 3>> = blocks.iter().map(|b| b.clone().reshape([t, 1, h])).collect();
+    let mut all: Vec<Tensor<Bk, 3>> = blocks
+        .iter()
+        .map(|b| b.clone().reshape([t, 1, h]))
+        .collect();
     all.push(partial.reshape([t, 1, h]));
     let normed = unit_rms(Tensor::cat(all, 1), 1e-6);
     let logits = (normed.clone() * query.reshape([1, 1, h]))
@@ -585,21 +691,80 @@ pub(super) fn bind_bank(
     client: &cubecl::prelude::ComputeClient<cubecl::cuda::CudaRuntime>,
     router: Bf16W,
 ) -> Result<Bank, String> {
-    let bias = f32_le(want(w, Slot::Layer(layer, LayerPart::GateBias), Dtype::F32, &[d.experts])?.bytes);
+    let bias = f32_le(
+        want(
+            w,
+            Slot::Layer(layer, LayerPart::GateBias),
+            Dtype::F32,
+            &[d.experts],
+        )?
+        .bytes,
+    );
     let w13 = Slot::Layer(layer, LayerPart::Expert(ExpertMat::W13, ExpertPart::Weight));
     let projs = match w.tensor(&w13.tensor_name())?.dtype {
         Dtype::F8E4M3 => bind_mxfp8_experts(w, d, layer, client)?,
         _ => bind_nvfp4_experts(w, d, layer, client)?,
     };
-    Ok(Bank::new(client, router, bias, projs, d.top_k, d.route_scale, d.gate_softcap, d.up_softcap))
+    Ok(Bank::new(
+        client,
+        router,
+        bias,
+        projs,
+        d.top_k,
+        d.route_scale,
+        d.gate_softcap,
+        d.up_softcap,
+    ))
+}
+
+/// Fill `bufs`, each `e` equal parts, with `f(x, parts)` for every expert `x`,
+/// on as many host threads as there are.
+pub(super) fn fill_experts<const N: usize>(
+    e: usize,
+    bufs: [&mut [u8]; N],
+    f: impl Fn(usize, [&mut [u8]; N]) -> Result<(), String> + Sync,
+) -> Result<(), String> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let per = e.div_ceil(threads);
+    let parts = bufs.each_ref().map(|b| b.len() / e);
+    let mut i = 0;
+    let mut chunks = bufs.map(|b| {
+        i += 1;
+        b.chunks_mut(per * parts[i - 1])
+    });
+    std::thread::scope(|s| {
+        let threads: Vec<_> = (0..e)
+            .step_by(per)
+            .map(|first| {
+                let mine = chunks
+                    .each_mut()
+                    .map(|c| c.next().expect("one chunk per thread"));
+                let f = &f;
+                s.spawn(move || {
+                    let mut i = 0;
+                    let mut mine = mine.map(|m| {
+                        i += 1;
+                        m.chunks_mut(parts[i - 1])
+                    });
+                    (first..e.min(first + per)).try_for_each(|x| {
+                        f(
+                            x,
+                            mine.each_mut()
+                                .map(|m| m.next().expect("one part per expert")),
+                        )
+                    })
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .try_for_each(|t| t.join().expect("a bind thread panicked"))
+    })
 }
 
 /// MXFP8 experts: E4M3 values `[e, rows, cols]` and one UE8M0 scale per 32
-/// values of a row `[e, rows, cols / 32]`, decoded on the host
-/// layer at a time (upstream's `Inkling2LoopDequantizeExperts`, then `.to(bfloat16)`,
-/// which is exact here) and uploaded as BF16. w13's rows are interleaved gate
-/// then up per intermediate unit, its scales with them (upstream's
-/// `Interleave(dim=1)` on both). About 2 GB per layer at the release's shape.
+/// values of a row. Keep both in fragment order on devices that can convert
+/// E4M3 in registers. Older devices use the decoded BF16 weight bank.
 fn bind_mxfp8_experts(
     w: &dyn Weights,
     d: &Dims,
@@ -609,43 +774,120 @@ fn bind_mxfp8_experts(
     use crate::models::inkling2_loop::experts::{MXFP8_BLOCK, decode_mxfp8_row};
     let (e, h, i) = (d.experts, d.hidden, d.inter);
     let part = |m: ExpertMat, p: ExpertPart| Slot::Layer(layer, LayerPart::Expert(m, p));
-    let w13 = want(w, part(ExpertMat::W13, ExpertPart::Weight), Dtype::F8E4M3, &[e, 2 * i, h])?;
-    let s13 = want(w, part(ExpertMat::W13, ExpertPart::Scale), Dtype::U8, &[e, 2 * i, h / MXFP8_BLOCK])?;
-    let w2 = want(w, part(ExpertMat::W2, ExpertPart::Weight), Dtype::F8E4M3, &[e, h, i])?;
-    let s2 = want(w, part(ExpertMat::W2, ExpertPart::Scale), Dtype::U8, &[e, h, i / MXFP8_BLOCK])?;
+    let rows13 = i
+        .checked_mul(2)
+        .ok_or_else(|| format!("layer {layer}: MXFP8 row count overflow"))?;
+    let w13 = want(
+        w,
+        part(ExpertMat::W13, ExpertPart::Weight),
+        Dtype::F8E4M3,
+        &[e, rows13, h],
+    )?;
+    let s13 = want(
+        w,
+        part(ExpertMat::W13, ExpertPart::Scale),
+        Dtype::U8,
+        &[e, rows13, h / MXFP8_BLOCK],
+    )?;
+    let w2 = want(
+        w,
+        part(ExpertMat::W2, ExpertPart::Weight),
+        Dtype::F8E4M3,
+        &[e, h, i],
+    )?;
+    let s2 = want(
+        w,
+        part(ExpertMat::W2, ExpertPart::Scale),
+        Dtype::U8,
+        &[e, h, i / MXFP8_BLOCK],
+    )?;
+    if e == 0 || h == 0 || i == 0 {
+        return Err(format!("layer {layer}: empty MXFP8 expert bank"));
+    }
     for (n, k) in [(i, h), (h, i)] {
         if !Bf16W::tileable(n, k) || k % MXFP8_BLOCK != 0 {
             return Err(format!("layer {layer}: MXFP8 expert {n}x{k} does not tile"));
         }
     }
-    // rows `first, first + step, ..` (count of them) of a `[rows, cols]` matrix, as BF16 bytes
-    let decode = |vals: &[u8], scales: &[u8], cols: usize, first: usize, step: usize, count: usize| -> Result<Vec<u8>, String> {
+    // Weight sources can include storage padding after the logical tensor.
+    // Slice by the declared shape before either consumer divides it into experts.
+    fn logical(t: Stored<'_>) -> Result<&[u8], String> {
+        let len = t
+            .shape
+            .iter()
+            .try_fold(1usize, |len, &n| len.checked_mul(n))
+            .ok_or_else(|| "MXFP8 tensor length overflow".to_string())?;
+        t.bytes.get(..len).ok_or_else(|| {
+            format!(
+                "short MXFP8 tensor: {} bytes for shape {:?}",
+                t.bytes.len(),
+                t.shape
+            )
+        })
+    }
+    let (w13, s13, w2, s2) = (logical(w13)?, logical(s13)?, logical(w2)?, logical(s2)?);
+    if super::mxfp8::supported(client) {
+        // Gate/up share one activation and all three projections share a store
+        // precision. An exceptional block anywhere selects the BF16 bank.
+        let native = super::mxfp8::native_supported(client)
+            && s13
+                .iter()
+                .chain(s2)
+                .all(|&exp| super::mxfp8::ordinary_scale(exp));
+        let bind = |codes: &[u8], scales: &[u8], n, k, first, step| {
+            super::mxfp8::bind(client, codes, scales, e, n, k, first, step, native)
+                .map_err(|err| format!("layer {layer}: {err}"))
+        };
+        return Ok([
+            bind(w13, s13, i, h, 0, 2)?,
+            bind(w13, s13, i, h, 1, 2)?,
+            bind(w2, s2, h, i, 0, 1)?,
+        ]);
+    }
+    // rows `first, first + step, ..` (count of them) of a `[rows, cols]` matrix, as BF16 bytes into `out`
+    let decode = |vals: &[u8],
+                  scales: &[u8],
+                  cols: usize,
+                  first: usize,
+                  step: usize,
+                  out: &mut [u8]|
+     -> Result<(), String> {
         let per = cols / MXFP8_BLOCK;
         let mut row = vec![0f32; cols];
-        let mut out = Vec::with_capacity(count * cols * 2);
-        for r in (0..count).map(|j| first + j * step) {
-            decode_mxfp8_row(&vals[r * cols..(r + 1) * cols], &scales[r * per..(r + 1) * per], MXFP8_BLOCK, &mut row);
-            for &v in &row {
+        for (j, out) in out.chunks_exact_mut(cols * 2).enumerate() {
+            let r = first + j * step;
+            decode_mxfp8_row(
+                &vals[r * cols..(r + 1) * cols],
+                &scales[r * per..(r + 1) * per],
+                MXFP8_BLOCK,
+                &mut row,
+            );
+            for (&v, out) in row.iter().zip(out.chunks_exact_mut(2)) {
                 let b = half::bf16::from_f32(v);
                 if b.to_f32().to_bits() != v.to_bits() && !v.is_nan() {
                     return Err(format!("layer {layer}: MXFP8 value {v} is not a BF16"));
                 }
-                out.extend_from_slice(&b.to_le_bytes());
+                out.copy_from_slice(&b.to_le_bytes());
             }
         }
-        Ok(out)
+        Ok(())
     };
     let (m13, p13) = (2 * i * h, 2 * i * (h / MXFP8_BLOCK));
     let (m2, p2) = (h * i, h * (i / MXFP8_BLOCK));
-    let (mut gate, mut up, mut down) = (Vec::with_capacity(e * i * h * 2), Vec::with_capacity(e * i * h * 2), Vec::with_capacity(e * i * h * 2));
-    for x in 0..e {
-        let (v13, c13) = (&w13.bytes[x * m13..(x + 1) * m13], &s13.bytes[x * p13..(x + 1) * p13]);
-        let (v2, c2) = (&w2.bytes[x * m2..(x + 1) * m2], &s2.bytes[x * p2..(x + 1) * p2]);
-        gate.extend(decode(v13, c13, h, 0, 2, i)?);
-        up.extend(decode(v13, c13, h, 1, 2, i)?);
-        down.extend(decode(v2, c2, i, 0, 1, h)?);
-    }
-    Ok([bf16_proj(client, &gate, e, i, h), bf16_proj(client, &up, e, i, h), bf16_proj(client, &down, e, h, i)])
+    let part = e * i * h * 2;
+    let (mut gate, mut up, mut down) = (vec![0; part], vec![0; part], vec![0; part]);
+    fill_experts(e, [&mut gate, &mut up, &mut down], |x, [gate, up, down]| {
+        let (v13, c13) = (&w13[x * m13..(x + 1) * m13], &s13[x * p13..(x + 1) * p13]);
+        let (v2, c2) = (&w2[x * m2..(x + 1) * m2], &s2[x * p2..(x + 1) * p2]);
+        decode(v13, c13, h, 0, 2, gate)?;
+        decode(v13, c13, h, 1, 2, up)?;
+        decode(v2, c2, i, 0, 1, down)
+    })?;
+    Ok([
+        bf16_proj(client, &gate, e, i, h),
+        bf16_proj(client, &up, e, i, h),
+        bf16_proj(client, &down, e, h, i),
+    ])
 }
 
 fn bind_nvfp4_experts(
@@ -656,14 +898,50 @@ fn bind_nvfp4_experts(
 ) -> Result<[Proj; 3], String> {
     let (e, h, i) = (d.experts, d.hidden, d.inter);
     let part = |m: ExpertMat, p: ExpertPart| Slot::Layer(layer, LayerPart::Expert(m, p));
-    let w13 = want(w, part(ExpertMat::W13, ExpertPart::Weight), Dtype::U8, &[e, 2 * i, h / 2])?;
-    let s13 = want(w, part(ExpertMat::W13, ExpertPart::Scale), Dtype::F8E4M3, &[e, 2 * i, h / 16])?;
+    let w13 = want(
+        w,
+        part(ExpertMat::W13, ExpertPart::Weight),
+        Dtype::U8,
+        &[e, 2 * i, h / 2],
+    )?;
+    let s13 = want(
+        w,
+        part(ExpertMat::W13, ExpertPart::Scale),
+        Dtype::F8E4M3,
+        &[e, 2 * i, h / 16],
+    )?;
     let a13 = f32_le(want(w, part(ExpertMat::W13, ExpertPart::Amax), Dtype::F32, &[e])?.bytes);
-    let d13 = f32_le(want(w, part(ExpertMat::W13, ExpertPart::OuterScaleDenominator), Dtype::F32, &[1])?.bytes);
-    let w2 = want(w, part(ExpertMat::W2, ExpertPart::Weight), Dtype::U8, &[e, h, i / 2])?;
-    let s2 = want(w, part(ExpertMat::W2, ExpertPart::Scale), Dtype::F8E4M3, &[e, h, i / 16])?;
+    let d13 = f32_le(
+        want(
+            w,
+            part(ExpertMat::W13, ExpertPart::OuterScaleDenominator),
+            Dtype::F32,
+            &[1],
+        )?
+        .bytes,
+    );
+    let w2 = want(
+        w,
+        part(ExpertMat::W2, ExpertPart::Weight),
+        Dtype::U8,
+        &[e, h, i / 2],
+    )?;
+    let s2 = want(
+        w,
+        part(ExpertMat::W2, ExpertPart::Scale),
+        Dtype::F8E4M3,
+        &[e, h, i / 16],
+    )?;
     let a2 = f32_le(want(w, part(ExpertMat::W2, ExpertPart::Amax), Dtype::F32, &[e])?.bytes);
-    let d2 = f32_le(want(w, part(ExpertMat::W2, ExpertPart::OuterScaleDenominator), Dtype::F32, &[1])?.bytes);
+    let d2 = f32_le(
+        want(
+            w,
+            part(ExpertMat::W2, ExpertPart::OuterScaleDenominator),
+            Dtype::F32,
+            &[1],
+        )?
+        .bytes,
+    );
     let sc13 = nvfp4_scale2(&a13, &d13)?;
     let sc2 = nvfp4_scale2(&a2, &d2)?;
     let (cb13, sb13, cb2, sb2) = (h / 2, h / 16, i / 2, i / 16);
@@ -688,6 +966,174 @@ fn bind_nvfp4_experts(
     Ok([
         nvfp4_proj(client, &gc, &gs, sc13.clone(), i, h),
         nvfp4_proj(client, &uc, &us, sc13, i, h),
-        nvfp4_proj(client, &w2.bytes[..e * h * cb2], &s2.bytes[..e * h * sb2], sc2, h, i),
+        nvfp4_proj(
+            client,
+            &w2.bytes[..e * h * cb2],
+            &s2.bytes[..e * h * sb2],
+            sc2,
+            h,
+            i,
+        ),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mxfp8_bind_checks_lengths_and_accepts_padded_release_layout() {
+        use crate::models::inkling2_loop::{config::Inkling2LoopConfig, moe::Stack};
+        use cubecl::{
+            cuda::{CudaDevice, CudaRuntime},
+            prelude::Runtime,
+        };
+        use std::collections::HashMap;
+
+        struct Source(HashMap<String, (Dtype, Vec<usize>, Vec<u8>)>);
+        impl Weights for Source {
+            fn tensor(&self, name: &str) -> Result<Stored<'_>, String> {
+                let (dtype, shape, bytes) = self.0.get(name).ok_or_else(|| name.to_owned())?;
+                Ok(Stored {
+                    dtype: *dtype,
+                    shape: shape.clone(),
+                    bytes,
+                })
+            }
+        }
+        let mut d = Dims::of(
+            &Inkling2LoopConfig::from_json(include_str!("fixtures/config.json"))
+                .unwrap()
+                .text_config,
+        );
+        (d.experts, d.hidden, d.inter) = (3, 64, 32);
+        let mut w = Source(HashMap::new());
+        let name = |m, p| Slot::Layer(0, LayerPart::Expert(m, p)).tensor_name();
+        for (mat, rows, cols) in [
+            (ExpertMat::W13, 2 * d.inter, d.hidden),
+            (ExpertMat::W2, d.hidden, d.inter),
+        ] {
+            for (part, dtype, width) in [
+                (ExpertPart::Weight, Dtype::F8E4M3, cols),
+                (ExpertPart::Scale, Dtype::U8, cols / 32),
+            ] {
+                let len = d.experts * rows * width;
+                let mut bytes: Vec<_> = (0..len)
+                    .map(|j| match part {
+                        ExpertPart::Weight => ((j * 17 + j / cols) % 127) as u8,
+                        _ => 120 + (j % 13) as u8,
+                    })
+                    .collect();
+                bytes.extend_from_slice(&[255; 7]);
+                w.0.insert(
+                    name(mat, part),
+                    (dtype, vec![d.experts, rows, width], bytes),
+                );
+            }
+        }
+        let client = CudaRuntime::client(&CudaDevice::default());
+        let projs = bind_mxfp8_experts(&w, &d, 0, &client).unwrap();
+        for (projection, (mat, first, step)) in projs.into_iter().zip([
+            (ExpertMat::W13, 0, 2),
+            (ExpertMat::W13, 1, 2),
+            (ExpertMat::W2, 0, 1),
+        ]) {
+            if let Stack::Mxfp8 {
+                codes,
+                scales,
+                native,
+            } = projection.stack
+            {
+                assert_eq!(native, super::super::mxfp8::native_supported(&client));
+                let packed = client.read_one(codes).unwrap();
+                let exps = client.read_one(scales).unwrap();
+                let (n, k) = (projection.n, projection.k);
+                let src = w.tensor(&name(mat, ExpertPart::Weight)).unwrap();
+                let scale = w.tensor(&name(mat, ExpertPart::Scale)).unwrap();
+                assert_eq!(
+                    (packed.len(), exps.len()),
+                    (d.experts * n * k, d.experts * n * k / 32)
+                );
+                for row in 0..d.experts * n {
+                    for col in 0..k {
+                        let source = (row * step + first) * k + col;
+                        let group = (row / 8) * (k / 32) + col / 32;
+                        assert_eq!(
+                            packed[group * 256 + (col % 32) / 8 * 64 + row % 8 * 8 + col % 8],
+                            src.bytes[source]
+                        );
+                        assert_eq!(exps[group * 8 + row % 8], scale.bytes[source / 32]);
+                    }
+                }
+            } else {
+                assert!(!super::super::mxfp8::supported(&client));
+            }
+        }
+        for key in w.0.keys().cloned().collect::<Vec<_>>() {
+            let (_, shape, bytes) = w.0.get_mut(&key).unwrap();
+            let tail = bytes.split_off(shape.iter().product::<usize>() - 1);
+            assert!(
+                bind_mxfp8_experts(&w, &d, 0, &client)
+                    .err()
+                    .unwrap()
+                    .contains("short MXFP8 tensor")
+            );
+            w.0.get_mut(&key).unwrap().2.extend(tail);
+        }
+        for (mat, block, exponent) in [
+            (ExpertMat::W13, 0, 0),
+            (ExpertMat::W13, d.hidden / 32, 255),
+            (ExpertMat::W2, 0, 247),
+        ] {
+            let key = name(mat, ExpertPart::Scale);
+            let old = std::mem::replace(&mut w.0.get_mut(&key).unwrap().2[block], exponent);
+            // Representable weights still bind, including NaN scale 255.
+            w.0.get_mut(&name(mat, ExpertPart::Weight)).unwrap().2[block * 32..(block + 1) * 32]
+                .fill(0x38);
+            let projections = bind_mxfp8_experts(&w, &d, 0, &client).unwrap();
+            assert!(
+                projections
+                    .iter()
+                    .all(|p| !matches!(p.stack, Stack::Mxfp8 { native: true, .. }))
+            );
+            w.0.get_mut(&key).unwrap().2[block] = old;
+        }
+        w.0.get_mut(&name(ExpertMat::W13, ExpertPart::Weight))
+            .unwrap()
+            .2[0] = 1;
+        w.0.get_mut(&name(ExpertMat::W13, ExpertPart::Scale))
+            .unwrap()
+            .2[0] = 0;
+        assert!(
+            bind_mxfp8_experts(&w, &d, 0, &client)
+                .err()
+                .unwrap()
+                .contains("BF16")
+        );
+    }
+
+    #[test]
+    fn every_expert_fills_its_own_parts() {
+        for e in [1, 2, 7, 19, 20, 21, 64, 257] {
+            let (mut a, mut b) = (vec![0u8; e * 3], vec![0u8; e * 5]);
+            fill_experts(e, [&mut a, &mut b], |x, [a, b]| {
+                a.fill(x as u8);
+                b.fill(!(x as u8));
+                Ok(())
+            })
+            .unwrap();
+            assert!(a.chunks(3).zip(b.chunks(5)).enumerate().all(|(x, (a, b))| {
+                a.iter().all(|v| *v == x as u8) && b.iter().all(|v| *v == !(x as u8))
+            }));
+            let stop = e / 2;
+            let err = fill_experts(e, [&mut a, &mut b], |x, _| {
+                if x == stop {
+                    Err("stop".into())
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(err, Err("stop".to_string()));
+        }
+    }
 }
