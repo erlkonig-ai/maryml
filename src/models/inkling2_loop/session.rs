@@ -78,6 +78,8 @@ use burn::tensor::TensorData;
 use triblespace::core::collection::CollectionHandle;
 use triblespace::prelude::Id;
 
+pub use cubecl::cuda::BoundedDevicePool;
+
 use crate::models::inkling::bf16gemm::Bf16W;
 use crate::models::inkling::burn::{linear_bf16, rms_norm};
 use crate::models::inkling::seam::client_of;
@@ -157,11 +159,15 @@ impl Outer {
         }
     }
 
-    fn forward(&self, x: Tensor<Bk, 2>, blocks: &mut Vec<Tensor<Bk, 2>>, state: &mut State) -> Tensor<Bk, 2> {
+    fn forward(
+        &self,
+        x: Tensor<Bk, 2>,
+        blocks: &mut Vec<Tensor<Bk, 2>>,
+        state: &mut impl super::visit_rows::VisitRows,
+    ) -> Tensor<Bk, 2> {
         match self {
-            Outer::Sliding(l) => l.forward(x, blocks, state).0,
-            // a session starts at position 0: the first cached row is absolute position 0
-            Outer::Full(l) => l.forward_at(x, blocks, state, 0).0,
+            Outer::Sliding(l) => l.visit_rows(x, blocks, state, None).0,
+            Outer::Full(l) => l.visit_rows(x, blocks, state, 0, None).0,
         }
     }
 }
@@ -485,32 +491,115 @@ impl MiniModel {
     /// through `caches`, and the head on the last `rows` rows. Input is
     /// checked by the caller.
     fn forward(&self, ids: &[u32], image_rows: &[f32], caches: &mut Caches, rows: usize) -> Logits {
-        let t = self.config();
-        let (n, h) = (ids.len(), t.hidden_size);
         prof::at(usize::MAX, 0);
-        let mut x = prof::span("embed", &self.dev, || self.embed_merged(ids, image_rows));
+        let x = prof::span("embed", &self.dev, || self.embed_merged(ids, image_rows));
         #[cfg(test)]
-        if std::mem::take(&mut caches.nan_input) {
-            x = x.mul_scalar(f32::NAN);
-        }
-        let mut blocks: Vec<Tensor<Bk, 2>> = Vec::new();
-        for (layer, st) in self.pre.iter().zip(caches.pre.iter_mut()) {
+        let x = if std::mem::take(&mut caches.nan_input) {
+            x.mul_scalar(f32::NAN)
+        } else {
+            x
+        };
+        self.layer_rows(x, Vec::new(), rows, &mut SingleCaches(caches))
+    }
+
+    fn layer_rows(
+        &self,
+        mut x: Tensor<Bk, 2>,
+        mut blocks: Vec<Tensor<Bk, 2>>,
+        rows: usize,
+        caches: &mut impl VisitCaches,
+    ) -> Logits {
+        let [n, h] = x.dims();
+        for (i, layer) in self.pre.iter().enumerate() {
             prof::at(layer.layer(), 0);
-            x = layer.forward(x, &mut blocks, st);
+            x = caches.outer(true, i, layer, x, &mut blocks);
         }
-        let mut passes = self.core.forward(x, &blocks, &mut caches.core, 0, None, None);
-        let last = passes.pop().expect("the core runs at least one pass");
+        let mut passes = self
+            .core
+            .forward_with(x, &blocks, None, |id, layer, x, bs, msgs| {
+                caches.core(id, layer, x, bs, msgs)
+            });
+        let last = passes.pop().expect("at least one core pass");
         let (mut x, mut blocks) = (last.hidden, last.blocks);
-        for (layer, st) in self.post.iter().zip(caches.post.iter_mut()) {
+        for (i, layer) in self.post.iter().enumerate() {
             prof::at(layer.layer(), 0);
-            x = layer.forward(x, &mut blocks, st);
+            x = caches.outer(false, i, layer, x, &mut blocks);
         }
         prof::at(usize::MAX, 0);
         // The head needs only the requested trailing rows.
         let tail = |v: Tensor<Bk, 2>| v.slice([n - rows..n, 0..h]);
         let logits = self.head.forward(blocks.into_iter().map(tail).collect(), tail(x));
         let values = logits.into_data().convert::<f32>().to_vec().expect("f32");
-        Logits { rows, vocab: self.head.vocab, values }
+        Logits {
+            rows,
+            vocab: self.head.vocab,
+            values,
+        }
+    }
+}
+
+type HiddenRows = Tensor<Bk, 2>;
+use super::loop_core::CoreLayer;
+
+trait VisitCaches {
+    fn outer(
+        &mut self,
+        pre: bool,
+        index: usize,
+        layer: &Outer,
+        x: HiddenRows,
+        blocks: &mut Vec<HiddenRows>,
+    ) -> HiddenRows;
+    fn core(
+        &mut self,
+        id: CacheId,
+        layer: &CoreLayer,
+        x: HiddenRows,
+        blocks: &mut Vec<HiddenRows>,
+        messages: Option<&Tensor<Bk, 3>>,
+    ) -> HiddenRows;
+}
+struct SingleCaches<'a>(&'a mut Caches);
+impl VisitCaches for SingleCaches<'_> {
+    fn outer(
+        &mut self,
+        pre: bool,
+        index: usize,
+        layer: &Outer,
+        x: HiddenRows,
+        blocks: &mut Vec<HiddenRows>,
+    ) -> HiddenRows {
+        layer.forward(
+            x,
+            blocks,
+            &mut (if pre {
+                &mut self.0.pre
+            } else {
+                &mut self.0.post
+            })[index],
+        )
+    }
+    fn core(
+        &mut self,
+        id: CacheId,
+        layer: &CoreLayer,
+        x: HiddenRows,
+        blocks: &mut Vec<HiddenRows>,
+        messages: Option<&Tensor<Bk, 3>>,
+    ) -> HiddenRows {
+        layer
+            .visit(
+                x,
+                blocks,
+                self.0
+                    .core
+                    .visits
+                    .get_mut(&id)
+                    .expect("scheduled core visit"),
+                0,
+                messages,
+            )
+            .0
     }
 }
 
@@ -826,6 +915,143 @@ mod tests {
                 let line = l.moe.row_is_its_own(x, &l.moe.route(x), n - 1).unwrap_or_else(|e| panic!("layer {layer}, {what}: {e}"));
                 eprintln!("EXPERT INPUT layer {layer}, {what}: {line}");
             }
+        }
+    }
+}
+
+/// Returns one result per input, in input order. Each healthy session advances
+/// one token. A bad input touches no cache. A device failure during a shared
+/// forward poisons the sessions it reached, exactly as with ordinary append.
+pub fn decode_grouped(
+    model: &MiniModel,
+    requests: Vec<(&mut MiniSession, u32)>,
+) -> Vec<Result<Logits>> {
+    let mut results: Vec<_> = (0..requests.len()).map(|_| None).collect();
+    let mut slots = Vec::new();
+    let mut ids = Vec::new();
+    let mut sessions = Vec::new();
+    for (slot, (session, id)) in requests.into_iter().enumerate() {
+        let refusal = if !std::ptr::eq(session.model().as_ref(), model) {
+            Some("different bound model")
+        } else if session.is_poisoned() {
+            Some("this session failed mid-forward and must be reset and replayed")
+        } else if id as usize >= model.embedding_rows() {
+            Some("token outside embedding rows")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            results[slot] = Some(Err(anyhow!("{reason}")));
+        } else {
+            slots.push(slot);
+            sessions.push(session);
+            ids.push(id);
+        }
+    }
+    match ids.as_slice() {
+        [] => {}
+        [id] => results[slots[0]] = Some(sessions[0].decode(*id)),
+        _ => {
+            for session in &mut sessions {
+                session.poisoned = true;
+            }
+            let forward = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let x = model.embed(&ids);
+                let logits =
+                    model.layer_rows(x, Vec::new(), ids.len(), &mut GroupedCaches(&mut sessions));
+                assert_eq!(logits.rows, ids.len());
+                let faults: Vec<_> = sessions
+                    .iter()
+                    .map(|session| read_fault(&session.caches.fault))
+                    .collect();
+                (logits, faults)
+            }));
+            match forward {
+                Ok((logits, faults)) => {
+                    for (row, ((slot, session), fault)) in
+                        slots.into_iter().zip(sessions).zip(faults).enumerate()
+                    {
+                        results[slot] = Some(if let Some(flag) = fault {
+                            Err(anyhow!(
+                                "router logit {} is non-finite at position {}; the session is poisoned",
+                                flag - 1,
+                                session.position
+                            ))
+                        } else {
+                            session.position += 1;
+                            session.poisoned = false;
+                            Ok(Logits {
+                                rows: 1,
+                                vocab: logits.vocab,
+                                values: logits.row(row).to_vec(),
+                            })
+                        });
+                    }
+                }
+                Err(cause) => {
+                    let why = panic_text(&*cause);
+                    for slot in slots {
+                        results[slot] = Some(Err(anyhow!("shared forward failed: {why}")));
+                    }
+                }
+            }
+        }
+    }
+    results
+        .into_iter()
+        .map(|row| row.expect("one outcome per input"))
+        .collect()
+}
+
+struct GroupedCaches<'a, 'b>(&'a mut [&'b mut MiniSession]);
+
+impl VisitCaches for GroupedCaches<'_, '_> {
+    fn outer(
+        &mut self,
+        pre: bool,
+        index: usize,
+        layer: &Outer,
+        x: HiddenRows,
+        blocks: &mut Vec<HiddenRows>,
+    ) -> HiddenRows {
+        let states = self
+            .0
+            .iter_mut()
+            .map(|session| {
+                if pre {
+                    &mut session.caches.pre[index]
+                } else {
+                    &mut session.caches.post[index]
+                }
+            })
+            .collect();
+        layer.forward(x, blocks, &mut super::visit_rows::Owners(states))
+    }
+
+    fn core(
+        &mut self,
+        id: CacheId,
+        layer: &CoreLayer,
+        x: HiddenRows,
+        blocks: &mut Vec<HiddenRows>,
+        messages: Option<&Tensor<Bk, 3>>,
+    ) -> HiddenRows {
+        let states = self
+            .0
+            .iter_mut()
+            .map(|session| {
+                session
+                    .caches
+                    .core
+                    .visits
+                    .get_mut(&id)
+                    .expect("scheduled core visit")
+            })
+            .collect();
+        let mut states = super::visit_rows::Owners(states);
+        match layer {
+            CoreLayer::Sliding(layer) => layer.visit_rows(x, blocks, &mut states, messages).0,
+            CoreLayer::Full(layer) => layer.visit_rows(x, blocks, &mut states, 0, messages).0,
         }
     }
 }

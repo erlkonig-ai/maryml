@@ -436,6 +436,16 @@ impl SlidingLayer {
         state: &mut State,
         messages: Option<&Tensor<Bk, 3>>,
     ) -> (Tensor<Bk, 2>, Taps) {
+        self.visit_rows(x, blocks, state, messages)
+    }
+
+    pub(super) fn visit_rows(
+        &self,
+        x: Tensor<Bk, 2>,
+        blocks: &mut Vec<Tensor<Bk, 2>>,
+        state: &mut impl super::visit_rows::VisitRows,
+        messages: Option<&Tensor<Bk, 3>>,
+    ) -> (Tensor<Bk, 2>, Taps) {
         let d = self.dims;
         let [t, _] = x.dims();
         let block_residual = x.clone();
@@ -470,13 +480,17 @@ impl SlidingLayer {
                 qkv
             }
         };
-        let attn = prof::span("attention", &x.device(), || self.attention(qkv, state));
-        let attn_conv = conv_step(
-            &mut state.conv[2],
-            attn.clone(),
-            &self.attn_sconv,
-            d.conv_scale(),
-        );
+        let attn = prof::span("attention", &x.device(), || {
+            state.map(|span, st| self.attention(span.split_streams(&qkv), st))
+        });
+        let attn_conv = state.map(|span, st| {
+            conv_step(
+                &mut st.conv[2],
+                span.rows(&attn),
+                &self.attn_sconv,
+                d.conv_scale(),
+            )
+        });
 
         let residual = if self.is_block_boundary() {
             blocks.push(block_residual);
@@ -494,14 +508,16 @@ impl SlidingLayer {
         };
         let mn = rms_norm(mlp_in, self.mlp_norm.clone(), d.eps);
 
-        let (acc, route) = self.moe.forward(&mn, state.fault());
-        let mlp_conv = conv_step(
-            &mut state.conv[3],
-            acc.clone(),
-            &self.mlp_sconv,
-            d.conv_scale(),
-        );
-        state.pos += t;
+        let (acc, route) = state.experts(&self.moe, &mn);
+        let mlp_conv = state.map(|span, st| {
+            conv_step(
+                &mut st.conv[3],
+                span.rows(&acc),
+                &self.mlp_sconv,
+                d.conv_scale(),
+            )
+        });
+        state.advance(t);
         let out = residual + mlp_conv.clone();
         let taps = Taps {
             attn,

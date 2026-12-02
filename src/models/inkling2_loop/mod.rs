@@ -95,6 +95,8 @@ pub mod session;
 pub mod sliding;
 #[cfg(feature = "inkling-cuda")]
 pub mod vision;
+#[cfg(feature = "inkling-cuda")]
+mod visit_rows;
 pub mod vision_input;
 
 pub use config::{Family, Inkling2LoopConfig, family_of, family_of_str};

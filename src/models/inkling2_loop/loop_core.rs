@@ -62,7 +62,7 @@ impl CoreLayer {
         }
     }
 
-    fn visit(
+    pub(super) fn visit(
         &self,
         x: Tensor<Bk, 2>,
         blocks: &mut Vec<Tensor<Bk, 2>>,
@@ -177,6 +177,29 @@ impl Core {
         plant: Option<Plant>,
         mut hook: Option<VisitHook<'_>>,
     ) -> Vec<PassOut> {
+        self.forward_with(x, blocks, plant, |id, layer, hs, bs, messages| {
+            let st = state.visits.get_mut(&id).expect("scheduled core visit");
+            let (out, taps) = layer.visit(hs, bs, st, origin, messages);
+            if let Some(f) = hook.as_mut() {
+                f(id, &out, taps, messages);
+            }
+            out
+        })
+    }
+
+    pub(super) fn forward_with(
+        &self,
+        x: Tensor<Bk, 2>,
+        blocks: &[Tensor<Bk, 2>],
+        plant: Option<Plant>,
+        mut visit: impl FnMut(
+            CacheId,
+            &CoreLayer,
+            Tensor<Bk, 2>,
+            &mut Vec<Tensor<Bk, 2>>,
+            Option<&Tensor<Bk, 3>>,
+        ) -> Tensor<Bk, 2>,
+    ) -> Vec<PassOut> {
         let [_, h] = x.dims();
         assert_eq!(h, self.hidden);
         let n_pre = blocks.len();
@@ -193,13 +216,11 @@ impl Core {
                 let id = CacheId { layer: layer.layer(), pass };
                 prof::at(id.layer, pass);
                 let dev = hs.device();
-                let messages = prof::span("msg_read", &dev, || prev.as_ref().map(|src| src.read(self.device_queries.layer(q))));
-                let st = state.visits.get_mut(&id).unwrap_or_else(|| panic!("no state for {id:?}"));
-                let (out, taps) = layer.visit(hs, &mut bs, st, origin, messages.as_ref());
-                if let Some(f) = hook.as_mut() {
-                    f(id, &out, taps, messages.as_ref());
-                }
-                hs = out;
+                let messages = prof::span("msg_read", &dev, || {
+                    prev.as_ref()
+                        .map(|src| src.read(self.device_queries.layer(q)))
+                });
+                hs = visit(id, layer, hs, &mut bs, messages.as_ref());
             }
             // upstream: previous_block_states = block_states[..., num_pre_loop_blocks + 1:, :]
             prof::at(usize::MAX, pass);
