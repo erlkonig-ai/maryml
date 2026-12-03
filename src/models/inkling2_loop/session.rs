@@ -176,8 +176,8 @@ impl Outer {
         state: &mut impl super::visit_rows::VisitRows,
     ) -> Tensor<Bk, 2> {
         match self {
-            Outer::Sliding(l) => l.visit_rows(x, blocks, state, None).0,
-            Outer::Full(l) => l.visit_rows(x, blocks, state, 0, None).0,
+            Outer::Sliding(l) => l.visit_rows_fast(x, blocks, state, None),
+            Outer::Full(l) => l.visit_rows_fast(x, blocks, state, 0, None),
         }
     }
 }
@@ -254,7 +254,7 @@ impl DeviceHead {
         let selected = (normed * w).sum_dim(1).reshape([rows, h]);
         debug_assert!(n > 0);
         let bf16 = |x: Tensor<Bk, 2>| x.cast(FloatDType::BF16).cast(FloatDType::F32);
-        let y = bf16(rms_norm(selected, self.gain.clone(), self.eps));
+        let y = super::sliding::rms_norm_bf16(selected, self.gain.clone(), self.eps);
         let raw = bf16(linear_bf16(y, &self.unembed).slice([0..rows, 0..self.vocab]));
         (raw / self.cap).tanh() * self.cap
     }
@@ -682,19 +682,17 @@ impl VisitCaches for SingleCaches<'_> {
         blocks: &mut Vec<HiddenRows>,
         messages: Option<&Tensor<Bk, 3>>,
     ) -> HiddenRows {
-        layer
-            .visit(
-                x,
-                blocks,
-                self.0
-                    .core
-                    .visits
-                    .get_mut(&id)
-                    .expect("scheduled core visit"),
-                0,
-                messages,
-            )
-            .0
+        layer.visit_fast(
+            x,
+            blocks,
+            self.0
+                .core
+                .visits
+                .get_mut(&id)
+                .expect("scheduled core visit"),
+            0,
+            messages,
+        )
     }
 }
 
@@ -1220,8 +1218,8 @@ impl VisitCaches for GroupedCaches<'_, '_> {
             .collect();
         let mut states = super::visit_rows::Owners(states);
         match layer {
-            CoreLayer::Sliding(layer) => layer.visit_rows(x, blocks, &mut states, messages).0,
-            CoreLayer::Full(layer) => layer.visit_rows(x, blocks, &mut states, 0, messages).0,
+            CoreLayer::Sliding(layer) => layer.visit_rows_fast(x, blocks, &mut states, messages),
+            CoreLayer::Full(layer) => layer.visit_rows_fast(x, blocks, &mut states, 0, messages),
         }
     }
 }

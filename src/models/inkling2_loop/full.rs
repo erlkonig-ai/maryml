@@ -52,19 +52,21 @@
 
 use burn::prelude::*;
 use burn::tensor::TensorData;
-use burn::tensor::activation::sigmoid;
 
 use crate::models::inkling::bf16gemm::Bf16W;
 use crate::models::inkling::burn::linear_bf16;
 use crate::models::inkling::seam::{Bk, client_of};
-use crate::models::inkling2_loop::attend::{AttnShape, QUERY_TILE, RelProj, attend};
+use crate::models::inkling2_loop::attend::{
+    AttnShape, QUERY_TILE, RelProj, attend_prepped, wants_bf16_q,
+};
 use crate::models::inkling2_loop::config::{AttnKind, Inkling2LoopTextConfig};
-use crate::models::inkling2_loop::layout::{AttnPart, ConvPart, Dtype, LayerPart, Slot};
-use crate::models::inkling2_loop::messages::{DeviceGate, message_tensor};
+use crate::models::inkling2_loop::layout::{AttnPart, ConvPart, Dtype, LayerPart, Slot, Stream};
+use crate::models::inkling2_loop::messages::DeviceGate;
 use crate::models::inkling2_loop::moe::Bank;
+use crate::models::inkling2_loop::rows;
 use crate::models::inkling2_loop::sliding::{
     Dev, Dims, STREAMS, State, Taps, Weights, bf16_to_f32, bind_bank, bind_gates, block_attention,
-    conv_step, f32_le, l2_clip, rms_norm, unit_rms, want,
+    conv_step, conv_step_add, f32_le, pack_bf16, rms_norm_bf16, want,
 };
 
 /// A full-attention layer's weights, bound on the device.
@@ -79,21 +81,19 @@ pub struct FullLayer {
     /// Q, K, V input norms.
     in_norm: [Tensor<Bk, 1>; 3],
     mlp_norm: Tensor<Bk, 1>,
-    wq: Bf16W,
-    wk: Bf16W,
-    wv: Bf16W,
-    wr: Bf16W,
-    gate_attn: Bf16W,
+    /// Packed `[wq; gate_attn; wr; sink]` over `qn`.
+    qgrs: Bf16W,
+    /// Packed `[wk; k_proj]` over `kn` (`[kv_dim + kv_heads * kernel, hidden]`).
+    wk_proj: Bf16W,
+    /// Packed `[wv; v_proj]` over `vn` (`[kv_dim + kv_heads * kernel, hidden]`).
+    wv_proj: Bf16W,
     wo: Bf16W,
-    sink: Bf16W,
     q_scale: Tensor<Bk, 3>,
     rel_scale: Tensor<Bk, 3>,
     rel_proj: RelProj,
-    /// K and V dynamic convs: `weight_proj` `[kv_heads * k, hidden]` and
-    /// `static_w` `[k, kv_dim]`, row `lag` weighting the input `lag` back.
-    k_proj: Bf16W,
+    /// K and V dynamic conv static taps `[k, kv_dim]`, row `lag` weighting the
+    /// input `lag` back.
     k_static: Tensor<Bk, 2>,
-    v_proj: Bf16W,
     v_static: Tensor<Bk, 2>,
     attn_sconv: Tensor<Bk, 2>,
     mlp_sconv: Tensor<Bk, 2>,
@@ -175,6 +175,43 @@ impl FullLayer {
             })
         };
         let (h, q, kv, rel) = (d.hidden, d.q_dim(), d.kv_dim(), d.heads * d.d_rel);
+        let dyn_n = d.kv_heads * d.kernel;
+        let raw_bf16 = |s: Slot, n: usize, k: usize| -> Result<&[u8], String> {
+            let st = want(w, s, Dtype::Bf16, &[n, k])?;
+            if !Bf16W::tileable(n, k) {
+                return Err(format!("{}: {n}x{k} does not tile", s.tensor_name()));
+            }
+            Ok(st.bytes)
+        };
+        let qgrs = pack_bf16(
+            &client,
+            &[
+                (raw_bf16(a(AttnPart::Wq), q, h)?, q),
+                (raw_bf16(a(AttnPart::GateAttn), q, h)?, q),
+                (raw_bf16(a(AttnPart::Wr), rel, h)?, rel),
+                (raw_bf16(a(AttnPart::SinkProj), d.heads, h)?, d.heads),
+            ],
+            h,
+            &format!("layer {layer} full qgrs"),
+        )?;
+        let wk_proj = pack_bf16(
+            &client,
+            &[
+                (raw_bf16(a(AttnPart::Wk), kv, h)?, kv),
+                (raw_bf16(a(AttnPart::KSconv(ConvPart::WeightProj)), dyn_n, h)?, dyn_n),
+            ],
+            h,
+            &format!("layer {layer} full wk_proj"),
+        )?;
+        let wv_proj = pack_bf16(
+            &client,
+            &[
+                (raw_bf16(a(AttnPart::Wv), kv, h)?, kv),
+                (raw_bf16(a(AttnPart::VSconv(ConvPart::WeightProj)), dyn_n, h)?, dyn_n),
+            ],
+            h,
+            &format!("layer {layer} full wv_proj"),
+        )?;
         let per_head = |s: Slot, width: usize| -> Result<Tensor<Bk, 3>, String> {
             Ok(mat(s, d.heads, width)?.reshape([1, d.heads, width]))
         };
@@ -208,13 +245,10 @@ impl FullLayer {
                 vec1(l(LayerPart::VInputNorm), Dtype::Bf16, h)?,
             ],
             mlp_norm: vec1(l(LayerPart::MlpNorm), Dtype::Bf16, h)?,
-            wq: lin(a(AttnPart::Wq), q, h)?,
-            wk: lin(a(AttnPart::Wk), kv, h)?,
-            wv: lin(a(AttnPart::Wv), kv, h)?,
-            wr: lin(a(AttnPart::Wr), rel, h)?,
-            gate_attn: lin(a(AttnPart::GateAttn), q, h)?,
+            qgrs,
+            wk_proj,
+            wv_proj,
             wo: lin(a(AttnPart::Wo), h, q)?,
-            sink: lin(a(AttnPart::SinkProj), d.heads, h)?,
             q_scale: per_head(a(AttnPart::QL2Clip), d.head_dim)?,
             rel_scale: per_head(a(AttnPart::RelL2Clip), d.d_rel)?,
             rel_proj: RelProj::new(
@@ -229,17 +263,7 @@ impl FullLayer {
                 d.d_rel,
                 d.rel_extent,
             ),
-            k_proj: lin(
-                a(AttnPart::KSconv(ConvPart::WeightProj)),
-                d.kv_heads * d.kernel,
-                h,
-            )?,
             k_static: mat(a(AttnPart::KSconv(ConvPart::StaticW)), d.kernel, kv)?,
-            v_proj: lin(
-                a(AttnPart::VSconv(ConvPart::WeightProj)),
-                d.kv_heads * d.kernel,
-                h,
-            )?,
             v_static: mat(a(AttnPart::VSconv(ConvPart::StaticW)), d.kernel, kv)?,
             attn_sconv: conv(l(LayerPart::AttnSconv), h)?,
             mlp_sconv: conv(l(LayerPart::MlpSconv), h)?,
@@ -297,6 +321,84 @@ impl FullLayer {
         self.visit_rows(x, blocks, state, origin, messages)
     }
 
+    pub(super) fn visit_rows_fast(
+        &self,
+        x: Tensor<Bk, 2>,
+        blocks: &mut Vec<Tensor<Bk, 2>>,
+        state: &mut impl super::visit_rows::VisitRows,
+        origin: usize,
+        messages: Option<&Tensor<Bk, 3>>,
+    ) -> Tensor<Bk, 2> {
+        let d = self.dims;
+        let [t, _] = x.dims();
+        let block_residual = x.clone();
+        let inputs = match &self.attention_input {
+            Some(qs) => qs.clone().map(|q| block_attention(q, blocks, x.clone())),
+            None => [x.clone(), x.clone(), x.clone()],
+        };
+        let gated = messages.map(|m| {
+            let g = self
+                .gates
+                .as_ref()
+                .unwrap_or_else(|| panic!("layer {} reads no messages", self.layer));
+            assert_eq!(m.dims(), [t, 4, d.hidden], "messages are [t, 4, H]");
+            (g, m)
+        });
+        let normed = match gated {
+            None => [0, 1, 2].map(|i| rms_norm_bf16(inputs[i].clone(), self.in_norm[i].clone(), d.eps)),
+            Some((g, m)) => [0, 1, 2].map(|j| {
+                g[j].apply_norm_bf16_strided(
+                    inputs[j].clone(),
+                    m,
+                    STREAMS[j],
+                    &self.in_norm[j],
+                    d.eps,
+                )
+            }),
+        };
+        let attn = state.map(|span, st| self.attention(span.split_streams(&normed), st, origin));
+        let residual = if self.is_block_boundary() {
+            blocks.push(block_residual);
+            state.map(|span, st| {
+                conv_step(
+                    &mut st.conv[2],
+                    span.rows(&attn),
+                    &self.attn_sconv,
+                    d.conv_scale(),
+                )
+            })
+        } else {
+            state.map(|span, st| {
+                conv_step_add(
+                    &mut st.conv[2],
+                    span.rows(&attn),
+                    &self.attn_sconv,
+                    d.conv_scale(),
+                    Some(span.rows(&block_residual)),
+                )
+            })
+        };
+        let mlp_input = block_attention(self.mlp_input.clone(), blocks, residual.clone());
+        let mn = match gated {
+            Some((g, m)) => {
+                g[3].apply_norm_bf16_strided(mlp_input, m, Stream::Mlp, &self.mlp_norm, d.eps)
+            }
+            None => rms_norm_bf16(mlp_input, self.mlp_norm.clone(), d.eps),
+        };
+        let (acc, _) = state.experts(&self.moe, &mn);
+        let out = state.map(|span, st| {
+            conv_step_add(
+                &mut st.conv[3],
+                span.rows(&acc),
+                &self.mlp_sconv,
+                d.conv_scale(),
+                Some(span.rows(&residual)),
+            )
+        });
+        state.advance(t);
+        out
+    }
+
     pub(super) fn visit_rows(
         &self,
         x: Tensor<Bk, 2>,
@@ -324,15 +426,14 @@ impl FullLayer {
         let streams = match gated {
             None => inputs.clone(),
             Some((g, m)) => {
-                let out =
-                    [0, 1, 2].map(|j| g[j].apply(inputs[j].clone(), message_tensor(m, STREAMS[j])));
+                let out = [0, 1, 2].map(|j| g[j].apply_strided(inputs[j].clone(), m, STREAMS[j]));
                 let [q, k, v] = out.clone();
                 gate_out = Some([q.clone(), k, v, q]);
                 out
             }
         };
         let normed =
-            [0, 1, 2].map(|i| rms_norm(streams[i].clone(), self.in_norm[i].clone(), d.eps));
+            [0, 1, 2].map(|i| rms_norm_bf16(streams[i].clone(), self.in_norm[i].clone(), d.eps));
         let attn = state.map(|span, st| self.attention(span.split_streams(&normed), st, origin));
         let attn_conv = state.map(|span, st| {
             conv_step(
@@ -352,12 +453,12 @@ impl FullLayer {
         let mlp_input = block_attention(self.mlp_input.clone(), blocks, residual.clone());
         let mlp_in = match (gated, gate_out.as_mut()) {
             (Some((g, m)), Some(out)) => {
-                out[3] = g[3].apply(mlp_input.clone(), message_tensor(m, STREAMS[3]));
+                out[3] = g[3].apply_strided(mlp_input.clone(), m, Stream::Mlp);
                 out[3].clone()
             }
             _ => mlp_input.clone(),
         };
-        let mn = rms_norm(mlp_in, self.mlp_norm.clone(), d.eps);
+        let mn = rms_norm_bf16(mlp_in, self.mlp_norm.clone(), d.eps);
 
         let (acc, route) = state.experts(&self.moe, &mn);
         let mlp_conv = state.map(|span, st| {
@@ -382,18 +483,6 @@ impl FullLayer {
         (out, FullTaps { inputs, rest })
     }
 
-    /// `[t, 1, 1]`: upstream's `Inkling2LoopLogScale` at absolute positions
-    /// `first ..`.
-    fn log_scale(&self, first: usize, t: usize, dev: &Dev) -> Tensor<Bk, 3> {
-        let v: Vec<f32> = (0..t)
-            .map(|i| {
-                let p = (first + i + 1) as f32 / self.log_floor;
-                1.0 + self.log_alpha * p.max(1.0).ln()
-            })
-            .collect();
-        Tensor::from_data(TensorData::new(v, [t, 1, 1]), dev)
-    }
-
     fn attention(
         &self,
         [qn, kn, vn]: [Tensor<Bk, 2>; 3],
@@ -402,39 +491,93 @@ impl FullLayer {
     ) -> Tensor<Bk, 2> {
         let d = self.dims;
         let [t, _] = qn.dims();
+        let client = client_of(&qn);
         let dev = qn.device();
         let (heads, kvh, hd) = (d.heads, d.kv_heads, d.head_dim);
-        let tau = self.log_scale(origin + state.pos, t, &dev);
+        let (q_dim, kv_dim, rel_dim) = (d.q_dim(), d.kv_dim(), heads * d.d_rel);
+        let gate_off = q_dim;
+        let rel_off = 2 * q_dim;
+        let sink_off = rel_off + rel_dim;
 
-        let q = linear_bf16(qn.clone(), &self.wq).reshape([t, heads, hd]) * self.q_scale.clone();
-        let q = l2_clip(q, d.qk_clip) * tau.clone();
+        let packed = linear_bf16(qn, &self.qgrs);
+        let kp = linear_bf16(kn, &self.wk_proj);
+        let vp = linear_bf16(vn, &self.wv_proj);
 
-        let k = linear_bf16(kn.clone(), &self.wk);
-        let k = dyn_conv_step(
-            &mut state.conv[0],
-            k,
-            linear_bf16(kn, &self.k_proj),
-            &self.k_static,
-            kvh,
-            d.kernel,
-        );
-        let k = l2_clip(k.reshape([t, kvh, hd]), d.qk_clip).reshape([t, kvh * hd]);
-        let v = linear_bf16(vn.clone(), &self.wv);
-        let v = dyn_conv_step(
-            &mut state.conv[1],
-            v,
-            linear_bf16(vn, &self.v_proj),
-            &self.v_static,
-            kvh,
-            d.kernel,
-        );
-        let v = unit_rms(v.reshape([t, kvh, hd]), d.eps).reshape([t, kvh * hd]);
-        state.kv.append(k, v);
+        if let Some((kh, vh, cap, row_off)) =
+            state.kv.try_reserve_single_segment(t, kv_dim, &client, &dev)
+        {
+            let ok_k = rows::dyn_conv_step_into_kv_bf16(
+                &mut state.conv[0],
+                &kp,
+                kv_dim,
+                &self.k_static,
+                &kh,
+                cap,
+                row_off,
+                d.qk_clip,
+                kvh,
+                hd,
+                d.kernel,
+                true,
+            );
+            let ok_v = rows::dyn_conv_step_into_kv_bf16(
+                &mut state.conv[1],
+                &vp,
+                kv_dim,
+                &self.v_static,
+                &vh,
+                cap,
+                row_off,
+                d.eps as f32,
+                kvh,
+                hd,
+                d.kernel,
+                false,
+            );
+            assert!(ok_k && ok_v, "full dyn_conv_step_into_kv_bf16 refused");
+        } else {
+            let dyn_n = kvh * d.kernel;
+            let k = rows::dyn_conv_step_strided(
+                &mut state.conv[0],
+                &kp,
+                kv_dim,
+                &self.k_static,
+                kvh,
+                hd,
+                d.kernel,
+            )
+            .unwrap_or_else(|| {
+                dyn_conv_step(
+                    &mut state.conv[0],
+                    kp.clone().slice([0..t, 0..kv_dim]),
+                    kp.slice([0..t, kv_dim..kv_dim + dyn_n]),
+                    &self.k_static,
+                    kvh,
+                    d.kernel,
+                )
+            });
+            let v = rows::dyn_conv_step_strided(
+                &mut state.conv[1],
+                &vp,
+                kv_dim,
+                &self.v_static,
+                kvh,
+                hd,
+                d.kernel,
+            )
+            .unwrap_or_else(|| {
+                dyn_conv_step(
+                    &mut state.conv[1],
+                    vp.clone().slice([0..t, 0..kv_dim]),
+                    vp.slice([0..t, kv_dim..kv_dim + dyn_n]),
+                    &self.v_static,
+                    kvh,
+                    d.kernel,
+                )
+            });
+            state.kv.append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
+        }
 
-        let rel =
-            linear_bf16(qn.clone(), &self.wr).reshape([t, heads, d.d_rel]) * self.rel_scale.clone();
-        let rel = (l2_clip(rel, d.rel_clip) * tau).reshape([t * heads, d.d_rel]);
-        let sinks = linear_bf16(qn.clone(), &self.sink);
         let shape = AttnShape {
             heads,
             kv_heads: kvh,
@@ -442,18 +585,35 @@ impl FullLayer {
             rel_extent: d.rel_extent,
             window: None,
         };
-        let o = attend(
+        let (q, rel_bf16, rel_pad_rows, sinks) = rows::attn_qrs_prep(
+            &packed,
+            &self.q_scale,
+            &self.rel_scale,
+            rel_off,
+            sink_off,
+            heads,
+            hd,
+            d.d_rel,
+            self.rel_proj.padded_k(),
+            d.qk_clip,
+            d.rel_clip,
+            origin + state.pos,
+            Some((self.log_alpha, self.log_floor)),
+            wants_bf16_q(&shape, t),
+        );
+        let o = attend_prepped(
             &shape,
             q,
-            rel,
+            rel_bf16,
+            rel_pad_rows,
             &self.rel_proj,
             sinks,
             &state.kv,
             state.pos,
             QUERY_TILE,
         );
-        let gate = sigmoid(linear_bf16(qn, &self.gate_attn));
-        linear_bf16(o * gate, &self.wo)
+        let gated_o = rows::gated_sigmoid_to_bf16(o, &packed, gate_off);
+        linear_bf16(gated_o, &self.wo)
     }
 }
 

@@ -48,8 +48,11 @@ use cubecl::server::Handle;
 
 use crate::models::inkling::bf16gemm::{self, Bf16W, bf16_linear_launch, to_bf16_launch};
 use crate::models::inkling::flash::{self, KeyRun, KvElem};
-use crate::models::inkling::seam::{Bk, client_of, handle_of, handle_of_any, tensor_of};
+use crate::models::inkling::seam::{
+    Bk, client_of, handle_of, handle_of_any, tensor_of, tensor_of_dt,
+};
 use crate::models::inkling2_loop::attend_mma;
+use crate::models::inkling2_loop::rows;
 
 /// Rows of one key/value segment, and so of one key tile.
 pub const KEY_TILE: usize = 1024;
@@ -111,6 +114,88 @@ impl Kv {
         self.segs.len() * self.tile
     }
 
+    fn alloc_empty_segment(
+        &mut self,
+        c: usize,
+        client: &ComputeClient<CudaRuntime>,
+        dev: &burn::backend::cuda::CudaDevice,
+    ) {
+        let bytes = self.tile * c * 2;
+        let k = tensor_of_dt(client.clone(), dev.clone(), client.empty(bytes), self.tile, c, DType::BF16);
+        let v = tensor_of_dt(client.clone(), dev.clone(), client.empty(bytes), self.tile, c, DType::BF16);
+        self.segs.push([k, v]);
+        self.last = 0;
+    }
+
+    /// Reserve `t` contiguous rows inside a single BF16 KV segment, returning
+    /// `(k_handle, v_handle, cap_rows, row_off)` when `t` fits without crossing
+    /// a segment boundary. Returns `None` if `t == 0` or `t` would span
+    /// multiple segments (leaving `self` unchanged).
+    pub fn try_reserve_single_segment(
+        &mut self,
+        t: usize,
+        c: usize,
+        client: &ComputeClient<CudaRuntime>,
+        dev: &burn::backend::cuda::CudaDevice,
+    ) -> Option<(Handle, Handle, usize, usize)> {
+        if t == 0 || t > self.tile {
+            return None;
+        }
+        if let Some([held, _]) = self.segs.last() {
+            assert_eq!(held.dims()[1], c, "the cache holds rows of one width");
+        }
+        let need_new = self.segs.is_empty() || self.last == self.tile;
+        if !need_new && self.last + t > self.tile {
+            return None;
+        }
+        if need_new {
+            self.alloc_empty_segment(c, client, dev);
+        }
+        let [sk, sv] = self.segs.last().expect("a segment to fill");
+        let (kh, kdt) = handle_of_any(sk.clone());
+        let (vh, vdt) = handle_of_any(sv.clone());
+        debug_assert_eq!((kdt, vdt), (DType::BF16, DType::BF16));
+        let row_off = self.last;
+        self.last += t;
+        Some((kh, vh, self.tile, row_off))
+    }
+
+    /// Append pre-clip f32 keys `k` and pre-norm f32 values `v` (`[t, kvh * hd]`),
+    /// applying per-head L2-clip to `k` and unit-RMS to `v` and writing BF16
+    /// directly into the cache segments.
+    pub fn append_scaled_f32(
+        &mut self,
+        k: &Tensor<Bk, 2>,
+        v: &Tensor<Bk, 2>,
+        qk_clip: f32,
+        eps: f64,
+        kvh: usize,
+        hd: usize,
+    ) {
+        let [t, c] = k.dims();
+        assert_eq!(c, kvh * hd);
+        assert_eq!(v.dims(), [t, c], "keys and values are the same shape");
+        if let Some([held, _]) = self.segs.last() {
+            assert_eq!(held.dims()[1], c, "the cache holds rows of one width");
+        }
+        let client = client_of(k);
+        let dev = k.device();
+        let mut i = 0;
+        while i < t {
+            if self.segs.is_empty() || self.last == self.tile {
+                self.alloc_empty_segment(c, &client, &dev);
+            }
+            let take = (self.tile - self.last).min(t - i);
+            let [sk, sv] = self.segs.last().expect("a segment to fill");
+            let (kh, _) = handle_of_any(sk.clone());
+            let (vh, _) = handle_of_any(sv.clone());
+            rows::scale_into_kv_bf16(k, i, take, &kh, self.tile, self.last, qk_clip, kvh, hd, true);
+            rows::scale_into_kv_bf16(v, i, take, &vh, self.tile, self.last, eps as f32, kvh, hd, false);
+            self.last += take;
+            i += take;
+        }
+    }
+
     /// Append `k` and `v` (`[t, kv_dim]`) at positions `end() ..`, rounded to
     /// BF16.
     pub fn append(&mut self, k: Tensor<Bk, 2>, v: Tensor<Bk, 2>) {
@@ -120,15 +205,12 @@ impl Kv {
         if let Some([held, _]) = self.segs.last() {
             assert_eq!(held.dims()[1], c, "the cache holds rows of one width");
         }
+        let client = client_of(&k);
+        let dev = k.device();
         let mut i = 0;
         while i < t {
             if self.segs.is_empty() || self.last == self.tile {
-                let opts = (&k.device(), DType::BF16);
-                self.segs.push([
-                    Tensor::zeros([self.tile, c], opts),
-                    Tensor::zeros([self.tile, c], opts),
-                ]);
-                self.last = 0;
+                self.alloc_empty_segment(c, &client, &dev);
             }
             let take = (self.tile - self.last).min(t - i);
             let rows = self.last..self.last + take;
@@ -251,6 +333,30 @@ impl RelProj {
         }
     }
 
+    /// Padded inner dimension (`d_rel` rounded up to `KTILE`) expected by [`Self::table_bf16`].
+    pub fn padded_k(&self) -> usize {
+        self.w.k
+    }
+
+    /// Relative-bias table from a pre-padded BF16 `[pad_rows, padded_k()]` buffer.
+    fn table_bf16(
+        &self,
+        client: &ComputeClient<CudaRuntime>,
+        dev: &burn::backend::cuda::CudaDevice,
+        rel_bf16: &Handle,
+        m: usize,
+        pad_rows: usize,
+    ) -> Handle {
+        let out = bf16_linear_launch(client, rel_bf16, &self.w.h, pad_rows, self.w.k, self.w.n);
+        if self.w.n == self.rel_extent {
+            return out;
+        }
+        handle_of(
+            tensor_of(client.clone(), dev.clone(), out, pad_rows, self.w.n)
+                .slice([0..m, 0..self.rel_extent]),
+        )
+    }
+
     /// The relative-bias table of `rel`'s rows, f32 `[rows at least, rel_extent]`:
     /// the product of BF16 operands, as upstream's, in an f32 accumulator.
     /// Burn's f32 matmul multiplies in TF32, which is neither.
@@ -263,13 +369,7 @@ impl RelProj {
             more => Tensor::cat(vec![rel, Tensor::zeros([m, more], &dev)], 1),
         };
         let a = to_bf16_launch(client, &handle_of(rel), m * self.w.k, pad * self.w.k);
-        let out = bf16_linear_launch(client, &a, &self.w.h, pad, self.w.k, self.w.n);
-        if self.w.n == self.rel_extent {
-            return out;
-        }
-        handle_of(
-            tensor_of(client.clone(), dev, out, pad, self.w.n).slice([0..m, 0..self.rel_extent]),
-        )
+        self.table_bf16(client, &dev, &a, m, pad)
     }
 }
 
@@ -340,6 +440,168 @@ impl AttnShape {
             );
         }
     }
+}
+
+/// Whether [`attend_prepped`] wants `q` pre-cast to `DType::BF16` for `(a, t)`.
+pub fn wants_bf16_q(a: &AttnShape, t: usize) -> bool {
+    t > FUSED_MAX_QUERIES && attend_mma::applies(a.heads, a.kv_heads, a.head_dim)
+}
+
+/// [`attend`] taking pre-clipped `q` (already BF16 when [`wants_bf16_q`] holds,
+/// F32 otherwise) and pre-padded BF16 `rel_bf16` (`[rel_pad_rows, rel_proj.padded_k()]`)
+/// from [`rows::attn_qrs_prep`].
+#[allow(clippy::too_many_arguments)]
+pub fn attend_prepped(
+    a: &AttnShape,
+    q: Tensor<Bk, 3>,
+    rel_bf16: Handle,
+    rel_pad_rows: usize,
+    rel_proj: &RelProj,
+    sinks: Tensor<Bk, 2>,
+    kv: &Kv,
+    first: usize,
+    query_tile: usize,
+) -> Tensor<Bk, 2> {
+    let [t, heads, hd] = q.dims();
+    assert!(t > 0, "attention operand: no queries");
+    assert_eq!(
+        [heads, hd],
+        [a.heads, a.head_dim],
+        "attention operand: queries of {a:?}"
+    );
+    assert_eq!(
+        sinks.dims(),
+        [t, heads],
+        "attention operand: sinks of {t} queries of {a:?}"
+    );
+    assert_eq!(
+        kv.end(),
+        first + t,
+        "the cache holds exactly the keys up to the call's last query"
+    );
+    let dev = q.device();
+    let client = client_of(&q);
+    if wants_bf16_q(a, t)
+        && (t <= query_tile || (query_tile * heads) % bf16gemm::MTILE == 0)
+    {
+        let scale = (hd as f32).powf(-0.5);
+        let q = if q.dtype() == DType::BF16 {
+            q.reshape([t, heads * hd])
+        } else {
+            q.reshape([t, heads * hd]).cast(DType::BF16)
+        };
+        let held = held_segments(kv);
+        if t <= query_tile {
+            let runs = visible_runs(&held, a.window, first, t);
+            let rel_h = rel_proj.table_bf16(&client, &dev, &rel_bf16, t * heads, rel_pad_rows);
+            let (q_h, _) = handle_of_any(q);
+            let sink_h = handle_of(sinks);
+            let out = attend_mma::attend_mma_launch(
+                &client,
+                &q_h,
+                &runs,
+                &rel_h,
+                &sink_h,
+                t,
+                first,
+                heads,
+                a.kv_heads,
+                hd,
+                a.rel_extent,
+                a.window,
+                scale,
+            );
+            return tensor_of(client, dev, out, t, heads * hd);
+        }
+        let rel_t = tensor_of_dt(
+            client.clone(),
+            dev.clone(),
+            rel_bf16,
+            rel_pad_rows,
+            rel_proj.padded_k(),
+            DType::BF16,
+        );
+        let mut outs = Vec::with_capacity(t.div_ceil(query_tile));
+        let mut i0 = 0;
+        while i0 < t {
+            let tq = query_tile.min(t - i0);
+            let p0 = first + i0;
+            let runs = visible_runs(&held, a.window, p0, tq);
+            let m0 = i0 * heads;
+            let m_tile_pad = (tq * heads).next_multiple_of(bf16gemm::MTILE);
+            let (rel_slice_h, _) = handle_of_any(
+                rel_t.clone().slice([m0..m0 + m_tile_pad, 0..rel_proj.padded_k()]),
+            );
+            let rel_h = rel_proj.table_bf16(&client, &dev, &rel_slice_h, tq * heads, m_tile_pad);
+            let (q_h, _) = handle_of_any(q.clone().slice([i0..i0 + tq, 0..heads * hd]));
+            let sink_h = handle_of(sinks.clone().slice([i0..i0 + tq, 0..heads]));
+            let out = attend_mma::attend_mma_launch(
+                &client,
+                &q_h,
+                &runs,
+                &rel_h,
+                &sink_h,
+                tq,
+                p0,
+                heads,
+                a.kv_heads,
+                hd,
+                a.rel_extent,
+                a.window,
+                scale,
+            );
+            outs.push(tensor_of(client.clone(), dev.clone(), out, tq, heads * hd));
+            i0 += tq;
+        }
+        return if outs.len() == 1 {
+            outs.pop().expect("one block")
+        } else {
+            Tensor::cat(outs, 0)
+        };
+    }
+    if t <= FUSED_MAX_QUERIES {
+        let rows = flash::decode_rows(heads / a.kv_heads);
+        if flash::applies(heads, a.kv_heads, hd, rows) && kv.rows() > 0 {
+            let rel_h = rel_proj.table_bf16(&client, &dev, &rel_bf16, t * heads, rel_pad_rows);
+            let q = if q.dtype() == DType::F32 {
+                q.reshape([t, heads * hd])
+            } else {
+                q.reshape([t, heads * hd]).cast(DType::F32)
+            };
+            let q_h = handle_of(q);
+            let sink_h = handle_of(sinks);
+            let held = held_segments(kv);
+            let runs = visible_runs(&held, a.window, first, t);
+            let scale = (hd as f32).powf(-0.5);
+            let out = flash::flash_attention_launch_sinked(
+                &client,
+                &q_h,
+                &runs,
+                &rel_h,
+                &sink_h,
+                KvElem::Bf16,
+                t,
+                first,
+                heads,
+                a.kv_heads,
+                hd,
+                a.rel_extent,
+                a.window,
+                scale,
+                rows,
+            );
+            return tensor_of(client, dev, out, t, heads * hd);
+        }
+    }
+    let q = if q.dtype() == DType::F32 {
+        q
+    } else {
+        q.cast(DType::F32)
+    };
+    let rel = tensor_of_dt(client, dev, rel_bf16, rel_pad_rows, rel_proj.padded_k(), DType::BF16)
+        .slice([0..t * heads, 0..rel_proj.d_rel])
+        .cast(DType::F32);
+    attend(a, q, rel, rel_proj, sinks, kv, first, query_tile)
 }
 
 /// Attention of `t` queries at absolute positions `first ..` over every key in

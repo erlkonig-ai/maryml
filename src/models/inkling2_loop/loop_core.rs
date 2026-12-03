@@ -78,6 +78,20 @@ impl CoreLayer {
             }
         }
     }
+
+    pub(super) fn visit_fast(
+        &self,
+        x: Tensor<Bk, 2>,
+        blocks: &mut Vec<Tensor<Bk, 2>>,
+        state: &mut State,
+        origin: usize,
+        messages: Option<&Tensor<Bk, 3>>,
+    ) -> Tensor<Bk, 2> {
+        match self {
+            CoreLayer::Sliding(l) => l.visit_rows_fast(x, blocks, state, messages),
+            CoreLayer::Full(l) => l.visit_rows_fast(x, blocks, state, origin, messages),
+        }
+    }
 }
 
 /// The looped core's weights: its layers and the cross-pass message queries.
