@@ -79,6 +79,16 @@ use triblespace::core::collection::CollectionHandle;
 use triblespace::prelude::Id;
 
 pub use cubecl::cuda::BoundedDevicePool;
+pub use cubecl::cuda::configure_bounded_host_uploads;
+
+/// Drain initial model upload copies before the owner reports readiness.
+/// The independently provisioned CUDA device allocation cap is unchanged.
+pub fn finish_model_host_uploads() -> Result<usize> {
+    use cubecl::Runtime;
+    cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::default())
+        .finish_bounded_host_uploads()
+        .map_err(|error| anyhow!("finish bounded model host uploads: {error}"))
+}
 
 use crate::models::inkling::bf16gemm::Bf16W;
 use crate::models::inkling::burn::{linear_bf16, rms_norm};
