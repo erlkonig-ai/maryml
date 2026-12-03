@@ -217,6 +217,9 @@ pub struct Tools {
     /// When set, the declaration shows these tools in full and every other
     /// one as an index entry: its name and [`summary`] only.
     detailed: Option<Vec<String>>,
+    /// Names that earlier releases declared. History may hold calls to them;
+    /// the declaration never shows them and a live reply cannot call them.
+    retired: Vec<String>,
 }
 
 /// A tool name also appears as plain text in a frame header, before the
@@ -239,7 +242,7 @@ impl Tools {
             );
             ensure!(tool.parameters.is_object(), "tool {} parameters must be an object", tool.name);
         }
-        Ok(Self { definitions, detailed: None })
+        Ok(Self { definitions, detailed: None, retired: Vec::new() })
     }
 
     /// The same declared tools, presented as an index: the `detailed` ones in
@@ -253,6 +256,18 @@ impl Tools {
             ensure!(tools.is_declared(name), "detailed tool {name:?} is not declared");
         }
         Ok(Self { detailed: Some(detailed.iter().map(|name| (*name).to_owned()).collect()), ..tools })
+    }
+
+    /// The same declared tools, able to read history made when the `retired`
+    /// names were declared. A retired name is not a tool: it has no definition
+    /// and no successor, it is absent from the declaration, and
+    /// [`Self::parse_call`] refuses it exactly like an unknown one.
+    pub fn with_retired(self, retired: &[&str]) -> Result<Self> {
+        for name in retired {
+            valid_name(name)?;
+            ensure!(!self.is_declared(name), "retired tool {name:?} is declared");
+        }
+        Ok(Self { retired: retired.iter().map(|name| (*name).to_owned()).collect(), ..self })
     }
 
     /// Whether the declaration is an index rather than every full schema.
@@ -271,6 +286,11 @@ impl Tools {
 
     fn is_declared(&self, name: &str) -> bool {
         self.definitions.iter().any(|tool| tool.name == name)
+    }
+
+    /// Whether retained history may hold a call to `name`.
+    fn is_readable(&self, name: &str) -> bool {
+        self.is_declared(name) || self.retired.iter().any(|retired| retired == name)
     }
 
     /// The `tool_declare` body: the sorted, compact JSON list.
@@ -301,6 +321,21 @@ impl Tools {
     /// kept verbatim as the invocation's original; its typed projection is the
     /// name and the argument object.
     pub fn parse_call(&self, body: &str) -> Result<Invocation> {
+        let call = Self::read_call(body)?;
+        ensure!(self.is_declared(call.name()), "call to undeclared tool {:?}", call.name());
+        Ok(call)
+    }
+
+    /// Read one retained call body, whose tool may since have been retired.
+    /// It keeps its name and its bytes; only [`Self::parse_call`] can make a
+    /// proposal, so this confers no way to call the tool again.
+    pub fn parse_history_call(&self, body: &str) -> Result<Invocation> {
+        let call = Self::read_call(body)?;
+        ensure!(self.is_readable(call.name()), "history calls undeclared tool {:?}", call.name());
+        Ok(call)
+    }
+
+    fn read_call(body: &str) -> Result<Invocation> {
         let value: Value = serde_json::from_str(body).context("tool call is not JSON")?;
         let object = value.as_object().context("tool call is not a JSON object")?;
         ensure!(
@@ -308,7 +343,6 @@ impl Tools {
             "tool call must have exactly the fields name and args"
         );
         let name = object["name"].as_str().context("tool call name is not a string")?;
-        ensure!(self.is_declared(name), "call to undeclared tool {name:?}");
         let arguments = object["args"].as_object().context("tool call args is not an object")?.clone();
         Ok(Invocation { name: name.to_owned(), arguments, body: body.to_owned() })
     }
@@ -608,7 +642,7 @@ fn render_with_images(history: &History, tools: &Tools, effort: Effort) -> Resul
                     frame(&mut parts, Marker::MessageModel, "", Marker::ContentText, answer);
                 }
                 for call in tool_calls {
-                    ensure!(tools.is_declared(call.name()), "history calls undeclared tool {:?}", call.name());
+                    ensure!(tools.is_readable(call.name()), "history calls undeclared tool {:?}", call.name());
                     frame(
                         &mut parts,
                         Marker::MessageModel,

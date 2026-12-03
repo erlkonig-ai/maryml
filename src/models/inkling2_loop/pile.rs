@@ -30,18 +30,32 @@ use triblespace::prelude::*;
 
 type TextHandle = Inline<inlineencodings::Handle<blobencodings::UTF8String>>;
 
-/// One imported Mini model, resolved.
-pub struct MiniRoot {
+/// The release metadata and the snapshot it refers to. Reading this view
+/// never resolves model or drafter tensor payloads.
+pub struct MiniMetadata {
     store: PileSnapshot,
     facts: TribleSet,
     collection: CollectionHandle,
     root: Id,
     drafter: Id,
-    model: HashMap<String, Leaf>,
-    mtp: HashMap<String, Leaf>,
     documents: BTreeMap<String, TextHandle>,
     parts: crate::ingest::RootParts,
+}
+
+/// One imported Mini model, including its resolved tensor leaves.
+pub struct MiniRoot {
+    metadata: MiniMetadata,
+    model: HashMap<String, Leaf>,
+    mtp: HashMap<String, Leaf>,
     manifest: Id,
+}
+
+impl std::ops::Deref for MiniRoot {
+    type Target = MiniMetadata;
+
+    fn deref(&self) -> &Self::Target {
+        &self.metadata
+    }
 }
 
 fn name_handle(name: &str) -> TextHandle {
@@ -97,9 +111,8 @@ pub fn dtype_of(elem: Elem) -> Option<Dtype> {
     }
 }
 
-impl MiniRoot {
-    /// Open `path` read-only and resolve `root` inside the model collection
-    /// `collection`. Only those three are inputs.
+impl MiniMetadata {
+    /// Open the exact selected model graph read-only, without loading its tensor leaves.
     pub fn open(path: &Path, collection: CollectionHandle, root: Id) -> Result<Self> {
         let store = crate::persist::read_model_pile_snapshot_read_only(path)?;
         let opened = crate::model_collection::open_model_collection(&store, collection)?;
@@ -110,17 +123,11 @@ impl MiniRoot {
             exists!(pattern!(&facts, [{ root @ attrs::member: _?m }])),
             "model root {root:X} has no members in collection {collection:?}"
         );
-
         let drafter = labelled(&facts, root, DRAFTER)?;
         ensure!(
             exists!(pattern!(&facts, [{ root @ attrs::member: drafter }])),
             "the drafter {drafter:X} is labelled under {root:X} but is not its member"
         );
-        let model = tensors(&facts, &store, root)?;
-        let mtp = tensors(&facts, &store, drafter)?;
-        if let Some(name) = model.keys().find(|n| mtp.contains_key(*n)) {
-            bail!("{name} is both a model and a drafter tensor");
-        }
 
         let mut documents = BTreeMap::new();
         for (name, text) in find!(
@@ -140,26 +147,26 @@ impl MiniRoot {
         let parts = crate::selection::model_root_parts(&facts, root)?;
         ensure!(parts.tokenizer.is_some(), "root {root:X} has no tokenizer");
         ensure!(parts.config.is_some(), "root {root:X} has no config");
-        ensure!(parts.chat_template.is_some(), "root {root:X} has no chat template");
-        let manifest = labelled(&facts, root, MANIFEST)?;
-
-        let this = MiniRoot { store, facts, collection, root, drafter, model, mtp, documents, parts, manifest };
-        // The release's text files and both headers must all be here.
-        for &(path, _, _) in import::RELEASE {
-            if path != MODEL_FILE && path != MTP_FILE {
-                this.document(path)?;
-            }
-        }
-        for file in [MODEL_FILE, MTP_FILE] {
-            this.document(&import::header_document(file))?;
-        }
-        Ok(this)
+        ensure!(
+            parts.chat_template.is_some(),
+            "root {root:X} has no chat template"
+        );
+        Ok(Self {
+            store,
+            facts,
+            collection,
+            root,
+            drafter,
+            documents,
+            parts,
+        })
     }
 
     pub fn root(&self) -> Id {
         self.root
     }
 
+    /// The selected companion, admitted before its tensor payloads are read.
     pub fn drafter_root(&self) -> Id {
         self.drafter
     }
@@ -174,39 +181,6 @@ impl MiniRoot {
 
     pub fn store(&self) -> &PileSnapshot {
         &self.store
-    }
-
-    /// Tensor counts: (model, drafter).
-    pub fn counts(&self) -> (usize, usize) {
-        (self.model.len(), self.mtp.len())
-    }
-
-    /// Every tensor name of one file, sorted.
-    pub fn names(&self, file: &str) -> Result<Vec<&str>> {
-        let map = self.map(file)?;
-        let mut names: Vec<&str> = map.keys().map(String::as_str).collect();
-        names.sort();
-        Ok(names)
-    }
-
-    fn map(&self, file: &str) -> Result<&HashMap<String, Leaf>> {
-        match file {
-            MODEL_FILE => Ok(&self.model),
-            MTP_FILE => Ok(&self.mtp),
-            other => bail!("{other} is not one of the two safetensors files"),
-        }
-    }
-
-    /// The stored leaf for a checkpoint tensor name, model or drafter.
-    pub fn leaf(&self, name: &str) -> Option<&Leaf> {
-        self.model.get(name).or_else(|| self.mtp.get(name))
-    }
-
-    /// A tensor by checkpoint name: its source dtype, shape and bytes.
-    pub fn tensor(&self, name: &str) -> Result<(Dtype, Vec<usize>, &[u8]), String> {
-        let leaf = self.leaf(name).ok_or_else(|| format!("no tensor named {name} under the model root"))?;
-        let dtype = dtype_of(leaf.elem()).ok_or_else(|| format!("{name}: stored as {:?}", leaf.elem()))?;
-        Ok((dtype, leaf.shape(), &leaf.payload()[..]))
     }
 
     /// A document under the root, by the file name it had in the release.
@@ -245,6 +219,77 @@ impl MiniRoot {
     /// The tokenizer graph's root, for `crate::tokenizer::build_tokenizer`.
     pub fn tokenizer_root(&self) -> Id {
         self.parts.tokenizer.expect("checked at open")
+    }
+}
+
+impl MiniRoot {
+    /// Resolve every required release member, including the tensor leaves.
+    pub fn open(path: &Path, collection: CollectionHandle, root: Id) -> Result<Self> {
+        let metadata = MiniMetadata::open(path, collection, root)?;
+        let facts = &metadata.facts;
+        let store = &metadata.store;
+        let model = tensors(facts, store, root)?;
+        let mtp = tensors(facts, store, metadata.drafter)?;
+        if let Some(name) = model.keys().find(|n| mtp.contains_key(*n)) {
+            bail!("{name} is both a model and a drafter tensor");
+        }
+
+        let manifest = labelled(facts, root, MANIFEST)?;
+        let this = Self {
+            metadata,
+            model,
+            mtp,
+            manifest,
+        };
+        for &(path, _, _) in import::RELEASE {
+            if path != MODEL_FILE && path != MTP_FILE {
+                this.document(path)?;
+            }
+        }
+        for file in [MODEL_FILE, MTP_FILE] {
+            this.document(&import::header_document(file))?;
+        }
+        Ok(this)
+    }
+
+    pub fn drafter_root(&self) -> Id {
+        self.metadata.drafter_root()
+    }
+
+    /// Tensor counts: (model, drafter).
+    pub fn counts(&self) -> (usize, usize) {
+        (self.model.len(), self.mtp.len())
+    }
+
+    /// Every tensor name of one file, sorted.
+    pub fn names(&self, file: &str) -> Result<Vec<&str>> {
+        let map = self.map(file)?;
+        let mut names: Vec<&str> = map.keys().map(String::as_str).collect();
+        names.sort();
+        Ok(names)
+    }
+
+    fn map(&self, file: &str) -> Result<&HashMap<String, Leaf>> {
+        match file {
+            MODEL_FILE => Ok(&self.model),
+            MTP_FILE => Ok(&self.mtp),
+            other => bail!("{other} is not one of the two safetensors files"),
+        }
+    }
+
+    /// The stored leaf for a checkpoint tensor name, model or drafter.
+    pub fn leaf(&self, name: &str) -> Option<&Leaf> {
+        self.model.get(name).or_else(|| self.mtp.get(name))
+    }
+
+    /// A tensor by checkpoint name: its source dtype, shape and bytes.
+    pub fn tensor(&self, name: &str) -> Result<(Dtype, Vec<usize>, &[u8]), String> {
+        let leaf = self
+            .leaf(name)
+            .ok_or_else(|| format!("no tensor named {name} under the model root"))?;
+        let dtype =
+            dtype_of(leaf.elem()).ok_or_else(|| format!("{name}: stored as {:?}", leaf.elem()))?;
+        Ok((dtype, leaf.shape(), &leaf.payload()[..]))
     }
 
     pub fn manifest(&self) -> Result<serde_json::Value> {

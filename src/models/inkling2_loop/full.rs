@@ -294,6 +294,17 @@ impl FullLayer {
         origin: usize,
         messages: Option<&Tensor<Bk, 3>>,
     ) -> (Tensor<Bk, 2>, FullTaps) {
+        self.visit_rows(x, blocks, state, origin, messages)
+    }
+
+    pub(super) fn visit_rows(
+        &self,
+        x: Tensor<Bk, 2>,
+        blocks: &mut Vec<Tensor<Bk, 2>>,
+        state: &mut impl super::visit_rows::VisitRows,
+        origin: usize,
+        messages: Option<&Tensor<Bk, 3>>,
+    ) -> (Tensor<Bk, 2>, FullTaps) {
         let d = self.dims;
         let [t, _] = x.dims();
         let block_residual = x.clone();
@@ -322,13 +333,15 @@ impl FullLayer {
         };
         let normed =
             [0, 1, 2].map(|i| rms_norm(streams[i].clone(), self.in_norm[i].clone(), d.eps));
-        let attn = self.attention(normed, state, origin);
-        let attn_conv = conv_step(
-            &mut state.conv[2],
-            attn.clone(),
-            &self.attn_sconv,
-            d.conv_scale(),
-        );
+        let attn = state.map(|span, st| self.attention(span.split_streams(&normed), st, origin));
+        let attn_conv = state.map(|span, st| {
+            conv_step(
+                &mut st.conv[2],
+                span.rows(&attn),
+                &self.attn_sconv,
+                d.conv_scale(),
+            )
+        });
 
         let residual = if self.is_block_boundary() {
             blocks.push(block_residual);
@@ -346,14 +359,16 @@ impl FullLayer {
         };
         let mn = rms_norm(mlp_in, self.mlp_norm.clone(), d.eps);
 
-        let (acc, route) = self.moe.forward(&mn, state.fault());
-        let mlp_conv = conv_step(
-            &mut state.conv[3],
-            acc.clone(),
-            &self.mlp_sconv,
-            d.conv_scale(),
-        );
-        state.pos += t;
+        let (acc, route) = state.experts(&self.moe, &mn);
+        let mlp_conv = state.map(|span, st| {
+            conv_step(
+                &mut st.conv[3],
+                span.rows(&acc),
+                &self.mlp_sconv,
+                d.conv_scale(),
+            )
+        });
+        state.advance(t);
         let out = residual + mlp_conv.clone();
         let rest = Taps {
             gates: gate_out,

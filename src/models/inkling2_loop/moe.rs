@@ -319,9 +319,9 @@ fn route_rank(
     }
 }
 
-#[cube(launch_unchecked)]
+#[cube]
 #[allow(clippy::too_many_arguments)]
-fn route_place(
+fn place_pick(
     topk: &Array<f32>,
     rank: &Array<u32>,
     tile_base: &Array<u32>,
@@ -329,13 +329,13 @@ fn route_place(
     row_w: &mut Array<f32>,
     tok_rows: &mut Array<u32>,
     tok_cnt: &mut Array<u32>,
-    fault: &mut Array<u32>,
     rows: u32,
     #[comptime] experts: u32,
     #[comptime] top_k: u32,
-) {
+) -> u32 {
     let p = ABSOLUTE_POS as u32;
     let width = comptime!(2 * top_k + 1);
+    let mut flag = 0u32;
     if p < rows * top_k {
         let r = p / top_k;
         let j = p % top_k;
@@ -355,9 +355,60 @@ fn route_place(
         tok_rows[(r * top_k + q) as usize] = row;
         if j == 0u32 {
             tok_cnt[r as usize] = top_k;
-            let flag = u32::cast_from(topk[(rb + width - 1u32) as usize]);
-            if flag != 0u32 {
-                fault[0] = flag;
+            flag = u32::cast_from(topk[(rb + width - 1u32) as usize]);
+        }
+    }
+    flag
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn route_place(
+    topk: &Array<f32>,
+    rank: &Array<u32>,
+    tile_base: &Array<u32>,
+    row_src: &mut Array<i32>,
+    row_w: &mut Array<f32>,
+    tok_rows: &mut Array<u32>,
+    tok_cnt: &mut Array<u32>,
+    fault: &mut Array<u32>,
+    rows: u32,
+    #[comptime] experts: u32,
+    #[comptime] top_k: u32,
+) {
+    let flag = place_pick(
+        topk, rank, tile_base, row_src, row_w, tok_rows, tok_cnt, rows, experts, top_k,
+    );
+    if flag != 0u32 {
+        fault[0] = flag;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn route_place_owners(
+    topk: &Array<f32>,
+    rank: &Array<u32>,
+    tile_base: &Array<u32>,
+    row_src: &mut Array<i32>,
+    row_w: &mut Array<f32>,
+    tok_rows: &mut Array<u32>,
+    tok_cnt: &mut Array<u32>,
+    faults: &mut Sequence<Array<u32>>,
+    rows: u32,
+    #[comptime] experts: u32,
+    #[comptime] top_k: u32,
+) {
+    let flag = place_pick(
+        topk, rank, tile_base, row_src, row_w, tok_rows, tok_cnt, rows, experts, top_k,
+    );
+    if flag != 0u32 {
+        let row = ABSOLUTE_POS as u32 / top_k;
+        #[unroll]
+        for owner in 0..faults.len() {
+            if row == owner as u32 {
+                let cell = faults.index_mut(owner);
+                cell[0] = flag;
             }
         }
     }
@@ -516,6 +567,16 @@ impl Bank {
     /// The device plan for `route` (see the module doc). `fault` (one u32)
     /// receives `1 + logit` of a row whose router logits were not finite.
     fn plan(&self, client: &Client, route: &Route, fault: &FaultCell) -> Plan {
+        self.plan_with_faults(client, route, fault, None)
+    }
+
+    fn plan_with_faults(
+        &self,
+        client: &Client,
+        route: &Route,
+        fault: &FaultCell,
+        owners: Option<&[&FaultCell]>,
+    ) -> Plan {
         assert_eq!(
             route.top_k, self.top_k,
             "plan: a route of top {} on a bank of top {}",
@@ -569,22 +630,39 @@ impl Bank {
                 max_tiles as u32,
                 e as u32,
             );
-            route_place::launch_unchecked::<cubecl::cuda::CudaRuntime>(
-                client,
-                CubeCount::new_1d((rows * k).div_ceil(CUBE as usize) as u32),
-                CubeDim::new_1d(CUBE),
-                ArrayArg::from_raw_parts(route.topk.clone(), rows * width),
-                ArrayArg::from_raw_parts(rank.clone(), rows * e),
-                ArrayArg::from_raw_parts(tile_base.clone(), e),
-                ArrayArg::from_raw_parts(row_src.clone(), m_max),
-                ArrayArg::from_raw_parts(row_w.clone(), m_max),
-                ArrayArg::from_raw_parts(tok_rows.clone(), rows * k),
-                ArrayArg::from_raw_parts(tok_cnt.clone(), rows),
-                ArrayArg::from_raw_parts(fault.handle.clone(), 1),
-                rows as u32,
-                e as u32,
-                k as u32,
-            );
+            macro_rules! place {
+                ($kernel:ident, $destination:expr) => {
+                    $kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                        client,
+                        CubeCount::new_1d((rows * k).div_ceil(CUBE as usize) as u32),
+                        CubeDim::new_1d(CUBE),
+                        ArrayArg::from_raw_parts(route.topk.clone(), rows * width),
+                        ArrayArg::from_raw_parts(rank.clone(), rows * e),
+                        ArrayArg::from_raw_parts(tile_base.clone(), e),
+                        ArrayArg::from_raw_parts(row_src.clone(), m_max),
+                        ArrayArg::from_raw_parts(row_w.clone(), m_max),
+                        ArrayArg::from_raw_parts(tok_rows.clone(), rows * k),
+                        ArrayArg::from_raw_parts(tok_cnt.clone(), rows),
+                        $destination,
+                        rows as u32,
+                        e as u32,
+                        k as u32,
+                    )
+                };
+            }
+            if let Some(owners) = owners {
+                assert_eq!(owners.len(), rows);
+                let destinations = owners
+                    .iter()
+                    .map(|cell| ArrayArg::from_raw_parts(cell.handle.clone(), 1))
+                    .collect();
+                place!(route_place_owners, destinations);
+            } else {
+                place!(
+                    route_place,
+                    ArrayArg::from_raw_parts(fault.handle.clone(), 1)
+                );
+            }
         }
         let blk = BlockPlanDev {
             slot: bs,
@@ -656,8 +734,28 @@ impl Bank {
             route.top_k, self.top_k
         );
         let client = client_of(x);
-        let dev = x.device();
         let plan = self.plan(&client, route, fault);
+        self.execute_plan(x, client, plan)
+    }
+
+    pub(super) fn packed_rows(
+        &self,
+        x: &Tensor<Bk, 2>,
+        faults: &[&FaultCell],
+    ) -> (Tensor<Bk, 2>, Route) {
+        assert_eq!(x.dims(), [faults.len(), self.hidden]);
+        let dev = x.device();
+        assert!(faults.iter().all(|cell| cell.dev == dev));
+        let client = client_of(x);
+        let route = super::prof::span("router", &dev, || self.route(x));
+        let plan = self.plan_with_faults(&client, &route, faults[0], Some(faults));
+        let out = super::prof::span("experts", &dev, || self.execute_plan(x, client, plan));
+        (out, route)
+    }
+
+    fn execute_plan(&self, x: &Tensor<Bk, 2>, client: Client, plan: Plan) -> Tensor<Bk, 2> {
+        let [rows, h] = x.dims();
+        let dev = x.device();
         let m = plan.max_tiles * MTILE;
         let (xh, dt) = handle_of_any(x.clone());
         let a = match dt {

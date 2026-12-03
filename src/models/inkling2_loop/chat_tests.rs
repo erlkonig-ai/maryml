@@ -358,6 +358,48 @@ fn an_indexed_tool_parses_and_replays_with_its_full_arguments() {
 }
 
 #[test]
+fn a_retired_name_is_readable_in_history_and_nowhere_else() {
+    let indexed = Tools::indexed(index_fixture(), &["exec", "tool_schema"]).unwrap();
+    let current: Vec<_> = index_fixture().into_iter().filter(|tool| tool.name != "wiki_show").collect();
+    let without = Tools::indexed(current, &["exec", "tool_schema"]).unwrap();
+    let tools = without.clone().with_retired(&["wiki_show"]).unwrap();
+    // Unsorted, spaced arguments: the retained bytes are kept as they were.
+    let body = r#"{"name":"wiki_show", "args":{"id":"abc","full":true}}"#;
+    let call = tools.parse_history_call(body).unwrap();
+    assert_eq!(call, indexed.parse_call(body).unwrap(), "exactly what the old release read");
+    assert_eq!((call.name(), call.body()), ("wiki_show", body));
+
+    // Not a tool: no declaration, no definition, no live or host-made call.
+    assert_eq!(tools.declaration(), without.declaration());
+    assert!(tools.definition("wiki_show").is_none());
+    assert!(tools.parse_call(body).is_err());
+    assert!(Invocation::new("wiki_show", call.arguments().clone(), &tools).is_err());
+    // Without the retired name, or with any other one, history is refused.
+    assert!(without.parse_history_call(body).is_err());
+    for unknown in ["wiki_shows", "wiki", "mcp__faculties__wiki_show", "no_such_tool"] {
+        let body = format!(r#"{{"name":"{unknown}","args":{{}}}}"#);
+        assert!(tools.parse_history_call(&body).is_err(), "{unknown}");
+    }
+    assert!(indexed.with_retired(&["wiki_show"]).is_err(), "declared and retired");
+
+    // It renders under its own name, exactly as the old release rendered it.
+    let history = |call: &Invocation| History {
+        system: "s".into(),
+        rendered_opening: Some(Vec::new()),
+        messages: vec![
+            Message::Assistant { reasoning: String::new(), answer: String::new(), tool_calls: vec![call.clone()] },
+            Message::Tool { name: "wiki_show".into(), content: "a belief".into() },
+        ],
+    };
+    let old = Tools::new(index_fixture()).unwrap();
+    assert_eq!(
+        render_segments(&history(&call), &tools, Effort::None).unwrap(),
+        render_segments(&history(&call), &old, Effort::None).unwrap()
+    );
+    assert!(render_segments(&history(&call), &without, Effort::None).is_err());
+}
+
+#[test]
 fn a_summary_is_the_first_sentence_of_the_first_line() {
     assert_eq!(summary("One. Two."), "One.");
     assert_eq!(summary("Show v1.2 of it. More"), "Show v1.2 of it.");
