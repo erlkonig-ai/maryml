@@ -487,6 +487,314 @@ pub fn bf16_linear_rows_launch<R: Runtime>(
     out
 }
 
+/// Maximum activation rows handled by [`bf16_linear_staged_splitk_launch`].
+///
+/// Covers `m_tiles = m.div_ceil(MTILE)` in `1..=6` (up to 96 rows in one warp
+/// pass over each weight slab so `B` is streamed from DRAM once).
+pub const STAGED_SPLITK_MAX_M: usize = 6 * MTILE;
+
+/// Default K unroll (in `KTILE = 16` units) for [`bf16_linear_staged_splitk`]:
+/// `4 * 16 = 64` BF16 elements (128 bytes = one coalesced 32-lane warp load)
+/// per weight row per step.
+pub const STAGED_SPLITK_UNROLL: usize = 4;
+
+/// Default target cube count for Split-K along K in
+/// [`bf16_linear_staged_splitk_launch`] (8 waves across GB10's 48 SMs).
+pub const STAGED_SPLITK_TARGET_CUBES: usize = 384;
+
+/// Resolved launch plan for [`bf16_linear_staged_splitk`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StagedSplitKPlan {
+    pub m_tiles: usize,
+    pub unroll: usize,
+    pub n_cubes: usize,
+    pub k_splits: usize,
+    pub steps: usize,
+}
+
+/// Plan a single-read multi-M + Split-K staged BF16 MMA launch for `[m, k] x [n, k]^T`.
+pub fn staged_splitk_plan_with(
+    m: usize,
+    k: usize,
+    n: usize,
+    target_cubes: usize,
+    unroll: usize,
+) -> Option<StagedSplitKPlan> {
+    if m == 0 || m > STAGED_SPLITK_MAX_M || n == 0 || n % NTILE != 0 {
+        return None;
+    }
+    if unroll == 0 || unroll % 4 != 0 || k == 0 || k % (KTILE * unroll) != 0 {
+        return None;
+    }
+    let m_tiles = m.div_ceil(MTILE);
+    let n_cubes = n / NTILE;
+    let steps = k / (KTILE * unroll);
+    let k_splits = if target_cubes > n_cubes && steps > 1 {
+        target_cubes.div_ceil(n_cubes).min(steps)
+    } else {
+        1
+    };
+    Some(StagedSplitKPlan {
+        m_tiles,
+        unroll,
+        n_cubes,
+        k_splits,
+        steps,
+    })
+}
+
+/// Default plan for [`Lane::StagedRowsSplitK`].
+pub fn staged_splitk_plan(m: usize, k: usize, n: usize) -> Option<StagedSplitKPlan> {
+    staged_splitk_plan_with(m, k, n, STAGED_SPLITK_TARGET_CUBES, STAGED_SPLITK_UNROLL)
+}
+
+/// Single-read multi-M + Split-K staged BF16 MMA kernel.
+///
+/// One 32-thread warp owns `NTILE` (8) output columns and ALL `m_tiles`
+/// 16-row tiles of `m`, streaming its K slice of the weight matrix `B` ONCE
+/// through a bank-conflict-free shared-memory slab. Each cube staggers its
+/// starting K-step by `CUBE_POS_X` to avoid DRAM/L2 partition camping on
+/// power-of-two `size_k` (e.g. `k = 4096`). When `k_splits > 1`, each Z-cube
+/// computes a disjoint K-step slice into `[k_splits, m, n]` and
+/// [`bf16_splitk_reduce`] sums the slices deterministically into `[m, n]`.
+#[cube(launch_unchecked)]
+pub fn bf16_linear_staged_splitk<NA: Size, NC: Size>(
+    a: &Array<Vector<bf16, NA>>,
+    b: &Array<Vector<bf16, NA>>,
+    out: &mut Array<f32>,
+    m: u32,
+    #[comptime] size_k: usize,
+    #[comptime] size_n: usize,
+    #[comptime] m_tiles: usize,
+    #[comptime] unroll: usize,
+    #[comptime] k_splits: usize,
+) {
+    let def = cmma::MmaDefinition::<bf16, bf16, f32>::new(MTILE, NTILE, KTILE);
+    let lane = UNIT_POS_PLANE;
+    let n_base = CUBE_POS_X as usize * NTILE;
+    let vec = b.vector_size();
+    let last = m as usize - 1usize;
+    let row = comptime!(KTILE * unroll / 2);
+    let stride = comptime!(KTILE * unroll / 2 + 4);
+    let mut slab =
+        SharedMemory::<Vector<bf16, NA>>::new(comptime!(NTILE * (KTILE * unroll / 2 + 4)));
+    let ec_a = def.elems_per_lane(MatrixIdent::A);
+    let vs_a = def.vector_size(MatrixIdent::A);
+    let vc_a = comptime!(ec_a / vs_a);
+    let ec_b = def.elems_per_lane(MatrixIdent::B);
+    let vs_b = def.vector_size(MatrixIdent::B);
+    let vc_b = comptime!(ec_b / vs_b);
+    let ec_c = def.elems_per_lane(MatrixIdent::Accumulator);
+    let vs_c = def.vector_size(MatrixIdent::Accumulator);
+    let vc_c = comptime!(ec_c / vs_c);
+
+    let mut reg_a = Array::<Vector<bf16, NA>>::new(vc_a);
+    let mut reg_b = Array::<Vector<bf16, NA>>::new(vc_b);
+    let mut acc = Array::<Vector<f32, NC>>::new(comptime!(m_tiles * vc_c));
+    let mut cur = Array::<Vector<f32, NC>>::new(vc_c);
+    #[unroll]
+    for i in 0..comptime!(m_tiles * vc_c) {
+        acc[i] = Vector::<f32, NC>::cast_from(0.0f32);
+    }
+
+    let steps = comptime!(size_k / (KTILE * unroll));
+    let row_elems = size_k / vec;
+    let split = if comptime!(k_splits > 1) {
+        CUBE_POS_Z as usize
+    } else {
+        usize::new(0)
+    };
+    let step_start = if comptime!(k_splits > 1) {
+        (split * steps) / k_splits
+    } else {
+        usize::new(0)
+    };
+    let step_end = if comptime!(k_splits > 1) {
+        ((split + 1usize) * steps) / k_splits
+    } else {
+        usize::new(comptime!(steps as i64))
+    };
+    let n_steps = step_end - step_start;
+    let step_off = (CUBE_POS_X as usize) % n_steps;
+    let loads = comptime!(NTILE * (KTILE * unroll / 2) / 32);
+
+    for step_i in 0..n_steps {
+        let off = step_i + step_off;
+        let s = step_start + if off >= n_steps { off - n_steps } else { off };
+        let k0 = s * row;
+        #[unroll]
+        for j in 0..loads {
+            let e = j * 32usize + lane as usize;
+            let r = e / row;
+            let c = e % row;
+            slab[r * stride + c] = b[(n_base + r) * row_elems + k0 + c];
+        }
+        sync_cube();
+        #[unroll]
+        for u in 0..unroll {
+            let kbase = (s * unroll + u) * KTILE;
+            #[unroll]
+            for i in 0..vc_b {
+                let (k_in, n_in) = def.position_of_nth(lane, (i * vs_b) as u32, MatrixIdent::B);
+                reg_b[i] = slab[n_in as usize * stride + (u * KTILE + k_in as usize) / vec];
+            }
+            #[unroll]
+            for mt in 0..m_tiles {
+                let m_base = mt * MTILE;
+                #[unroll]
+                for i in 0..vc_a {
+                    let (r, col) = def.position_of_nth(lane, (i * vs_a) as u32, MatrixIdent::A);
+                    let gr = min(m_base + r as usize, last);
+                    reg_a[i] = a[(gr * size_k + col as usize + kbase) / a.vector_size()];
+                }
+                let acc_base = mt * vc_c;
+                #[unroll]
+                for i in 0..vc_c {
+                    cur[i] = acc[acc_base + i];
+                }
+                let d = def.execute(&reg_a, &reg_b, &cur);
+                #[unroll]
+                for i in 0..vc_c {
+                    acc[acc_base + i] = d[i];
+                }
+            }
+        }
+        sync_cube();
+    }
+
+    let split_off = if comptime!(k_splits > 1) {
+        split * (m as usize) * size_n
+    } else {
+        usize::new(0)
+    };
+    #[unroll]
+    for mt in 0..m_tiles {
+        let m_base = mt * MTILE;
+        let acc_base = mt * vc_c;
+        #[unroll]
+        for i in 0..vc_c {
+            let (r, col) = def.position_of_nth(lane, (i * vs_c) as u32, MatrixIdent::Accumulator);
+            let gr = m_base + r as usize;
+            if gr < (m as usize) {
+                let v = acc[acc_base + i];
+                let gc = n_base + col as usize;
+                #[unroll]
+                for j in 0..vs_c {
+                    out[split_off + gr * size_n + gc + j] = v[j];
+                }
+            }
+        }
+    }
+}
+
+/// Deterministic FP32 reduction across `k_splits` partial `[k_splits, m, n]`
+/// outputs produced by [`bf16_linear_staged_splitk`].
+#[cube(launch_unchecked)]
+fn bf16_splitk_reduce<NV: Size>(
+    partial: &Array<Vector<f32, NV>>,
+    out: &mut Array<Vector<f32, NV>>,
+    stride_v: usize,
+    #[comptime] k_splits: usize,
+) {
+    let idx = ABSOLUTE_POS as usize;
+    if idx < stride_v {
+        let mut acc = Vector::<f32, NV>::cast_from(0.0f32);
+        for s in 0..k_splits {
+            acc += partial[s * stride_v + idx];
+        }
+        out[idx] = acc;
+    }
+}
+
+/// Launch [`bf16_linear_staged_splitk`] with an explicit [`StagedSplitKPlan`].
+pub fn bf16_linear_staged_splitk_launch_with<R: Runtime>(
+    client: &ComputeClient<R>,
+    a: &Handle,
+    b: &Handle,
+    m: usize,
+    k: usize,
+    n: usize,
+    plan: StagedSplitKPlan,
+) -> Handle {
+    let vs = 32 / bf16::cube_type().size_bits();
+    if plan.k_splits == 1 {
+        let out = client.empty(m * n * core::mem::size_of::<f32>());
+        unsafe {
+            bf16_linear_staged_splitk::launch_unchecked::<R>(
+                client,
+                CubeCount::Static(plan.n_cubes as u32, 1, 1),
+                CubeDim::new_1d(32),
+                vs,
+                2,
+                ArrayArg::from_raw_parts(a.clone(), m * k / vs),
+                ArrayArg::from_raw_parts(b.clone(), n * k / vs),
+                ArrayArg::from_raw_parts(out.clone(), m * n),
+                m as u32,
+                k,
+                n,
+                plan.m_tiles,
+                plan.unroll,
+                1,
+            );
+        }
+        return out;
+    }
+
+    let partial = client.empty(plan.k_splits * m * n * core::mem::size_of::<f32>());
+    unsafe {
+        bf16_linear_staged_splitk::launch_unchecked::<R>(
+            client,
+            CubeCount::Static(plan.n_cubes as u32, 1, plan.k_splits as u32),
+            CubeDim::new_1d(32),
+            vs,
+            2,
+            ArrayArg::from_raw_parts(a.clone(), m * k / vs),
+            ArrayArg::from_raw_parts(b.clone(), n * k / vs),
+            ArrayArg::from_raw_parts(partial.clone(), plan.k_splits * m * n),
+            m as u32,
+            k,
+            n,
+            plan.m_tiles,
+            plan.unroll,
+            plan.k_splits,
+        );
+    }
+
+    let nv = 4usize;
+    debug_assert_eq!((m * n) % nv, 0);
+    let stride_v = (m * n) / nv;
+    let out = client.empty(m * n * core::mem::size_of::<f32>());
+    let threads = 256u32;
+    let blocks = stride_v.div_ceil(threads as usize) as u32;
+    unsafe {
+        bf16_splitk_reduce::launch_unchecked::<R>(
+            client,
+            CubeCount::Static(blocks, 1, 1),
+            CubeDim::new_1d(threads),
+            nv,
+            ArrayArg::from_raw_parts(partial, plan.k_splits * stride_v),
+            ArrayArg::from_raw_parts(out.clone(), stride_v),
+            stride_v,
+            plan.k_splits,
+        );
+    }
+    out
+}
+
+/// Launch [`bf16_linear_staged_splitk`] with the default [`staged_splitk_plan`].
+pub fn bf16_linear_staged_splitk_launch<R: Runtime>(
+    client: &ComputeClient<R>,
+    a: &Handle,
+    b: &Handle,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Handle {
+    let plan = staged_splitk_plan(m, k, n)
+        .unwrap_or_else(|| panic!("staged rows splitk does not accept (m,k,n)=({m},{k},{n})"));
+    bf16_linear_staged_splitk_launch_with(client, a, b, m, k, n, plan)
+}
+
 /// Launch [`to_bf16`] over `n_in` f32 elements into an `n_out`-element BF16
 /// buffer, zeroing the tail.
 ///
@@ -751,8 +1059,12 @@ pub enum Lane {
     /// [`bf16_gemv_rows`]: the m = 1 gemv's structure with `m` accumulators.
     ///
     /// The only lane here that is not a `cubek` strategy other than
-    /// [`Lane::Hand`], and the only one written for the verify band.
+    /// [`Lane::Hand`] and [`Lane::StagedRowsSplitK`], and the only one written
+    /// for the verify band.
     GemvRows,
+    /// [`bf16_linear_staged_splitk`]: single-read multi-M staged BF16 MMA with
+    /// Split-K along K for underfilled medium-row projections.
+    StagedRowsSplitK,
 }
 
 impl Lane {
@@ -786,6 +1098,7 @@ impl Lane {
         Lane::OrderedDoubleMmaPk2,
         Lane::OrderedDoubleMmaPk4,
         Lane::GemvRows,
+        Lane::StagedRowsSplitK,
     ];
 
     /// The name the bench prints.
@@ -819,6 +1132,7 @@ impl Lane {
             Lane::OrderedDoubleMmaPk2 => "ordered double mma pk2",
             Lane::OrderedDoubleMmaPk4 => "ordered double mma pk4",
             Lane::GemvRows => "gemv rows",
+            Lane::StagedRowsSplitK => "staged rows splitk",
         }
     }
 
@@ -827,6 +1141,9 @@ impl Lane {
         match self {
             Lane::Hand => unreachable!("the hand lane is not a cubek strategy"),
             Lane::GemvRows => unreachable!("the gemv-rows lane is not a cubek strategy"),
+            Lane::StagedRowsSplitK => {
+                unreachable!("the staged-rows-splitk lane is not a cubek strategy")
+            }
             Lane::Auto => Strategy::Auto,
             Lane::SimpleCyclicCmma => Strategy::SimpleCyclicCmma(Default::default()),
             Lane::SimpleCyclicMma => Strategy::SimpleCyclicMma(Default::default()),
@@ -977,6 +1294,7 @@ fn guard_cubek_lane<R: Runtime>(
     match lane {
         Lane::Hand
         | Lane::GemvRows
+        | Lane::StagedRowsSplitK
         | Lane::Auto
         | Lane::SimpleCyclicCmma
         | Lane::SimpleCyclicMma
@@ -1160,6 +1478,7 @@ fn guard_cubek_lane<R: Runtime>(
         ),
         Lane::Hand
         | Lane::GemvRows
+        | Lane::StagedRowsSplitK
         | Lane::Auto
         | Lane::SimpleCyclicCmma
         | Lane::SimpleCyclicMma
@@ -1271,6 +1590,20 @@ pub fn try_bf16_linear_cubek_launch<R: Runtime>(
             ));
         }
         return Ok(bf16_gemv_rows_launch(client, a, b, m_pad, k, n));
+    }
+    if lane == Lane::StagedRowsSplitK {
+        let Some(plan) = staged_splitk_plan(m_pad, k, n) else {
+            return Err(cubek::matmul::definition::MatmulSetupError::InvalidConfig(
+                Box::new(format!(
+                    "staged rows splitk takes 1..={STAGED_SPLITK_MAX_M} rows, n % {NTILE} == 0, \
+                     k % {} == 0, got (m,k,n)=({m_pad},{k},{n})",
+                    KTILE * STAGED_SPLITK_UNROLL
+                )),
+            ));
+        };
+        return Ok(bf16_linear_staged_splitk_launch_with(
+            client, a, b, m_pad, k, n, plan,
+        ));
     }
     launch_bf16_cubek_inner(client, a, b, m_pad, k, n, lane, true)
 }
@@ -1637,6 +1970,7 @@ fn preference(m: usize) -> Vec<Lane> {
     if (MTILE + 1..=4 * MTILE).contains(&m) {
         let mut v = PREFERENCE.to_vec();
         v.insert(0, Lane::OrderedDoubleMmaPk4);
+        v.insert(0, Lane::StagedRowsSplitK);
         return v;
     }
     if !(2..MTILE).contains(&m) {
@@ -2120,6 +2454,7 @@ fn launch_lane<R: Runtime>(
     match lane {
         Lane::Hand => bf16_linear_launch(client, a, b, m, k, n),
         Lane::GemvRows => bf16_gemv_rows_launch(client, a, b, m, k, n),
+        Lane::StagedRowsSplitK => bf16_linear_staged_splitk_launch(client, a, b, m, k, n),
         _ => bf16_linear_cubek_launch(client, a, b, m, k, n, lane),
     }
 }
@@ -2139,6 +2474,7 @@ fn launch_lane_unchecked<R: Runtime>(
     match lane {
         Lane::Hand => bf16_linear_launch(client, a, b, m, k, n),
         Lane::GemvRows => bf16_gemv_rows_launch(client, a, b, m, k, n),
+        Lane::StagedRowsSplitK => bf16_linear_staged_splitk_launch(client, a, b, m, k, n),
         _ => launch_bf16_cubek_inner(client, a, b, m, k, n, lane, false)
             .unwrap_or_else(|e| panic!("cubek matmul [{m},{k}]x[{n},{k}]^T on {lane:?}: {e:?}")),
     }
@@ -2678,5 +3014,337 @@ mod tests {
         let a_h = client.create_from_slice(&x_bytes);
         let b_h = client.create_from_slice(&w_bytes);
         let _ = bf16_linear_cubek_launch(&client, &a_h, &b_h, m, k, n, Lane::OrderedDoubleMmaPk4);
+    }
+
+    #[test]
+    fn staged_splitk_matches_host_across_mini_shapes_and_edges() {
+        // Plan rejection edges.
+        assert_eq!(staged_splitk_plan(0, 2304, 128), None);
+        assert_eq!(staged_splitk_plan(STAGED_SPLITK_MAX_M + 1, 2304, 128), None);
+        assert_eq!(staged_splitk_plan(40, 2304, 12), None); // n % 8 != 0
+        assert_eq!(staged_splitk_plan(40, 96, 128), None); // k % 64 != 0
+
+        let dev = burn::backend::cuda::CudaDevice::default();
+        let probe: Tensor<Bk, 2> = Tensor::from_data(TensorData::new(vec![0f32], [1, 1]), &dev);
+        let client = client_of(&probe);
+
+        // Cover every Mini projection shape, odd/non-16 row counts, skinny-N Split-K,
+        // wide-N single-split, power-of-two k=4096 stagger, k=64 single-step, n=8 minimum-N,
+        // and m up to 96.
+        let cases: &[(usize, usize, usize, usize, usize)] = &[
+            // (m, k, n, target_cubes, unroll)
+            (40, 64, 4608, 192, 4),  // messages up_proj (1 K-step, k_splits=1)
+            (40, 2304, 24, 192, 4),  // sink (skinny N=24, k_splits=36)
+            (40, 2304, 8, 192, 4),   // full k_proj/v_proj (minimum N=8, k_splits=36)
+            (40, 2304, 128, 192, 4), // router (k_splits=12)
+            (40, 2304, 384, 192, 4), // wr (k_splits=4)
+            (40, 2304, 1024, 192, 4), // wk/wv (k_splits=2)
+            (40, 2304, 2304, 192, 4), // square
+            (40, 2304, 3072, 192, 4), // wq/gate_attn (k_splits=1)
+            (40, 3072, 2304, 192, 4), // wo (k_splits=1)
+            (40, 4608, 64, 192, 4),  // messages down_proj (k_splits=24)
+            (40, 4096, 4096, 192, 4), // vision proj_in (power-of-two K)
+            (40, 4096, 2304, 192, 4), // vision proj_out (power-of-two K)
+            // Alternative plan knobs: unroll=8, target_cubes=0 (no split-K), target_cubes=384.
+            (40, 2304, 3072, 0, 8),
+            (40, 3072, 2304, 384, 4),
+            (40, 4608, 64, 384, 8),
+            // Row boundaries across m_tiles 1..=6.
+            (1, 2304, 128, 192, 4),
+            (16, 2304, 128, 192, 4),
+            (17, 2304, 128, 192, 4),
+            (32, 2304, 384, 192, 4),
+            (33, 2304, 384, 192, 4),
+            (64, 2304, 1024, 192, 4),
+            (65, 256, 128, 192, 4),
+            (96, 256, 128, 192, 4),
+            // Edge K: 2 steps with k_splits=2.
+            (17, 128, 24, 192, 4),
+        ];
+
+        let mut failures = Vec::new();
+        for (idx, &(m, k, n, target_cubes, unroll)) in cases.iter().enumerate() {
+            let plan =
+                staged_splitk_plan_with(m, k, n, target_cubes, unroll).unwrap_or_else(|| {
+                    panic!(
+                        "expected valid plan for (m={m},k={k},n={n},tc={target_cubes},u={unroll})"
+                    )
+                });
+            let (w_f32, w_bytes) = pseudo_bf16(n * k, 0x7100 + idx as u64);
+            let (x_f32, x_bytes) = pseudo_bf16(m * k, 0x8100 + idx as u64);
+            let expected = host_matmul(&x_f32, &w_f32, m, k, n);
+            let a_h = client.create_from_slice(&x_bytes);
+            let b_h = client.create_from_slice(&w_bytes);
+
+            let out1 = read_f32(
+                &client,
+                bf16_linear_staged_splitk_launch_with(&client, &a_h, &b_h, m, k, n, plan),
+                m * n,
+            );
+            let out2 = read_f32(
+                &client,
+                bf16_linear_staged_splitk_launch_with(&client, &a_h, &b_h, m, k, n, plan),
+                m * n,
+            );
+            if out1 != out2 {
+                failures.push(format!(
+                    "(m={m},k={k},n={n},plan={plan:?}): non-deterministic across repeat runs"
+                ));
+            }
+            let mut max_rel = 0.0f32;
+            let mut bad_rows = Vec::new();
+            for r in 0..m {
+                let rel = row_max_abs_over_scale(&out1, &expected, r, n);
+                max_rel = max_rel.max(rel);
+                if rel > 1e-3 {
+                    bad_rows.push((r, rel));
+                }
+            }
+            if !bad_rows.is_empty() {
+                failures.push(format!(
+                    "(m={m},k={k},n={n},plan={plan:?}): max_rel={max_rel:.5} bad_rows={bad_rows:?}"
+                ));
+            }
+        }
+
+        // Verify medium-row static preference resolves to StagedRowsSplitK on M=17..=64.
+        for &(m, k, n) in &[
+            (17usize, 2304usize, 128usize),
+            (40, 2304, 3072),
+            (40, 3072, 2304),
+            (40, 4608, 64),
+            (64, 2304, 1024),
+        ] {
+            let (_, w_bytes) = pseudo_bf16(n * k, 0x9100 + m as u64 + n as u64);
+            let (_, x_bytes) = pseudo_bf16(m * k, 0x9200 + m as u64 + n as u64);
+            let a_h = client.create_from_slice(&x_bytes);
+            let b_h = client.create_from_slice(&w_bytes);
+            assert_eq!(
+                static_lane(&client, &a_h, &b_h, m, k, n),
+                Some(Lane::StagedRowsSplitK),
+                "expected StagedRowsSplitK for (m={m},k={k},n={n})"
+            );
+        }
+
+        assert!(
+            failures.is_empty(),
+            "staged_splitk_matches_host had {} failure(s):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// Cold-DRAM rotating-buffer sweep on GB10 across Inkling 2 Mini medium-row
+    /// BF16 projections (`M = 40`, plus `M = 17` and `M = 64`), comparing the
+    /// prior `main` static lane (`OrderedDoubleMmaPk4` / `DoubleTmaMmaSpec`) and
+    /// `DoubleCyclicMma` against [`StagedSplitKPlan`] variants in rotated
+    /// round-robin order.
+    #[test]
+    #[ignore = "cold-DRAM GPU benchmark sweep; run explicitly with --ignored --nocapture"]
+    fn staged_splitk_cold_dram_sweep() {
+        let dev = burn::backend::cuda::CudaDevice::default();
+        let probe: Tensor<Bk, 2> = Tensor::from_data(TensorData::new(vec![0f32], [1, 1]), &dev);
+        let client = client_of(&probe);
+
+        #[derive(Clone, Copy)]
+        enum Arm {
+            MainStatic,
+            Staged {
+                label: &'static str,
+                tc: usize,
+                unroll: usize,
+            },
+        }
+        impl Arm {
+            fn name(self) -> &'static str {
+                match self {
+                    Arm::MainStatic => "main_static",
+                    Arm::Staged { label, .. } => label,
+                }
+            }
+        }
+
+        let arms: &[Arm] = &[
+            Arm::MainStatic,
+            Arm::Staged {
+                label: "staged_u4_tc0",
+                tc: 0,
+                unroll: 4,
+            },
+            Arm::Staged {
+                label: "staged_u4_tc192",
+                tc: 192,
+                unroll: 4,
+            },
+            Arm::Staged {
+                label: "staged_u4_tc256",
+                tc: 256,
+                unroll: 4,
+            },
+            Arm::Staged {
+                label: "staged_u4_tc384",
+                tc: 384,
+                unroll: 4,
+            },
+            Arm::Staged {
+                label: "staged_u8_tc192",
+                tc: 192,
+                unroll: 8,
+            },
+        ];
+
+        // Mini P3 image40 shapes: (label, m, k, n, calls_per_3pass_frame)
+        let shapes: &[(&str, usize, usize, usize, usize)] = &[
+            ("wq+gate_attn", 40, 2304, 3072, 96),
+            ("wo", 40, 3072, 2304, 48),
+            ("wk+wv", 40, 2304, 1024, 96),
+            ("wr", 40, 2304, 384, 48),
+            ("router", 40, 2304, 128, 48),
+            ("sink", 40, 2304, 24, 48),
+            ("k_v_proj", 40, 2304, 8, 16),
+            ("msg_down", 40, 4608, 64, 48),
+            ("msg_up", 40, 64, 4608, 48),
+            ("vis_proj_in", 40, 4096, 4096, 1),
+            ("vis_proj_out", 40, 4096, 2304, 1),
+            // Boundary controls: M=17 and M=64 on wide + skinny shapes.
+            ("m17_wq", 17, 2304, 3072, 0),
+            ("m17_msg_down", 17, 4608, 64, 0),
+            ("m64_wq", 64, 2304, 3072, 0),
+            ("m64_msg_down", 64, 4608, 64, 0),
+        ];
+
+        // Exceed GB10 L2 cache (~24 MiB) comfortably: 96 MiB rotating pool per shape.
+        const POOL_BYTES: usize = 96 * 1024 * 1024;
+        const ROUNDS: usize = 7;
+
+        let mut totals_ms = vec![0.0f64; arms.len()];
+
+        println!(
+            "=== COLD-DRAM BF16 SWEEP (pool={} MiB/shape, {} timed rounds, rotated order) ===",
+            POOL_BYTES / (1024 * 1024),
+            ROUNDS - 1
+        );
+
+        for &(label, m, k, n, calls) in shapes {
+            let weight_bytes = n * k * 2;
+            let n_bufs = POOL_BYTES.div_ceil(weight_bytes).clamp(8, 256);
+            let iters = n_bufs.max(24);
+            let (_, x_bytes) = pseudo_bf16(m * k, 0x3300 + (m * 31 + k + n) as u64);
+            let a_h = client.create_from_slice(&x_bytes);
+            let mut b_bufs = Vec::with_capacity(n_bufs);
+            let (_, w_base) = pseudo_bf16(n * k, 0x4400 + (m * 31 + k + n) as u64);
+            for _ in 0..n_bufs {
+                b_bufs.push(client.create_from_slice(&w_base));
+            }
+
+            // Prior main static lane (without StagedRowsSplitK).
+            let mut main_order = PREFERENCE.to_vec();
+            if (MTILE + 1..=4 * MTILE).contains(&m) {
+                main_order.insert(0, Lane::OrderedDoubleMmaPk4);
+            }
+            let main_lane = main_order
+                .into_iter()
+                .find(|&l| {
+                    try_bf16_linear_cubek_launch(&client, &a_h, &b_bufs[0], m, k, n, l).is_ok()
+                })
+                .expect("main lane");
+
+            let mut arm_samples: Vec<Vec<f64>> = vec![Vec::new(); arms.len()];
+            for round in 0..ROUNDS {
+                for step in 0..arms.len() {
+                    let slot = (step + round) % arms.len();
+                    let arm = arms[slot];
+                    let valid = match arm {
+                        Arm::MainStatic => true,
+                        Arm::Staged { tc, unroll, .. } => {
+                            staged_splitk_plan_with(m, k, n, tc, unroll).is_some()
+                        }
+                    };
+                    if !valid {
+                        continue;
+                    }
+                    // Pre-sync so timing starts clean.
+                    let _ = client.read_one(client.empty(4));
+                    let t0 = std::time::Instant::now();
+                    for it in 0..iters {
+                        let bh = &b_bufs[it % n_bufs];
+                        let out = match arm {
+                            Arm::MainStatic => {
+                                launch_lane_unchecked(&client, &a_h, bh, m, k, n, main_lane)
+                            }
+                            Arm::Staged { tc, unroll, .. } => {
+                                let plan = staged_splitk_plan_with(m, k, n, tc, unroll).unwrap();
+                                bf16_linear_staged_splitk_launch_with(
+                                    &client, &a_h, bh, m, k, n, plan,
+                                )
+                            }
+                        };
+                        core::hint::black_box(&out);
+                    }
+                    let _ = client.read_one(client.empty(4));
+                    let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                    if round > 0 {
+                        arm_samples[slot].push(us);
+                    }
+                }
+            }
+
+            let mut medians: Vec<Option<f64>> = vec![None; arms.len()];
+            for (i, s) in arm_samples.iter().enumerate() {
+                if !s.is_empty() {
+                    let mut v = s.clone();
+                    v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                    medians[i] = Some(v[v.len() / 2]);
+                }
+            }
+            let base_us = medians[0].unwrap();
+            let dram_floor_us = weight_bytes as f64 / (245.0 * 1e3);
+            println!(
+                "\nSHAPE {:<14} m={m:<2} k={k:<4} n={n:<4} B={:.2}MB floor={dram_floor_us:.1}us main={} ({base_us:.1}us, calls={calls}) bufs={n_bufs} iters={iters}",
+                label,
+                weight_bytes as f64 / 1e6,
+                main_lane.name()
+            );
+            for (i, arm) in arms.iter().enumerate() {
+                if let Some(us) = medians[i] {
+                    let gbs = weight_bytes as f64 / (us * 1e3);
+                    let ratio = base_us / us;
+                    let plan_info = match *arm {
+                        Arm::Staged { tc, unroll, .. } => {
+                            let p = staged_splitk_plan_with(m, k, n, tc, unroll).unwrap();
+                            format!("nc={} ks={} u={}", p.n_cubes, p.k_splits, p.unroll)
+                        }
+                        _ => String::new(),
+                    };
+                    println!(
+                        "  {:<22} {:>7.1} us  {:>6.1} GB/s  {:>5.2}x  {plan_info}",
+                        arm.name(),
+                        us,
+                        gbs,
+                        ratio
+                    );
+                    if calls > 0 {
+                        totals_ms[i] += us * calls as f64 / 1000.0;
+                    }
+                } else if calls > 0 {
+                    // Fall back to main_static when an arm declines (e.g. unroll=8 on k=64).
+                    totals_ms[i] += base_us * calls as f64 / 1000.0;
+                }
+            }
+        }
+
+        println!(
+            "\n=== WEIGHTED 3-PASS MINI IMAGE40 BF16 TOTAL (declined shapes fall back to main_static) ==="
+        );
+        let base_total = totals_ms[0];
+        for (i, arm) in arms.iter().enumerate() {
+            println!(
+                "  {:<22} {:>6.2} ms  (delta {:+.2} ms, {:+.1}%)",
+                arm.name(),
+                totals_ms[i],
+                totals_ms[i] - base_total,
+                100.0 * (totals_ms[i] - base_total) / base_total
+            );
+        }
     }
 }
