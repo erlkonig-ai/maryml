@@ -1048,6 +1048,10 @@ pub enum Lane {
     GemvPlaneParallel,
     /// `double tma mma` with the specialized (producer/consumer) schedule.
     DoubleTmaMmaSpec,
+    /// `double tma mma` with a forced specialized `64x64x64` stage tile for
+    /// underfilled medium-M shapes where `DoubleTmaMmaSpec`'s `256x128` tile
+    /// leaves most SMs idle.
+    DoubleTmaMmaTile64,
     /// `simple tma mma` with the multi-row selection, i.e. m-tile reuse.
     SimpleTmaMmaMulti,
     /// `simple cyclic mma` with the multi-row selection.
@@ -1093,6 +1097,7 @@ impl Lane {
         Lane::GemvUnitPerpendicular,
         Lane::GemvPlaneParallel,
         Lane::DoubleTmaMmaSpec,
+        Lane::DoubleTmaMmaTile64,
         Lane::SimpleTmaMmaMulti,
         Lane::SimpleCyclicMmaMulti,
         Lane::OrderedDoubleMmaPk2,
@@ -1127,6 +1132,7 @@ impl Lane {
             Lane::GemvUnitPerpendicular => "gemv unit perp",
             Lane::GemvPlaneParallel => "gemv plane par",
             Lane::DoubleTmaMmaSpec => "double tma mma spec",
+            Lane::DoubleTmaMmaTile64 => "double tma mma tile64",
             Lane::SimpleTmaMmaMulti => "simple tma mma multi",
             Lane::SimpleCyclicMmaMulti => "simple cyclic mma multi",
             Lane::OrderedDoubleMmaPk2 => "ordered double mma pk2",
@@ -1174,6 +1180,11 @@ impl Lane {
                     tile_matmul: TileMatmulKind::Mma,
                     specialized: true,
                 }))
+            }
+            Lane::DoubleTmaMmaTile64 => {
+                unreachable!(
+                    "forced tile64 blueprint is built per problem in launch_bf16_cubek_inner"
+                )
             }
             Lane::SimpleTmaMmaMulti => {
                 use cubek::matmul::components::tile::TileMatmulKind;
@@ -1309,6 +1320,7 @@ fn guard_cubek_lane<R: Runtime>(
         | Lane::DoubleTmaCmma
         | Lane::DoubleTmaMma
         | Lane::DoubleTmaMmaSpec
+        | Lane::DoubleTmaMmaTile64
         | Lane::SpecializedTmaCmma => return Ok(()),
         Lane::DoubleCyclicCmma
         | Lane::DoubleCyclicMma
@@ -1493,7 +1505,125 @@ fn guard_cubek_lane<R: Runtime>(
         | Lane::DoubleTmaCmma
         | Lane::DoubleTmaMma
         | Lane::DoubleTmaMmaSpec
+        | Lane::DoubleTmaMmaTile64
         | Lane::SpecializedTmaCmma => Ok(()),
+    }
+}
+
+/// Build a forced specialized `64x64x64` TMA double-buffered MMA strategy for
+/// shapes whose grid underfills a 48-SM GPU under `DoubleTmaMmaSpec`'s inferred
+/// `256x128` stage tile (e.g. ViT `161x4096x1024`: 48 CTAs vs 8 CTAs).
+#[allow(clippy::result_large_err)]
+fn forced_double_tma_tile64_strategy<R: Runtime>(
+    client: &ComputeClient<R>,
+    lhs: &cubek::std::InputBinding<R>,
+    rhs: &cubek::std::InputBinding<R>,
+    out: &TensorBinding<R>,
+    dtypes: &cubek::matmul::definition::MatmulElems,
+) -> Result<cubek::matmul::launch::Strategy, cubek::matmul::definition::MatmulSetupError> {
+    use cubek::matmul::components::{
+        global::{InputLoadFlow, LoadFlows},
+        stage::PartitionBuffering,
+        tile::TileMatmulKind,
+    };
+    use cubek::matmul::definition::{
+        MatmulProblem, MatmulSetupError, TilingBlueprint, TilingScheme,
+    };
+    use cubek::matmul::launch::Strategy;
+    use cubek::matmul::routines::BlueprintStrategy;
+    use cubek::std::{
+        PartitionSize, StageSize, SwizzleModes, TileSize,
+        cube_count::{CubeCountStrategy, GlobalOrder, HypercubeBlueprint, SmAllocation},
+        stage::SwizzleMode,
+    };
+
+    let plane_dim = client.properties().hardware.plane_size_max;
+    if plane_dim != 32 {
+        return Err(MatmulSetupError::InvalidConfig(Box::new(format!(
+            "double tma mma tile64 requires plane_dim=32, got {plane_dim}"
+        ))));
+    }
+
+    let address_type = lhs
+        .required_address_type()
+        .max(rhs.required_address_type())
+        .max(out.required_address_type(dtypes.acc_global.size()));
+
+    let problem = MatmulProblem::from_shapes_and_strides(
+        lhs.shape().clone(),
+        rhs.shape().clone(),
+        out.shape.clone(),
+        lhs.data().strides.clone(),
+        rhs.data().strides.clone(),
+        out.strides.clone(),
+        dtypes.as_global_elems(),
+        address_type,
+        lhs.scheme(),
+        rhs.scheme(),
+    )?;
+
+    if problem.k < 64 || problem.n < 64 {
+        return Err(MatmulSetupError::InvalidConfig(Box::new(format!(
+            "double tma mma tile64 requires k>=64 and n>=64, got (m,k,n)=({},{},{})",
+            problem.m, problem.k, problem.n
+        ))));
+    }
+
+    let tiling_scheme = TilingScheme::builder()
+        .with_tile_size(TileSize::new(16, 8, 16))
+        .with_partition_size(PartitionSize::new(1, 8, 4))
+        .with_stage_size(StageSize::new(4, 1, 1))
+        .build()
+        .unwrap();
+
+    let cube_count_strategy = match client.properties().hardware.num_streaming_multiprocessors {
+        Some(num_sms) => CubeCountStrategy::Sm {
+            num_sms,
+            sm_usage: SmAllocation::Exact,
+            cubes_first: true,
+        },
+        None => CubeCountStrategy::FromProblem,
+    };
+    let hypercube = HypercubeBlueprint::builder()
+        .global_order(GlobalOrder::SwizzleRow(4))
+        .cube_count_strategy(cube_count_strategy)
+        .build();
+
+    let mut builder =
+        TilingBlueprint::builder(TileMatmulKind::Mma, tiling_scheme, plane_dim, &problem)
+            .partition_buffering(PartitionBuffering::Double)
+            .hypercube_blueprint(hypercube)
+            .load_specialization_config(LoadFlows {
+                lhs: InputLoadFlow::LoadOnly,
+                rhs: InputLoadFlow::LoadOnly,
+            });
+    if TileMatmulKind::Mma.should_swizzle(client) {
+        builder = builder.shared_swizzle(SwizzleModes {
+            lhs: SwizzleMode::B128,
+            rhs: SwizzleMode::B128,
+            ..Default::default()
+        });
+    }
+
+    Ok(Strategy::DoubleTmaMma(BlueprintStrategy::Forced(
+        builder.build(),
+    )))
+}
+
+#[allow(clippy::result_large_err)]
+fn strategy_for_lane<R: Runtime>(
+    lane: Lane,
+    client: &ComputeClient<R>,
+    lhs: &cubek::std::InputBinding<R>,
+    rhs: &cubek::std::InputBinding<R>,
+    out: &TensorBinding<R>,
+    dtypes: &cubek::matmul::definition::MatmulElems,
+) -> Result<cubek::matmul::launch::Strategy, cubek::matmul::definition::MatmulSetupError> {
+    match lane {
+        Lane::DoubleTmaMmaTile64 => {
+            forced_double_tma_tile64_strategy(client, lhs, rhs, out, dtypes)
+        }
+        _ => Ok(lane.strategy()),
     }
 }
 
@@ -1532,7 +1662,8 @@ fn launch_bf16_cubek_inner<R: Runtime>(
     if checked {
         guard_cubek_lane(client, &lhs, &rhs, &outb, &dtypes, lane)?;
     }
-    cubek::matmul::launch::launch_ref::<R>(&lane.strategy(), client, lhs, rhs, outb, &mut dtypes)?;
+    let strategy = strategy_for_lane(lane, client, &lhs, &rhs, &outb, &dtypes)?;
+    cubek::matmul::launch::launch_ref::<R>(&strategy, client, lhs, rhs, outb, &mut dtypes)?;
     Ok(out)
 }
 
@@ -1966,11 +2097,16 @@ fn narrow_head() -> Option<Lane> {
 /// orders. Medium rows favor ordered MMA; the ordinary walk still checks its
 /// stage-K requirements and falls back when it declines. Returned by value:
 /// the walk runs only on a cache MISS, once per distinct `(m, k, n)` in a process.
-fn preference(m: usize) -> Vec<Lane> {
+fn preference(m: usize, n: usize) -> Vec<Lane> {
     if (MTILE + 1..=4 * MTILE).contains(&m) {
         let mut v = PREFERENCE.to_vec();
         v.insert(0, Lane::OrderedDoubleMmaPk4);
         v.insert(0, Lane::StagedRowsSplitK);
+        return v;
+    }
+    if m > 4 * MTILE && m.div_ceil(256) * n.div_ceil(128) < 48 {
+        let mut v = PREFERENCE.to_vec();
+        v.insert(0, Lane::DoubleTmaMmaTile64);
         return v;
     }
     if !(2..MTILE).contains(&m) {
@@ -2293,7 +2429,7 @@ fn candidates<R: Runtime>(
     k: usize,
     n: usize,
 ) -> Vec<Lane> {
-    preference(m)
+    preference(m, n)
         .into_iter()
         .filter(|&lane| try_bf16_linear_cubek_launch(client, a, b, m, k, n, lane).is_ok())
         .collect()
@@ -2544,7 +2680,7 @@ pub fn bf16_gemm<R: Runtime>(
             return launch_lane_unchecked(client, a, b, m, k, n, lane);
         }
     }
-    for lane in preference(m) {
+    for lane in preference(m, n) {
         if let Ok(h) = try_bf16_linear_cubek_launch(client, a, b, m, k, n, lane) {
             lane_cache(shape, Some(lane));
             return h;
@@ -2698,7 +2834,8 @@ pub fn try_w4a16_linear_cubek_launch<R: Runtime>(
         out: f32s,
     });
     guard_cubek_lane(client, &lhs, &rhs, &outb, &dtypes, lane)?;
-    cubek::matmul::launch::launch_ref::<R>(&lane.strategy(), client, lhs, rhs, outb, &mut dtypes)?;
+    let strategy = strategy_for_lane(lane, client, &lhs, &rhs, &outb, &dtypes)?;
+    cubek::matmul::launch::launch_ref::<R>(&strategy, client, lhs, rhs, outb, &mut dtypes)?;
     Ok(out)
 }
 
@@ -3131,6 +3268,62 @@ mod tests {
             "staged_splitk_matches_host had {} failure(s):\n{}",
             failures.len(),
             failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn double_tma_tile64_matches_reference_and_static_preference() {
+        let dev = burn::backend::cuda::CudaDevice::default();
+        let probe: Tensor<Bk, 2> = Tensor::from_data(TensorData::new(vec![0f32], [1, 1]), &dev);
+        let client = client_of(&probe);
+
+        let shapes = [
+            (161usize, 1024usize, 1024usize),
+            (161, 4096, 1024),
+            (161, 1024, 3072),
+            (337, 4096, 1024),
+        ];
+        for &(m, k, n) in &shapes {
+            let (_, w_bytes) = pseudo_bf16(n * k, 0xA100 + m as u64 + k as u64 + n as u64);
+            let (_, x_bytes) = pseudo_bf16(m * k, 0xA200 + m as u64 + k as u64 + n as u64);
+            let a_h = client.create_from_slice(&x_bytes);
+            let b_h = client.create_from_slice(&w_bytes);
+            let ref_out = read_f32(
+                &client,
+                bf16_linear_cubek_launch(&client, &a_h, &b_h, m, k, n, Lane::DoubleTmaMmaSpec),
+                m * n,
+            );
+            let got = read_f32(
+                &client,
+                bf16_linear_cubek_launch(&client, &a_h, &b_h, m, k, n, Lane::DoubleTmaMmaTile64),
+                m * n,
+            );
+            let mut max_rel = 0.0f32;
+            for r in 0..m {
+                max_rel = max_rel.max(row_max_abs_over_scale(&got, &ref_out, r, n));
+            }
+            assert!(
+                max_rel < 1e-3,
+                "{} (m={m},k={k},n={n}): max_rel={max_rel:.6}",
+                Lane::DoubleTmaMmaTile64.name()
+            );
+            assert_eq!(
+                static_lane(&client, &a_h, &b_h, m, k, n),
+                Some(Lane::DoubleTmaMmaTile64),
+                "expected DoubleTmaMmaTile64 for underfilled (m={m},k={k},n={n})"
+            );
+        }
+
+        // Well-filled shapes stay on DoubleTmaMmaSpec.
+        let (m, k, n) = (1024usize, 1024usize, 2048usize);
+        let (_, w_bytes) = pseudo_bf16(n * k, 0xA300);
+        let (_, x_bytes) = pseudo_bf16(m * k, 0xA400);
+        let a_h = client.create_from_slice(&x_bytes);
+        let b_h = client.create_from_slice(&w_bytes);
+        assert_eq!(
+            static_lane(&client, &a_h, &b_h, m, k, n),
+            Some(Lane::DoubleTmaMmaSpec),
+            "expected DoubleTmaMmaSpec for well-filled (m={m},k={k},n={n})"
         );
     }
 

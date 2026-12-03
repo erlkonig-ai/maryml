@@ -330,6 +330,33 @@ impl MiniModel {
         self.vision.lock().map(|s| s.is_some()).unwrap_or(false)
     }
 
+    /// Each image's projected features on the device, `[tokens, hidden_size]`
+    /// f32 in placeholder order, without a GPU-to-host-to-GPU roundtrip.
+    pub fn project_images_device(&self, images: &[ImageTokens]) -> Result<Vec<Tensor<Bk, 2>>> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tower = self.vision()?;
+        let h = self.config().hidden_size;
+        let feats = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            images
+                .iter()
+                .map(|im| tower.forward_device(im))
+                .collect::<Result<Vec<_>, _>>()
+        }))
+        .map_err(|cause| anyhow!("the vision tower failed: {}", panic_text(&*cause)))?
+        .map_err(|e| anyhow!("project images: {e}"))?;
+        for (i, (im, f)) in images.iter().zip(&feats).enumerate() {
+            let [tokens, width] = f.dims();
+            ensure!(
+                width == h && tokens == im.tokens(),
+                "image {i}: projected [{tokens}, {width}], expected [{}, {h}]",
+                im.tokens(),
+            );
+        }
+        Ok(feats)
+    }
+
     /// Each image's projected features, `tokens` rows of `hidden_size` f32 in
     /// the order its placeholders take ([`super::vision::VisionTower`]). The
     /// first call binds the vision tower and keeps it. Nothing of any session
@@ -497,12 +524,70 @@ impl MiniModel {
         x
     }
 
+    /// Embed `ids` on the device and substitute `image_rows` (already on the
+    /// device, `[total_placeholders, hidden_size]` f32) at every run of image
+    /// placeholders. Fast-paths pure-image calls with zero extra embed or copy.
+    fn embed_merged_device(&self, ids: &[u32], image_rows: Option<Tensor<Bk, 2>>) -> Tensor<Bk, 2> {
+        let Some(img) = image_rows else {
+            return self.embed(ids);
+        };
+        let [total, h] = img.dims();
+        if total == 0 {
+            return self.embed(ids);
+        }
+        let image = self.image_token_id();
+        if total == ids.len() && ids.iter().all(|&id| id == image) {
+            return img;
+        }
+        let mut x = self.embed(ids);
+        let (mut i, mut used) = (0, 0);
+        while i < ids.len() {
+            if ids[i] != image {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < ids.len() && ids[i] == image {
+                i += 1;
+            }
+            let run = i - start;
+            let v = if used == 0 && run == total {
+                img.clone()
+            } else {
+                img.clone().slice([used..used + run, 0..h])
+            };
+            x = x.slice_assign([start..i, 0..h], v);
+            used += run;
+        }
+        debug_assert_eq!(used, total);
+        x
+    }
+
     /// The whole forward of `ids` (with `image_rows` at its placeholders)
     /// through `caches`, and the head on the last `rows` rows. Input is
     /// checked by the caller.
     fn forward(&self, ids: &[u32], image_rows: &[f32], caches: &mut Caches, rows: usize) -> Logits {
         prof::at(usize::MAX, 0);
         let x = prof::span("embed", &self.dev, || self.embed_merged(ids, image_rows));
+        #[cfg(test)]
+        let x = if std::mem::take(&mut caches.nan_input) {
+            x.mul_scalar(f32::NAN)
+        } else {
+            x
+        };
+        self.layer_rows(x, Vec::new(), rows, &mut SingleCaches(caches))
+    }
+
+    /// The same forward taking already-projected device image features.
+    fn forward_device_images(
+        &self,
+        ids: &[u32],
+        image_rows: Option<Tensor<Bk, 2>>,
+        caches: &mut Caches,
+        rows: usize,
+    ) -> Logits {
+        prof::at(usize::MAX, 0);
+        let x = prof::span("embed", &self.dev, || self.embed_merged_device(ids, image_rows));
         #[cfg(test)]
         let x = if std::mem::take(&mut caches.nan_input) {
             x.mul_scalar(f32::NAN)
@@ -758,6 +843,81 @@ impl MiniSession {
     /// placeholder count, and a non-finite value.
     pub fn append_with_image_rows(&mut self, ids: &[u32], image_rows: &[f32], rows: Rows) -> Result<Logits> {
         self.run(ids, Some(image_rows), rows)
+    }
+
+    /// [`Self::append`] projecting `images` directly on the device with no
+    /// GPU-to-host-to-GPU feature roundtrip. Every placeholder
+    /// ([`MiniModel::image_token_id`]) in `ids` receives the next projected
+    /// image row in order.
+    ///
+    /// Refused before any state is touched, the session unchanged: anything
+    /// [`Self::append`] refuses, a placeholder count mismatch against the sum
+    /// of `images`' token counts, or a vision-tower bind/forward failure.
+    pub fn append_with_images(
+        &mut self,
+        ids: &[u32],
+        images: &[ImageTokens],
+        rows: Rows,
+    ) -> Result<Logits> {
+        if self.poisoned {
+            bail!("this session failed mid-forward and must be reset and replayed");
+        }
+        ensure!(!ids.is_empty(), "append needs at least one token");
+        let limit = self.model.embedding_rows();
+        if let Some((i, &id)) = ids.iter().enumerate().find(|(_, id)| **id as usize >= limit) {
+            bail!("token {i} is id {id}, the embedding has {limit} rows");
+        }
+        let image_id = self.model.image_token_id();
+        let placeholders = ids.iter().filter(|&&id| id == image_id).count();
+        let provided: usize = images.iter().map(|im| im.tokens()).sum();
+        ensure!(
+            provided == placeholders,
+            "{placeholders} image placeholders (id {image_id}) need {placeholders} image tokens; {provided} provided across {} image(s)",
+            images.len(),
+        );
+        let rows = match rows {
+            Rows::Last => 1,
+            Rows::Tail(n) => {
+                ensure!(
+                    (1..=MAX_LOGIT_ROWS).contains(&n) && n <= ids.len(),
+                    "Rows::Tail({n}): want 1..={} and at most the call's {} tokens",
+                    MAX_LOGIT_ROWS,
+                    ids.len()
+                );
+                n
+            }
+        };
+        let device_images = if images.is_empty() {
+            None
+        } else {
+            let mut feats = self.model.project_images_device(images)?;
+            if feats.len() == 1 {
+                feats.pop()
+            } else {
+                Some(Tensor::cat(feats, 0))
+            }
+        };
+        let model = Arc::clone(&self.model);
+        let caches = &mut self.caches;
+        let call = || {
+            let logits = model.forward_device_images(ids, device_images, caches, rows);
+            caches.check_router();
+            logits
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+            Ok(logits) => {
+                self.position += ids.len();
+                Ok(logits)
+            }
+            Err(cause) => {
+                self.poisoned = true;
+                let why = panic_text(&*cause);
+                Err(anyhow!(
+                    "forward failed at position {}: {why}; the session is poisoned",
+                    self.position
+                ))
+            }
+        }
     }
 
     fn run(&mut self, ids: &[u32], image_rows: Option<&[f32]>, rows: Rows) -> Result<Logits> {
