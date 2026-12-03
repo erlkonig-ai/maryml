@@ -121,8 +121,22 @@ impl Kv {
         dev: &burn::backend::cuda::CudaDevice,
     ) {
         let bytes = self.tile * c * 2;
-        let k = tensor_of_dt(client.clone(), dev.clone(), client.empty(bytes), self.tile, c, DType::BF16);
-        let v = tensor_of_dt(client.clone(), dev.clone(), client.empty(bytes), self.tile, c, DType::BF16);
+        let k = tensor_of_dt(
+            client.clone(),
+            dev.clone(),
+            client.empty(bytes),
+            self.tile,
+            c,
+            DType::BF16,
+        );
+        let v = tensor_of_dt(
+            client.clone(),
+            dev.clone(),
+            client.empty(bytes),
+            self.tile,
+            c,
+            DType::BF16,
+        );
         self.segs.push([k, v]);
         self.last = 0;
     }
@@ -189,8 +203,12 @@ impl Kv {
             let [sk, sv] = self.segs.last().expect("a segment to fill");
             let (kh, _) = handle_of_any(sk.clone());
             let (vh, _) = handle_of_any(sv.clone());
-            rows::scale_into_kv_bf16(k, i, take, &kh, self.tile, self.last, qk_clip, kvh, hd, true);
-            rows::scale_into_kv_bf16(v, i, take, &vh, self.tile, self.last, eps as f32, kvh, hd, false);
+            rows::scale_into_kv_bf16(
+                k, i, take, &kh, self.tile, self.last, qk_clip, kvh, hd, true,
+            );
+            rows::scale_into_kv_bf16(
+                v, i, take, &vh, self.tile, self.last, eps as f32, kvh, hd, false,
+            );
             self.last += take;
             i += take;
         }
@@ -481,9 +499,7 @@ pub fn attend_prepped(
     );
     let dev = q.device();
     let client = client_of(&q);
-    if wants_bf16_q(a, t)
-        && (t <= query_tile || (query_tile * heads) % bf16gemm::MTILE == 0)
-    {
+    if wants_bf16_q(a, t) && (t <= query_tile || (query_tile * heads) % bf16gemm::MTILE == 0) {
         let scale = (hd as f32).powf(-0.5);
         let q = if q.dtype() == DType::BF16 {
             q.reshape([t, heads * hd])
@@ -530,7 +546,9 @@ pub fn attend_prepped(
             let m0 = i0 * heads;
             let m_tile_pad = (tq * heads).next_multiple_of(bf16gemm::MTILE);
             let (rel_slice_h, _) = handle_of_any(
-                rel_t.clone().slice([m0..m0 + m_tile_pad, 0..rel_proj.padded_k()]),
+                rel_t
+                    .clone()
+                    .slice([m0..m0 + m_tile_pad, 0..rel_proj.padded_k()]),
             );
             let rel_h = rel_proj.table_bf16(&client, &dev, &rel_slice_h, tq * heads, m_tile_pad);
             let (q_h, _) = handle_of_any(q.clone().slice([i0..i0 + tq, 0..heads * hd]));
@@ -598,9 +616,16 @@ pub fn attend_prepped(
     } else {
         q.cast(DType::F32)
     };
-    let rel = tensor_of_dt(client, dev, rel_bf16, rel_pad_rows, rel_proj.padded_k(), DType::BF16)
-        .slice([0..t * heads, 0..rel_proj.d_rel])
-        .cast(DType::F32);
+    let rel = tensor_of_dt(
+        client,
+        dev,
+        rel_bf16,
+        rel_pad_rows,
+        rel_proj.padded_k(),
+        DType::BF16,
+    )
+    .slice([0..t * heads, 0..rel_proj.d_rel])
+    .cast(DType::F32);
     attend(a, q, rel, rel_proj, sinks, kv, first, query_tile)
 }
 

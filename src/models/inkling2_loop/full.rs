@@ -198,7 +198,10 @@ impl FullLayer {
             &client,
             &[
                 (raw_bf16(a(AttnPart::Wk), kv, h)?, kv),
-                (raw_bf16(a(AttnPart::KSconv(ConvPart::WeightProj)), dyn_n, h)?, dyn_n),
+                (
+                    raw_bf16(a(AttnPart::KSconv(ConvPart::WeightProj)), dyn_n, h)?,
+                    dyn_n,
+                ),
             ],
             h,
             &format!("layer {layer} full wk_proj"),
@@ -207,7 +210,10 @@ impl FullLayer {
             &client,
             &[
                 (raw_bf16(a(AttnPart::Wv), kv, h)?, kv),
-                (raw_bf16(a(AttnPart::VSconv(ConvPart::WeightProj)), dyn_n, h)?, dyn_n),
+                (
+                    raw_bf16(a(AttnPart::VSconv(ConvPart::WeightProj)), dyn_n, h)?,
+                    dyn_n,
+                ),
             ],
             h,
             &format!("layer {layer} full wv_proj"),
@@ -345,7 +351,9 @@ impl FullLayer {
             (g, m)
         });
         let normed = match gated {
-            None => [0, 1, 2].map(|i| rms_norm_bf16(inputs[i].clone(), self.in_norm[i].clone(), d.eps)),
+            None => {
+                [0, 1, 2].map(|i| rms_norm_bf16(inputs[i].clone(), self.in_norm[i].clone(), d.eps))
+            }
             Some((g, m)) => [0, 1, 2].map(|j| {
                 g[j].apply_norm_bf16_strided(
                     inputs[j].clone(),
@@ -503,8 +511,9 @@ impl FullLayer {
         let kp = linear_bf16(kn, &self.wk_proj);
         let vp = linear_bf16(vn, &self.wv_proj);
 
-        if let Some((kh, vh, cap, row_off)) =
-            state.kv.try_reserve_single_segment(t, kv_dim, &client, &dev)
+        if let Some((kh, vh, cap, row_off)) = state
+            .kv
+            .try_reserve_single_segment(t, kv_dim, &client, &dev)
         {
             let ok_k = rows::dyn_conv_step_into_kv_bf16(
                 &mut state.conv[0],
@@ -575,7 +584,9 @@ impl FullLayer {
                     d.kernel,
                 )
             });
-            state.kv.append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
+            state
+                .kv
+                .append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
         }
 
         let shape = AttnShape {

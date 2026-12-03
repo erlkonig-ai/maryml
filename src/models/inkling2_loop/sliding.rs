@@ -66,8 +66,8 @@
 //! never share state.
 
 use burn::prelude::*;
-use burn::tensor::{FloatDType, TensorData};
 use burn::tensor::activation::softmax;
+use burn::tensor::{FloatDType, TensorData};
 
 use crate::models::inkling::bf16gemm::Bf16W;
 use crate::models::inkling::burn::{linear_bf16, short_conv_window};
@@ -80,7 +80,9 @@ use crate::models::inkling2_loop::experts::nvfp4_scale2;
 use crate::models::inkling2_loop::layout::{
     AttnPart, ConvPart, Dtype, ExpertMat, ExpertPart, GatePart, LayerPart, Slot, Stream,
 };
-use crate::models::inkling2_loop::messages::{DeviceGate, DownPrecision, MessageGate, device_gates};
+use crate::models::inkling2_loop::messages::{
+    DeviceGate, DownPrecision, MessageGate, device_gates,
+};
 use crate::models::inkling2_loop::moe::{
     Bank, FaultCell, Proj, Route, bf16_proj, fault_cell, nvfp4_proj,
 };
@@ -615,7 +617,11 @@ impl SlidingLayer {
             }
             Some((g, m)) => {
                 let [q, k, v] = [0, 1, 2].map(|j| g[j].apply_strided(h.clone(), m, STREAMS[j]));
-                let qkv = [norm_bf16(q.clone()), norm_bf16(k.clone()), norm_bf16(v.clone())];
+                let qkv = [
+                    norm_bf16(q.clone()),
+                    norm_bf16(k.clone()),
+                    norm_bf16(v.clone()),
+                ];
                 gate_out = Some([q.clone(), k, v, q]);
                 qkv
             }
@@ -696,8 +702,9 @@ impl SlidingLayer {
                 let packed = linear_bf16(hn, w);
                 let k_off = sink_off + heads;
                 let v_off = k_off + kv_dim;
-                if let Some((kh, vh, cap, row_off)) =
-                    state.kv.try_reserve_single_segment(t, kv_dim, &client, &dev)
+                if let Some((kh, vh, cap, row_off)) = state
+                    .kv
+                    .try_reserve_single_segment(t, kv_dim, &client, &dev)
                 {
                     let ok_k = rows::conv_step_into_kv_bf16(
                         &mut state.conv[0],
@@ -727,7 +734,10 @@ impl SlidingLayer {
                         hd,
                         false,
                     );
-                    assert!(ok_k && ok_v, "sliding packed conv_step_into_kv_bf16 refused");
+                    assert!(
+                        ok_k && ok_v,
+                        "sliding packed conv_step_into_kv_bf16 refused"
+                    );
                 } else {
                     let k = rows::conv_step_strided_add(
                         &mut state.conv[0],
@@ -763,7 +773,9 @@ impl SlidingLayer {
                             d.conv_scale(),
                         )
                     });
-                    state.kv.append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
+                    state
+                        .kv
+                        .append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
                 }
                 packed
             }
@@ -771,8 +783,9 @@ impl SlidingLayer {
                 let packed = linear_bf16(hn, qgrs);
                 let kp = linear_bf16(kn, wk);
                 let vp = linear_bf16(vn, wv);
-                if let Some((kh, vh, cap, row_off)) =
-                    state.kv.try_reserve_single_segment(t, kv_dim, &client, &dev)
+                if let Some((kh, vh, cap, row_off)) = state
+                    .kv
+                    .try_reserve_single_segment(t, kv_dim, &client, &dev)
                 {
                     let ok_k = rows::conv_step_into_kv_bf16(
                         &mut state.conv[0],
@@ -806,7 +819,9 @@ impl SlidingLayer {
                 } else {
                     let k = conv_step(&mut state.conv[0], kp, &self.k_sconv, d.conv_scale());
                     let v = conv_step(&mut state.conv[1], vp, &self.v_sconv, d.conv_scale());
-                    state.kv.append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
+                    state
+                        .kv
+                        .append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
                 }
                 packed
             }

@@ -743,12 +743,10 @@ mod device {
                 slot,
             )
             .expect("strided gate fallback");
-            crate::models::inkling2_loop::rows::rms_norm_bf16(
-                gated.clone(),
-                gain.clone(),
-                norm_eps,
-            )
-            .unwrap_or_else(|| crate::models::inkling::burn::rms_norm(gated, gain.clone(), norm_eps))
+            crate::models::inkling2_loop::rows::rms_norm_bf16(gated.clone(), gain.clone(), norm_eps)
+                .unwrap_or_else(|| {
+                    crate::models::inkling::burn::rms_norm(gated, gain.clone(), norm_eps)
+                })
         }
     }
 

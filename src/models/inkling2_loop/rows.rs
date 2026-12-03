@@ -620,7 +620,8 @@ fn gate_out_norm_bf16_kernel(
         for t in 0..steps {
             let j = tid + t * threads;
             if j < h {
-                out[(base + j) as usize] = bf16::cast_from(vals[j as usize] * inv * gain[j as usize]);
+                out[(base + j) as usize] =
+                    bf16::cast_from(vals[j as usize] * inv * gain[j as usize]);
             }
         }
     }
@@ -757,7 +758,11 @@ pub fn gate_input_strided(
 ) -> Option<Tensor<Bk, 2>> {
     let [rows, h] = hidden.dims();
     let [mt, ms, mh] = messages.dims();
-    assert_eq!((mt, mh), (rows, h), "row kernels: gate messages are [{mt}, {ms}, {mh}], hidden is [{rows}, {h}]");
+    assert_eq!(
+        (mt, mh),
+        (rows, h),
+        "row kernels: gate messages are [{mt}, {ms}, {mh}], hidden is [{rows}, {h}]"
+    );
     assert!(stream < ms, "row kernels: gate stream {stream} out of {ms}");
     check_devices(&[hidden.device(), messages.device()]);
     if !is_f32(&hidden) || !is_f32(messages) {
@@ -879,9 +884,18 @@ pub fn gate_output_strided(
 ) -> Option<Tensor<Bk, 2>> {
     let [rows, h] = hidden.dims();
     let [mt, ms, mh] = messages.dims();
-    assert_eq!((mt, mh), (rows, h), "row kernels: gate messages are [{mt}, {ms}, {mh}], hidden is [{rows}, {h}]");
+    assert_eq!(
+        (mt, mh),
+        (rows, h),
+        "row kernels: gate messages are [{mt}, {ms}, {mh}], hidden is [{rows}, {h}]"
+    );
     assert!(stream < ms, "row kernels: gate stream {stream} out of {ms}");
-    assert_eq!(fg.dims(), [rows, 2 * h], "row kernels: gate fg is {:?}, hidden is [{rows}, {h}]", fg.dims());
+    assert_eq!(
+        fg.dims(),
+        [rows, 2 * h],
+        "row kernels: gate fg is {:?}, hidden is [{rows}, {h}]",
+        fg.dims()
+    );
     check_devices(&[fg.device(), hidden.device(), messages.device()]);
     if !is_f32(&fg) || !is_f32(&hidden) || !is_f32(messages) {
         return None;
@@ -926,11 +940,25 @@ pub fn gate_output_norm_bf16_strided(
 ) -> Option<Tensor<Bk, 2>> {
     let [rows, h] = hidden.dims();
     let [mt, ms, mh] = messages.dims();
-    assert_eq!((mt, mh), (rows, h), "row kernels: gate messages are [{mt}, {ms}, {mh}], hidden is [{rows}, {h}]");
+    assert_eq!(
+        (mt, mh),
+        (rows, h),
+        "row kernels: gate messages are [{mt}, {ms}, {mh}], hidden is [{rows}, {h}]"
+    );
     assert!(stream < ms, "row kernels: gate stream {stream} out of {ms}");
-    assert_eq!(fg.dims(), [rows, 2 * h], "row kernels: gate fg is {:?}, hidden is [{rows}, {h}]", fg.dims());
+    assert_eq!(
+        fg.dims(),
+        [rows, 2 * h],
+        "row kernels: gate fg is {:?}, hidden is [{rows}, {h}]",
+        fg.dims()
+    );
     check_gain([rows, h], gain.dims());
-    check_devices(&[fg.device(), hidden.device(), messages.device(), gain.device()]);
+    check_devices(&[
+        fg.device(),
+        hidden.device(),
+        messages.device(),
+        gain.device(),
+    ]);
     if h > 8192 || !is_f32(&fg) || !is_f32(&hidden) || !is_f32(messages) || !is_f32(gain) {
         return None;
     }
@@ -1156,7 +1184,11 @@ pub fn conv_step_strided_add(
     let [keep, hc] = hist.dims();
     let [wc, kernel] = w.dims();
     if let Some(ref r) = residual {
-        assert_eq!(r.dims(), [t, c], "row kernels: conv_step residual shape mismatch");
+        assert_eq!(
+            r.dims(),
+            [t, c],
+            "row kernels: conv_step residual shape mismatch"
+        );
         check_devices(&[x.device(), hist.device(), w.device(), r.device()]);
         if !is_f32(r) {
             return None;
@@ -2083,11 +2115,7 @@ fn gemv_typed(x: Tensor<Bk, 2>, w_t: &Tensor<Bk, 2>, bf16_out: bool) -> Option<T
     check_devices(&[x.device(), w_t.device()]);
     let bf16_x = x.dtype() == DType::BF16;
     let bf16_w = w_t.dtype() == DType::BF16;
-    if t == 0
-        || t > GEMV_MAX_ROWS
-        || wk != k
-        || !(is_f32(&x) || bf16_x)
-        || !(is_f32(w_t) || bf16_w)
+    if t == 0 || t > GEMV_MAX_ROWS || wk != k || !(is_f32(&x) || bf16_x) || !(is_f32(w_t) || bf16_w)
     {
         return None;
     }
@@ -2335,7 +2363,10 @@ mod tests {
             .zip(&gon_ref)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_err <= 1e-2, "gate_output_norm_bf16_strided max_err={max_err}");
+        assert!(
+            max_err <= 1e-2,
+            "gate_output_norm_bf16_strided max_err={max_err}"
+        );
 
         // 3. conv_step_into_kv_bf16 + dyn_conv_step_into_kv_bf16
         let (kvh, hd, kernel) = (4, 64, 4);
@@ -2371,8 +2402,9 @@ mod tests {
             true,
         ));
         let mut hist_b = hist0;
-        let ref_f32 = dyn_conv_step_strided(&mut hist_b, &packed_kv, kv_dim, &stat, kvh, hd, kernel)
-            .expect("dyn_conv_step_strided");
+        let ref_f32 =
+            dyn_conv_step_strided(&mut hist_b, &packed_kv, kv_dim, &stat, kvh, hd, kernel)
+                .expect("dyn_conv_step_strided");
         let ref_clipped = l2_clip(ref_f32.reshape([t, kvh, hd]), 1.5)
             .expect("l2_clip")
             .reshape([t, kv_dim])
@@ -2392,7 +2424,10 @@ mod tests {
             .zip(&ref_clipped)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_err <= 2e-2, "dyn_conv_step_into_kv_bf16 max_err={max_err}");
+        assert!(
+            max_err <= 2e-2,
+            "dyn_conv_step_into_kv_bf16 max_err={max_err}"
+        );
 
         // 4. attn_qrs_prep (with log_scale) + gated_sigmoid_to_bf16
         let (heads, d_rel, d_rel_pad) = (8, 32, 32);
@@ -2401,14 +2436,10 @@ mod tests {
         let stride = 2 * q_dim + rel_dim + heads;
         let packed =
             Tensor::<Bk, 2>::from_data(TensorData::new(seq(t * stride, 8), [t, stride]), &dev);
-        let q_scale = Tensor::<Bk, 3>::from_data(
-            TensorData::new(seq(q_dim, 9), [1, heads, hd]),
-            &dev,
-        );
-        let rel_scale = Tensor::<Bk, 3>::from_data(
-            TensorData::new(seq(rel_dim, 10), [1, heads, d_rel]),
-            &dev,
-        );
+        let q_scale =
+            Tensor::<Bk, 3>::from_data(TensorData::new(seq(q_dim, 9), [1, heads, hd]), &dev);
+        let rel_scale =
+            Tensor::<Bk, 3>::from_data(TensorData::new(seq(rel_dim, 10), [1, heads, d_rel]), &dev);
         let (q_got, rel_h, rel_pad, sinks_got) = attn_qrs_prep(
             &packed,
             &q_scale,
@@ -2434,7 +2465,11 @@ mod tests {
             .convert::<f32>()
             .to_vec::<f32>()
             .unwrap();
-        let sinks_v = sinks_got.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+        let sinks_v = sinks_got
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .unwrap();
         assert_eq!(sinks_v, sinks_ref);
         let q_v = q_got.into_data().convert::<f32>().to_vec::<f32>().unwrap();
         assert!(q_v.iter().all(|v| v.is_finite()));
@@ -2457,5 +2492,460 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_err <= 1e-2, "gated_sigmoid_to_bf16 max_err={max_err}");
+    }
+
+    #[test]
+    fn fused_core_mini_shapes_match_unfused_reference() {
+        use crate::models::inkling::{bf16gemm::Bf16W, burn::linear_bf16};
+        use crate::models::inkling2_loop::{
+            layout::Stream,
+            messages::{DeviceGate, DownPrecision, MessageGate},
+            sliding::{conv_step as ref_conv_step, pack_bf16},
+        };
+        use burn::tensor::{FloatDType, TensorData};
+
+        let dev = Dev::default();
+        let seq = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 37 + seed * 13 + 7) % 199) as f32 - 99.0) * 0.017)
+                .collect()
+        };
+        let to_vec = |t: Tensor<Bk, 2>| -> Vec<f32> {
+            t.into_data().convert::<f32>().to_vec::<f32>().unwrap()
+        };
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            assert_eq!(a.len(), b.len());
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+
+        let (h, heads, kvh, hd, d_rel, kernel) = (2304, 16, 4, 128, 16, 4);
+        let (q_dim, kv_dim, rel_dim) = (heads * hd, kvh * hd, heads * d_rel);
+        let dyn_n = kvh * kernel;
+        let keep = kernel - 1;
+        let scale = 1.0 / ((kernel + 1) as f32).sqrt();
+        let eps = 1e-6f64;
+
+        for &t in &[1usize, 40usize] {
+            // 1. conv_step_into_kv_bf16 (both L2-clip and unit-RMS) at Mini shape & PackedAll stride
+            let stride = 2 * q_dim + rel_dim + heads + 2 * kv_dim;
+            let k_off = 2 * q_dim + rel_dim + heads;
+            let v_off = k_off + kv_dim;
+            let packed = Tensor::<Bk, 2>::from_data(
+                TensorData::new(seq(t * stride, 10 + t), [t, stride]),
+                &dev,
+            );
+            let w_k = Tensor::<Bk, 2>::from_data(
+                TensorData::new(seq(kv_dim * kernel, 20), [kv_dim, kernel]),
+                &dev,
+            );
+            let w_v = Tensor::<Bk, 2>::from_data(
+                TensorData::new(seq(kv_dim * kernel, 21), [kv_dim, kernel]),
+                &dev,
+            );
+            let hist0 = Tensor::<Bk, 2>::from_data(
+                TensorData::new(seq(keep * kv_dim, 22), [keep, kv_dim]),
+                &dev,
+            );
+            let client = client_of(&packed);
+            let seg_k = client.empty(64 * kv_dim * 2);
+            let seg_v = client.empty(64 * kv_dim * 2);
+            let mut hk_got = hist0.clone();
+            let mut hv_got = hist0.clone();
+            assert!(conv_step_into_kv_bf16(
+                &mut hk_got,
+                &packed,
+                k_off,
+                &w_k,
+                &seg_k,
+                64,
+                5,
+                scale,
+                1.5,
+                kvh,
+                hd,
+                true
+            ));
+            assert!(conv_step_into_kv_bf16(
+                &mut hv_got,
+                &packed,
+                v_off,
+                &w_v,
+                &seg_v,
+                64,
+                5,
+                scale,
+                eps as f32,
+                kvh,
+                hd,
+                false
+            ));
+            let mut hk_ref = hist0.clone();
+            let mut hv_ref = hist0.clone();
+            let k_ref = l2_clip(
+                ref_conv_step(
+                    &mut hk_ref,
+                    packed.clone().slice([0..t, k_off..k_off + kv_dim]),
+                    &w_k,
+                    scale,
+                )
+                .reshape([t, kvh, hd]),
+                1.5,
+            )
+            .unwrap()
+            .reshape([t, kv_dim])
+            .cast(FloatDType::BF16);
+            let v_ref = unit_rms(
+                ref_conv_step(
+                    &mut hv_ref,
+                    packed.clone().slice([0..t, v_off..v_off + kv_dim]),
+                    &w_v,
+                    scale,
+                )
+                .reshape([t, kvh, hd]),
+                eps,
+            )
+            .unwrap()
+            .reshape([t, kv_dim])
+            .cast(FloatDType::BF16);
+            let k_got = tensor_of_dt(client.clone(), dev.clone(), seg_k, 64, kv_dim, DType::BF16)
+                .slice([5..5 + t, 0..kv_dim]);
+            let v_got = tensor_of_dt(client.clone(), dev.clone(), seg_v, 64, kv_dim, DType::BF16)
+                .slice([5..5 + t, 0..kv_dim]);
+            let ek = max_diff(&to_vec(k_got), &to_vec(k_ref));
+            let ev = max_diff(&to_vec(v_got), &to_vec(v_ref));
+            let ehk = max_diff(&to_vec(hk_got), &to_vec(hk_ref));
+            let ehv = max_diff(&to_vec(hv_got), &to_vec(hv_ref));
+            assert!(
+                ek <= 2e-2 && ev <= 2e-2 && ehk == 0.0 && ehv == 0.0,
+                "t={t} conv_step_into_kv_bf16 ek={ek} ev={ev} ehk={ehk} ehv={ehv}"
+            );
+
+            // 2. dyn_conv_step_into_kv_bf16 vs exact Burn dyn_conv_step (K=L2-clip, V=unit-RMS)
+            let dstride = kv_dim + dyn_n;
+            let dp = Tensor::<Bk, 2>::from_data(
+                TensorData::new(seq(t * dstride, 30 + t), [t, dstride]),
+                &dev,
+            );
+            let stat = Tensor::<Bk, 2>::from_data(
+                TensorData::new(seq(kernel * kv_dim, 31), [kernel, kv_dim]),
+                &dev,
+            );
+            let seg_dk = client.empty(64 * kv_dim * 2);
+            let seg_dv = client.empty(64 * kv_dim * 2);
+            let mut hdk_got = hist0.clone();
+            let mut hdv_got = hist0.clone();
+            assert!(dyn_conv_step_into_kv_bf16(
+                &mut hdk_got,
+                &dp,
+                kv_dim,
+                &stat,
+                &seg_dk,
+                64,
+                7,
+                1.5,
+                kvh,
+                hd,
+                kernel,
+                true
+            ));
+            assert!(dyn_conv_step_into_kv_bf16(
+                &mut hdv_got,
+                &dp,
+                kv_dim,
+                &stat,
+                &seg_dv,
+                64,
+                7,
+                eps as f32,
+                kvh,
+                hd,
+                kernel,
+                false
+            ));
+            // Exact Burn reference for dyn_conv_step
+            let x_part = dp.clone().slice([0..t, 0..kv_dim]);
+            let d_part = dp
+                .clone()
+                .slice([0..t, kv_dim..kv_dim + dyn_n])
+                .reshape([t, kvh, kernel]);
+            let all = Tensor::cat(vec![hist0.clone(), x_part.clone()], 0);
+            let hd_ref_hist = all.clone().slice([t..t + keep, 0..kv_dim]);
+            let mut acc: Tensor<Bk, 3> = Tensor::zeros([t, kvh, hd], &dev);
+            for lag in 0..kernel {
+                let rows_l = all
+                    .clone()
+                    .slice([keep - lag..keep - lag + t, 0..kv_dim])
+                    .reshape([t, kvh, hd]);
+                let ws = stat
+                    .clone()
+                    .slice([lag..lag + 1, 0..kv_dim])
+                    .reshape([1, kvh, hd]);
+                let wd = d_part.clone().slice([0..t, 0..kvh, lag..lag + 1]);
+                acc = acc + rows_l.clone() * ws + rows_l * wd;
+            }
+            let dyn_ref =
+                (acc.reshape([t, kv_dim]) + x_part).div_scalar(((2 * kernel + 1) as f32).sqrt());
+            let dk_ref = l2_clip(dyn_ref.clone().reshape([t, kvh, hd]), 1.5)
+                .unwrap()
+                .reshape([t, kv_dim])
+                .cast(FloatDType::BF16);
+            let dv_ref = unit_rms(dyn_ref.reshape([t, kvh, hd]), eps)
+                .unwrap()
+                .reshape([t, kv_dim])
+                .cast(FloatDType::BF16);
+            let dk_got = tensor_of_dt(client.clone(), dev.clone(), seg_dk, 64, kv_dim, DType::BF16)
+                .slice([7..7 + t, 0..kv_dim]);
+            let dv_got = tensor_of_dt(client.clone(), dev.clone(), seg_dv, 64, kv_dim, DType::BF16)
+                .slice([7..7 + t, 0..kv_dim]);
+            let edk = max_diff(&to_vec(dk_got), &to_vec(dk_ref));
+            let edv = max_diff(&to_vec(dv_got), &to_vec(dv_ref));
+            let ehdk = max_diff(&to_vec(hdk_got), &to_vec(hd_ref_hist.clone()));
+            let ehdv = max_diff(&to_vec(hdv_got), &to_vec(hd_ref_hist));
+            assert!(
+                edk <= 2e-2 && edv <= 2e-2 && ehdk == 0.0 && ehdv == 0.0,
+                "t={t} dyn_conv_step_into_kv_bf16 edk={edk} edv={edv} ehdk={ehdk} ehdv={ehdv}"
+            );
+
+            // 3. attn_qrs_prep (both q_bf16=false and true, with and without log_scale)
+            let q_scale =
+                Tensor::<Bk, 3>::from_data(TensorData::new(seq(q_dim, 40), [1, heads, hd]), &dev);
+            let rel_scale = Tensor::<Bk, 3>::from_data(
+                TensorData::new(seq(rel_dim, 41), [1, heads, d_rel]),
+                &dev,
+            );
+            for &(q_bf16, use_log) in &[(false, false), (true, false), (false, true), (true, true)]
+            {
+                let first_pos = 100usize;
+                let log_opt = use_log.then_some((0.15f32, 64.0f32));
+                let (q_got, rel_h, rel_pad, sinks_got) = attn_qrs_prep(
+                    &packed,
+                    &q_scale,
+                    &rel_scale,
+                    2 * q_dim,
+                    2 * q_dim + rel_dim,
+                    heads,
+                    hd,
+                    d_rel,
+                    d_rel,
+                    1.2,
+                    0.9,
+                    first_pos,
+                    log_opt,
+                    q_bf16,
+                );
+                let tau_v: Vec<f32> = (0..t)
+                    .map(|i| {
+                        if use_log {
+                            let p = ((first_pos + i + 1) as f32 / 64.0).max(1.0);
+                            1.0 + 0.15 * p.ln()
+                        } else {
+                            1.0
+                        }
+                    })
+                    .collect();
+                let tau = Tensor::<Bk, 3>::from_data(TensorData::new(tau_v, [t, 1, 1]), &dev);
+                let mut q_ref = l2_clip(
+                    packed
+                        .clone()
+                        .slice([0..t, 0..q_dim])
+                        .reshape([t, heads, hd])
+                        * q_scale.clone(),
+                    1.2,
+                )
+                .unwrap()
+                    * tau.clone();
+                if q_bf16 {
+                    q_ref = q_ref.cast(FloatDType::BF16);
+                }
+                let rel_ref = (l2_clip(
+                    packed
+                        .clone()
+                        .slice([0..t, 2 * q_dim..2 * q_dim + rel_dim])
+                        .reshape([t, heads, d_rel])
+                        * rel_scale.clone(),
+                    0.9,
+                )
+                .unwrap()
+                    * tau)
+                    .reshape([t * heads, d_rel])
+                    .cast(FloatDType::BF16);
+                let rel_got_all = tensor_of_dt(
+                    client.clone(),
+                    dev.clone(),
+                    rel_h,
+                    rel_pad,
+                    d_rel,
+                    DType::BF16,
+                );
+                let rel_got = rel_got_all.clone().slice([0..t * heads, 0..d_rel]);
+                let eq = max_diff(
+                    &to_vec(q_got.reshape([t, q_dim])),
+                    &to_vec(q_ref.reshape([t, q_dim])),
+                );
+                let er = max_diff(&to_vec(rel_got), &to_vec(rel_ref));
+                let es = max_diff(
+                    &to_vec(sinks_got),
+                    &to_vec(
+                        packed
+                            .clone()
+                            .slice([0..t, 2 * q_dim + rel_dim..2 * q_dim + rel_dim + heads]),
+                    ),
+                );
+                assert!(
+                    eq <= 2e-2 && er <= 2e-2 && es == 0.0,
+                    "t={t} q_bf16={q_bf16} use_log={use_log} eq={eq} er={er} es={es}"
+                );
+                if rel_pad > t * heads {
+                    let pad_slice = to_vec(rel_got_all.slice([t * heads..rel_pad, 0..d_rel]));
+                    assert!(
+                        pad_slice.iter().all(|&v| v == 0.0),
+                        "t={t} rel_pad tail not zero"
+                    );
+                }
+            }
+
+            // 4. conv_step_add at H=2304
+            let xh = Tensor::<Bk, 2>::from_data(TensorData::new(seq(t * h, 50 + t), [t, h]), &dev);
+            let res = Tensor::<Bk, 2>::from_data(TensorData::new(seq(t * h, 51 + t), [t, h]), &dev);
+            let wh =
+                Tensor::<Bk, 2>::from_data(TensorData::new(seq(h * kernel, 52), [h, kernel]), &dev);
+            let hh0 =
+                Tensor::<Bk, 2>::from_data(TensorData::new(seq(keep * h, 53), [keep, h]), &dev);
+            let mut h_a = hh0.clone();
+            let mut h_b = hh0;
+            let got_add =
+                conv_step_add(&mut h_a, xh.clone(), &wh, scale, Some(res.clone())).unwrap();
+            let ref_add = res + ref_conv_step(&mut h_b, xh, &wh, scale);
+            let e_add = max_diff(&to_vec(got_add), &to_vec(ref_add));
+            let e_h = max_diff(&to_vec(h_a), &to_vec(h_b));
+            assert!(
+                e_add <= 1e-5 && e_h == 0.0,
+                "t={t} conv_step_add e_add={e_add} e_h={e_h}"
+            );
+
+            // 5. DeviceGate::apply_norm_bf16_strided vs DeviceGate::apply + rms_norm.cast(BF16)
+            let mg = MessageGate::new(
+                seq(64 * 2 * h, 60),
+                seq(h * 64, 61),
+                seq(h * 64, 62),
+                h,
+                64,
+                eps as f32,
+                DownPrecision::Bf16,
+            )
+            .unwrap();
+            let dg = DeviceGate::new(&mg, &dev);
+            let hs = Tensor::<Bk, 2>::from_data(TensorData::new(seq(t * h, 63 + t), [t, h]), &dev);
+            let msgs = Tensor::<Bk, 3>::from_data(
+                TensorData::new(seq(t * 4 * h, 64 + t), [t, 4, h]),
+                &dev,
+            );
+            let gain = Tensor::<Bk, 1>::from_data(TensorData::new(seq(h, 65), [h]), &dev);
+            let got_g = dg.apply_norm_bf16_strided(hs.clone(), &msgs, Stream::Value, &gain, eps);
+            let m_v = msgs.clone().slice([0..t, 2..3, 0..h]).reshape([t, h]);
+            let ref_g = rms_norm(dg.apply(hs, m_v), gain, eps)
+                .unwrap()
+                .cast(FloatDType::BF16);
+            let eg = max_diff(&to_vec(got_g), &to_vec(ref_g));
+            assert!(
+                eg <= 5e-2,
+                "t={t} DeviceGate::apply_norm_bf16_strided eg={eg}"
+            );
+        }
+
+        // 6. pack_bf16 + linear_bf16 vs separate linear_bf16 at real Mini N (5392, 4368, 528) and M (1, 3, 40, 64)
+        let probe = Tensor::<Bk, 1>::zeros([1], &dev);
+        let client = client_of(&probe);
+        let bf16_bytes = |n: usize, seed: usize| -> Vec<u8> {
+            seq(n, seed)
+                .into_iter()
+                .flat_map(|v| bf16::from_f32(v).to_le_bytes())
+                .collect()
+        };
+        let b_wq = bf16_bytes(q_dim * h, 70);
+        let b_gate = bf16_bytes(q_dim * h, 71);
+        let b_wr = bf16_bytes(rel_dim * h, 72);
+        let b_sink = bf16_bytes(heads * h, 73);
+        let b_wk = bf16_bytes(kv_dim * h, 74);
+        let b_wv = bf16_bytes(kv_dim * h, 75);
+        let b_kp = bf16_bytes(dyn_n * h, 76);
+        let mk_w = |bytes: &[u8], n: usize| Bf16W {
+            h: client.create_from_slice(bytes),
+            n,
+            k: h,
+            align: 16,
+        };
+        let w_all = pack_bf16(
+            &client,
+            &[
+                (&b_wq, q_dim),
+                (&b_gate, q_dim),
+                (&b_wr, rel_dim),
+                (&b_sink, heads),
+                (&b_wk, kv_dim),
+                (&b_wv, kv_dim),
+            ],
+            h,
+            "test packed_all",
+        )
+        .unwrap();
+        let w_qgrs = pack_bf16(
+            &client,
+            &[
+                (&b_wq, q_dim),
+                (&b_gate, q_dim),
+                (&b_wr, rel_dim),
+                (&b_sink, heads),
+            ],
+            h,
+            "test qgrs",
+        )
+        .unwrap();
+        let w_wk_proj = pack_bf16(
+            &client,
+            &[(&b_wk, kv_dim), (&b_kp, dyn_n)],
+            h,
+            "test wk_proj",
+        )
+        .unwrap();
+        let sep = [
+            mk_w(&b_wq, q_dim),
+            mk_w(&b_gate, q_dim),
+            mk_w(&b_wr, rel_dim),
+            mk_w(&b_sink, heads),
+            mk_w(&b_wk, kv_dim),
+            mk_w(&b_wv, kv_dim),
+            mk_w(&b_kp, dyn_n),
+        ];
+        let gain = Tensor::<Bk, 1>::from_data(TensorData::new(seq(h, 77), [h]), &dev);
+        for &m in &[1usize, 3, 40, 64] {
+            let x_f32 =
+                Tensor::<Bk, 2>::from_data(TensorData::new(seq(m * h, 80 + m), [m, h]), &dev);
+            let x_bf16 = rms_norm_bf16(x_f32.clone(), gain.clone(), eps).unwrap();
+            let x_norm_f32 = rms_norm(x_f32, gain.clone(), eps).unwrap();
+
+            let y_all = linear_bf16(x_bf16.clone(), &w_all);
+            let y_qgrs = linear_bf16(x_bf16.clone(), &w_qgrs);
+            let y_wk_proj = linear_bf16(x_bf16, &w_wk_proj);
+
+            let ref_parts: Vec<Tensor<Bk, 2>> = sep
+                .iter()
+                .map(|w| linear_bf16(x_norm_f32.clone(), w))
+                .collect();
+            let ref_all = Tensor::cat(ref_parts[0..6].to_vec(), 1);
+            let ref_qgrs = Tensor::cat(ref_parts[0..4].to_vec(), 1);
+            let ref_wk_proj = Tensor::cat(vec![ref_parts[4].clone(), ref_parts[6].clone()], 1);
+
+            let e_all = max_diff(&to_vec(y_all), &to_vec(ref_all));
+            let e_qgrs = max_diff(&to_vec(y_qgrs), &to_vec(ref_qgrs));
+            let e_wkp = max_diff(&to_vec(y_wk_proj), &to_vec(ref_wk_proj));
+            assert!(
+                e_all <= 1e-2 && e_qgrs <= 1e-2 && e_wkp <= 1e-2,
+                "m={m} packed linear_bf16 mismatch: e_all={e_all} e_qgrs={e_qgrs} e_wkp={e_wkp}"
+            );
+        }
     }
 }
