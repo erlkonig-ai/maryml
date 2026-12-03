@@ -521,6 +521,231 @@ pub(crate) fn quantize_nvfp4_46_bf16<R: Runtime>(
     (codes, scales, alpha)
 }
 
+/// Fused grouped gather + Four Over Six NVFP4 activation quantiser.
+///
+/// Skips unowned tiles (`tile_slot[row / 16] == 0xFFFF_FFFF`) immediately and
+/// writes exact zeros for padding rows (`row_src[row] < 0`) inside owned tiles
+/// without reading `x` or synchronizing. Active rows use warp-level `plane_max`
+/// plus one shared-memory barrier across warps instead of an 8-barrier tree.
+/// When `gathered` is true, reads `x[row_src[row], :]` (rounding through BF16
+/// when `round_bf16` is true, matching `gather_grouped_bf16` + `quantize_nvfp4_46_bf16`
+/// bit for bit); when false, reads `x[row, :]` directly.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn quantize_nvfp4_46_grouped_kernel<I: Scalar + Cast>(
+    x: &Array<Vector<I, Const<8>>>,
+    tile_slot: &Array<u32>,
+    row_src: &Array<i32>,
+    codes: &mut Array<u32>,
+    scales: &mut Array<e4m3>,
+    alpha_out: &mut Array<f32>,
+    #[comptime] bpr: usize,
+    #[comptime] n_warps: usize,
+    #[comptime] gathered: bool,
+    #[comptime] round_bf16: bool,
+) {
+    let row = CUBE_POS_X as usize;
+    if tile_slot[row / 16usize] == 0xFFFF_FFFFu32 {
+        terminate!();
+    }
+    let b = UNIT_POS_X as usize;
+    let t = row_src[row];
+    if t < 0i32 {
+        if b == 0usize {
+            alpha_out[row] = 0.0f32;
+        }
+        if b < bpr {
+            let blk = row * bpr + b;
+            scales[blk] = e4m3::cast_from(0.0f32);
+            codes[blk * 2usize] = 0u32;
+            codes[blk * 2usize + 1usize] = 0u32;
+        }
+        terminate!();
+    }
+
+    let src_row = if comptime!(gathered) {
+        u32::cast_from(t) as usize
+    } else {
+        row
+    };
+    let mut l0 = Vector::<f32, Const<8>>::new(0.0f32);
+    let mut l1 = Vector::<f32, Const<8>>::new(0.0f32);
+    let mut amax = f32::new(0.0f32);
+    if b < bpr {
+        let sblk = src_row * bpr + b;
+        if comptime!(round_bf16) {
+            let b0 = Vector::<half::bf16, Const<8>>::cast_from(x[sblk * 2usize]);
+            let b1 = Vector::<half::bf16, Const<8>>::cast_from(x[sblk * 2usize + 1usize]);
+            l0 = Vector::<f32, Const<8>>::cast_from(b0);
+            l1 = Vector::<f32, Const<8>>::cast_from(b1);
+        } else {
+            l0 = Vector::<f32, Const<8>>::cast_from(x[sblk * 2usize]);
+            l1 = Vector::<f32, Const<8>>::cast_from(x[sblk * 2usize + 1usize]);
+        }
+        let hi = max(l0.abs(), l1.abs());
+        let a01 = max(max(hi[0], hi[1]), max(hi[2], hi[3]));
+        let a23 = max(max(hi[4], hi[5]), max(hi[6], hi[7]));
+        amax = max(a01, a23);
+    }
+
+    let wmax = plane_max(amax);
+    let mut row_amax = wmax;
+    if comptime!(n_warps > 1usize) {
+        let mut red = SharedMemory::<f32>::new(comptime!(n_warps));
+        if UNIT_POS_PLANE == 0u32 {
+            red[PLANE_POS as usize] = wmax;
+        }
+        sync_cube();
+        row_amax = red[0];
+        #[unroll]
+        for w in 1..n_warps {
+            row_amax = max(row_amax, red[w]);
+        }
+    }
+    let alpha = row_amax / (6.0f32 * FOUR_OVER_SIX_E4M3_MAX);
+
+    if b < bpr {
+        if b == 0usize {
+            alpha_out[row] = alpha;
+        }
+        let mut se = e4m3::cast_from(0.0f32);
+        let mut w0 = 0u32;
+        let mut w1 = 0u32;
+        if alpha > 0.0f32 && amax > 0.0f32 {
+            let s6 = e4m3::cast_from(amax / (alpha * 6.0f32));
+            let a6 = f32::cast_from(s6) * alpha;
+            let r6 = Vector::<f32, Const<8>>::new(recip_or_zero(a6));
+            let w06 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(l0 * r6));
+            let w16 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(l1 * r6));
+            let e6 = four_over_six_error(l0, l1, w06, w16, a6);
+
+            let s4 = e4m3::cast_from(amax / (alpha * 4.0f32));
+            let a4 = f32::cast_from(s4) * alpha;
+            let r4 = Vector::<f32, Const<8>>::new(recip_or_zero(a4));
+            let w04 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(l0 * r4));
+            let w14 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(l1 * r4));
+            let e4 = four_over_six_error(l0, l1, w04, w14, a4);
+
+            se = s6;
+            w0 = w06;
+            w1 = w16;
+            if e4 < e6 {
+                se = s4;
+                w0 = w04;
+                w1 = w14;
+            }
+        }
+        let blk = row * bpr + b;
+        scales[blk] = se;
+        codes[blk * 2usize] = w0;
+        codes[blk * 2usize + 1usize] = w1;
+    }
+}
+
+fn scalar_extent<I>(x: &Handle, rows: usize, k: usize) -> usize {
+    let n = rows.checked_mul(k).filter(|n| u32::try_from(*n).is_ok());
+    let n = n.unwrap_or_else(|| panic!("{rows} rows of {k} are more elements than a u32 counts"));
+    let bytes = n as u64 * core::mem::size_of::<I>() as u64;
+    assert!(
+        x.size_in_used() >= bytes,
+        "a buffer of {} bytes is shorter than {rows} rows of {k} elements",
+        x.size_in_used()
+    );
+    n
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quantize_nvfp4_46_grouped_as<I: Scalar + Cast, R: Runtime>(
+    client: &ComputeClient<R>,
+    x: &Handle,
+    tile_slot: &Handle,
+    row_src: &Handle,
+    src_rows: usize,
+    m_total: usize,
+    k: usize,
+    gathered: bool,
+    round_bf16: bool,
+) -> (Handle, Handle, Handle) {
+    let bpr = k / GROUP;
+    assert!(
+        k > 0 && k % 64 == 0 && m_total > 0 && m_total % 16 == 0,
+        "4/6 grouped NVFP4 needs m_total a positive multiple of 16 and k a multiple of 64"
+    );
+    assert!(
+        bpr <= ROW_CUBE as usize,
+        "a row of {k} is more blocks than one cube of {ROW_CUBE}"
+    );
+    let src_n = scalar_extent::<I>(x, src_rows, k);
+    let out_n = m_total * k;
+    let n_warps = bpr.div_ceil(32);
+    let cube_dim = (n_warps * 32) as u32;
+    let cubes = u32::try_from(m_total).expect("4/6 NVFP4: more rows than a u32 counts");
+    let codes = client.empty(out_n / CODES_PER_WORD * core::mem::size_of::<u32>());
+    let scales = client.empty(out_n / GROUP);
+    let alpha = client.empty(m_total * core::mem::size_of::<f32>());
+    unsafe {
+        quantize_nvfp4_46_grouped_kernel::launch_unchecked::<I, R>(
+            client,
+            CubeCount::new_1d(cubes),
+            CubeDim::new_1d(cube_dim),
+            ArrayArg::from_raw_parts(x.clone(), src_n / LINE),
+            ArrayArg::from_raw_parts(tile_slot.clone(), m_total / 16),
+            ArrayArg::from_raw_parts(row_src.clone(), m_total),
+            ArrayArg::from_raw_parts(codes.clone(), out_n / CODES_PER_WORD),
+            ArrayArg::from_raw_parts(scales.clone(), out_n / GROUP),
+            ArrayArg::from_raw_parts(alpha.clone(), m_total),
+            bpr,
+            n_warps,
+            gathered,
+            round_bf16,
+        );
+    }
+    (codes, scales, alpha)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gather_quantize_nvfp4_46_f32<R: Runtime>(
+    client: &ComputeClient<R>,
+    x: &Handle,
+    tile_slot: &Handle,
+    row_src: &Handle,
+    src_rows: usize,
+    m_total: usize,
+    k: usize,
+) -> (Handle, Handle, Handle) {
+    quantize_nvfp4_46_grouped_as::<f32, R>(
+        client, x, tile_slot, row_src, src_rows, m_total, k, true, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gather_quantize_nvfp4_46_bf16<R: Runtime>(
+    client: &ComputeClient<R>,
+    x: &Handle,
+    tile_slot: &Handle,
+    row_src: &Handle,
+    src_rows: usize,
+    m_total: usize,
+    k: usize,
+) -> (Handle, Handle, Handle) {
+    quantize_nvfp4_46_grouped_as::<half::bf16, R>(
+        client, x, tile_slot, row_src, src_rows, m_total, k, true, false,
+    )
+}
+
+pub(crate) fn quantize_nvfp4_46_active_bf16<R: Runtime>(
+    client: &ComputeClient<R>,
+    x: &Handle,
+    tile_slot: &Handle,
+    row_src: &Handle,
+    m_total: usize,
+    k: usize,
+) -> (Handle, Handle, Handle) {
+    quantize_nvfp4_46_grouped_as::<half::bf16, R>(
+        client, x, tile_slot, row_src, m_total, m_total, k, false, false,
+    )
+}
+
 /// `rows * k`, checked to fit a u32 and to lie inside `x` as BF16 values: the
 /// launches below are unchecked.
 fn bf16_extent(x: &Handle, rows: usize, k: usize) -> usize {
@@ -614,22 +839,132 @@ pub(crate) fn qdq_mxfp8_bf16<R: Runtime>(
 }
 
 #[cube(launch_unchecked)]
-fn pack_mxfp8_kernel(
-    x: &Array<half::bf16>,
-    out: &mut Array<e4m3>,
+fn pack_mxfp8_vec_kernel<I: Scalar + Cast>(
+    x: &Array<Vector<I, Const<8>>>,
+    out: &mut Array<Vector<u32, Const<2>>>,
     scales: &mut Array<u8>,
-    blocks: usize,
+    #[comptime] bpr: usize,
+    #[comptime] round_bf16: bool,
 ) {
-    let blk = ABSOLUTE_POS;
-    if blk < blocks {
-        let base = blk * MX_BLOCK;
-        let exponent = mxfp8_exponent(x, base);
-        scales[blk] = exponent;
-        let inv = 1.0f32 / f32::reinterpret(u32::cast_from(exponent) << 23);
-        #[unroll]
-        for i in 0..MX_BLOCK {
-            out[base + i] = mxfp8_code(x[base + i], inv);
+    let row = CUBE_POS_Y as usize;
+    let tid = CUBE_POS_X as usize * CUBE_DIM_X as usize + UNIT_POS_X as usize;
+    let blk_in_row = tid / 4usize;
+    let sub = tid % 4usize;
+    let active = blk_in_row < bpr;
+    let idx = (row * bpr + blk_in_row) * 4usize + sub;
+    let mut v = Vector::<f32, Const<8>>::new(0.0f32);
+    let mut amax = f32::new(0.0f32);
+    if active {
+        if comptime!(round_bf16) {
+            let bv = Vector::<half::bf16, Const<8>>::cast_from(x[idx]);
+            v = Vector::<f32, Const<8>>::cast_from(bv);
+        } else {
+            v = Vector::<f32, Const<8>>::cast_from(x[idx]);
         }
+        let hi = v.abs();
+        let a01 = max(max(hi[0], hi[1]), max(hi[2], hi[3]));
+        let a23 = max(max(hi[4], hi[5]), max(hi[6], hi[7]));
+        amax = max(a01, a23);
+    }
+    amax = max(amax, plane_shuffle_xor(amax, 1u32));
+    amax = max(amax, plane_shuffle_xor(amax, 2u32));
+
+    if active {
+        let ex = i32::cast_from((u32::reinterpret(amax) >> 23) & 255u32);
+        let exponent = u8::cast_from(max(min(ex - 8i32, 254i32), 1i32));
+        if sub == 0usize {
+            scales[row * bpr + blk_in_row] = exponent;
+        }
+        let inv = 1.0f32 / f32::reinterpret(u32::cast_from(exponent) << 23);
+        let mut c0 = Vector::<e4m3, Const<4>>::empty();
+        let mut c1 = Vector::<e4m3, Const<4>>::empty();
+        #[unroll]
+        for i in 0..4usize {
+            c0[i] = e4m3::cast_from(max(min(v[i] * inv, 448.0f32), -448.0f32));
+            c1[i] = e4m3::cast_from(max(min(v[i + 4usize] * inv, 448.0f32), -448.0f32));
+        }
+        let mut pair = Vector::<u32, Const<2>>::empty();
+        pair[0] = u32::reinterpret(c0);
+        pair[1] = u32::reinterpret(c1);
+        out[idx] = pair;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn pack_mxfp8_grouped_kernel<I: Scalar + Cast>(
+    x: &Array<Vector<I, Const<8>>>,
+    tile_slot: &Array<u32>,
+    row_src: &Array<i32>,
+    out: &mut Array<Vector<u32, Const<2>>>,
+    scales: &mut Array<u8>,
+    #[comptime] bpr: usize,
+    #[comptime] gathered: bool,
+    #[comptime] round_bf16: bool,
+) {
+    let row = CUBE_POS_Y as usize;
+    if tile_slot[row / 16usize] == 0xFFFF_FFFFu32 {
+        terminate!();
+    }
+    let tid = CUBE_POS_X as usize * CUBE_DIM_X as usize + UNIT_POS_X as usize;
+    let blk_in_row = tid / 4usize;
+    let sub = tid % 4usize;
+    let active = blk_in_row < bpr;
+    let dst_idx = (row * bpr + blk_in_row) * 4usize + sub;
+    let t = row_src[row];
+    if t < 0i32 {
+        if active {
+            if sub == 0usize {
+                scales[row * bpr + blk_in_row] = 1u8;
+            }
+            let mut zero = Vector::<u32, Const<2>>::empty();
+            zero[0] = 0u32;
+            zero[1] = 0u32;
+            out[dst_idx] = zero;
+        }
+        terminate!();
+    }
+    let src_row = if comptime!(gathered) {
+        u32::cast_from(t) as usize
+    } else {
+        row
+    };
+    let src_idx = (src_row * bpr + blk_in_row) * 4usize + sub;
+    let mut v = Vector::<f32, Const<8>>::new(0.0f32);
+    let mut amax = f32::new(0.0f32);
+    if active {
+        if comptime!(round_bf16) {
+            let bv = Vector::<half::bf16, Const<8>>::cast_from(x[src_idx]);
+            v = Vector::<f32, Const<8>>::cast_from(bv);
+        } else {
+            v = Vector::<f32, Const<8>>::cast_from(x[src_idx]);
+        }
+        let hi = v.abs();
+        let a01 = max(max(hi[0], hi[1]), max(hi[2], hi[3]));
+        let a23 = max(max(hi[4], hi[5]), max(hi[6], hi[7]));
+        amax = max(a01, a23);
+    }
+    amax = max(amax, plane_shuffle_xor(amax, 1u32));
+    amax = max(amax, plane_shuffle_xor(amax, 2u32));
+
+    if active {
+        let ex = i32::cast_from((u32::reinterpret(amax) >> 23) & 255u32);
+        let exponent = u8::cast_from(max(min(ex - 8i32, 254i32), 1i32));
+        if sub == 0usize {
+            scales[row * bpr + blk_in_row] = exponent;
+        }
+        let inv = 1.0f32 / f32::reinterpret(u32::cast_from(exponent) << 23);
+        let mut c0 = Vector::<e4m3, Const<4>>::empty();
+        let mut c1 = Vector::<e4m3, Const<4>>::empty();
+        #[unroll]
+        for i in 0..4usize {
+            c0[i] = e4m3::cast_from(max(min(v[i] * inv, 448.0f32), -448.0f32));
+            c1[i] = e4m3::cast_from(max(min(v[i + 4usize] * inv, 448.0f32), -448.0f32));
+        }
+        let mut pair = Vector::<u32, Const<2>>::empty();
+        pair[0] = u32::reinterpret(c0);
+        pair[1] = u32::reinterpret(c1);
+        out[dst_idx] = pair;
     }
 }
 
@@ -644,21 +979,110 @@ pub(crate) fn pack_mxfp8<R: Runtime>(
         "{rows} rows of {k} are not whole MX blocks of {MX_BLOCK}"
     );
     let n = bf16_extent(x, rows, k);
+    let bpr = k / MX_BLOCK;
     let blocks = n / MX_BLOCK;
     let out = client.empty(n);
     let scales = client.empty(blocks);
+    let cube_dim = 128u32;
+    let x_cubes = (bpr * 4).div_ceil(cube_dim as usize) as u32;
     unsafe {
-        pack_mxfp8_kernel::launch_unchecked::<R>(
+        pack_mxfp8_vec_kernel::launch_unchecked::<half::bf16, R>(
             client,
-            CubeCount::new_1d(blocks.div_ceil(CUBE_SIZE as usize) as u32),
-            CubeDim::new_1d(CUBE_SIZE),
-            ArrayArg::from_raw_parts(x.clone(), n),
-            ArrayArg::from_raw_parts(out.clone(), n),
+            CubeCount::Static(x_cubes, rows as u32, 1),
+            CubeDim::new_1d(cube_dim),
+            ArrayArg::from_raw_parts(x.clone(), n / LINE),
+            ArrayArg::from_raw_parts(out.clone(), n / LINE),
             ArrayArg::from_raw_parts(scales.clone(), blocks),
-            blocks,
+            bpr,
+            false,
         );
     }
     (out, scales)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_mxfp8_grouped_as<I: Scalar + Cast, R: Runtime>(
+    client: &ComputeClient<R>,
+    x: &Handle,
+    tile_slot: &Handle,
+    row_src: &Handle,
+    src_rows: usize,
+    m_total: usize,
+    k: usize,
+    gathered: bool,
+    round_bf16: bool,
+) -> (Handle, Handle) {
+    assert!(
+        k > 0 && k % MX_BLOCK == 0 && m_total > 0 && m_total % 16 == 0,
+        "{m_total} rows of {k} are not whole MX blocks of {MX_BLOCK}"
+    );
+    let src_n = scalar_extent::<I>(x, src_rows, k);
+    let out_n = m_total * k;
+    let bpr = k / MX_BLOCK;
+    let blocks = out_n / MX_BLOCK;
+    let out = client.empty(out_n);
+    let scales = client.empty(blocks);
+    let cube_dim = 128u32;
+    let x_cubes = (bpr * 4).div_ceil(cube_dim as usize) as u32;
+    unsafe {
+        pack_mxfp8_grouped_kernel::launch_unchecked::<I, R>(
+            client,
+            CubeCount::Static(x_cubes, m_total as u32, 1),
+            CubeDim::new_1d(cube_dim),
+            ArrayArg::from_raw_parts(x.clone(), src_n / LINE),
+            ArrayArg::from_raw_parts(tile_slot.clone(), m_total / 16),
+            ArrayArg::from_raw_parts(row_src.clone(), m_total),
+            ArrayArg::from_raw_parts(out.clone(), out_n / LINE),
+            ArrayArg::from_raw_parts(scales.clone(), blocks),
+            bpr,
+            gathered,
+            round_bf16,
+        );
+    }
+    (out, scales)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gather_pack_mxfp8_f32<R: Runtime>(
+    client: &ComputeClient<R>,
+    x: &Handle,
+    tile_slot: &Handle,
+    row_src: &Handle,
+    src_rows: usize,
+    m_total: usize,
+    k: usize,
+) -> (Handle, Handle) {
+    pack_mxfp8_grouped_as::<f32, R>(
+        client, x, tile_slot, row_src, src_rows, m_total, k, true, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gather_pack_mxfp8_bf16<R: Runtime>(
+    client: &ComputeClient<R>,
+    x: &Handle,
+    tile_slot: &Handle,
+    row_src: &Handle,
+    src_rows: usize,
+    m_total: usize,
+    k: usize,
+) -> (Handle, Handle) {
+    pack_mxfp8_grouped_as::<half::bf16, R>(
+        client, x, tile_slot, row_src, src_rows, m_total, k, true, false,
+    )
+}
+
+pub(crate) fn pack_mxfp8_active<R: Runtime>(
+    client: &ComputeClient<R>,
+    x: &Handle,
+    tile_slot: &Handle,
+    row_src: &Handle,
+    m_total: usize,
+    k: usize,
+) -> (Handle, Handle) {
+    pack_mxfp8_grouped_as::<half::bf16, R>(
+        client, x, tile_slot, row_src, m_total, m_total, k, false, false,
+    )
 }
 
 /// The eight representable E2M1 magnitudes, indexed by the code's low three

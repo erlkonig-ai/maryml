@@ -694,7 +694,19 @@ pub fn fp4_linear_grouped_launch_as<O: Scalar + Cast + CubeElement, R: Runtime>(
     n: usize,
 ) -> Handle {
     fp4_linear_grouped_planes_launch_as::<O, R>(
-        client, swz, a, a_sc, (wmap, wmap_bytes), (wmap, wmap_bytes), blk, off, scale2, slots, m_total, k, n,
+        client,
+        swz,
+        a,
+        a_sc,
+        (wmap, wmap_bytes),
+        (wmap, wmap_bytes),
+        blk,
+        off,
+        scale2,
+        slots,
+        m_total,
+        k,
+        n,
     )
 }
 
@@ -1726,10 +1738,12 @@ pub const NREP_TILES: usize = 16;
 fn scatter_weighted_kernel<E: Scalar + Cast>(
     y: &Array<E>,
     wgt: &Array<f32>,
+    alpha: &Array<f32>,
     tok_rows: &Array<u32>,
     tok_cnt: &Array<u32>,
     out: &mut Array<f32>,
     #[comptime] kmax: usize,
+    #[comptime] has_alpha: bool,
     h: usize,
     total: usize,
 ) {
@@ -1742,10 +1756,47 @@ fn scatter_weighted_kernel<E: Scalar + Cast>(
         for j in 0..kmax {
             if j < cnt {
                 let r = tok_rows[t * kmax + j] as usize;
-                sum += f32::cast_from(y[r * h + c]) * wgt[r];
+                let mut w = wgt[r];
+                if comptime!(has_alpha) {
+                    w *= alpha[r];
+                }
+                sum += f32::cast_from(y[r * h + c]) * w;
             }
         }
         out[p] = sum;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn scatter_weighted_vec4_kernel<E: Scalar + Cast>(
+    y: &Array<Vector<E, Const<4>>>,
+    wgt: &Array<f32>,
+    alpha: &Array<f32>,
+    tok_rows: &Array<u32>,
+    tok_cnt: &Array<u32>,
+    out: &mut Array<Vector<f32, Const<4>>>,
+    #[comptime] kmax: usize,
+    #[comptime] has_alpha: bool,
+    h_vec: usize,
+) {
+    let t = CUBE_POS_Y as usize;
+    let cv = CUBE_POS_X as usize * CUBE_DIM_X as usize + UNIT_POS_X as usize;
+    if cv < h_vec {
+        let cnt = tok_cnt[t] as usize;
+        let mut sum = Vector::<f32, Const<4>>::cast_from(0.0f32);
+        for j in 0..kmax {
+            if j < cnt {
+                let r = tok_rows[t * kmax + j] as usize;
+                let mut w = wgt[r];
+                if comptime!(has_alpha) {
+                    w *= alpha[r];
+                }
+                let yv = Vector::<f32, Const<4>>::cast_from(y[r * h_vec + cv]);
+                sum += yv * Vector::<f32, Const<4>>::cast_from(w);
+            }
+        }
+        out[t * h_vec + cv] = sum;
     }
 }
 
@@ -1762,7 +1813,37 @@ pub fn scatter_weighted<R: Runtime>(
     h: usize,
     kmax: usize,
 ) -> Handle {
-    scatter_weighted_as::<f32, R>(client, y, wgt, tok_rows, tok_cnt, m_total, n, h, kmax)
+    scatter_weighted_as::<f32, R>(client, y, wgt, None, tok_rows, tok_cnt, m_total, n, h, kmax)
+}
+
+/// [`scatter_weighted`] with per-row `alpha` multiplied into `wgt` before the
+/// FMA accumulation (`wgt[r] * alpha[r]`), eliminating a separate `scale_rows`
+/// launch while preserving bit-identical rounding.
+#[allow(clippy::too_many_arguments)]
+pub fn scatter_weighted_scaled<R: Runtime>(
+    client: &ComputeClient<R>,
+    y: &Handle,
+    wgt: &Handle,
+    alpha: &Handle,
+    tok_rows: &Handle,
+    tok_cnt: &Handle,
+    m_total: usize,
+    n: usize,
+    h: usize,
+    kmax: usize,
+) -> Handle {
+    scatter_weighted_as::<f32, R>(
+        client,
+        y,
+        wgt,
+        Some(alpha),
+        tok_rows,
+        tok_cnt,
+        m_total,
+        n,
+        h,
+        kmax,
+    )
 }
 
 /// The same accumulation over a BF16 `y`.
@@ -1782,7 +1863,9 @@ pub fn scatter_weighted_bf16<R: Runtime>(
     h: usize,
     kmax: usize,
 ) -> Handle {
-    scatter_weighted_as::<half::bf16, R>(client, y, wgt, tok_rows, tok_cnt, m_total, n, h, kmax)
+    scatter_weighted_as::<half::bf16, R>(
+        client, y, wgt, None, tok_rows, tok_cnt, m_total, n, h, kmax,
+    )
 }
 
 /// [`scatter_weighted`] at a named input element type.
@@ -1791,6 +1874,7 @@ fn scatter_weighted_as<E: Scalar + Cast, R: Runtime>(
     client: &ComputeClient<R>,
     y: &Handle,
     wgt: &Handle,
+    alpha: Option<&Handle>,
     tok_rows: &Handle,
     tok_cnt: &Handle,
     m_total: usize,
@@ -1800,21 +1884,47 @@ fn scatter_weighted_as<E: Scalar + Cast, R: Runtime>(
 ) -> Handle {
     let total = n * h;
     let out = client.empty(total * core::mem::size_of::<f32>());
-    let cubes = total.div_ceil(CUBE_SIZE as usize) as u32;
-    unsafe {
-        scatter_weighted_kernel::launch_unchecked::<E, R>(
-            client,
-            CubeCount::new_1d(cubes),
-            CubeDim::new_1d(CUBE_SIZE),
-            ArrayArg::from_raw_parts(y.clone(), m_total * h),
-            ArrayArg::from_raw_parts(wgt.clone(), m_total),
-            ArrayArg::from_raw_parts(tok_rows.clone(), n * kmax),
-            ArrayArg::from_raw_parts(tok_cnt.clone(), n),
-            ArrayArg::from_raw_parts(out.clone(), total),
-            kmax,
-            h,
-            total,
-        );
+    let has_alpha = alpha.is_some();
+    let alpha_h = alpha.unwrap_or(wgt);
+    let alpha_len = if has_alpha { m_total } else { 1 };
+    if h % 4 == 0 {
+        let h_vec = h / 4;
+        let x_cubes = h_vec.div_ceil(CUBE_SIZE as usize) as u32;
+        unsafe {
+            scatter_weighted_vec4_kernel::launch_unchecked::<E, R>(
+                client,
+                CubeCount::Static(x_cubes, n as u32, 1),
+                CubeDim::new_1d(CUBE_SIZE),
+                ArrayArg::from_raw_parts(y.clone(), m_total * h_vec),
+                ArrayArg::from_raw_parts(wgt.clone(), m_total),
+                ArrayArg::from_raw_parts(alpha_h.clone(), alpha_len),
+                ArrayArg::from_raw_parts(tok_rows.clone(), n * kmax),
+                ArrayArg::from_raw_parts(tok_cnt.clone(), n),
+                ArrayArg::from_raw_parts(out.clone(), total / 4),
+                kmax,
+                has_alpha,
+                h_vec,
+            );
+        }
+    } else {
+        let cubes = total.div_ceil(CUBE_SIZE as usize) as u32;
+        unsafe {
+            scatter_weighted_kernel::launch_unchecked::<E, R>(
+                client,
+                CubeCount::new_1d(cubes),
+                CubeDim::new_1d(CUBE_SIZE),
+                ArrayArg::from_raw_parts(y.clone(), m_total * h),
+                ArrayArg::from_raw_parts(wgt.clone(), m_total),
+                ArrayArg::from_raw_parts(alpha_h.clone(), alpha_len),
+                ArrayArg::from_raw_parts(tok_rows.clone(), n * kmax),
+                ArrayArg::from_raw_parts(tok_cnt.clone(), n),
+                ArrayArg::from_raw_parts(out.clone(), total),
+                kmax,
+                has_alpha,
+                h,
+                total,
+            );
+        }
     }
     out
 }

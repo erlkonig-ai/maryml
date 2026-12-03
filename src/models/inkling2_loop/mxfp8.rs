@@ -145,6 +145,7 @@ fn expand(pair: u16, exponent: u8) -> Vector<bf16, Const<2>> {
 }
 
 #[cube(launch_unchecked, address_type = "dynamic")]
+#[allow(clippy::too_many_arguments)]
 fn grouped_compact(
     a: &Array<Vector<bf16, Const<2>>>,
     codes: &Array<u16>,
@@ -155,12 +156,15 @@ fn grouped_compact(
     out: &mut Array<Vector<f32, Const<2>>>,
     #[comptime] k: usize,
     #[comptime] n: usize,
+    #[comptime] m_run: usize,
 ) {
     let group = CUBE_POS_Y as usize;
-    if counts[group] == 0u32 {
+    let raw_cnt = counts[group] as usize;
+    if raw_cnt == 0usize {
         terminate!();
     }
-    let row0 = tile0[group] as usize * 16usize;
+    let cnt = min(raw_cnt, m_run);
+    let t0 = tile0[group] as usize;
     let col_tile = CUBE_POS_X as usize * 4usize + PLANE_POS as usize;
     let expert = slots[group] as usize;
     let tile = expert * (n / 8usize) + col_tile;
@@ -168,10 +172,15 @@ fn grouped_compact(
     let lane = UNIT_POS_PLANE;
     let mut aa = Array::<Vector<bf16, Const<2usize>>>::new(4usize);
     let mut bb = Array::<Vector<bf16, Const<2usize>>>::new(2usize);
-    let mut acc = Array::<Vector<f32, Const<2usize>>>::new(2usize);
+    let mut accs = Sequence::<Array<Vector<f32, Const<2usize>>>>::new();
     #[unroll]
-    for i in 0usize..2usize {
-        acc[i] = Vector::<f32, Const<2usize>>::cast_from(0f32);
+    for _ in 0..m_run {
+        let mut acc = Array::<Vector<f32, Const<2usize>>>::new(2usize);
+        #[unroll]
+        for i in 0usize..2usize {
+            acc[i] = Vector::<f32, Const<2usize>>::cast_from(0f32);
+        }
+        accs.push(acc);
     }
     for block in 0usize..k / 32usize {
         let scale_group = tile * (k / 32usize) + block;
@@ -180,13 +189,6 @@ fn grouped_compact(
         #[unroll]
         for half in 0usize..2usize {
             #[unroll]
-            for i in 0usize..4usize {
-                let (r, c) = def.position_of_nth(lane, (i * 2usize) as u32, MatrixIdent::A);
-                aa[i] =
-                    a[((row0 + r as usize) * k + block * 32usize + half * 16usize + c as usize)
-                        / 2usize];
-            }
-            #[unroll]
             for i in 0usize..2usize {
                 let (r, c) = def.position_of_nth(lane, (i * 2usize) as u32, MatrixIdent::B);
                 let p = (scale_group * 4usize + half * 2usize + r as usize / 8usize) * 32usize
@@ -194,17 +196,41 @@ fn grouped_compact(
                     + (r as usize % 8usize) / 2usize;
                 bb[i] = expand(codes[p], exponent);
             }
-            let d = def.execute(&aa, &bb, &acc);
             #[unroll]
-            for i in 0usize..2usize {
-                acc[i] = d[i];
+            for ti in 0..m_run {
+                if ti < cnt {
+                    let row0 = (t0 + ti) * 16usize;
+                    #[unroll]
+                    for i in 0usize..4usize {
+                        let (r, c) = def.position_of_nth(lane, (i * 2usize) as u32, MatrixIdent::A);
+                        aa[i] = a[((row0 + r as usize) * k
+                            + block * 32usize
+                            + half * 16usize
+                            + c as usize)
+                            / 2usize];
+                    }
+                    let d = def.execute(&aa, &bb, accs.index(ti));
+                    let ac = accs.index_mut(ti);
+                    #[unroll]
+                    for i in 0usize..2usize {
+                        ac[i] = d[i];
+                    }
+                }
             }
         }
     }
     #[unroll]
-    for i in 0usize..2usize {
-        let (r, c) = def.position_of_nth(lane, (i * 2usize) as u32, MatrixIdent::Accumulator);
-        out[((row0 + r as usize) * n + col_tile * 8usize + c as usize) / 2usize] = acc[i];
+    for ti in 0..m_run {
+        if ti < cnt {
+            let row0 = (t0 + ti) * 16usize;
+            let ac = accs.index(ti);
+            #[unroll]
+            for i in 0usize..2usize {
+                let (r, c) =
+                    def.position_of_nth(lane, (i * 2usize) as u32, MatrixIdent::Accumulator);
+                out[((row0 + r as usize) * n + col_tile * 8usize + c as usize) / 2usize] = ac[i];
+            }
+        }
     }
 }
 
@@ -218,7 +244,7 @@ pub(super) fn project(
     n: usize,
     k: usize,
 ) -> Handle {
-    assert_eq!(plan.planes, 1);
+    assert!(plan.planes >= 1 && plan.planes <= 8);
     let out = client.empty(m * n * 4);
     unsafe {
         grouped_compact::launch_unchecked::<cubecl::cuda::CudaRuntime>(
@@ -235,12 +261,14 @@ pub(super) fn project(
             ArrayArg::from_raw_parts(out.clone(), m * n),
             k,
             n,
+            plan.planes,
         );
     }
     out
 }
 
 #[cube(launch_unchecked, address_type = "dynamic")]
+#[allow(clippy::too_many_arguments)]
 fn grouped_scaled(
     a: &Array<Vector<e4m3, Const<4>>>,
     a_scales: &Array<cubecl::ue8m0>,
@@ -252,12 +280,15 @@ fn grouped_scaled(
     out: &mut Array<Vector<bf16, Const<2>>>,
     #[comptime] k: usize,
     #[comptime] n: usize,
+    #[comptime] m_run: usize,
 ) {
     let group = CUBE_POS_Y as usize;
-    if counts[group] == 0u32 {
+    let raw_cnt = counts[group] as usize;
+    if raw_cnt == 0usize {
         terminate!();
     }
-    let row0 = tile0[group] as usize * 16usize;
+    let cnt = min(raw_cnt, m_run);
+    let t0 = tile0[group] as usize;
     let col_tile = CUBE_POS_X as usize * 4usize + PLANE_POS as usize;
     let tile = slots[group] as usize * (n / 8usize) + col_tile;
     let def = cmma::MmaDefinition::<e4m3, e4m3, f32>::new_scaled::<cubecl::ue8m0>(
@@ -266,52 +297,230 @@ fn grouped_scaled(
     let lane = UNIT_POS_PLANE;
     let mut aa = Array::<Vector<e4m3, Const<4>>>::new(4usize);
     let mut bb = Array::<Vector<e4m3, Const<4>>>::new(2usize);
-    let mut acc = Array::<Vector<f32, Const<2>>>::new(2usize);
+    let mut accs = Sequence::<Array<Vector<f32, Const<2>>>>::new();
     #[unroll]
-    for i in 0usize..2usize {
-        acc[i] = Vector::cast_from(0f32);
-    }
-    // Scales have a lane mapping of their own. A indexes one exponent
-    // per activation row and K block. B indexes the same packed weight
-    // tile as the code loads, with eight exponents per K block.
-    let sa_row = row0 + def.scales_index(lane, MatrixIdent::A) as usize;
-    let sb_col = def.scales_index(lane, MatrixIdent::B) as usize;
-    for block in 0usize..k / 32usize {
-        let group = tile * (k / 32usize) + block;
-        #[unroll]
-        for i in 0usize..4usize {
-            let (r, c) = def.position_of_nth(lane, (i * 4usize) as u32, MatrixIdent::A);
-            aa[i] = a[((row0 + r as usize) * k + block * 32usize + c as usize) / 4usize];
-        }
+    for _ in 0..m_run {
+        let mut acc = Array::<Vector<f32, Const<2>>>::new(2usize);
         #[unroll]
         for i in 0usize..2usize {
-            let (r, c) = def.position_of_nth(lane, (i * 4usize) as u32, MatrixIdent::B);
-            let r = r as usize;
-            bb[i] = b[(group * 4usize + r / 8usize) * 16usize
-                + c as usize * 2usize
-                + (r % 8usize) / 4usize];
+            acc[i] = Vector::cast_from(0f32);
         }
-        // scale_vec::1X uses byte zero of each lane's scale register.
-        let mut sa = Vector::<cubecl::ue8m0, Const<4>>::empty();
+        accs.push(acc);
+    }
+    let sa_lane = def.scales_index(lane, MatrixIdent::A) as usize;
+    let sb_col = def.scales_index(lane, MatrixIdent::B) as usize;
+    let k_blocks = comptime!(k / 32usize);
+    let a_row_vecs = comptime!(k / 4usize);
+    let mut a_row = Array::<usize>::new(4usize);
+    let mut a_col = Array::<usize>::new(4usize);
+    #[unroll]
+    for i in 0usize..4usize {
+        let (r, c) = def.position_of_nth(lane, (i * 4usize) as u32, MatrixIdent::A);
+        a_row[i] = r as usize;
+        a_col[i] = c as usize / 4usize;
+    }
+    let mut b_off = Array::<usize>::new(2usize);
+    #[unroll]
+    for i in 0usize..2usize {
+        let (r, c) = def.position_of_nth(lane, (i * 4usize) as u32, MatrixIdent::B);
+        let r = r as usize;
+        b_off[i] = (r / 8usize) * 16usize + c as usize * 2usize + (r % 8usize) / 4usize;
+    }
+    for block in 0usize..k_blocks {
+        let grp = tile * k_blocks + block;
+        let b_base = grp * 64usize;
+        #[unroll]
+        for i in 0usize..2usize {
+            bb[i] = b[b_base + b_off[i]];
+        }
+        let exp_b = b_scales[grp * 8usize + sb_col];
         let mut sb = Vector::<cubecl::ue8m0, Const<4>>::empty();
-        let exp_a = a_scales[sa_row * (k / 32usize) + block];
-        let exp_b = b_scales[group * 8usize + sb_col];
         #[unroll]
         for byte in 0usize..4usize {
-            sa[byte] = exp_a;
             sb[byte] = exp_b;
         }
-        let d = def.execute_scaled(&aa, &bb, &acc, sa, sb);
+        let k_vec = block * 8usize;
         #[unroll]
-        for i in 0usize..2usize {
-            acc[i] = d[i];
+        for ti in 0..m_run {
+            if ti < cnt {
+                let row0 = (t0 + ti) * 16usize;
+                #[unroll]
+                for i in 0usize..4usize {
+                    aa[i] = a[(row0 + a_row[i]) * a_row_vecs + k_vec + a_col[i]];
+                }
+                let exp_a = a_scales[(row0 + sa_lane) * k_blocks + block];
+                let mut sa = Vector::<cubecl::ue8m0, Const<4>>::empty();
+                #[unroll]
+                for byte in 0usize..4usize {
+                    sa[byte] = exp_a;
+                }
+                let d = def.execute_scaled(&aa, &bb, accs.index(ti), sa, sb);
+                let ac = accs.index_mut(ti);
+                #[unroll]
+                for i in 0usize..2usize {
+                    ac[i] = d[i];
+                }
+            }
         }
     }
     #[unroll]
+    for ti in 0..m_run {
+        if ti < cnt {
+            let row0 = (t0 + ti) * 16usize;
+            let ac = accs.index(ti);
+            #[unroll]
+            for i in 0usize..2usize {
+                let (r, c) =
+                    def.position_of_nth(lane, (i * 2usize) as u32, MatrixIdent::Accumulator);
+                out[((row0 + r as usize) * n + col_tile * 8usize + c as usize) / 2usize] =
+                    Vector::<bf16, Const<2>>::cast_from(ac[i]);
+            }
+        }
+    }
+}
+
+#[cube(launch_unchecked, address_type = "dynamic")]
+#[allow(clippy::too_many_arguments)]
+fn grouped_scaled_gate_up_swiglu(
+    a: &Array<Vector<e4m3, Const<4>>>,
+    a_scales: &Array<cubecl::ue8m0>,
+    bg: &Array<Vector<e4m3, Const<4>>>,
+    bg_scales: &Array<cubecl::ue8m0>,
+    bu: &Array<Vector<e4m3, Const<4>>>,
+    bu_scales: &Array<cubecl::ue8m0>,
+    slots: &Array<u32>,
+    tile0: &Array<u32>,
+    counts: &Array<u32>,
+    out: &mut Array<Vector<bf16, Const<2>>>,
+    gate_cap: f32,
+    up_cap: f32,
+    #[comptime] k: usize,
+    #[comptime] n: usize,
+    #[comptime] m_run: usize,
+) {
+    let group = CUBE_POS_Y as usize;
+    let raw_cnt = counts[group] as usize;
+    if raw_cnt == 0usize {
+        terminate!();
+    }
+    let cnt = min(raw_cnt, m_run);
+    let t0 = tile0[group] as usize;
+    let col_tile = CUBE_POS_X as usize * 4usize + PLANE_POS as usize;
+    let tile = slots[group] as usize * (n / 8usize) + col_tile;
+    let def = cmma::MmaDefinition::<e4m3, e4m3, f32>::new_scaled::<cubecl::ue8m0>(
+        16usize, 8usize, 32usize, 1usize,
+    );
+    let lane = UNIT_POS_PLANE;
+    let mut aa = Array::<Vector<e4m3, Const<4>>>::new(4usize);
+    let mut bbg = Array::<Vector<e4m3, Const<4>>>::new(2usize);
+    let mut bbu = Array::<Vector<e4m3, Const<4>>>::new(2usize);
+    let mut accs_g = Sequence::<Array<Vector<f32, Const<2>>>>::new();
+    let mut accs_u = Sequence::<Array<Vector<f32, Const<2>>>>::new();
+    #[unroll]
+    for _ in 0..m_run {
+        let mut ag = Array::<Vector<f32, Const<2>>>::new(2usize);
+        let mut au = Array::<Vector<f32, Const<2>>>::new(2usize);
+        #[unroll]
+        for i in 0usize..2usize {
+            ag[i] = Vector::cast_from(0f32);
+            au[i] = Vector::cast_from(0f32);
+        }
+        accs_g.push(ag);
+        accs_u.push(au);
+    }
+    let sa_lane = def.scales_index(lane, MatrixIdent::A) as usize;
+    let sb_col = def.scales_index(lane, MatrixIdent::B) as usize;
+    let k_blocks = comptime!(k / 32usize);
+    let a_row_vecs = comptime!(k / 4usize);
+    let mut a_row = Array::<usize>::new(4usize);
+    let mut a_col = Array::<usize>::new(4usize);
+    #[unroll]
+    for i in 0usize..4usize {
+        let (r, c) = def.position_of_nth(lane, (i * 4usize) as u32, MatrixIdent::A);
+        a_row[i] = r as usize;
+        a_col[i] = c as usize / 4usize;
+    }
+    let mut b_off = Array::<usize>::new(2usize);
+    #[unroll]
     for i in 0usize..2usize {
-        let (r, c) = def.position_of_nth(lane, (i * 2usize) as u32, MatrixIdent::Accumulator);
-        out[((row0 + r as usize) * n + col_tile * 8usize + c as usize) / 2usize] =
-            Vector::<bf16, Const<2>>::cast_from(acc[i]);
+        let (r, c) = def.position_of_nth(lane, (i * 4usize) as u32, MatrixIdent::B);
+        let r = r as usize;
+        b_off[i] = (r / 8usize) * 16usize + c as usize * 2usize + (r % 8usize) / 4usize;
+    }
+    for block in 0usize..k_blocks {
+        let grp = tile * k_blocks + block;
+        let b_base = grp * 64usize;
+        #[unroll]
+        for i in 0usize..2usize {
+            let idx = b_base + b_off[i];
+            bbg[i] = bg[idx];
+            bbu[i] = bu[idx];
+        }
+        let exp_bg = bg_scales[grp * 8usize + sb_col];
+        let exp_bu = bu_scales[grp * 8usize + sb_col];
+        let mut sbg = Vector::<cubecl::ue8m0, Const<4>>::empty();
+        let mut sbu = Vector::<cubecl::ue8m0, Const<4>>::empty();
+        #[unroll]
+        for byte in 0usize..4usize {
+            sbg[byte] = exp_bg;
+            sbu[byte] = exp_bu;
+        }
+        let k_vec = block * 8usize;
+        #[unroll]
+        for ti in 0..m_run {
+            if ti < cnt {
+                let row0 = (t0 + ti) * 16usize;
+                #[unroll]
+                for i in 0usize..4usize {
+                    aa[i] = a[(row0 + a_row[i]) * a_row_vecs + k_vec + a_col[i]];
+                }
+                let exp_a = a_scales[(row0 + sa_lane) * k_blocks + block];
+                let mut sa = Vector::<cubecl::ue8m0, Const<4>>::empty();
+                #[unroll]
+                for byte in 0usize..4usize {
+                    sa[byte] = exp_a;
+                }
+                let dg = def.execute_scaled(&aa, &bbg, accs_g.index(ti), sa, sbg);
+                let du = def.execute_scaled(&aa, &bbu, accs_u.index(ti), sa, sbu);
+                let ag = accs_g.index_mut(ti);
+                let au = accs_u.index_mut(ti);
+                #[unroll]
+                for i in 0usize..2usize {
+                    ag[i] = dg[i];
+                    au[i] = du[i];
+                }
+            }
+        }
+    }
+    #[unroll]
+    for ti in 0..m_run {
+        if ti < cnt {
+            let row0 = (t0 + ti) * 16usize;
+            let ag = accs_g.index(ti);
+            let au = accs_u.index(ti);
+            #[unroll]
+            for i in 0usize..2usize {
+                let (r, c) =
+                    def.position_of_nth(lane, (i * 2usize) as u32, MatrixIdent::Accumulator);
+                let gv_raw = ag[i];
+                let uv_raw = au[i];
+                let mut res = Vector::<bf16, Const<2>>::empty();
+                #[unroll]
+                for v in 0..2usize {
+                    let gv = gv_raw[v];
+                    let uv = uv_raw[v];
+                    let cg = Tanh::tanh(gv / gate_cap) * gate_cap;
+                    let cu = Tanh::tanh(uv / up_cap) * up_cap;
+                    let e = Exp::exp(-Abs::abs(gv));
+                    let mut sig = e / (1.0f32 + e);
+                    if gv >= 0.0f32 {
+                        sig = 1.0f32 / (1.0f32 + e);
+                    }
+                    res[v] = bf16::cast_from(cg * sig * cu);
+                }
+                out[((row0 + r as usize) * n + col_tile * 8usize + c as usize) / 2usize] = res;
+            }
+        }
     }
 }
 
@@ -325,7 +534,7 @@ pub(super) fn scaled_project(
     n: usize,
     k: usize,
 ) -> Handle {
-    assert_eq!(plan.planes, 1);
+    assert!(plan.planes >= 1 && plan.planes <= 8);
     let out = client.empty(m * n * size_of::<bf16>());
     unsafe {
         grouped_scaled::launch_unchecked::<cubecl::cuda::CudaRuntime>(
@@ -343,6 +552,48 @@ pub(super) fn scaled_project(
             ArrayArg::from_raw_parts(out.clone(), m * n),
             k,
             n,
+            plan.planes,
+        );
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scaled_gate_up_swiglu(
+    client: &Client,
+    a: &(Handle, Handle),
+    (bg_codes, bg_scales): (&Handle, &Handle),
+    (bu_codes, bu_scales): (&Handle, &Handle),
+    plan: &BlockPlanDev,
+    m: usize,
+    n: usize,
+    k: usize,
+    gate_cap: f32,
+    up_cap: f32,
+) -> Handle {
+    assert!(plan.planes >= 1 && plan.planes <= 8);
+    let out = client.empty(m * n * size_of::<bf16>());
+    unsafe {
+        grouped_scaled_gate_up_swiglu::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+            client,
+            CubeCount::Static((n / 32) as u32, plan.blocks as u32, 1),
+            CubeDim::new_1d(128),
+            AddressType::from_len((m * n.max(k)).max(bg_codes.size() as usize)),
+            ArrayArg::from_raw_parts(a.0.clone(), m * k),
+            ArrayArg::from_raw_parts(a.1.clone(), m * k / 32),
+            ArrayArg::from_raw_parts(bg_codes.clone(), bg_codes.size() as usize),
+            ArrayArg::from_raw_parts(bg_scales.clone(), bg_scales.size() as usize),
+            ArrayArg::from_raw_parts(bu_codes.clone(), bu_codes.size() as usize),
+            ArrayArg::from_raw_parts(bu_scales.clone(), bu_scales.size() as usize),
+            ArrayArg::from_raw_parts(plan.slot.clone(), plan.blocks),
+            ArrayArg::from_raw_parts(plan.tile0.clone(), plan.blocks),
+            ArrayArg::from_raw_parts(plan.cnt.clone(), plan.blocks),
+            ArrayArg::from_raw_parts(out.clone(), m * n),
+            gate_cap,
+            up_cap,
+            k,
+            n,
+            plan.planes,
         );
     }
     out
@@ -426,7 +677,7 @@ mod tests {
         let plan = BlockPlanDev {
             slot: words(&[0]),
             tile0: words(&[0]),
-            cnt: words(&[16]),
+            cnt: words(&[1]),
             blocks: 1,
             planes: 1,
             rows_real: m,
@@ -464,7 +715,7 @@ mod tests {
         let plan = BlockPlanDev {
             slot: words(&[2, 0, 1, 0]),
             tile0: words(&[0, 1, 2, 0]),
-            cnt: words(&[16, 16, 16, 0]),
+            cnt: words(&[1, 1, 1, 0]),
             blocks: 4,
             planes: 1,
             rows_real: m,

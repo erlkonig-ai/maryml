@@ -90,10 +90,15 @@ use half::bf16;
 use crate::models::inkling::bf16gemm::{
     Bf16W, linear_bf16 as linear_bf16_handle, linear_bf16_narrow,
 };
-use crate::models::inkling::fp4quant::{qdq_mxfp8_bf16, quantize_nvfp4_46_bf16};
+#[cfg(test)]
+use crate::models::inkling::fp4quant::quantize_nvfp4_46_bf16;
+use crate::models::inkling::fp4quant::{
+    gather_pack_mxfp8_bf16, gather_pack_mxfp8_f32, gather_quantize_nvfp4_46_bf16,
+    gather_quantize_nvfp4_46_f32, pack_mxfp8_active, qdq_mxfp8_bf16, quantize_nvfp4_46_active_bf16,
+};
 use crate::models::inkling::moegroup::{
-    BlockPlanDev, bf16_linear_grouped_launch, fp4_linear_grouped_planes_launch_as,
-    gather_grouped_bf16, gather_grouped_bf16_from_bf16, scatter_weighted,
+    BlockPlanDev, bf16_linear_grouped_launch, gather_grouped_bf16, gather_grouped_bf16_from_bf16,
+    scatter_weighted, scatter_weighted_bf16, scatter_weighted_scaled,
 };
 use crate::models::inkling::routetopk::router_topk_launch;
 use crate::models::inkling::seam::{Bk, client_of, handle_of_any, tensor_of};
@@ -111,14 +116,11 @@ pub(super) enum Stack {
     /// NVFP4: codes `E` planes of `[n, k / 2]` bytes, E4M3 scales `E` planes
     /// of `[n, k / 16]`, each plane in MMA-fragment order
     /// ([`crate::models::inkling::fp4gemm::swizzle_b_codes`]), and each
-    /// expert's second-level scale `[E]` f32. `off` is `[2E]` u64:
-    /// expert `e`'s first code byte and first scale byte, the table
-    /// [`fp4_linear_grouped_planes_launch_as`] reads.
+    /// expert's second-level scale `[E]` f32.
     Nvfp4 {
         codes: Handle,
         scales: Handle,
         scale2: Handle,
-        off: Handle,
     },
     /// E4M3 codes and UE8M0 scales in the grouped consumer's fragment order.
     Mxfp8 {
@@ -222,6 +224,26 @@ pub fn max_tiles(rows: usize, top_k: usize, experts: usize) -> usize {
     picks.min((picks + (MTILE - 1) * active) / MTILE)
 }
 
+/// The most multi-tile blocks of up to `m_run` 16-row tiles `rows * top_k`
+/// picks over `experts` experts can occupy.
+pub fn max_blocks(rows: usize, top_k: usize, experts: usize, m_run: usize) -> usize {
+    let picks = rows * top_k;
+    let active = experts.min(picks);
+    let block_rows = MTILE * m_run;
+    picks
+        .min((picks + (block_rows - 1) * active) / block_rows)
+        .min(max_tiles(rows, top_k, experts))
+}
+
+/// Tiles per expert block for `rows` input tokens: each row selects an expert
+/// at most once, so `rows <= 16` has at most 1 tile per expert and pays zero
+/// multi-tile register overhead; larger batches reuse each expert's B tiles
+/// across up to 2 M-tiles in registers (keeps accumulator pressure at 16 regs
+/// per warp and beats m_run=4 on 1024-token prefill and MXFP8).
+fn choose_m_run(rows: usize) -> usize {
+    if rows <= MTILE { 1 } else { 2 }
+}
+
 #[cube(launch_unchecked)]
 fn route_select(
     topk: &Array<f32>,
@@ -273,10 +295,13 @@ fn route_rank(
     blk_cnt: &mut Array<u32>,
     rows: u32,
     max_tiles: u32,
+    max_blocks: u32,
     #[comptime] experts: u32,
+    #[comptime] m_run: u32,
 ) {
     let e = UNIT_POS_X;
     let mut tiles = SharedMemory::<u32>::new(comptime!(experts as usize + 1));
+    let mut blocks = SharedMemory::<u32>::new(comptime!(experts as usize + 1));
     let mut c = 0u32;
     for r in 0..rows {
         let i = (r * experts + e) as usize;
@@ -285,16 +310,23 @@ fn route_rank(
             c += 1u32;
         }
     }
-    tiles[e as usize] = (c + 15u32) / 16u32;
+    let n_tiles = (c + 15u32) / 16u32;
+    tiles[e as usize] = n_tiles;
+    blocks[e as usize] = (n_tiles + m_run - 1u32) / m_run;
     sync_cube();
     if e == 0u32 {
-        let mut acc = 0u32;
+        let mut acc_t = 0u32;
+        let mut acc_b = 0u32;
         for x in 0..experts {
-            let n = tiles[x as usize];
-            tiles[x as usize] = acc;
-            acc += n;
+            let nt = tiles[x as usize];
+            tiles[x as usize] = acc_t;
+            acc_t += nt;
+            let nb = blocks[x as usize];
+            blocks[x as usize] = acc_b;
+            acc_b += nb;
         }
-        tiles[experts as usize] = acc;
+        tiles[experts as usize] = acc_t;
+        blocks[experts as usize] = acc_b;
     }
     sync_cube();
     let base = tiles[e as usize];
@@ -302,19 +334,34 @@ fn route_rank(
     tile_base[e as usize] = base;
     for q in base..end {
         tile_slot[q as usize] = e;
-        blk_slot[q as usize] = e;
-        blk_tile0[q as usize] = q;
-        blk_cnt[q as usize] = 1u32;
     }
-    let total = tiles[experts as usize];
-    let iters = (max_tiles - total + experts - 1u32) / experts;
-    for i in 0..iters {
-        let q = total + e + i * experts;
+    let b_base = blocks[e as usize];
+    let b_end = blocks[(e + 1u32) as usize];
+    let n_tiles_e = end - base;
+    for bi in b_base..b_end {
+        let local_b = bi - b_base;
+        let off_t = local_b * m_run;
+        let rem = n_tiles_e - off_t;
+        blk_slot[bi as usize] = e;
+        blk_tile0[bi as usize] = base + off_t;
+        blk_cnt[bi as usize] = min(rem, m_run);
+    }
+    let total_tiles = tiles[experts as usize];
+    let t_iters = (max_tiles - total_tiles + experts - 1u32) / experts;
+    for i in 0..t_iters {
+        let q = total_tiles + e + i * experts;
         if q < max_tiles {
             tile_slot[q as usize] = 0xFFFF_FFFFu32;
-            blk_slot[q as usize] = 0u32;
-            blk_tile0[q as usize] = q;
-            blk_cnt[q as usize] = 0u32;
+        }
+    }
+    let total_blocks = blocks[experts as usize];
+    let b_iters = (max_blocks - total_blocks + experts - 1u32) / experts;
+    for i in 0..b_iters {
+        let bi = total_blocks + e + i * experts;
+        if bi < max_blocks {
+            blk_slot[bi as usize] = 0u32;
+            blk_tile0[bi as usize] = 0u32;
+            blk_cnt[bi as usize] = 0u32;
         }
     }
 }
@@ -577,6 +624,17 @@ impl Bank {
         fault: &FaultCell,
         owners: Option<&[&FaultCell]>,
     ) -> Plan {
+        self.plan_with_m_run(client, route, fault, owners, choose_m_run(route.rows))
+    }
+
+    fn plan_with_m_run(
+        &self,
+        client: &Client,
+        route: &Route,
+        fault: &FaultCell,
+        owners: Option<&[&FaultCell]>,
+        m_run: usize,
+    ) -> Plan {
         assert_eq!(
             route.top_k, self.top_k,
             "plan: a route of top {} on a bank of top {}",
@@ -584,6 +642,7 @@ impl Bank {
         );
         let (rows, k, e) = (route.rows, self.top_k, self.experts);
         let max_tiles = max_tiles(rows, k, e);
+        let max_blocks = max_blocks(rows, k, e, m_run);
         let m_max = max_tiles * MTILE;
         let sel = client.empty(rows * e * 4);
         let rank = client.empty(rows * e * 4);
@@ -592,9 +651,9 @@ impl Bank {
         let tile_base = client.empty(e * 4);
         let tile_slot = client.empty(max_tiles * 4);
         let (bs, bt, bc) = (
-            client.empty(max_tiles * 4),
-            client.empty(max_tiles * 4),
-            client.empty(max_tiles * 4),
+            client.empty(max_blocks * 4),
+            client.empty(max_blocks * 4),
+            client.empty(max_blocks * 4),
         );
         let tok_rows = client.empty(rows * k * 4);
         let tok_cnt = client.empty(rows * 4);
@@ -623,12 +682,14 @@ impl Bank {
                 ArrayArg::from_raw_parts(rank.clone(), rows * e),
                 ArrayArg::from_raw_parts(tile_base.clone(), e),
                 ArrayArg::from_raw_parts(tile_slot.clone(), max_tiles),
-                ArrayArg::from_raw_parts(bs.clone(), max_tiles),
-                ArrayArg::from_raw_parts(bt.clone(), max_tiles),
-                ArrayArg::from_raw_parts(bc.clone(), max_tiles),
+                ArrayArg::from_raw_parts(bs.clone(), max_blocks),
+                ArrayArg::from_raw_parts(bt.clone(), max_blocks),
+                ArrayArg::from_raw_parts(bc.clone(), max_blocks),
                 rows as u32,
                 max_tiles as u32,
+                max_blocks as u32,
                 e as u32,
+                m_run as u32,
             );
             macro_rules! place {
                 ($kernel:ident, $destination:expr) => {
@@ -668,8 +729,8 @@ impl Bank {
             slot: bs,
             tile0: bt,
             cnt: bc,
-            blocks: max_tiles,
-            planes: 1,
+            blocks: max_blocks,
+            planes: m_run,
             rows_real: rows * k,
         };
         Plan {
@@ -758,44 +819,138 @@ impl Bank {
         let dev = x.device();
         let m = plan.max_tiles * MTILE;
         let (xh, dt) = handle_of_any(x.clone());
-        let a = match dt {
-            burn::tensor::DType::F32 => {
-                gather_grouped_bf16(&client, &xh, &plan.row_src, rows, m, h)
-            }
-            burn::tensor::DType::BF16 => {
-                gather_grouped_bf16_from_bf16(&client, &xh, &plan.row_src, rows, m, h)
-            }
-            other => panic!("experts: no lane for a {other:?} activation"),
-        };
-        let s = client.empty(m * self.inter * 2);
-        let nvfp4 = matches!(self.gate.stack, Stack::Nvfp4 { .. });
-        let (y, row_w) = if nvfp4 {
-            // W4A4: both operands NVFP4, the activations per token with Four
-            // Over Six; the per-token outer scale multiplies the GEMM's rows,
-            // so it enters the SwiGLU for gate and up and the scatter weight
-            // for down.
-            let (ac, asc, alpha) = quantize_nvfp4_46_bf16(&client, &a, m, h);
-            let g = self.project_w4a4(&client, &self.gate, &ac, &asc, &plan);
-            let u = self.project_w4a4(&client, &self.up, &ac, &asc, &plan);
-            self.swiglu::<f32>(&client, g, u, Some(&alpha), &plan, &s);
-            let (sc, ssc, alpha2) = quantize_nvfp4_46_bf16(&client, &s, m, self.inter);
-            let y = self.project_w4a4(&client, &self.down, &sc, &ssc, &plan);
-            (y, scale_rows(&client, &plan.row_w, &alpha2, m))
-        } else if matches!(self.gate.stack, Stack::Mxfp8 { native: true, .. }) {
-            use crate::models::inkling::fp4quant::pack_mxfp8;
-            let project = |p: &Proj, a: &(Handle, Handle)| {
-                let Stack::Mxfp8 { codes, scales, .. } = &p.stack else {
-                    unreachable!()
-                };
-                super::mxfp8::scaled_project(&client, a, codes, scales, &plan.blk, m, p.n, p.k)
+        let out = if let (
+            Stack::Nvfp4 {
+                codes: gc,
+                scales: gs,
+                scale2: gs2,
+            },
+            Stack::Nvfp4 {
+                codes: uc,
+                scales: us,
+                scale2: us2,
+            },
+            Stack::Nvfp4 {
+                codes: dc,
+                scales: ds,
+                scale2: ds2,
+            },
+        ) = (&self.gate.stack, &self.up.stack, &self.down.stack)
+        {
+            // W4A4: fused gather + Four Over Six NVFP4 quantisation -> fused
+            // multi-tile gate+up+softcapped SwiGLU -> active-tile quantisation
+            // -> multi-tile down -> vectorized alpha-fused weighted scatter.
+            let (ac, asc, alpha) = match dt {
+                burn::tensor::DType::F32 => gather_quantize_nvfp4_46_f32(
+                    &client,
+                    &xh,
+                    &plan.tile_slot,
+                    &plan.row_src,
+                    rows,
+                    m,
+                    h,
+                ),
+                burn::tensor::DType::BF16 => gather_quantize_nvfp4_46_bf16(
+                    &client,
+                    &xh,
+                    &plan.tile_slot,
+                    &plan.row_src,
+                    rows,
+                    m,
+                    h,
+                ),
+                other => panic!("experts: no lane for a {other:?} activation"),
             };
-            let aq = pack_mxfp8(&client, &a, m, h);
-            let g = project(&self.gate, &aq);
-            let u = project(&self.up, &aq);
-            self.swiglu::<bf16>(&client, g, u, None, &plan, &s);
-            let sq = pack_mxfp8(&client, &s, m, self.inter);
-            let y = project(&self.down, &sq);
-            let out = crate::models::inkling::moegroup::scatter_weighted_bf16(
+            let s = super::nvfp4::gate_up_swiglu(
+                &client,
+                &ac,
+                &asc,
+                &alpha,
+                (gc, gs, gs2),
+                (uc, us, us2),
+                &plan.blk,
+                self.experts,
+                m,
+                h,
+                self.inter,
+                self.gate_softcap,
+                self.up_softcap,
+            );
+            let (sc, ssc, alpha2) = quantize_nvfp4_46_active_bf16(
+                &client,
+                &s,
+                &plan.tile_slot,
+                &plan.row_src,
+                m,
+                self.inter,
+            );
+            let y = super::nvfp4::down_project(
+                &client,
+                &sc,
+                &ssc,
+                dc,
+                ds,
+                ds2,
+                &plan.blk,
+                self.experts,
+                m,
+                self.inter,
+                h,
+            );
+            scatter_weighted_scaled(
+                &client,
+                &y,
+                &plan.row_w,
+                &alpha2,
+                &plan.tok_rows,
+                &plan.tok_cnt,
+                m,
+                rows,
+                h,
+                self.top_k,
+            )
+        } else if let (
+            Stack::Mxfp8 {
+                codes: gc,
+                scales: gs,
+                native: true,
+            },
+            Stack::Mxfp8 {
+                codes: uc,
+                scales: us,
+                native: true,
+            },
+            Stack::Mxfp8 {
+                codes: dc,
+                scales: ds,
+                native: true,
+            },
+        ) = (&self.gate.stack, &self.up.stack, &self.down.stack)
+        {
+            let aq = match dt {
+                burn::tensor::DType::F32 => {
+                    gather_pack_mxfp8_f32(&client, &xh, &plan.tile_slot, &plan.row_src, rows, m, h)
+                }
+                burn::tensor::DType::BF16 => {
+                    gather_pack_mxfp8_bf16(&client, &xh, &plan.tile_slot, &plan.row_src, rows, m, h)
+                }
+                other => panic!("experts: no lane for a {other:?} activation"),
+            };
+            let s = super::mxfp8::scaled_gate_up_swiglu(
+                &client,
+                &aq,
+                (gc, gs),
+                (uc, us),
+                &plan.blk,
+                m,
+                self.inter,
+                h,
+                self.gate_softcap,
+                self.up_softcap,
+            );
+            let sq = pack_mxfp8_active(&client, &s, &plan.tile_slot, &plan.row_src, m, self.inter);
+            let y = super::mxfp8::scaled_project(&client, &sq, dc, ds, &plan.blk, m, h, self.inter);
+            scatter_weighted_bf16(
                 &client,
                 &y,
                 &plan.row_w,
@@ -805,33 +960,39 @@ impl Bank {
                 rows,
                 h,
                 self.top_k,
-            );
-            return tensor_of(client, dev, out, rows, h);
+            )
         } else {
-            // MXFP8: the activations rounded to MXFP8 and held as BF16, against
-            // the decoded MXFP8 weights, in the BF16 GEMM (whose accumulator
-            // and order are its own, not shown to be an FP8 MMA's).
+            // MXFP8 fallback: the activations rounded to MXFP8 and held as BF16,
+            // against the decoded MXFP8 weights, in the BF16 GEMM (whose
+            // accumulator and order are its own, not shown to be an FP8 MMA's).
+            let a = match dt {
+                burn::tensor::DType::F32 => {
+                    gather_grouped_bf16(&client, &xh, &plan.row_src, rows, m, h)
+                }
+                burn::tensor::DType::BF16 => {
+                    gather_grouped_bf16_from_bf16(&client, &xh, &plan.row_src, rows, m, h)
+                }
+                other => panic!("experts: no lane for a {other:?} activation"),
+            };
+            let s = client.empty(m * self.inter * 2);
             let aq = qdq_mxfp8_bf16(&client, &a, m, h);
             let g = self.project_mxfp8(&client, &self.gate, &aq, &plan);
             let u = self.project_mxfp8(&client, &self.up, &aq, &plan);
             self.swiglu::<f32>(&client, g, u, None, &plan, &s);
             let sq = qdq_mxfp8_bf16(&client, &s, m, self.inter);
-            (
-                self.project_mxfp8(&client, &self.down, &sq, &plan),
-                plan.row_w.clone(),
+            let y = self.project_mxfp8(&client, &self.down, &sq, &plan);
+            scatter_weighted(
+                &client,
+                &y,
+                &plan.row_w,
+                &plan.tok_rows,
+                &plan.tok_cnt,
+                m,
+                rows,
+                h,
+                self.top_k,
             )
         };
-        let out = scatter_weighted(
-            &client,
-            &y,
-            &row_w,
-            &plan.tok_rows,
-            &plan.tok_cnt,
-            m,
-            rows,
-            h,
-            self.top_k,
-        );
         tensor_of(client, dev, out, rows, h)
     }
 
@@ -869,70 +1030,6 @@ impl Bank {
             );
         }
     }
-
-    /// One NVFP4 projection with NVFP4 activations (`codes`, `scales` as
-    /// [`quantize_nvfp4_46_bf16`] writes them): `[m, n]` f32, each row still
-    /// to be multiplied by its activation's outer scale.
-    fn project_w4a4(
-        &self,
-        client: &Client,
-        p: &Proj,
-        codes: &Handle,
-        scales: &Handle,
-        plan: &Plan,
-    ) -> Handle {
-        let Stack::Nvfp4 {
-            codes: wc,
-            scales: ws,
-            scale2,
-            off,
-            ..
-        } = &p.stack
-        else {
-            panic!("project_w4a4: an NVFP4 projection only");
-        };
-        let e = self.experts;
-        fp4_linear_grouped_planes_launch_as::<f32, cubecl::cuda::CudaRuntime>(
-            client,
-            true,
-            codes,
-            scales,
-            (wc, e * p.n * p.k / 2),
-            (ws, e * p.n * p.k / GROUP),
-            &plan.blk,
-            off,
-            scale2,
-            e,
-            plan.max_tiles * MTILE,
-            p.k,
-            p.n,
-        )
-    }
-}
-
-/// `out[r] = w[r] * alpha[r]` over `m` f32 rows.
-#[cube(launch_unchecked)]
-fn scale_rows_kernel(w: &Array<f32>, alpha: &Array<f32>, out: &mut Array<f32>, m: u32) {
-    let p = ABSOLUTE_POS as u32;
-    if p < m {
-        out[p as usize] = w[p as usize] * alpha[p as usize];
-    }
-}
-
-fn scale_rows(client: &Client, w: &Handle, alpha: &Handle, m: usize) -> Handle {
-    let out = client.empty(m * 4);
-    unsafe {
-        scale_rows_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
-            client,
-            CubeCount::new_1d(m.div_ceil(CUBE as usize) as u32),
-            CubeDim::new_1d(CUBE),
-            ArrayArg::from_raw_parts(w.clone(), m),
-            ArrayArg::from_raw_parts(alpha.clone(), m),
-            ArrayArg::from_raw_parts(out.clone(), m),
-            m as u32,
-        );
-    }
-    out
 }
 
 /// One NVFP4 projection's planes, permuted on the device from row order into
@@ -1023,15 +1120,11 @@ pub(super) fn nvfp4_proj(
     let experts = scale2.len();
     assert_eq!(codes.len(), experts * n * k / 2);
     assert_eq!(scales.len(), experts * n * k / GROUP);
-    let off: Vec<u64> = (0..experts)
-        .flat_map(|e| [(e * n * k / 2) as u64, (e * n * k / GROUP) as u64])
-        .collect();
     Proj {
         stack: Stack::Nvfp4 {
             codes: fragment_ordered(client, codes, experts, n, k, 8),
             scales: fragment_ordered(client, scales, experts, n, k, 64),
             scale2: client.create_from_slice(f32::as_bytes(&scale2)),
-            off: client.create_from_slice(u64::as_bytes(&off)),
         },
         n,
         k,
@@ -2093,5 +2186,594 @@ mod tests {
         assert_eq!(max_tiles(1, 8, 128), 8);
         assert_eq!(max_tiles(4096, 8, 128), (32768 + 15 * 128) / 16);
         assert_eq!(max_tiles(2, 8, 128), 16);
+        assert_eq!(max_blocks(1, 8, 128, 1), 8);
+        assert_eq!(max_blocks(40, 8, 128, 4), 131);
+        assert_eq!(max_blocks(4096, 8, 128, 4), 638);
+    }
+
+    fn unfused_nvfp4(b: &Bank, x: &Tensor<Bk, 2>, route: &Route) -> Vec<f32> {
+        use crate::models::inkling::moegroup::fp4_linear_grouped_planes_launch_as;
+        let [rows, h] = x.dims();
+        let client = client_of(x);
+        let plan = b.plan_with_m_run(&client, route, &fault_cell(&dev()), None, 1);
+        let m = plan.max_tiles * MTILE;
+        let (xh, dt) = handle_of_any(x.clone());
+        let a = match dt {
+            burn::tensor::DType::F32 => {
+                gather_grouped_bf16(&client, &xh, &plan.row_src, rows, m, h)
+            }
+            burn::tensor::DType::BF16 => {
+                gather_grouped_bf16_from_bf16(&client, &xh, &plan.row_src, rows, m, h)
+            }
+            _ => unreachable!(),
+        };
+        let (ac, asc, alpha) = quantize_nvfp4_46_bf16(&client, &a, m, h);
+        let proj = |p: &Proj, codes: &Handle, scales: &Handle| {
+            let Stack::Nvfp4 {
+                codes: wc,
+                scales: ws,
+                scale2,
+            } = &p.stack
+            else {
+                unreachable!()
+            };
+            let off: Vec<u64> = (0..b.experts)
+                .flat_map(|e| [(e * p.n * p.k / 2) as u64, (e * p.n * p.k / GROUP) as u64])
+                .collect();
+            let off_h = client.create_from_slice(u64::as_bytes(&off));
+            fp4_linear_grouped_planes_launch_as::<f32, cubecl::cuda::CudaRuntime>(
+                &client,
+                true,
+                codes,
+                scales,
+                (wc, b.experts * p.n * p.k / 2),
+                (ws, b.experts * p.n * p.k / GROUP),
+                &plan.blk,
+                &off_h,
+                scale2,
+                b.experts,
+                m,
+                p.k,
+                p.n,
+            )
+        };
+        let g = proj(&b.gate, &ac, &asc);
+        let u = proj(&b.up, &ac, &asc);
+        let s = client.empty(m * b.inter * 2);
+        b.swiglu::<f32>(&client, g, u, Some(&alpha), &plan, &s);
+        let (sc, ssc, alpha2) = quantize_nvfp4_46_bf16(&client, &s, m, b.inter);
+        let y = proj(&b.down, &sc, &ssc);
+        let out = scatter_weighted_scaled(
+            &client,
+            &y,
+            &plan.row_w,
+            &alpha2,
+            &plan.tok_rows,
+            &plan.tok_cnt,
+            m,
+            rows,
+            h,
+            b.top_k,
+        );
+        f32s_of(&client, &out)
+    }
+
+    fn mxfp8_native_bank(d: &Dims, seed: u64) -> Option<Bank> {
+        let client = client_of(&Tensor::<Bk, 1>::zeros([1], &dev()));
+        if !super::super::mxfp8::native_supported(&client) {
+            return None;
+        }
+        let mut r = Rng(seed);
+        let (e, h, i) = (d.experts, d.hidden, d.inter);
+        let mut proj = |n: usize, k: usize| -> Proj {
+            let codes: Vec<u8> = (0..e * n * k)
+                .map(|_| {
+                    let sign = (r.byte() & 1) << 7;
+                    let mag = 0x20 + (r.byte() % 0x38);
+                    sign | mag
+                })
+                .collect();
+            let scales: Vec<u8> = (0..e * n * k / 32).map(|_| 122 + (r.byte() % 7)).collect();
+            super::super::mxfp8::bind(&client, &codes, &scales, e, n, k, 0, 1, true).unwrap()
+        };
+        let projs = [proj(i, h), proj(i, h), proj(h, i)];
+        let router = Bf16W {
+            h: client.create_from_slice(&bf16_bytes(&mut r, e * h, 0.05)),
+            n: e,
+            k: h,
+            align: 16,
+        };
+        let bias: Vec<f32> = (0..e).map(|_| r.f(0.02)).collect();
+        Some(Bank::new(
+            &client,
+            router,
+            bias,
+            projs,
+            d.top_k,
+            d.route_scale,
+            d.gate_softcap,
+            d.up_softcap,
+        ))
+    }
+
+    #[test]
+    fn fused_multitile_nvfp4_and_mxfp8_match_unfused() {
+        for (e, rows) in [(16, 64), (128, 40), (128, 1)] {
+            let d = dims(2304, 1152, e, 8);
+            let b = bank(&d, true, 0x9001 + e as u64 + rows as u64);
+            let xs = x(rows, d.hidden, 0x9100 + rows as u64);
+            let route = b.route(&xs);
+            let ref_out = unfused_nvfp4(&b, &xs, &route);
+            let client = b.client();
+            for m_run in [1usize, 2, 4] {
+                let cell = fault_cell(&dev());
+                let plan = b.plan_with_m_run(&client, &route, &cell, None, m_run);
+                let got = host(b.execute_plan(&xs, client.clone(), plan));
+                assert_eq!(read_fault(&cell), None);
+                let diff_bits = ref_out
+                    .iter()
+                    .zip(&got)
+                    .filter(|(p, q)| p.to_bits() != q.to_bits())
+                    .count();
+                let worst = worst_row(&got, &ref_out, d.hidden);
+                eprintln!(
+                    "NVFP4 fused E={e} rows={rows} m_run={m_run}: diff_bits={diff_bits}/{}, worst_rel={worst:.3e}",
+                    ref_out.len()
+                );
+                assert_eq!(
+                    diff_bits, 0,
+                    "NVFP4 fused E={e} rows={rows} m_run={m_run}: {diff_bits} elements differ from unfused"
+                );
+            }
+        }
+
+        // Native MXFP8: multi-tile invariance (m_run=1 vs m_run=2 vs m_run=4 bit-exact)
+        // and tight agreement with unfused scaled_project + swiglu::<bf16>.
+        let d = dims(2304, 1152, 16, 8);
+        if let Some(b) = mxfp8_native_bank(&d, 0x8855) {
+            use crate::models::inkling::fp4quant::pack_mxfp8;
+            let rows = 64;
+            let xs = x(rows, d.hidden, 0x8866);
+            let route = b.route(&xs);
+            let client = b.client();
+            let p1 = b.plan_with_m_run(&client, &route, &fault_cell(&dev()), None, 1);
+            let m = p1.max_tiles * MTILE;
+            let (xh, _) = handle_of_any(xs.clone());
+            let a = gather_grouped_bf16(&client, &xh, &p1.row_src, rows, m, d.hidden);
+            let aq = pack_mxfp8(&client, &a, m, d.hidden);
+            let (
+                Stack::Mxfp8 {
+                    codes: gc,
+                    scales: gs,
+                    ..
+                },
+                Stack::Mxfp8 {
+                    codes: uc,
+                    scales: us,
+                    ..
+                },
+                Stack::Mxfp8 {
+                    codes: dc,
+                    scales: ds,
+                    ..
+                },
+            ) = (&b.gate.stack, &b.up.stack, &b.down.stack)
+            else {
+                unreachable!()
+            };
+            let g = super::super::mxfp8::scaled_project(
+                &client, &aq, gc, gs, &p1.blk, m, d.inter, d.hidden,
+            );
+            let u = super::super::mxfp8::scaled_project(
+                &client, &aq, uc, us, &p1.blk, m, d.inter, d.hidden,
+            );
+            let s = client.empty(m * d.inter * 2);
+            b.swiglu::<bf16>(&client, g, u, None, &p1, &s);
+            let sq = pack_mxfp8(&client, &s, m, d.inter);
+            let y = super::super::mxfp8::scaled_project(
+                &client, &sq, dc, ds, &p1.blk, m, d.hidden, d.inter,
+            );
+            let unfused = f32s_of(
+                &client,
+                &scatter_weighted_bf16(
+                    &client,
+                    &y,
+                    &p1.row_w,
+                    &p1.tok_rows,
+                    &p1.tok_cnt,
+                    m,
+                    rows,
+                    d.hidden,
+                    d.top_k,
+                ),
+            );
+            let out1 = host(b.execute_plan(&xs, client.clone(), p1));
+            let worst_vs_unfused = worst_row(&out1, &unfused, d.hidden);
+            eprintln!(
+                "MXFP8 native fused vs unfused (f32 vs bf16 pre-SwiGLU): worst_rel={worst_vs_unfused:.3e}"
+            );
+            assert!(
+                worst_vs_unfused < 1e-2,
+                "MXFP8 fused vs unfused diverged: {worst_vs_unfused}"
+            );
+            for m_run in [2usize, 4] {
+                let pm = b.plan_with_m_run(&client, &route, &fault_cell(&dev()), None, m_run);
+                let outm = host(b.execute_plan(&xs, client.clone(), pm));
+                let diff_bits = out1
+                    .iter()
+                    .zip(&outm)
+                    .filter(|(p, q)| p.to_bits() != q.to_bits())
+                    .count();
+                eprintln!(
+                    "MXFP8 native m_run={m_run} vs m_run=1: diff_bits={diff_bits}/{}",
+                    out1.len()
+                );
+                assert_eq!(diff_bits, 0, "MXFP8 m_run={m_run} differs from m_run=1");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn cold_dram_moe_sweep() {
+        use std::time::Instant;
+        let d = dims(2304, 1152, 128, 8);
+        // Two independent 128-expert NVFP4 banks (~1.15 GB total >> 24 MB L2)
+        // alternated across timed iterations for true cold-DRAM measurements.
+        let banks = [bank(&d, true, 0x1001), bank(&d, true, 0x1002)];
+        let client = banks[0].client();
+        let sync = || {
+            let _ = client.read_one(u32s(&client, &[0]));
+        };
+
+        let make_skewed_route = |b: &Bank, xs: &Tensor<Bk, 2>, skewed: bool| -> Route {
+            let r = b.route(xs);
+            if !skewed {
+                return r;
+            }
+            let [rows, _] = xs.dims();
+            let mut logits = r.logits();
+            for row in 0..rows {
+                // Bias 16 hot experts strongly so image40 gets realistic 2-3 tile experts.
+                for e in 0..16 {
+                    logits[row * d.experts + e] += 6.0;
+                }
+            }
+            let lh = client.create_from_slice(f32::as_bytes(&logits));
+            let topk = router_topk_launch(
+                &client,
+                &lh,
+                &b.bias,
+                rows,
+                d.experts,
+                d.experts,
+                0,
+                d.top_k,
+                b.route_scale,
+            );
+            Route {
+                logits: r.logits,
+                topk,
+                rows,
+                top_k: d.top_k,
+            }
+        };
+
+        eprintln!("=== NVFP4 Cold-DRAM MoE Sweep (H=2304, I=1152, E=128, K=8) ===");
+        for (label, rows, skewed, reps) in [
+            ("decode_r1", 1usize, false, 16usize),
+            ("image40_unif", 40, false, 12),
+            ("image40_skew", 40, true, 12),
+            ("prefill_r256", 256, false, 8),
+            ("prefill_r1024", 1024, false, 4),
+        ] {
+            let xs = x(rows, d.hidden, 0x2000 + rows as u64);
+            let routes = [
+                make_skewed_route(&banks[0], &xs, skewed),
+                make_skewed_route(&banks[1], &xs, skewed),
+            ];
+            let cell = fault_cell(&dev());
+
+            // Warmup & time unfused baseline
+            let _ = unfused_nvfp4(&banks[0], &xs, &routes[0]);
+            sync();
+            let mut times_unfused = Vec::with_capacity(reps);
+            for rep in 0..reps {
+                let bi = rep & 1;
+                sync();
+                let t0 = Instant::now();
+                let _ = unfused_nvfp4(&banks[bi], &xs, &routes[bi]);
+                sync();
+                times_unfused.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            times_unfused.sort_by(f64::total_cmp);
+            let med_unfused = times_unfused[reps / 2];
+
+            let mut row_line = format!("{label:14}: unfused={med_unfused:7.3} ms");
+            for m_run in [1usize, 2, 4] {
+                let p0 = banks[0].plan_with_m_run(&client, &routes[0], &cell, None, m_run);
+                let _ = banks[0].execute_plan(&xs, client.clone(), p0);
+                sync();
+                let mut times = Vec::with_capacity(reps);
+                for rep in 0..reps {
+                    let bi = rep & 1;
+                    let p = banks[bi].plan_with_m_run(&client, &routes[bi], &cell, None, m_run);
+                    sync();
+                    let t0 = Instant::now();
+                    let _ = banks[bi].execute_plan(&xs, client.clone(), p);
+                    sync();
+                    times.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                times.sort_by(f64::total_cmp);
+                let med = times[reps / 2];
+                row_line.push_str(&format!(
+                    " | m{m_run}={med:7.3} ms ({:+.1}%)",
+                    (med - med_unfused) / med_unfused * 100.0
+                ));
+            }
+            eprintln!("{row_line}");
+        }
+
+        // Kernel config sweep on image40_skew + decode_r1
+        for (label, rows, skewed, m_run) in [
+            ("decode_r1", 1usize, false, 1usize),
+            ("image40_skew", 40, true, 4),
+            ("image40_unif", 40, false, 4),
+            ("prefill_r256", 256, false, 4),
+        ] {
+            let xs = x(rows, d.hidden, 0x3000 + rows as u64);
+            let routes = [
+                make_skewed_route(&banks[0], &xs, skewed),
+                make_skewed_route(&banks[1], &xs, skewed),
+            ];
+            let cell = fault_cell(&dev());
+            let plans = [
+                banks[0].plan_with_m_run(&client, &routes[0], &cell, None, m_run),
+                banks[1].plan_with_m_run(&client, &routes[1], &cell, None, m_run),
+            ];
+            let m = plans[0].max_tiles * MTILE;
+            let (xh, _) = handle_of_any(xs.clone());
+            let a0 = gather_quantize_nvfp4_46_f32(
+                &client,
+                &xh,
+                &plans[0].tile_slot,
+                &plans[0].row_src,
+                rows,
+                m,
+                d.hidden,
+            );
+            let a1 = gather_quantize_nvfp4_46_f32(
+                &client,
+                &xh,
+                &plans[1].tile_slot,
+                &plans[1].row_src,
+                rows,
+                m,
+                d.hidden,
+            );
+            let aq = [&a0, &a1];
+            eprintln!(
+                "--- {label} (m_run={m_run}, max_blocks={}) gate_up_swiglu planes_n ---",
+                plans[0].blk.blocks
+            );
+            for planes_n in [1usize, 2, 4] {
+                let mut ts = Vec::new();
+                for rep in 0..10 {
+                    let bi = rep & 1;
+                    let (
+                        Stack::Nvfp4 {
+                            codes: gc,
+                            scales: gs,
+                            scale2: gs2,
+                        },
+                        Stack::Nvfp4 {
+                            codes: uc,
+                            scales: us,
+                            scale2: us2,
+                        },
+                    ) = (&banks[bi].gate.stack, &banks[bi].up.stack)
+                    else {
+                        unreachable!()
+                    };
+                    sync();
+                    let t0 = Instant::now();
+                    let _ = super::super::nvfp4::gate_up_swiglu_with_planes(
+                        &client,
+                        &aq[bi].0,
+                        &aq[bi].1,
+                        &aq[bi].2,
+                        (gc, gs, gs2),
+                        (uc, us, us2),
+                        &plans[bi].blk,
+                        d.experts,
+                        m,
+                        d.hidden,
+                        d.inter,
+                        d.gate_softcap,
+                        d.up_softcap,
+                        planes_n,
+                    );
+                    sync();
+                    ts.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                ts.sort_by(f64::total_cmp);
+                eprintln!("  gate_up_swiglu planes_n={planes_n}: {:.3} ms", ts[5]);
+            }
+            let s0 = super::super::nvfp4::gate_up_swiglu(
+                &client,
+                &a0.0,
+                &a0.1,
+                &a0.2,
+                match &banks[0].gate.stack {
+                    Stack::Nvfp4 {
+                        codes,
+                        scales,
+                        scale2,
+                    } => (codes, scales, scale2),
+                    _ => unreachable!(),
+                },
+                match &banks[0].up.stack {
+                    Stack::Nvfp4 {
+                        codes,
+                        scales,
+                        scale2,
+                    } => (codes, scales, scale2),
+                    _ => unreachable!(),
+                },
+                &plans[0].blk,
+                d.experts,
+                m,
+                d.hidden,
+                d.inter,
+                d.gate_softcap,
+                d.up_softcap,
+            );
+            let sq0 = quantize_nvfp4_46_active_bf16(
+                &client,
+                &s0,
+                &plans[0].tile_slot,
+                &plans[0].row_src,
+                m,
+                d.inter,
+            );
+            let sq1 = quantize_nvfp4_46_active_bf16(
+                &client,
+                &s0,
+                &plans[1].tile_slot,
+                &plans[1].row_src,
+                m,
+                d.inter,
+            );
+            let sq = [&sq0, &sq1];
+            eprintln!("--- {label} down_project (nrep, planes_n) ---");
+            for (nrep, planes_n) in [(1usize, 4usize), (2, 4), (2, 2), (1, 2)] {
+                let mut ts = Vec::new();
+                for rep in 0..10 {
+                    let bi = rep & 1;
+                    let Stack::Nvfp4 {
+                        codes: dc,
+                        scales: ds,
+                        scale2: ds2,
+                    } = &banks[bi].down.stack
+                    else {
+                        unreachable!()
+                    };
+                    sync();
+                    let t0 = Instant::now();
+                    let _ = super::super::nvfp4::down_project_cfg::<f32>(
+                        &client,
+                        &sq[bi].0,
+                        &sq[bi].1,
+                        dc,
+                        ds,
+                        ds2,
+                        &plans[bi].blk,
+                        d.experts,
+                        m,
+                        d.inter,
+                        d.hidden,
+                        nrep,
+                        planes_n,
+                    );
+                    sync();
+                    ts.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                ts.sort_by(f64::total_cmp);
+                eprintln!("  down nrep={nrep} planes_n={planes_n}: {:.3} ms", ts[5]);
+            }
+        }
+
+        // Native MXFP8 sweep (single 128-expert bank ~1.02 GB >> 24 MB L2)
+        drop(banks);
+        if let Some(mb) = mxfp8_native_bank(&d, 0x5555) {
+            use crate::models::inkling::fp4quant::pack_mxfp8;
+            eprintln!("=== MXFP8 Native Cold-DRAM MoE Sweep (H=2304, I=1152, E=128, K=8) ===");
+            let (
+                Stack::Mxfp8 {
+                    codes: gc,
+                    scales: gs,
+                    ..
+                },
+                Stack::Mxfp8 {
+                    codes: uc,
+                    scales: us,
+                    ..
+                },
+                Stack::Mxfp8 {
+                    codes: dc,
+                    scales: ds,
+                    ..
+                },
+            ) = (&mb.gate.stack, &mb.up.stack, &mb.down.stack)
+            else {
+                unreachable!()
+            };
+            for (label, rows, skewed, reps) in [
+                ("decode_r1", 1usize, false, 12usize),
+                ("image40_unif", 40, false, 8),
+                ("image40_skew", 40, true, 8),
+                ("prefill_r256", 256, false, 6),
+            ] {
+                let xs = x(rows, d.hidden, 0x6000 + rows as u64);
+                let route = make_skewed_route(&mb, &xs, skewed);
+                let cell = fault_cell(&dev());
+                let p1 = mb.plan_with_m_run(&client, &route, &cell, None, 1);
+                let m = p1.max_tiles * MTILE;
+                let (xh, _) = handle_of_any(xs.clone());
+                let mut t_unfused = Vec::new();
+                for _ in 0..reps {
+                    sync();
+                    let t0 = Instant::now();
+                    let a = gather_grouped_bf16(&client, &xh, &p1.row_src, rows, m, d.hidden);
+                    let aq = pack_mxfp8(&client, &a, m, d.hidden);
+                    let g = super::super::mxfp8::scaled_project(
+                        &client, &aq, gc, gs, &p1.blk, m, d.inter, d.hidden,
+                    );
+                    let u = super::super::mxfp8::scaled_project(
+                        &client, &aq, uc, us, &p1.blk, m, d.inter, d.hidden,
+                    );
+                    let s = client.empty(m * d.inter * 2);
+                    mb.swiglu::<bf16>(&client, g, u, None, &p1, &s);
+                    let sq = pack_mxfp8(&client, &s, m, d.inter);
+                    let y = super::super::mxfp8::scaled_project(
+                        &client, &sq, dc, ds, &p1.blk, m, d.hidden, d.inter,
+                    );
+                    let _ = scatter_weighted_bf16(
+                        &client,
+                        &y,
+                        &p1.row_w,
+                        &p1.tok_rows,
+                        &p1.tok_cnt,
+                        m,
+                        rows,
+                        d.hidden,
+                        d.top_k,
+                    );
+                    sync();
+                    t_unfused.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                t_unfused.sort_by(f64::total_cmp);
+                let med_u = t_unfused[reps / 2];
+                let mut line = format!("{label:14}: unfused={med_u:7.3} ms");
+                for m_run in [1usize, 2, 4] {
+                    let mut ts = Vec::new();
+                    for _ in 0..reps {
+                        let p = mb.plan_with_m_run(&client, &route, &cell, None, m_run);
+                        sync();
+                        let t0 = Instant::now();
+                        let _ = mb.execute_plan(&xs, client.clone(), p);
+                        sync();
+                        ts.push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                    ts.sort_by(f64::total_cmp);
+                    let med = ts[reps / 2];
+                    line.push_str(&format!(
+                        " | m{m_run}={med:7.3} ms ({:+.1}%)",
+                        (med - med_u) / med_u * 100.0
+                    ));
+                }
+                eprintln!("{line}");
+            }
+        }
     }
 }

@@ -81,6 +81,8 @@ pub mod moe;
 #[cfg(feature = "inkling-cuda")]
 mod mxfp8;
 #[cfg(feature = "inkling-cuda")]
+mod nvfp4;
+#[cfg(feature = "inkling-cuda")]
 pub mod one_expert;
 pub mod pile;
 #[cfg(feature = "inkling-cuda")]
@@ -95,8 +97,8 @@ pub mod session;
 pub mod sliding;
 #[cfg(feature = "inkling-cuda")]
 pub mod vision;
+pub mod vision_input;
 #[cfg(feature = "inkling-cuda")]
 mod visit_rows;
-pub mod vision_input;
 
 pub use config::{Family, Inkling2LoopConfig, family_of, family_of_str};
