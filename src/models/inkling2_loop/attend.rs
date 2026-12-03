@@ -1606,6 +1606,169 @@ mod tests {
             ],
         );
     }
+
+    #[test]
+    fn splitk_matches_single_slot_across_edge_cases() {
+        let dev = Dev::default();
+        let client = client_of(&Tensor::<Bk, 1>::zeros([1], &dev));
+        let heads = 24usize;
+        let kv_heads = 8usize;
+        let head_dim = 128usize;
+        let eff = 1024usize;
+        let kvd = kv_heads * head_dim;
+        let scale = (head_dim as f32).powf(-0.5);
+
+        let cases: &[(&str, usize, usize, Option<usize>, bool)] = &[
+            ("nq40-p0-full", 40, 0, None, false),
+            ("nq40-p1000-full", 40, 1000, None, false),
+            ("nq40-p4096-full", 40, 4096, None, false),
+            ("nq40-p2040-slide-short-run0", 40, 2040, Some(1024), false),
+            (
+                "nq128-p2000-slide-empty-qt1-run0",
+                128,
+                2000,
+                Some(1024),
+                false,
+            ),
+            ("nq40-p1000-empty-run0", 40, 1000, None, true),
+            ("nq1024-p2048-carry-fallback", 1024, 2048, None, false),
+        ];
+
+        for &(name, nq, prior, window, prepend_empty_run) in cases {
+            let mut kv = Kv::new(KEY_TILE);
+            let total = prior + nq;
+            let mut filled = 0;
+            while filled < total {
+                let take = (total - filled).min(KEY_TILE);
+                let k = Tensor::<Bk, 2>::random(
+                    [take, kvd],
+                    burn::tensor::Distribution::Normal(0.0, 0.5),
+                    &dev,
+                );
+                let v = Tensor::<Bk, 2>::random(
+                    [take, kvd],
+                    burn::tensor::Distribution::Normal(0.0, 0.5),
+                    &dev,
+                );
+                kv.append(k, v);
+                filled += take;
+            }
+            if let Some(w) = window {
+                kv.evict_before((prior + 1).saturating_sub(w));
+            }
+            let held = held_segments(&kv);
+            let mut runs = visible_runs(&held, window, prior, nq);
+            let empty_k_v = if prepend_empty_run {
+                let k = Tensor::<Bk, 2>::zeros([16, kvd], &dev).cast(DType::BF16);
+                let v = Tensor::<Bk, 2>::zeros([16, kvd], &dev).cast(DType::BF16);
+                let (kh, _) = handle_of_any(k);
+                let (vh, _) = handle_of_any(v);
+                Some((kh, vh))
+            } else {
+                None
+            };
+            if let Some((ref kh, ref vh)) = empty_k_v {
+                // Run 0 placed past the last query so every query tile sees 0 keys.
+                runs.insert(
+                    0,
+                    flash::KeyRun {
+                        k: kh,
+                        v: vh,
+                        k_scales: None,
+                        v_scales: None,
+                        rows: 16,
+                        lo: 0,
+                        hi: 16,
+                        base: prior + nq + 100,
+                        row0: 0,
+                    },
+                );
+            }
+            let q = Tensor::<Bk, 2>::random(
+                [nq, heads * head_dim],
+                burn::tensor::Distribution::Normal(0.0, 1.0),
+                &dev,
+            )
+            .cast(DType::BF16);
+            let rel = Tensor::<Bk, 2>::random(
+                [nq * heads, eff],
+                burn::tensor::Distribution::Normal(0.0, 0.2),
+                &dev,
+            );
+            let sinks = Tensor::<Bk, 2>::random(
+                [nq, heads],
+                burn::tensor::Distribution::Normal(0.0, 1.0),
+                &dev,
+            );
+            let (q_h, _) = handle_of_any(q);
+            let rel_h = handle_of(rel);
+            let sink_h = handle_of(sinks);
+
+            let base_h = attend_mma::attend_mma_launch_with(
+                &client,
+                &q_h,
+                &runs,
+                &rel_h,
+                &sink_h,
+                nq,
+                prior,
+                heads,
+                kv_heads,
+                head_dim,
+                eff,
+                window,
+                scale,
+                1,
+                64,
+                64 * 1024 * 1024,
+            );
+            let base: Vec<f32> =
+                tensor_of(client.clone(), dev.clone(), base_h, nq, heads * head_dim)
+                    .into_data()
+                    .convert::<f32>()
+                    .to_vec()
+                    .expect("f32");
+
+            let split_h = attend_mma::attend_mma_launch(
+                &client, &q_h, &runs, &rel_h, &sink_h, nq, prior, heads, kv_heads, head_dim, eff,
+                window, scale,
+            );
+            let split: Vec<f32> =
+                tensor_of(client.clone(), dev.clone(), split_h, nq, heads * head_dim)
+                    .into_data()
+                    .convert::<f32>()
+                    .to_vec()
+                    .expect("f32");
+
+            assert!(
+                split.iter().all(|x| x.is_finite()),
+                "{name}: non-finite output in split-k"
+            );
+            let max_diff = base
+                .iter()
+                .zip(&split)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            println!(
+                "PARITY case={name:<34} runs={} max_diff={max_diff:.3e}",
+                runs.len()
+            );
+            if nq >= 1024 {
+                assert_eq!(
+                    max_diff, 0.0,
+                    "{name}: long prefill must stay on 1-slot carry"
+                );
+            } else {
+                // Each split keeps a tighter local running maximum `m_new` before
+                // casting `P = exp(s - m_new)` to BF16 (7-bit mantissa, ~3.9e-3 ULP),
+                // so per-split outputs differ from 1-slot carry by ~1e-4..2e-3.
+                assert!(
+                    max_diff <= 5e-3,
+                    "{name}: split-k diverged from 1-slot carry: max_diff={max_diff:.3e}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1706,6 +1869,178 @@ mod cost {
                 chunk * 1e3 / (4 * n / KEY_TILE - 6) as f64,
                 step * 1e3,
                 n / KEY_TILE
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn splitk_target_sweep() {
+        use burn::tensor::backend::Backend;
+        let dev = Dev::default();
+        let client = client_of(&Tensor::<Bk, 1>::zeros([1], &dev));
+        let heads = 24usize;
+        let kv_heads = 8usize;
+        let head_dim = 128usize;
+        let eff = 1024usize;
+        let kvd = kv_heads * head_dim;
+        let scale = (head_dim as f32).powf(-0.5);
+        let configs: &[(&str, usize, usize)] = &[
+            ("base-carry", 1, 64),
+            ("t24-m64", 24, 64),
+            ("t48-m64", 48, 64),
+            ("t64-m64", 64, 64),
+            ("t96-m64", 96, 64),
+            ("t128-m64", 128, 64),
+            ("t48-m128", 48, 128),
+            ("t96-m128", 96, 128),
+            ("t128-m128", 128, 128),
+        ];
+        let cases: &[(&str, usize, usize, Option<usize>)] = &[
+            ("nq40-p0-full", 40, 0, None),
+            ("nq40-p1000-slide", 40, 1000, Some(1024)),
+            ("nq40-p1000-full", 40, 1000, None),
+            ("nq40-p4096-slide", 40, 4096, Some(1024)),
+            ("nq40-p4096-full", 40, 4096, None),
+            ("nq40-p8192-full", 40, 8192, None),
+            ("nq40-p32768-full", 40, 32768, None),
+            ("nq128-p4096-full", 128, 4096, None),
+            ("nq1024-p4096-full", 1024, 4096, None),
+        ];
+        let mut results: std::collections::BTreeMap<(String, String), f64> =
+            std::collections::BTreeMap::new();
+        for &(cname, nq, prior, window) in cases {
+            let mut kv = Kv::new(KEY_TILE);
+            let total = prior + nq;
+            let mut filled = 0;
+            while filled < total {
+                let take = (total - filled).min(KEY_TILE);
+                let k = Tensor::<Bk, 2>::random(
+                    [take, kvd],
+                    burn::tensor::Distribution::Normal(0.0, 0.5),
+                    &dev,
+                );
+                let v = Tensor::<Bk, 2>::random(
+                    [take, kvd],
+                    burn::tensor::Distribution::Normal(0.0, 0.5),
+                    &dev,
+                );
+                kv.append(k, v);
+                filled += take;
+            }
+            if let Some(w) = window {
+                kv.evict_before((prior + 1).saturating_sub(w));
+            }
+            let held = held_segments(&kv);
+            let runs = visible_runs(&held, window, prior, nq);
+            let q = Tensor::<Bk, 2>::random(
+                [nq, heads * head_dim],
+                burn::tensor::Distribution::Normal(0.0, 1.0),
+                &dev,
+            )
+            .cast(DType::BF16);
+            let rel = Tensor::<Bk, 2>::random(
+                [nq * heads, eff],
+                burn::tensor::Distribution::Normal(0.0, 0.2),
+                &dev,
+            );
+            let sinks = Tensor::<Bk, 2>::zeros([nq, heads], &dev);
+            let (q_h, _) = handle_of_any(q);
+            let rel_h = handle_of(rel);
+            let sink_h = handle_of(sinks);
+
+            let mut baseline_out: Option<Vec<f32>> = None;
+            let reps = if nq >= 1024 || prior >= 32768 { 15 } else { 40 };
+            for &(label, target, min_k) in configs {
+                let mut sample_out: Option<Vec<f32>> = None;
+                for w in 0..5 {
+                    let out_h = attend_mma::attend_mma_launch_with(
+                        &client,
+                        &q_h,
+                        &runs,
+                        &rel_h,
+                        &sink_h,
+                        nq,
+                        prior,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        eff,
+                        window,
+                        scale,
+                        target,
+                        min_k,
+                        64 * 1024 * 1024,
+                    );
+                    if w == 0 {
+                        let t = tensor_of(client.clone(), dev.clone(), out_h, nq, heads * head_dim);
+                        sample_out = Some(t.into_data().convert::<f32>().to_vec().expect("f32"));
+                    }
+                }
+                <Bk as Backend>::sync(&dev).expect("sync");
+                let sample = sample_out.unwrap();
+                let max_diff = match &baseline_out {
+                    None => {
+                        baseline_out = Some(sample);
+                        0.0f32
+                    }
+                    Some(base) => base
+                        .iter()
+                        .zip(&sample)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max),
+                };
+                let mut times_us = Vec::with_capacity(reps);
+                for _ in 0..reps {
+                    <Bk as Backend>::sync(&dev).expect("sync");
+                    let t0 = Instant::now();
+                    let _out = attend_mma::attend_mma_launch_with(
+                        &client,
+                        &q_h,
+                        &runs,
+                        &rel_h,
+                        &sink_h,
+                        nq,
+                        prior,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        eff,
+                        window,
+                        scale,
+                        target,
+                        min_k,
+                        64 * 1024 * 1024,
+                    );
+                    <Bk as Backend>::sync(&dev).expect("sync");
+                    times_us.push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+                times_us.sort_by(f64::total_cmp);
+                let med = times_us[times_us.len() / 2];
+                let min_t = times_us[0];
+                results.insert((cname.to_string(), label.to_string()), med);
+                println!(
+                    "SWEEP case={cname:<18} cfg={label:<10} runs={} med_us={med:8.1} min_us={min_t:8.1} max_diff={max_diff:.3e}",
+                    runs.len()
+                );
+            }
+        }
+        println!("--- 48-visit P3 estimate (40*slide + 8*full, ms) ---");
+        for &(label, _, _) in configs {
+            let p1000 = (40.0 * results[&("nq40-p1000-slide".into(), label.into())]
+                + 8.0 * results[&("nq40-p1000-full".into(), label.into())])
+                / 1000.0;
+            let p4096 = (40.0 * results[&("nq40-p4096-slide".into(), label.into())]
+                + 8.0 * results[&("nq40-p4096-full".into(), label.into())])
+                / 1000.0;
+            let p8192 = (40.0 * results[&("nq40-p4096-slide".into(), label.into())]
+                + 8.0 * results[&("nq40-p8192-full".into(), label.into())])
+                / 1000.0;
+            let p32768 = (40.0 * results[&("nq40-p4096-slide".into(), label.into())]
+                + 8.0 * results[&("nq40-p32768-full".into(), label.into())])
+                / 1000.0;
+            println!(
+                "EST48 cfg={label:<10} p1000={p1000:6.3}ms p4096={p4096:6.3}ms p8192={p8192:6.3}ms p32768={p32768:6.3}ms"
             );
         }
     }

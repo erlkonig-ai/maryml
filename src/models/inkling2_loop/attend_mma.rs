@@ -15,19 +15,23 @@
 //!
 //! # Shape
 //!
-//! The grid is `(query tiles, KV heads)`. A cube is `groups * QB` planes; plane
-//! `w` owns head `kvh * groups + w % groups` and the sixteen queries `qt * bq +
-//! (w / groups) * 16 ..`, `bq = 16 * QB`. Masks and bias are per (query, key)
-//! cell.
+//! The grid is `(query tiles, KV heads, splits)`. A cube is `groups * QB`
+//! planes; plane `w` owns head `kvh * groups + w % groups` and the sixteen
+//! queries `qt * bq + (w / groups) * 16 ..`, `bq = 16 * QB`. Masks and bias
+//! are per (query, key) cell. When `query_tiles * kv_heads` underfills the
+//! GPU, each key segment's visible `NK`-key tiles are partitioned across
+//! `splits` along `CUBE_POS_Z`.
 //!
 //! # State
 //!
-//! `po` is `[nq, heads, head_dim]` (unnormalised `sum exp(s - m) v`) and `pml`
-//! `[nq, heads, 2]` (`m`, `l = sum exp(s - m)`), `flash_kernel`'s partial
-//! layout with one slot. The first launch of a block starts the recurrence;
-//! each later one reads it back, so the working memory does not grow with the
-//! number of key segments. [`flash::flash_combine_sinks_kernel`] normalises,
-//! with the sink in the denominator.
+//! `po` is `[slots, nq, heads, head_dim]` (unnormalised `sum exp(s - m) v`)
+//! and `pml` `[slots, nq, heads, 2]` (`m`, `l = sum exp(s - m)`),
+//! `flash_kernel`'s partial layout. The first segment starts the recurrence in
+//! all `slots` slots; each later segment carries into the same slots (using
+//! up to `slots` splits), so working memory and the final combine stay
+//! bounded by `slots` regardless of how many key segments the context spans.
+//! [`flash::flash_combine_sinks_kernel`] merges the `slots` partials and
+//! normalises with the sink in the denominator.
 //!
 //! # Precision
 //!
@@ -43,6 +47,15 @@ use crate::models::inkling::flash::{self, KeyRun, NEG_INF, PLANE};
 
 /// Keys per staged tile.
 const NK: usize = 64;
+/// Minimum `(query_tiles * kv_heads * splits)` cube count to aim for before
+/// stopping Split-K along keys. Swept on GB10 (48 SMs, 1 active cube/SM):
+/// 48 = 1 full wave gave ~3.0x speedup over 1-slot carry at `nq=40` across
+/// `prior=1000..32768` with half the scratch and combine slots of 96.
+const TARGET_MMA_CUBES: usize = 48;
+/// Fewest visible keys worth giving a Split-K partition (one `NK`-key tile).
+const MIN_MMA_KEYS_PER_SPLIT: usize = NK;
+/// Upper bound on Split-K partial output scratch (`po`).
+const MAX_SPLIT_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
 /// Sixteen-query fragments per head in a cube. A cube reads every key its
 /// queries can see, so more queries per cube read each key less often: two to
 /// four took a warm 4,096-token call's attention from 1.16 to 0.88 s at 32,768
@@ -95,6 +108,7 @@ fn attend_mma_kernel<N: Size>(
     eff: u32,
     window: u32,
     carry: u32,
+    splits: u32,
     #[comptime] heads: usize,
     #[comptime] kv_heads: usize,
     #[comptime] head_dim: usize,
@@ -104,6 +118,7 @@ fn attend_mma_kernel<N: Size>(
     let units = comptime!(heads / kv_heads * QB * PLANE as usize);
     let qt = CUBE_POS_X;
     let kvh = CUBE_POS_Y as usize;
+    let sp = CUBE_POS_Z;
     let u = UNIT_POS_X as usize;
     let lane = UNIT_POS_PLANE;
     let warp = (UNIT_POS_X / PLANE) as usize;
@@ -154,7 +169,35 @@ fn attend_mma_kernel<N: Size>(
     if hi < lo {
         hi = lo;
     }
-    let work = carry == 0u32 || lo < hi;
+    let mut s_lo = lo;
+    let mut s_hi = hi;
+    if splits > 1u32 {
+        let nk = comptime!(NK as u32);
+        let tiles = (hi - lo + nk - 1u32) / nk;
+        let base = tiles / splits;
+        let rem = tiles % splits;
+        let mut extra = sp;
+        let mut own = base;
+        if sp < rem {
+            own += 1u32;
+        } else {
+            extra = rem;
+        }
+        let start_tile = sp * base + extra;
+        let cand_lo = lo + start_tile * nk;
+        if cand_lo < hi {
+            s_lo = cand_lo;
+        } else {
+            s_lo = hi;
+        }
+        let cand_hi = s_lo + own * nk;
+        if cand_hi < hi {
+            s_hi = cand_hi;
+        } else {
+            s_hi = hi;
+        }
+    }
+    let work = carry == 0u32 || s_lo < s_hi;
 
     // --- Q as k16 A fragments, held for the whole launch ----------------------
     let mut qf = Array::<Vector<bf16, N>>::new(comptime!(k_steps * vc_a));
@@ -165,7 +208,7 @@ fn attend_mma_kernel<N: Size>(
             let (row, col) = def.position_of_nth(lane, (i * vs_a) as u32, MatrixIdent::A);
             let mut val = Vector::<bf16, N>::cast_from(0.0f32);
             let qrow = qp + row;
-            if qrow < nq && lo < hi {
+            if qrow < nq && s_lo < s_hi {
                 let at = qrow as usize * q_row_pairs
                     + head * head_pairs
                     + (kk * 16usize + col as usize) / 2usize;
@@ -183,10 +226,10 @@ fn attend_mma_kernel<N: Size>(
     for i in 0..vc_c {
         let (row, col) = def.position_of_nth(lane, (i * vs_c) as u32, MatrixIdent::Accumulator);
         let qrow = qp + row;
-        let cell = qrow * comptime!(heads as u32) + head as u32;
+        let cell = (sp * nq + qrow) * comptime!(heads as u32) + head as u32;
         let mut mi = f32::new(NEG_INF);
         let mut li = f32::new(0.0f32);
-        let resume = carry != 0u32 && qrow < nq && lo < hi;
+        let resume = carry != 0u32 && qrow < nq && s_lo < s_hi;
         if resume {
             mi = pml[(cell * 2u32) as usize];
             li = pml[(cell * 2u32 + 1u32) as usize];
@@ -213,9 +256,9 @@ fn attend_mma_kernel<N: Size>(
     let v_rounds =
         comptime!((NK / 2 * head_dim / 2).div_ceil(heads / kv_heads * QB * PLANE as usize));
 
-    let mut t = lo;
-    while t < hi {
-        // --- stage K [key][dim] and V^T [dim][key]; keys at or past `hi` are
+    let mut t = s_lo;
+    while t < s_hi {
+        // --- stage K [key][dim] and V^T [dim][key]; keys at or past `s_hi` are
         // zero and never read
         #[unroll]
         for r in 0..k_rounds {
@@ -225,7 +268,7 @@ fn attend_mma_kernel<N: Size>(
                 let dp = i % head_pairs;
                 let key = t + j as u32;
                 let mut val = Vector::<bf16, N>::cast_from(0.0f32);
-                if key < hi {
+                if key < s_hi {
                     val = k[key as usize * kv_row_pairs + kvh * head_pairs + dp];
                 }
                 sk[j * k_words + dp] = val;
@@ -242,10 +285,10 @@ fn attend_mma_kernel<N: Size>(
                 let key = t + (kp * 2usize) as u32;
                 let mut v0 = Vector::<bf16, N>::cast_from(0.0f32);
                 let mut v1 = Vector::<bf16, N>::cast_from(0.0f32);
-                if key < hi {
+                if key < s_hi {
                     v0 = v[key as usize * kv_row_pairs + kvh * head_pairs + dp];
                 }
-                if key + 1u32 < hi {
+                if key + 1u32 < s_hi {
                     v1 = v[(key + 1u32) as usize * kv_row_pairs + kvh * head_pairs + dp];
                 }
                 let mut w0 = Vector::<bf16, N>::empty();
@@ -313,7 +356,7 @@ fn attend_mma_kernel<N: Size>(
                 for e in 0..vs_c {
                     let key = t + (nt * 8usize + e) as u32 + col;
                     let key_abs = k0 + key;
-                    let mut vis = key < hi && qrow < nq && key_abs <= q_abs;
+                    let mut vis = key < s_hi && qrow < nq && key_abs <= q_abs;
                     if window > 0 && vis && q_abs - key_abs >= window {
                         vis = false;
                     }
@@ -416,7 +459,7 @@ fn attend_mma_kernel<N: Size>(
         let (row, col) = def.position_of_nth(lane, (i * vs_c) as u32, MatrixIdent::Accumulator);
         let qrow = qp + row;
         if work && qrow < nq {
-            let cell = qrow * comptime!(heads as u32) + head as u32;
+            let cell = (sp * nq + qrow) * comptime!(heads as u32) + head as u32;
             let base = cell * comptime!(head_dim as u32);
             #[unroll]
             for dt in 0..dim_tiles {
@@ -428,6 +471,53 @@ fn attend_mma_kernel<N: Size>(
             }
         }
     }
+}
+
+fn visible_span_bounds(
+    run_lo: usize,
+    run_hi: usize,
+    run_base: usize,
+    q0: usize,
+    nq: usize,
+    window: Option<usize>,
+) -> usize {
+    let q_hi = q0 + nq - 1;
+    let hi = run_hi.min((q_hi + 1).saturating_sub(run_base));
+    let lo = window
+        .filter(|&w| w > 0)
+        .map_or(0, |w| (q0 + 1).saturating_sub(w.saturating_add(run_base)));
+    hi.saturating_sub(lo.max(run_lo))
+}
+
+fn visible_span(run: &KeyRun<'_>, q0: usize, nq: usize, window: Option<usize>) -> usize {
+    visible_span_bounds(run.lo, run.hi, run.base, q0, nq, window)
+}
+
+/// Choose how many parallel key-split slots `attend_mma_launch` allocates.
+///
+/// Every key segment carries into the same `slots` partials (`carry = i > 0`),
+/// so scratch memory and the final combine stay bounded by `slots` regardless
+/// of how many KV segments the context spans.
+pub(crate) fn plan_slots_with(
+    max_vis_span: usize,
+    q_tiles: usize,
+    kv_heads: usize,
+    q_elems: usize,
+    target_cubes: usize,
+    min_keys_per_split: usize,
+    max_scratch_bytes: usize,
+) -> usize {
+    let base_cubes = q_tiles.saturating_mul(kv_heads);
+    if base_cubes == 0 || base_cubes >= target_cubes || min_keys_per_split == 0 || q_elems == 0 {
+        return 1;
+    }
+    let want = target_cubes.div_ceil(base_cubes);
+    let max_by_span = max_vis_span.div_ceil(min_keys_per_split).max(1);
+    let per_slot_bytes = q_elems.saturating_mul(core::mem::size_of::<f32>());
+    let max_by_scratch = (max_scratch_bytes / per_slot_bytes)
+        .min(u32::MAX as usize / q_elems)
+        .max(1);
+    want.min(max_by_span).min(max_by_scratch).max(1)
 }
 
 /// Attention of `nq` queries at absolute positions `q0 ..` over `runs`.
@@ -453,6 +543,45 @@ pub fn attend_mma_launch<R: Runtime>(
     window: Option<usize>,
     scaling: f32,
 ) -> Handle {
+    attend_mma_launch_with(
+        client,
+        q,
+        runs,
+        rel,
+        sinks,
+        nq,
+        q0,
+        heads,
+        kv_heads,
+        head_dim,
+        eff,
+        window,
+        scaling,
+        TARGET_MMA_CUBES,
+        MIN_MMA_KEYS_PER_SPLIT,
+        MAX_SPLIT_SCRATCH_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_mma_launch_with<R: Runtime>(
+    client: &ComputeClient<R>,
+    q: &Handle,
+    runs: &[KeyRun<'_>],
+    rel: &Handle,
+    sinks: &Handle,
+    nq: usize,
+    q0: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    eff: usize,
+    window: Option<usize>,
+    scaling: f32,
+    target_cubes: usize,
+    min_keys_per_split: usize,
+    max_scratch_bytes: usize,
+) -> Handle {
     assert!(
         nq > 0 && !runs.is_empty(),
         "attention of no queries or over no keys"
@@ -468,9 +597,25 @@ pub fn attend_mma_launch<R: Runtime>(
         q_elems <= u32::MAX as usize && rel_elems <= u32::MAX as usize,
         "{nq} queries are past the 32-bit index"
     );
-    let po = client.empty(q_elems * 4);
-    let pml = client.empty(nq * heads * 2 * 4);
-    let count = CubeCount::Static(nq.div_ceil(QB * 16) as u32, kv_heads as u32, 1);
+    let q_tiles = nq.div_ceil(QB * 16);
+    let max_span = runs
+        .iter()
+        .map(|run| visible_span(run, q0, nq, window))
+        .max()
+        .unwrap_or(0);
+    let slots = plan_slots_with(
+        max_span,
+        q_tiles,
+        kv_heads,
+        q_elems,
+        target_cubes,
+        min_keys_per_split,
+        max_scratch_bytes,
+    );
+    let po_elems = slots * q_elems;
+    let pml_elems = slots * nq * heads * 2;
+    let po = client.empty(po_elems * core::mem::size_of::<f32>());
+    let pml = client.empty(pml_elems * core::mem::size_of::<f32>());
     let dim = CubeDim::new_1d((heads / kv_heads * QB) as u32 * PLANE);
     for (i, run) in runs.iter().enumerate() {
         let kv_elems = run.rows * kv_heads * head_dim;
@@ -485,18 +630,33 @@ pub fn attend_mma_launch<R: Runtime>(
             kv_elems <= u32::MAX as usize && run.base + run.rows <= u32::MAX as usize,
             "key run {i} is past the 32-bit index"
         );
+        let span = visible_span(run, q0, nq, window);
+        if i > 0 && span == 0 {
+            continue;
+        }
+        let run_splits = if i == 0 {
+            // Run 0 initializes every slot (`carry == 0`) so later runs and
+            // `flash_combine_sinks_kernel` see `(0, NEG_INF, 0)` even for
+            // slots whose slice of run 0 is empty.
+            slots
+        } else if slots == 1 {
+            1
+        } else {
+            span.div_ceil(min_keys_per_split).clamp(1, slots)
+        };
+        let count = CubeCount::Static(q_tiles as u32, kv_heads as u32, run_splits as u32);
         unsafe {
             attend_mma_kernel::launch_unchecked::<R>(
                 client,
-                count.clone(),
+                count,
                 dim,
                 vs,
                 ArrayArg::from_raw_parts(q.clone(), q_elems),
                 ArrayArg::from_raw_parts(run.k.clone(), kv_elems),
                 ArrayArg::from_raw_parts(run.v.clone(), kv_elems),
                 ArrayArg::from_raw_parts(rel.clone(), rel_elems),
-                ArrayArg::from_raw_parts(po.clone(), q_elems),
-                ArrayArg::from_raw_parts(pml.clone(), nq * heads * 2),
+                ArrayArg::from_raw_parts(po.clone(), po_elems),
+                ArrayArg::from_raw_parts(pml.clone(), pml_elems),
                 scaling,
                 nq as u32,
                 q0 as u32,
@@ -505,27 +665,86 @@ pub fn attend_mma_launch<R: Runtime>(
                 eff as u32,
                 window.unwrap_or(0) as u32,
                 (i > 0) as u32,
+                run_splits as u32,
                 heads,
                 kv_heads,
                 head_dim,
             )
         };
     }
-    let out = client.empty(q_elems * 4);
+    let out = client.empty(q_elems * core::mem::size_of::<f32>());
     unsafe {
         flash::flash_combine_sinks_kernel::launch_unchecked::<R>(
             client,
             CubeCount::Static(nq as u32, heads as u32, 1),
             CubeDim::new_1d(head_dim as u32),
-            ArrayArg::from_raw_parts(po, q_elems),
-            ArrayArg::from_raw_parts(pml, nq * heads * 2),
+            ArrayArg::from_raw_parts(po, po_elems),
+            ArrayArg::from_raw_parts(pml, pml_elems),
             ArrayArg::from_raw_parts(sinks.clone(), nq * heads),
             ArrayArg::from_raw_parts(out.clone(), q_elems),
-            1u32,
+            slots as u32,
             nq as u32,
             heads as u32,
             head_dim as u32,
         )
     };
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_slots_bounds_and_fallbacks() {
+        let q_elems_40 = 40 * 24 * 128;
+        let q_elems_4096 = 4096 * 24 * 128;
+        let cap = 64 * 1024 * 1024;
+
+        // Long prefill already fills the GPU -> 1 slot, zero extra scratch.
+        assert_eq!(plan_slots_with(1024, 64, 8, q_elems_4096, 48, 64, cap), 1);
+        assert_eq!(
+            plan_slots_with(1024, 16, 8, 1024 * 24 * 128, 48, 64, cap),
+            1
+        );
+        assert_eq!(plan_slots_with(1024, 6, 8, 384 * 24 * 128, 48, 64, cap), 1);
+
+        // Short sequence (nq=40, prior=0) has only 1 key tile -> 1 slot.
+        assert_eq!(plan_slots_with(40, 1, 8, q_elems_40, 48, 64, cap), 1);
+        assert_eq!(plan_slots_with(0, 1, 8, q_elems_40, 48, 64, cap), 1);
+
+        // Underfilled grid with 1024-key segment -> fills target_cubes = 48.
+        assert_eq!(plan_slots_with(1024, 1, 8, q_elems_40, 48, 64, cap), 6);
+        assert_eq!(plan_slots_with(1024, 2, 8, 128 * 24 * 128, 48, 64, cap), 3);
+
+        // Scratch cap clamps slots cleanly instead of dropping all the way to 1.
+        let small_cap = 3 * q_elems_40 * 4;
+        assert_eq!(
+            plan_slots_with(1024, 1, 8, q_elems_40, 48, 64, small_cap),
+            3
+        );
+
+        // Disabled split or zero min_keys -> 1 slot, no div-by-zero.
+        assert_eq!(plan_slots_with(1024, 1, 8, q_elems_40, 1, 64, cap), 1);
+        assert_eq!(plan_slots_with(1024, 1, 8, q_elems_40, 48, 0, cap), 1);
+
+        // u32::MAX index cap prevents overflow.
+        assert_eq!(
+            plan_slots_with(1024, 1, 8, (u32::MAX as usize / 2) + 1, 48, 64, usize::MAX),
+            1
+        );
+    }
+
+    #[test]
+    fn visible_span_matches_kernel_window_and_causal_bounds() {
+        // Full attention clipped causally at q_hi.
+        assert_eq!(visible_span_bounds(0, 1024, 0, 1000, 40, None), 1024);
+        assert_eq!(visible_span_bounds(0, 16, 1024, 1000, 40, None), 16);
+        // Past the last query -> 0.
+        assert_eq!(visible_span_bounds(0, 16, 1040, 1000, 40, None), 0);
+        // Sliding window clips old keys; Some(0) matches kernel's window > 0 (unbounded).
+        assert_eq!(visible_span_bounds(0, 1024, 0, 2040, 40, Some(1024)), 7);
+        assert_eq!(visible_span_bounds(0, 1024, 0, 2040, 40, Some(0)), 1024);
+        assert_eq!(visible_span_bounds(0, 1024, 0, 3000, 40, Some(1024)), 0);
+    }
 }
