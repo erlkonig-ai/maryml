@@ -37,6 +37,7 @@ pub struct MiniMetadata {
     facts: TribleSet,
     collection: CollectionHandle,
     root: Id,
+    drafter: Id,
     documents: BTreeMap<String, TextHandle>,
     parts: crate::ingest::RootParts,
 }
@@ -44,7 +45,6 @@ pub struct MiniMetadata {
 /// One imported Mini model, including its resolved tensor leaves.
 pub struct MiniRoot {
     metadata: MiniMetadata,
-    drafter: Id,
     model: HashMap<String, Leaf>,
     mtp: HashMap<String, Leaf>,
     manifest: Id,
@@ -123,6 +123,11 @@ impl MiniMetadata {
             exists!(pattern!(&facts, [{ root @ attrs::member: _?m }])),
             "model root {root:X} has no members in collection {collection:?}"
         );
+        let drafter = labelled(&facts, root, DRAFTER)?;
+        ensure!(
+            exists!(pattern!(&facts, [{ root @ attrs::member: drafter }])),
+            "the drafter {drafter:X} is labelled under {root:X} but is not its member"
+        );
 
         let mut documents = BTreeMap::new();
         for (name, text) in find!(
@@ -151,6 +156,7 @@ impl MiniMetadata {
             facts,
             collection,
             root,
+            drafter,
             documents,
             parts,
         })
@@ -158,6 +164,11 @@ impl MiniMetadata {
 
     pub fn root(&self) -> Id {
         self.root
+    }
+
+    /// The selected companion, admitted before its tensor payloads are read.
+    pub fn drafter_root(&self) -> Id {
+        self.drafter
     }
 
     pub fn collection(&self) -> CollectionHandle {
@@ -217,13 +228,8 @@ impl MiniRoot {
         let metadata = MiniMetadata::open(path, collection, root)?;
         let facts = &metadata.facts;
         let store = &metadata.store;
-        let drafter = labelled(facts, root, DRAFTER)?;
-        ensure!(
-            exists!(pattern!(facts, [{ root @ attrs::member: drafter }])),
-            "the drafter {drafter:X} is labelled under {root:X} but is not its member"
-        );
         let model = tensors(facts, store, root)?;
-        let mtp = tensors(facts, store, drafter)?;
+        let mtp = tensors(facts, store, metadata.drafter)?;
         if let Some(name) = model.keys().find(|n| mtp.contains_key(*n)) {
             bail!("{name} is both a model and a drafter tensor");
         }
@@ -231,7 +237,6 @@ impl MiniRoot {
         let manifest = labelled(facts, root, MANIFEST)?;
         let this = Self {
             metadata,
-            drafter,
             model,
             mtp,
             manifest,
@@ -248,7 +253,7 @@ impl MiniRoot {
     }
 
     pub fn drafter_root(&self) -> Id {
-        self.drafter
+        self.metadata.drafter_root()
     }
 
     /// Tensor counts: (model, drafter).
