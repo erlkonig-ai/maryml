@@ -544,8 +544,19 @@ pub fn staged_splitk_plan_with(
 }
 
 /// Default plan for [`Lane::StagedRowsSplitK`].
+///
+/// At `m <= MTILE` (`m_tiles == 1`), each warp carries a single 16x8x16 MMA
+/// accumulator tile, so 4 waves across GB10's 48 SMs (`192` cubes) saturates
+/// DRAM without paying an extra Split-K reduction pass on medium-N projections
+/// like `n = 2304` (`288` cubes = 6 full waves). Above `MTILE`, keep the
+/// 8-wave (`384`) target measured for `image40`.
 pub fn staged_splitk_plan(m: usize, k: usize, n: usize) -> Option<StagedSplitKPlan> {
-    staged_splitk_plan_with(m, k, n, STAGED_SPLITK_TARGET_CUBES, STAGED_SPLITK_UNROLL)
+    let target_cubes = if m <= MTILE {
+        STAGED_SPLITK_TARGET_CUBES / 2
+    } else {
+        STAGED_SPLITK_TARGET_CUBES
+    };
+    staged_splitk_plan_with(m, k, n, target_cubes, STAGED_SPLITK_UNROLL)
 }
 
 /// Single-read multi-M + Split-K staged BF16 MMA kernel.
@@ -2057,6 +2068,7 @@ const PREFERENCE: &[Lane] = &[
 /// because m = 1 is the one width [`PREFERENCE`] was written for.
 const PREFERENCE_NARROW: &[Lane] = &[
     Lane::GemvRows,
+    Lane::StagedRowsSplitK,
     Lane::OrderedDoubleMmaPk4,
     Lane::DoubleCyclicMma,
     Lane::DoubleHybridMma,
@@ -2092,14 +2104,28 @@ fn narrow_head() -> Option<Lane> {
     })
 }
 
+/// Narrow rows up to this width prefer [`Lane::GemvRows`] on wide outputs
+/// (`n > 128`, `k % 256 == 0`); above it `bf16_gemv_rows`'s scalar-FMA
+/// accumulator pressure (`8 * m` f32 regs/thread) trails [`Lane::StagedRowsSplitK`].
+const GEMV_ROWS_PREF_MAX: usize = 8;
+
+/// Skinny outputs at or below this width launch `<= 16` CTAs under
+/// [`Lane::GemvRows`] (underfilling GB10's 48 SMs), so [`Lane::StagedRowsSplitK`]
+/// leads via Split-K even at `m = 2..=8`.
+const GEMV_ROWS_SKINNY_N: usize = 128;
+
 /// The order to walk for an `m`-row activation.
 ///
-/// Decode, narrow verification, medium rows and long prefill need different
-/// orders. Medium rows favor ordered MMA; the ordinary walk still checks its
-/// stage-K requirements and falls back when it declines. Returned by value:
+/// Decode (`m = 1`), narrow verification (`2..=8`), medium rows (`9..=64`),
+/// and long prefill (`> 64`) need different orders. Cold-DRAM sweeps on GB10
+/// show [`Lane::GemvRows`] stays near roofline (222-250 GB/s) for `m = 2..=8`
+/// on wide outputs (`n > 128`, `k % 256 == 0`), while [`Lane::StagedRowsSplitK`]
+/// beats it for `m = 9..=16` (1.12x-1.32x at `m = 12`, and 1.21x-8.87x over
+/// `DoubleTmaMmaSpec` at `m = 16`), skinny outputs (`n <= 128`, 1.52x-1.89x),
+/// and non-256-aligned `k` like `k = 64` (2.34x-2.79x). Returned by value:
 /// the walk runs only on a cache MISS, once per distinct `(m, k, n)` in a process.
 fn preference(m: usize, n: usize) -> Vec<Lane> {
-    if (MTILE + 1..=4 * MTILE).contains(&m) {
+    if (GEMV_ROWS_PREF_MAX + 1..=4 * MTILE).contains(&m) {
         let mut v = PREFERENCE.to_vec();
         v.insert(0, Lane::OrderedDoubleMmaPk4);
         v.insert(0, Lane::StagedRowsSplitK);
@@ -2110,10 +2136,14 @@ fn preference(m: usize, n: usize) -> Vec<Lane> {
         v.insert(0, Lane::DoubleTmaMmaTile64);
         return v;
     }
-    if !(2..MTILE).contains(&m) {
+    if !(2..=GEMV_ROWS_PREF_MAX).contains(&m) {
         return PREFERENCE.to_vec();
     }
     let mut v = PREFERENCE_NARROW.to_vec();
+    if n <= GEMV_ROWS_SKINNY_N {
+        v.retain(|&l| l != Lane::StagedRowsSplitK);
+        v.insert(0, Lane::StagedRowsSplitK);
+    }
     if let Some(head) = narrow_head() {
         v.retain(|&l| l != head);
         v.insert(0, head);
@@ -3156,11 +3186,13 @@ mod tests {
 
     #[test]
     fn staged_splitk_matches_host_across_mini_shapes_and_edges() {
-        // Plan rejection edges.
+        // Plan rejection edges and target-cube tiering (192 for m <= 16, 384 above).
         assert_eq!(staged_splitk_plan(0, 2304, 128), None);
         assert_eq!(staged_splitk_plan(STAGED_SPLITK_MAX_M + 1, 2304, 128), None);
         assert_eq!(staged_splitk_plan(40, 2304, 12), None); // n % 8 != 0
         assert_eq!(staged_splitk_plan(40, 96, 128), None); // k % 64 != 0
+        assert_eq!(staged_splitk_plan(16, 3072, 2304).unwrap().k_splits, 1);
+        assert_eq!(staged_splitk_plan(40, 3072, 2304).unwrap().k_splits, 2);
 
         let dev = burn::backend::cuda::CudaDevice::default();
         let probe: Tensor<Bk, 2> = Tensor::from_data(TensorData::new(vec![0f32], [1, 1]), &dev);
@@ -3171,6 +3203,10 @@ mod tests {
         // and m up to 96.
         let cases: &[(usize, usize, usize, usize, usize)] = &[
             // (m, k, n, target_cubes, unroll)
+            (2, 4608, 64, 192, 4),   // narrow msg_down
+            (4, 64, 4608, 192, 4),   // narrow msg_up
+            (9, 3072, 2304, 192, 4), // narrow m=9 wo
+            (12, 2304, 3072, 192, 4),
             (40, 64, 4608, 192, 4),  // messages up_proj (1 K-step, k_splits=1)
             (40, 2304, 24, 192, 4),  // sink (skinny N=24, k_splits=36)
             (40, 2304, 8, 192, 4),   // full k_proj/v_proj (minimum N=8, k_splits=36)
@@ -3245,13 +3281,29 @@ mod tests {
             }
         }
 
-        // Verify medium-row static preference resolves to StagedRowsSplitK on M=17..=64.
-        for &(m, k, n) in &[
-            (17usize, 2304usize, 128usize),
-            (40, 2304, 3072),
-            (40, 3072, 2304),
-            (40, 4608, 64),
-            (64, 2304, 1024),
+        // Verify static preference resolves to StagedRowsSplitK on M=9..=64,
+        // skinny outputs (n <= 128), and non-256-aligned k (e.g. k=64), while
+        // keeping GemvRows on wide M=2..=8 shapes.
+        for &(m, k, n, expected) in &[
+            (2usize, 2304usize, 8576usize, Lane::GemvRows),
+            (4, 3072, 2304, Lane::GemvRows),
+            (8, 2304, 14336, Lane::GemvRows),
+            (2, 4608, 64, Lane::StagedRowsSplitK),
+            (4, 4608, 64, Lane::StagedRowsSplitK),
+            (8, 4608, 64, Lane::StagedRowsSplitK),
+            (4, 64, 4608, Lane::StagedRowsSplitK),
+            (8, 2304, 128, Lane::StagedRowsSplitK),
+            (9, 2304, 8576, Lane::StagedRowsSplitK),
+            (12, 3072, 2304, Lane::StagedRowsSplitK),
+            (16, 2304, 8576, Lane::StagedRowsSplitK),
+            (16, 3072, 2304, Lane::StagedRowsSplitK),
+            (16, 4608, 64, Lane::StagedRowsSplitK),
+            (16, 64, 4608, Lane::StagedRowsSplitK),
+            (17, 2304, 128, Lane::StagedRowsSplitK),
+            (40, 2304, 3072, Lane::StagedRowsSplitK),
+            (40, 3072, 2304, Lane::StagedRowsSplitK),
+            (40, 4608, 64, Lane::StagedRowsSplitK),
+            (64, 2304, 1024, Lane::StagedRowsSplitK),
         ] {
             let (_, w_bytes) = pseudo_bf16(n * k, 0x9100 + m as u64 + n as u64);
             let (_, x_bytes) = pseudo_bf16(m * k, 0x9200 + m as u64 + n as u64);
@@ -3259,8 +3311,8 @@ mod tests {
             let b_h = client.create_from_slice(&w_bytes);
             assert_eq!(
                 static_lane(&client, &a_h, &b_h, m, k, n),
-                Some(Lane::StagedRowsSplitK),
-                "expected StagedRowsSplitK for (m={m},k={k},n={n})"
+                Some(expected),
+                "expected {expected:?} for (m={m},k={k},n={n})"
             );
         }
 
@@ -3539,6 +3591,236 @@ mod tests {
                 totals_ms[i] - base_total,
                 100.0 * (totals_ms[i] - base_total) / base_total
             );
+        }
+    }
+
+    /// Cold-DRAM sweep of narrow rows (`m = 2..=16`) covering DSpark dense layers,
+    /// Mini speculative verify (`m = 2, 4, 6, 8`), and shared-host batched decode
+    /// (`m = 12, 16`).
+    #[test]
+    #[ignore = "cold-DRAM narrow-M GPU benchmark sweep; run explicitly with --ignored --nocapture"]
+    fn narrow_m_cold_dram_sweep() {
+        let dev = burn::backend::cuda::CudaDevice::default();
+        let probe: Tensor<Bk, 2> = Tensor::from_data(TensorData::new(vec![0f32], [1, 1]), &dev);
+        let client = client_of(&probe);
+
+        #[derive(Clone, Copy)]
+        enum Arm {
+            MainStatic,
+            GemvRows,
+            StagedU4Tc384,
+            StagedU4Tc192,
+            OrderedPk4,
+            DoubleTmaSpec,
+        }
+        impl Arm {
+            fn name(self) -> &'static str {
+                match self {
+                    Arm::MainStatic => "main_static",
+                    Arm::GemvRows => "gemv_rows",
+                    Arm::StagedU4Tc384 => "staged_u4_tc384",
+                    Arm::StagedU4Tc192 => "staged_u4_tc192",
+                    Arm::OrderedPk4 => "ordered_pk4",
+                    Arm::DoubleTmaSpec => "double_tma_spec",
+                }
+            }
+        }
+        let arms: &[Arm] = &[
+            Arm::MainStatic,
+            Arm::GemvRows,
+            Arm::StagedU4Tc384,
+            Arm::StagedU4Tc192,
+            Arm::OrderedPk4,
+            Arm::DoubleTmaSpec,
+        ];
+
+        // (label, m, k, n)
+        let shapes: &[(&str, usize, usize, usize)] = &[
+            // Mini verify / batched decode m=2, 4, 6, 8, 12, 16
+            ("m2_packed_attn", 2, 2304, 8576),
+            ("m2_wo", 2, 3072, 2304),
+            ("m2_router", 2, 2304, 128),
+            ("m2_msg_down", 2, 4608, 64),
+            ("m2_msg_up", 2, 64, 4608),
+            ("m4_packed_attn", 4, 2304, 8576),
+            ("m4_wo", 4, 3072, 2304),
+            ("m4_router", 4, 2304, 128),
+            ("m4_msg_down", 4, 4608, 64),
+            ("m4_msg_up", 4, 64, 4608),
+            ("m4_unembed_p8", 4, 2304, 200064),
+            ("m6_packed_attn", 6, 2304, 8576),
+            ("m6_wo", 6, 3072, 2304),
+            ("m8_packed_attn", 8, 2304, 8576),
+            ("m8_wo", 8, 3072, 2304),
+            ("m8_router", 8, 2304, 128),
+            ("m8_msg_down", 8, 4608, 64),
+            ("m8_msg_up", 8, 64, 4608),
+            ("m8_unembed_p8", 8, 2304, 200064),
+            // DSpark 3-layer block at m=8
+            ("dspark_qkv_m8", 8, 2304, 5120),
+            ("dspark_gu_m8", 8, 2304, 14336),
+            ("dspark_dn_m8", 8, 7168, 2304),
+            ("dspark_rnn_m7", 7, 2304, 768),
+            // Shared-host batched decode m=12, 16
+            ("m12_packed_attn", 12, 2304, 8576),
+            ("m12_wo", 12, 3072, 2304),
+            ("m16_packed_attn", 16, 2304, 8576),
+            ("m16_wo", 16, 3072, 2304),
+            ("m16_router", 16, 2304, 128),
+            ("m16_msg_down", 16, 4608, 64),
+            ("m16_msg_up", 16, 64, 4608),
+            ("m16_unembed_p8", 16, 2304, 200064),
+        ];
+
+        const POOL_BYTES: usize = 96 * 1024 * 1024;
+        const ROUNDS: usize = 6;
+
+        println!(
+            "=== COLD-DRAM NARROW-M BF16 SWEEP (pool={} MiB/shape, {} timed rounds) ===",
+            POOL_BYTES / (1024 * 1024),
+            ROUNDS - 1
+        );
+
+        for &(label, m, k, n) in shapes {
+            let weight_bytes = n * k * 2;
+            let n_bufs = if weight_bytes >= POOL_BYTES {
+                2
+            } else {
+                POOL_BYTES.div_ceil(weight_bytes).clamp(4, 128)
+            };
+            let iters = if weight_bytes >= POOL_BYTES {
+                6
+            } else {
+                n_bufs.max(24)
+            };
+            let (_, x_bytes) = pseudo_bf16(m * k, 0x5500 + (m * 31 + k + n) as u64);
+            let a_h = client.create_from_slice(&x_bytes);
+            let mut b_bufs = Vec::with_capacity(n_bufs);
+            let (_, w_base) = pseudo_bf16(n * k, 0x6600 + (m * 31 + k + n) as u64);
+            for _ in 0..n_bufs {
+                b_bufs.push(client.create_from_slice(&w_base));
+            }
+
+            let main_lane = preference(m, n)
+                .into_iter()
+                .find(|&l| {
+                    try_bf16_linear_cubek_launch(&client, &a_h, &b_bufs[0], m, k, n, l).is_ok()
+                })
+                .expect("main lane");
+
+            let mut arm_samples: Vec<Vec<f64>> = vec![Vec::new(); arms.len()];
+            for round in 0..ROUNDS {
+                for step in 0..arms.len() {
+                    let slot = (step + round) % arms.len();
+                    let arm = arms[slot];
+                    let valid = match arm {
+                        Arm::MainStatic => true,
+                        Arm::GemvRows => gemv_rows_takes(m, k, n),
+                        Arm::StagedU4Tc384 => staged_splitk_plan_with(m, k, n, 384, 4).is_some(),
+                        Arm::StagedU4Tc192 => staged_splitk_plan_with(m, k, n, 192, 4).is_some(),
+                        Arm::OrderedPk4 => try_bf16_linear_cubek_launch(
+                            &client,
+                            &a_h,
+                            &b_bufs[0],
+                            m,
+                            k,
+                            n,
+                            Lane::OrderedDoubleMmaPk4,
+                        )
+                        .is_ok(),
+                        Arm::DoubleTmaSpec => try_bf16_linear_cubek_launch(
+                            &client,
+                            &a_h,
+                            &b_bufs[0],
+                            m,
+                            k,
+                            n,
+                            Lane::DoubleTmaMmaSpec,
+                        )
+                        .is_ok(),
+                    };
+                    if !valid {
+                        continue;
+                    }
+                    let _ = client.read_one(client.empty(4));
+                    let t0 = std::time::Instant::now();
+                    for it in 0..iters {
+                        let bh = &b_bufs[it % n_bufs];
+                        let out = match arm {
+                            Arm::MainStatic => {
+                                launch_lane_unchecked(&client, &a_h, bh, m, k, n, main_lane)
+                            }
+                            Arm::GemvRows => bf16_gemv_rows_launch(&client, &a_h, bh, m, k, n),
+                            Arm::StagedU4Tc384 => {
+                                let plan = staged_splitk_plan_with(m, k, n, 384, 4).unwrap();
+                                bf16_linear_staged_splitk_launch_with(
+                                    &client, &a_h, bh, m, k, n, plan,
+                                )
+                            }
+                            Arm::StagedU4Tc192 => {
+                                let plan = staged_splitk_plan_with(m, k, n, 192, 4).unwrap();
+                                bf16_linear_staged_splitk_launch_with(
+                                    &client, &a_h, bh, m, k, n, plan,
+                                )
+                            }
+                            Arm::OrderedPk4 => launch_lane_unchecked(
+                                &client,
+                                &a_h,
+                                bh,
+                                m,
+                                k,
+                                n,
+                                Lane::OrderedDoubleMmaPk4,
+                            ),
+                            Arm::DoubleTmaSpec => launch_lane_unchecked(
+                                &client,
+                                &a_h,
+                                bh,
+                                m,
+                                k,
+                                n,
+                                Lane::DoubleTmaMmaSpec,
+                            ),
+                        };
+                        core::hint::black_box(&out);
+                    }
+                    let _ = client.read_one(client.empty(4));
+                    let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                    if round > 0 {
+                        arm_samples[slot].push(us);
+                    }
+                }
+            }
+
+            let mut medians: Vec<Option<f64>> = vec![None; arms.len()];
+            for (i, s) in arm_samples.iter().enumerate() {
+                if !s.is_empty() {
+                    let mut v = s.clone();
+                    v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                    medians[i] = Some(v[v.len() / 2]);
+                }
+            }
+            let base_us = medians[0].unwrap();
+            let dram_floor_us = weight_bytes as f64 / (245.0 * 1e3);
+            println!(
+                "\nSHAPE {:<16} m={m:<2} k={k:<4} n={n:<6} B={:.2}MB floor={dram_floor_us:.1}us main={} ({base_us:.1}us)",
+                label,
+                weight_bytes as f64 / 1e6,
+                main_lane.name()
+            );
+            for (i, arm) in arms.iter().enumerate() {
+                if let Some(us) = medians[i] {
+                    let gbs = weight_bytes as f64 / (us * 1e3);
+                    let ratio = base_us / us;
+                    println!(
+                        "  {:<18} {:>8.1} us  {:>6.1} GB/s  {:>5.2}x",
+                        arm.name(),
+                        us,
+                        gbs,
+                        ratio
+                    );
+                }
+            }
         }
     }
 }
