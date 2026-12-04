@@ -615,6 +615,26 @@ fn dspark_markov_vocab_argmax_kernel(
     }
 }
 
+#[cube]
+fn reduce_argmax_step(
+    s_val: &mut SharedMemory<f32>,
+    s_idx: &mut SharedMemory<u32>,
+    tid: u32,
+    #[comptime] stride: u32,
+) {
+    if tid < stride {
+        let vv = s_val[(tid + stride) as usize];
+        let ii = s_idx[(tid + stride) as usize];
+        let cv = s_val[tid as usize];
+        let ci = s_idx[tid as usize];
+        if vv > cv || (vv == cv && ii < ci) {
+            s_val[tid as usize] = vv;
+            s_idx[tid as usize] = ii;
+        }
+    }
+    sync_cube();
+}
+
 /// Final 1-cube reduction of `num_partials` `(val, idx)` pairs into `prev_buf[0]`
 /// and `drafts_out[step_idx]`.
 #[cube(launch_unchecked)]
@@ -646,21 +666,14 @@ fn dspark_argmax_reduce_kernel(
     s_idx[tid as usize] = bi;
     sync_cube();
 
-    let mut half = BLOCK_256 / 2u32;
-    while half > 0u32 {
-        if tid < half {
-            let vv = s_val[(tid + half) as usize];
-            let ii = s_idx[(tid + half) as usize];
-            let cv = s_val[tid as usize];
-            let ci = s_idx[tid as usize];
-            if vv > cv || (vv == cv && ii < ci) {
-                s_val[tid as usize] = vv;
-                s_idx[tid as usize] = ii;
-            }
-        }
-        sync_cube();
-        half /= 2u32;
-    }
+    reduce_argmax_step(&mut s_val, &mut s_idx, tid, 128u32);
+    reduce_argmax_step(&mut s_val, &mut s_idx, tid, 64u32);
+    reduce_argmax_step(&mut s_val, &mut s_idx, tid, 32u32);
+    reduce_argmax_step(&mut s_val, &mut s_idx, tid, 16u32);
+    reduce_argmax_step(&mut s_val, &mut s_idx, tid, 8u32);
+    reduce_argmax_step(&mut s_val, &mut s_idx, tid, 4u32);
+    reduce_argmax_step(&mut s_val, &mut s_idx, tid, 2u32);
+    reduce_argmax_step(&mut s_val, &mut s_idx, tid, 1u32);
 
     if tid == 0u32 {
         let winner = s_idx[0];
@@ -1473,7 +1486,7 @@ mod tests {
                 s = s
                     .wrapping_mul(6364136223846793005)
                     .wrapping_add(1442695040888963407);
-                let u = ((s >> 33) as f32) / (u32::MAX as f32 * 0.5) - 1.0;
+                let u = ((s >> 33) as f32) / ((1u64 << 30) as f32) - 1.0;
                 u * scale
             })
             .collect()
@@ -2012,6 +2025,15 @@ mod tests {
             ref_ids.push(id[0] as u32);
         }
 
+        eprintln!("SYNTHETIC_DSPARK fused={fused_ids:?} ref={ref_ids:?}");
+        assert!(
+            ref_ids.iter().any(|&id| id != 0),
+            "synthetic test must not degenerate to all-zero argmax: {ref_ids:?}"
+        );
+        assert!(
+            ref_ids.windows(2).any(|w| w[0] != w[1]),
+            "synthetic test must produce varied tokens across steps: {ref_ids:?}"
+        );
         assert_eq!(
             fused_ids, ref_ids,
             "fused DSpark drafts must match unfused reference"

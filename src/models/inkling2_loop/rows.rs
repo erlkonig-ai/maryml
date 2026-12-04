@@ -2182,6 +2182,80 @@ pub fn gemv_bf16_out(x: Tensor<Bk, 2>, w_t: &Tensor<Bk, 2>) -> Option<Tensor<Bk,
     gemv_typed(x, w_t, true)
 }
 
+/// Fused convolution-history retract: builds the `[h, c]` history after keeping
+/// the first `keep` rows of `x` (`[t, x_stride]`, slice `col_off..col_off + c`)
+/// on top of pre-visit history `before` (`[h, c]`), in a single GPU launch.
+#[cube(launch_unchecked)]
+fn retract_conv_kernel(
+    before: &Array<f32>,
+    x: &Array<f32>,
+    out: &mut Array<f32>,
+    h: u32,
+    c: u32,
+    x_stride: u32,
+    col_off: u32,
+    keep: u32,
+) {
+    let p = ABSOLUTE_POS as u32;
+    let total = h * c;
+    if p < total {
+        let row = p / c;
+        let col = p % c;
+        let v = if keep >= h {
+            let xr = keep - h + row;
+            x[(xr * x_stride + col_off + col) as usize]
+        } else {
+            let from_before = h - keep;
+            if row < from_before {
+                before[((keep + row) * c + col) as usize]
+            } else {
+                let xr = row - from_before;
+                x[(xr * x_stride + col_off + col) as usize]
+            }
+        };
+        out[p as usize] = v;
+    }
+}
+
+/// Fused convolution-history rollback for [`super::sliding::State::retract`].
+pub(super) fn retract_conv(
+    before: Tensor<Bk, 2>,
+    x: Tensor<Bk, 2>,
+    col_off: usize,
+    keep: usize,
+) -> Tensor<Bk, 2> {
+    let ([h, c], [t, x_stride]) = (before.dims(), x.dims());
+    assert!(
+        keep >= 1 && keep <= t && col_off + c <= x_stride,
+        "row kernels: retract_conv before=[{h},{c}] x=[{t},{x_stride}] col_off={col_off} keep={keep}"
+    );
+    check_devices(&[before.device(), x.device()]);
+    let client = client_of(&before);
+    let dev = before.device();
+    let bh = f32_handle(before).expect("retract_conv before is f32");
+    let xh = f32_handle(x).expect("retract_conv x is f32");
+    let total = h * c;
+    let out = client.empty(total * 4);
+    if total > 0 {
+        unsafe {
+            retract_conv_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                &client,
+                CubeCount::new_1d((total as u32).div_ceil(ELEMS)),
+                CubeDim::new_1d(ELEMS),
+                ArrayArg::from_raw_parts(bh, total),
+                ArrayArg::from_raw_parts(xh, t * x_stride),
+                ArrayArg::from_raw_parts(out.clone(), total),
+                h as u32,
+                c as u32,
+                x_stride as u32,
+                col_off as u32,
+                keep as u32,
+            );
+        }
+    }
+    tensor_of(client, dev, out, h, c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

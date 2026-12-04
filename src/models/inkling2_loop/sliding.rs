@@ -360,20 +360,12 @@ impl State {
         self.kv.truncate(self.pos);
         for (hist, undo) in self.conv.iter_mut().zip(undo) {
             let (before, x, col_off) = undo.expect("a recorded visit notes every convolution");
-            let ([h, c], [rows, _]) = (before.dims(), x.dims());
-            assert_eq!(rows, t, "the recorded convolution input is the visit's");
-            let col_end = col_off + c;
-            *hist = if keep >= h {
-                x.slice([keep - h..keep, col_off..col_end])
-            } else {
-                Tensor::cat(
-                    vec![
-                        before.slice([keep..h, 0..c]),
-                        x.slice([0..keep, col_off..col_end]),
-                    ],
-                    0,
-                )
-            };
+            assert_eq!(
+                x.dims()[0],
+                t,
+                "the recorded convolution input is the visit's"
+            );
+            *hist = super::rows::retract_conv(before, x, col_off, keep);
         }
     }
 
