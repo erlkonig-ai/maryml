@@ -615,8 +615,7 @@ fn far_tile_end(
                 if far_span > run_span {
                     far_span = run_span;
                 }
-                far_hi =
-                    s_lo + (far_span / comptime!(nk_tile as u32)) * comptime!(nk_tile as u32);
+                far_hi = s_lo + (far_span / comptime!(nk_tile as u32)) * comptime!(nk_tile as u32);
             }
         }
     }
@@ -936,8 +935,7 @@ fn softmax_quant_tile<N: Size>(
             } else {
                 scaling1
             };
-            let (row, col) =
-                def.position_of_nth(lane, (i * vs_c) as u32, MatrixIdent::Accumulator);
+            let (row, col) = def.position_of_nth(lane, (i * vs_c) as u32, MatrixIdent::Accumulator);
             let qrow = qp + row;
             let q_abs = q0 + qrow;
             let mut tile_max = f32::new(NEG_INF);
@@ -1043,8 +1041,7 @@ fn write_epilogue<N: Size, G: Float>(
     if finalize != 0u32 {
         #[unroll]
         for i in 0..vc_c {
-            let (row, col) =
-                def.position_of_nth(lane, (i * vs_c) as u32, MatrixIdent::Accumulator);
+            let (row, col) = def.position_of_nth(lane, (i * vs_c) as u32, MatrixIdent::Accumulator);
             let qrow = qp + row;
             if qrow < nq {
                 let cell = qrow * comptime!(heads as u32) + head as u32;
@@ -1093,8 +1090,7 @@ fn write_epilogue<N: Size, G: Float>(
         let post_v = Vector::<f32, N>::cast_from(o_post_scale);
         #[unroll]
         for i in 0..vc_c {
-            let (row, col) =
-                def.position_of_nth(lane, (i * vs_c) as u32, MatrixIdent::Accumulator);
+            let (row, col) = def.position_of_nth(lane, (i * vs_c) as u32, MatrixIdent::Accumulator);
             let qrow = qp + row;
             if qrow < nq {
                 let cell = (sp * nq + qrow) * comptime!(heads as u32) + head as u32;
@@ -1997,8 +1993,7 @@ fn attend_mma_fp8_kernel<N: Size, G: Float>(
         if (rr as u32) < n_runs {
             let k0 = *k0s.index(rr);
             let khi = *khis.index(rr);
-            let (s_lo, s_hi) =
-                run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp, NK_QUANT);
+            let (s_lo, s_hi) = run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp, NK_QUANT);
             if s_lo < s_hi {
                 any_work = true;
             }
@@ -2044,7 +2039,11 @@ fn attend_mma_fp8_kernel<N: Size, G: Float>(
                 amax = max(amax, plane_shuffle_xor(amax, 1u32));
                 amax = max(amax, plane_shuffle_xor(amax, 2u32));
                 let row_scale = select(amax > 0.0f32, amax / f32::new(256.0f32), f32::new(1.0f32));
-                let inv = select(amax > 0.0f32, f32::new(1.0f32) / row_scale, f32::new(0.0f32));
+                let inv = select(
+                    amax > 0.0f32,
+                    f32::new(1.0f32) / row_scale,
+                    f32::new(0.0f32),
+                );
                 let inv_v = Vector::<f32, Const<4>>::new(inv);
                 #[unroll]
                 for kk in 0..k_steps {
@@ -2190,9 +2189,7 @@ fn attend_mma_fp8_kernel<N: Size, G: Float>(
                             };
                             #[unroll]
                             for nt2 in 0..key_tile_pairs {
-                                let at = stage_kv
-                                    + (nt2 * 16usize + k_row_in_16) * head_k16
-                                    + col;
+                                let at = stage_kv + (nt2 * 16usize + k_row_in_16) * head_k16 + col;
                                 let quad = def_fp8.load_matrix::<_, Const<4>>(
                                     &sk.slice(at, at + 1usize),
                                     MatrixIdent::B,
@@ -2216,13 +2213,7 @@ fn attend_mma_fp8_kernel<N: Size, G: Float>(
                         }
 
                         softmax_quant_far(
-                            &mut sacc,
-                            &mut m,
-                            &mut l,
-                            &mut of,
-                            scaling0,
-                            scaling1,
-                            key_tiles,
+                            &mut sacc, &mut m, &mut l, &mut of, scaling0, scaling1, key_tiles,
                             dim_tiles,
                         );
 
@@ -2288,9 +2279,7 @@ fn attend_mma_fp8_kernel<N: Size, G: Float>(
                             };
                             #[unroll]
                             for nt2 in 0..key_tile_pairs {
-                                let at = stage_kv
-                                    + (nt2 * 16usize + k_row_in_16) * head_k16
-                                    + col;
+                                let at = stage_kv + (nt2 * 16usize + k_row_in_16) * head_k16 + col;
                                 let quad = def_fp8.load_matrix::<_, Const<4>>(
                                     &sk.slice(at, at + 1usize),
                                     MatrixIdent::B,
@@ -2442,8 +2431,9 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
     #[comptime] has_rel: bool,
 ) {
     let def_ld = cmma::MmaDefinition::<bf16, bf16, f32>::new(16usize, 8usize, 16usize);
-    let def_fp4 =
-        cmma::MmaDefinition::<e2m1x2, e2m1x2, f32>::new_scaled::<e4m3>(16usize, 8usize, 64usize, 4usize);
+    let def_fp4 = cmma::MmaDefinition::<e2m1x2, e2m1x2, f32>::new_scaled::<e4m3>(
+        16usize, 8usize, 64usize, 4usize,
+    );
     let size!(NS) = def_fp4.scales_vector_size();
     let barrier = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     let head_k16 = comptime!(head_dim / 32usize);
@@ -2511,8 +2501,7 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
         if (rr as u32) < n_runs {
             let k0 = *k0s.index(rr);
             let khi = *khis.index(rr);
-            let (s_lo, s_hi) =
-                run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp, NK_QUANT);
+            let (s_lo, s_hi) = run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp, NK_QUANT);
             if s_lo < s_hi {
                 any_work = true;
             }
@@ -2567,10 +2556,16 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
                     }
                 }
                 row_amax = max(row_amax, plane_shuffle_xor(row_amax, 2u32));
-                let row_scale =
-                    select(row_amax > 0.0f32, row_amax / f32::new(24.0f32), f32::new(1.0f32));
-                let inv_row =
-                    select(row_amax > 0.0f32, f32::new(1.0f32) / row_scale, f32::new(0.0f32));
+                let row_scale = select(
+                    row_amax > 0.0f32,
+                    row_amax / f32::new(24.0f32),
+                    f32::new(1.0f32),
+                );
+                let inv_row = select(
+                    row_amax > 0.0f32,
+                    f32::new(1.0f32) / row_scale,
+                    f32::new(0.0f32),
+                );
                 #[unroll]
                 for kk in 0..k_steps {
                     let sf0 = min(
@@ -2842,13 +2837,7 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
                         }
 
                         softmax_quant_far(
-                            &mut sacc,
-                            &mut m,
-                            &mut l,
-                            &mut of,
-                            scaling0,
-                            scaling1,
-                            key_tiles,
+                            &mut sacc, &mut m, &mut l, &mut of, scaling0, scaling1, key_tiles,
                             dim_tiles,
                         );
 
@@ -2951,7 +2940,8 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
                                     let mut b = Array::<Vector<e2m1x2, Const<4>>>::new(2usize);
                                     b[0usize] = quad[h * 2usize];
                                     b[1usize] = quad[h * 2usize + 1usize];
-                                    let sb_raw = sk_sc[stage_ksc + (nt * 8usize + sib) * head_sc4 + kk];
+                                    let sb_raw =
+                                        sk_sc[stage_ksc + (nt * 8usize + sib) * head_sc4 + kk];
                                     let mut sb = Vector::<e4m3, NS>::empty();
                                     #[unroll]
                                     for s_i in 0..4usize {
@@ -3822,21 +3812,55 @@ mod tests {
                     .collect();
                 for _ in 0..2 {
                     let _ = attend_mma_launch_kv(
-                        &client, &qh, &runs, KvElem::Bf16, &rsh, &rwh, eff, d_rel_pad, &sh, nq,
-                        prior, heads, kv_heads, head_dim, eff, None, scale,
+                        &client,
+                        &qh,
+                        &runs,
+                        KvElem::Bf16,
+                        &rsh,
+                        &rwh,
+                        eff,
+                        d_rel_pad,
+                        &sh,
+                        nq,
+                        prior,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        eff,
+                        None,
+                        scale,
                     );
                 }
                 cubecl::future::block_on(client.sync()).unwrap();
                 let t0 = Instant::now();
                 for _ in 0..iters {
                     let _ = attend_mma_launch_kv(
-                        &client, &qh, &runs, KvElem::Bf16, &rsh, &rwh, eff, d_rel_pad, &sh, nq,
-                        prior, heads, kv_heads, head_dim, eff, None, scale,
+                        &client,
+                        &qh,
+                        &runs,
+                        KvElem::Bf16,
+                        &rsh,
+                        &rwh,
+                        eff,
+                        d_rel_pad,
+                        &sh,
+                        nq,
+                        prior,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        eff,
+                        None,
+                        scale,
                     );
                 }
                 cubecl::future::block_on(client.sync()).unwrap();
                 let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
-                eprintln!("  BF16 : {:7.2} ms/visit ({:6.1} ms x8 visits)", ms, ms * 8.0);
+                eprintln!(
+                    "  BF16 : {:7.2} ms/visit ({:6.1} ms x8 visits)",
+                    ms,
+                    ms * 8.0
+                );
             }
             // FP8
             {
@@ -3864,21 +3888,55 @@ mod tests {
                     .collect();
                 for _ in 0..2 {
                     let _ = attend_mma_launch_kv(
-                        &client, &qh, &runs, KvElem::Fp8E4m3, &rsh, &rwh, eff, d_rel_pad, &sh, nq,
-                        prior, heads, kv_heads, head_dim, eff, None, scale,
+                        &client,
+                        &qh,
+                        &runs,
+                        KvElem::Fp8E4m3,
+                        &rsh,
+                        &rwh,
+                        eff,
+                        d_rel_pad,
+                        &sh,
+                        nq,
+                        prior,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        eff,
+                        None,
+                        scale,
                     );
                 }
                 cubecl::future::block_on(client.sync()).unwrap();
                 let t0 = Instant::now();
                 for _ in 0..iters {
                     let _ = attend_mma_launch_kv(
-                        &client, &qh, &runs, KvElem::Fp8E4m3, &rsh, &rwh, eff, d_rel_pad, &sh, nq,
-                        prior, heads, kv_heads, head_dim, eff, None, scale,
+                        &client,
+                        &qh,
+                        &runs,
+                        KvElem::Fp8E4m3,
+                        &rsh,
+                        &rwh,
+                        eff,
+                        d_rel_pad,
+                        &sh,
+                        nq,
+                        prior,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        eff,
+                        None,
+                        scale,
                     );
                 }
                 cubecl::future::block_on(client.sync()).unwrap();
                 let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
-                eprintln!("  FP8  : {:7.2} ms/visit ({:6.1} ms x8 visits)", ms, ms * 8.0);
+                eprintln!(
+                    "  FP8  : {:7.2} ms/visit ({:6.1} ms x8 visits)",
+                    ms,
+                    ms * 8.0
+                );
             }
             // NVFP4
             {
@@ -3908,21 +3966,55 @@ mod tests {
                     .collect();
                 for _ in 0..2 {
                     let _ = attend_mma_launch_kv(
-                        &client, &qh, &runs, KvElem::Nvfp4, &rsh, &rwh, eff, d_rel_pad, &sh, nq,
-                        prior, heads, kv_heads, head_dim, eff, None, scale,
+                        &client,
+                        &qh,
+                        &runs,
+                        KvElem::Nvfp4,
+                        &rsh,
+                        &rwh,
+                        eff,
+                        d_rel_pad,
+                        &sh,
+                        nq,
+                        prior,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        eff,
+                        None,
+                        scale,
                     );
                 }
                 cubecl::future::block_on(client.sync()).unwrap();
                 let t0 = Instant::now();
                 for _ in 0..iters {
                     let _ = attend_mma_launch_kv(
-                        &client, &qh, &runs, KvElem::Nvfp4, &rsh, &rwh, eff, d_rel_pad, &sh, nq,
-                        prior, heads, kv_heads, head_dim, eff, None, scale,
+                        &client,
+                        &qh,
+                        &runs,
+                        KvElem::Nvfp4,
+                        &rsh,
+                        &rwh,
+                        eff,
+                        d_rel_pad,
+                        &sh,
+                        nq,
+                        prior,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        eff,
+                        None,
+                        scale,
                     );
                 }
                 cubecl::future::block_on(client.sync()).unwrap();
                 let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
-                eprintln!("  NVFP4: {:7.2} ms/visit ({:6.1} ms x8 visits)", ms, ms * 8.0);
+                eprintln!(
+                    "  NVFP4: {:7.2} ms/visit ({:6.1} ms x8 visits)",
+                    ms,
+                    ms * 8.0
+                );
             }
         }
     }

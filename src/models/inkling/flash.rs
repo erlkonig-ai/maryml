@@ -414,9 +414,9 @@
 
 use super::fp4quant::e2m1_bits;
 use cubecl::ir::FastMath;
-use cubecl::{e2m1x2, e4m3};
 use cubecl::prelude::*;
 use cubecl::server::Handle;
+use cubecl::{e2m1x2, e4m3};
 
 /// Units per cube. Four planes of thirty-two on this backend.
 pub const UNITS: u32 = 128;
@@ -4472,7 +4472,8 @@ mod device_tests {
             8,
         );
         let ref_bf: Vec<f32> = f32::from_bytes(&client.read_one(ref_bf_h).expect("read")).to_vec();
-        let cand_bf: Vec<f32> = f32::from_bytes(&client.read_one(cand_bf_h).expect("read")).to_vec();
+        let cand_bf: Vec<f32> =
+            f32::from_bytes(&client.read_one(cand_bf_h).expect("read")).to_vec();
         let max_bf = ref_bf
             .iter()
             .zip(&cand_bf)
@@ -4568,8 +4569,10 @@ mod device_tests {
             None,
             Some(&sh),
         );
-        let ref_fp8: Vec<f32> = f32::from_bytes(&client.read_one(ref_fp8_h).expect("read")).to_vec();
-        let cand_fp8: Vec<f32> = f32::from_bytes(&client.read_one(cand_fp8_h).expect("read")).to_vec();
+        let ref_fp8: Vec<f32> =
+            f32::from_bytes(&client.read_one(ref_fp8_h).expect("read")).to_vec();
+        let cand_fp8: Vec<f32> =
+            f32::from_bytes(&client.read_one(cand_fp8_h).expect("read")).to_vec();
         let max_fp8 = ref_fp8
             .iter()
             .zip(&cand_fp8)
@@ -4645,7 +4648,8 @@ mod device_tests {
             8,
         );
         let ref_nv: Vec<f32> = f32::from_bytes(&client.read_one(ref_nv_h).expect("read")).to_vec();
-        let cand_nv: Vec<f32> = f32::from_bytes(&client.read_one(cand_nv_h).expect("read")).to_vec();
+        let cand_nv: Vec<f32> =
+            f32::from_bytes(&client.read_one(cand_nv_h).expect("read")).to_vec();
         let max_nv = ref_nv
             .iter()
             .zip(&cand_nv)
