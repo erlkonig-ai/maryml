@@ -5,10 +5,10 @@
 //!
 //! [`crate::models::inkling::flash`]'s kernel multiplies in f32 on the plain
 //! lanes; it is bound by the bytes a cube reads per row it serves. Here a cube
-//! serves [`rows_per_cube`] rows from one staged key tile, on
-//! `mma.sync.m16n8k16`. The staging and the fragment maps are
-//! Nemotron-H's phase-A BF16 kernel
-//! ([`crate::models::nemotron_h`], mary d36d7ef); what differs is Mini's shape
+//! serves [`rows_per_cube`] rows from two double-buffered `cp.async` key/value
+//! stages (`NK = 32`), read via `ldmatrix.x4` (K) and `ldmatrix.x4.trans` (V)
+//! into `mma.sync.m16n8k16`. The staging and fragment maps follow Nemotron-H's
+//! MMA kernel ([`crate::models::nemotron_h`]); what differs is Mini's shape
 //! (three query heads per KV head, so a fragment's sixteen rows are sixteen
 //! consecutive QUERIES of one head, not sixteen heads of one query), the
 //! on-the-fly relative bias (`rel_state[q, h] . rel_w[q - k]`), the window,
@@ -49,6 +49,7 @@
 
 use cubecl::{
     ir::{FastMath, MatrixIdent},
+    prelude::barrier::{Barrier, copy_async_checked},
     prelude::*,
     server::Handle,
 };
@@ -57,7 +58,11 @@ use half::bf16;
 use crate::models::inkling::flash::{self, KeyRun, NEG_INF, PLANE};
 
 /// Keys per staged tile.
-const NK: usize = 64;
+const NK: usize = 32;
+/// `cp.async` double-buffering stages.
+const STAGES: usize = 2;
+/// Shared-memory bytes reserved at offset 0 for the block-scope mbarrier.
+const BARRIER_BYTES: usize = 16;
 /// Maximum KV segments processed in a single kernel launch.
 const MAX_RUNS_PER_LAUNCH: usize = 16;
 /// Minimum `(query_tiles * kv_heads * splits)` cube count to aim for before
@@ -74,15 +79,16 @@ const MAX_SPLIT_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
 /// four took a warm 4,096-token call's attention from 1.16 to 0.88 s at 32,768
 /// tokens. Eight (24 planes a cube) was 8 to 12 times slower than four.
 const QB: usize = 4;
-/// Words (BF16 pairs) per staged V^T row: the keys' 32 plus 4 of padding, so
-/// a fragment read's 32 lanes land on distinct banks. K rows are padded the
-/// same way ([`k_row_words`]).
-const V_ROW_WORDS: usize = NK / 2 + 4;
 /// Maximum padded relative-state width (`d_rel_pad`) supported inline.
 const MAX_D_REL_PAD: usize = 64;
 
-const fn k_row_words(head_dim: usize) -> usize {
-    head_dim / 2 + 4
+/// 16-byte (`Vector<bf16, 8>`) units per staged K or V row: `head_dim / 8`
+/// plus 1 unit of padding. For `head_dim % 16 == 0` this count is odd (e.g.
+/// 17 = 272 bytes for `head_dim = 128`), putting the 8 rows of every
+/// `ldmatrix.x4` / `ldmatrix.x4.trans` matrix on 8 distinct 16-byte bank
+/// groups with zero conflicts.
+const fn row_v8(head_dim: usize) -> usize {
+    head_dim / 8 + 1
 }
 
 fn batch_cap(n: usize) -> usize {
@@ -95,7 +101,7 @@ pub fn rows_per_cube(heads: usize, kv_heads: usize) -> usize {
 }
 
 fn shared_bytes(head_dim: usize) -> usize {
-    (NK * k_row_words(head_dim) + head_dim * V_ROW_WORDS) * 4
+    BARRIER_BYTES + 2 * STAGES * NK * row_v8(head_dim) * 16
 }
 
 /// Whether the kernel covers this shape: whole `k16` steps of a head, no more
@@ -170,12 +176,65 @@ fn run_split_bounds(
     (s_lo, s_hi)
 }
 
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn copy_tile_kv_async(
+    ks: &Sequence<Array<Vector<bf16, Const<8>>>>,
+    vs: &Sequence<Array<Vector<bf16, Const<8>>>>,
+    sk: &mut SharedMemory<Vector<bf16, Const<8>>>,
+    sv: &mut SharedMemory<Vector<bf16, Const<8>>>,
+    r: u32,
+    tile_t: u32,
+    s_hi: u32,
+    kvh: usize,
+    u: usize,
+    stage_base: usize,
+    #[comptime] units: usize,
+    #[comptime] kv_row_v8: usize,
+    #[comptime] head_v8: usize,
+    #[comptime] stride_v8: usize,
+) {
+    let tile_v8_active = comptime!(NK * head_v8);
+    let rounds = comptime!(tile_v8_active.div_ceil(units));
+    #[unroll]
+    for rr in 0..ks.len() {
+        if r == rr as u32 {
+            let k = ks.index(rr);
+            let v = vs.index(rr);
+            #[unroll]
+            for rd in 0..rounds {
+                let i = rd * units + u;
+                if i < tile_v8_active {
+                    let j = i / head_v8;
+                    let d8 = i % head_v8;
+                    let key = tile_t + j as u32;
+                    let live = key < s_hi;
+                    let row = select(live, key, tile_t) as usize;
+                    let len = u32::cast_from(live) as usize;
+                    let src = row * kv_row_v8 + kvh * head_v8 + d8;
+                    let dst = stage_base + j * stride_v8 + d8;
+                    copy_async_checked(
+                        &k.slice(src, src + len),
+                        &mut sk.slice_mut(dst, dst + 1usize),
+                        8u32,
+                    );
+                    copy_async_checked(
+                        &v.slice(src, src + len),
+                        &mut sv.slice_mut(dst, dst + 1usize),
+                        8u32,
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[cube(launch_unchecked, fast_math = FastMath::ReducedPrecision | FastMath::NotNaN | FastMath::NotInf)]
 #[allow(clippy::too_many_arguments)]
 fn attend_mma_kernel<N: Size>(
     q: &Array<Vector<bf16, N>>,
-    ks: &Sequence<Array<Vector<bf16, N>>>,
-    vs: &Sequence<Array<Vector<bf16, N>>>,
+    ks: &Sequence<Array<Vector<bf16, Const<8>>>>,
+    vs: &Sequence<Array<Vector<bf16, Const<8>>>>,
     k0s: &Sequence<u32>,
     khis: &Sequence<u32>,
     rel_state: &Array<Vector<bf16, Const<8>>>,
@@ -198,6 +257,20 @@ fn attend_mma_kernel<N: Size>(
     #[comptime] d_rel_pad: usize,
 ) {
     let def = cmma::MmaDefinition::<bf16, bf16, f32>::new(16usize, 8usize, 16usize);
+    // Created in the entry block so CubeCL places the mbarrier at shared
+    // offset 0 ahead of the 16-byte-aligned K/V stage buffers.
+    let barrier = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
+    let stride_v8 = comptime!(row_v8(head_dim));
+    let tile_v8 = comptime!(NK * stride_v8);
+    let mut sk = SharedMemory::<Vector<bf16, Const<8>>>::new_aligned(
+        comptime!(STAGES * NK * stride_v8),
+        16usize,
+    );
+    let mut sv = SharedMemory::<Vector<bf16, Const<8>>>::new_aligned(
+        comptime!(STAGES * NK * stride_v8),
+        16usize,
+    );
+
     let groups = comptime!(heads / kv_heads);
     let units = comptime!(heads / kv_heads * QB * PLANE as usize);
     let q_tiles = (nq + comptime!((QB * 16 - 1) as u32)) / comptime!((QB * 16) as u32);
@@ -220,14 +293,16 @@ fn attend_mma_kernel<N: Size>(
     let vs_c = def.vector_size(MatrixIdent::Accumulator);
     let vc_c = comptime!(ec_c / vs_c);
 
-    // Q, K and V indices are in BF16 pairs.
+    // Q indices are in BF16 pairs; K and V global loads are 128-bit BF16x8 vectors.
     let q_row_pairs = comptime!(heads * head_dim / 2);
-    let kv_row_pairs = comptime!(kv_heads * head_dim / 2);
     let head_pairs = comptime!(head_dim / 2);
-    let k_words = comptime!(head_dim / 2 + 4);
+    let head_v8 = comptime!(head_dim / 8);
+    let kv_row_v8 = comptime!(kv_heads * head_dim / 8);
     let k_steps = comptime!(head_dim / 16);
     let dim_tiles = comptime!(head_dim / 8);
+    let dim_tile_pairs = comptime!(dim_tiles / 2);
     let key_tiles = comptime!(NK / 8);
+    let key_tile_pairs = comptime!(key_tiles / 2);
     let pv_steps = comptime!(NK / 16);
     let d_rel_v8 = comptime!(d_rel_pad / 8);
 
@@ -309,14 +384,15 @@ fn attend_mma_kernel<N: Size>(
         }
         let mut sacc = Array::<Vector<f32, N>>::new(comptime!(key_tiles * vc_c));
 
-        let mut sk = SharedMemory::<Vector<bf16, N>>::new(comptime!(NK * (head_dim / 2 + 4)));
-        let mut svt = SharedMemory::<Vector<bf16, N>>::new(comptime!(head_dim * V_ROW_WORDS));
-        let k_total = comptime!(NK * head_dim / 2);
-        let k_rounds =
-            comptime!((NK * head_dim / 2).div_ceil(heads / kv_heads * QB * PLANE as usize));
-        let v_total = comptime!(NK / 2 * head_dim / 2);
-        let v_rounds =
-            comptime!((NK / 2 * head_dim / 2).div_ceil(heads / kv_heads * QB * PLANE as usize));
+        // ldmatrix.x4 lane offsets in 16-byte (`Vector<bf16, 8>`) units:
+        // K (non-transposed): matrices 0,1 = keys 0..8 dims 0..8, 8..16;
+        //                     matrices 2,3 = keys 8..16 dims 0..8, 8..16.
+        // V (transposed):     matrices 0,1 = keys 0..8, 8..16 dims 0..8;
+        //                     matrices 2,3 = keys 0..8, 8..16 dims 8..16.
+        let k_lane = ((lane as usize / 16usize) * 8usize + (lane as usize % 8usize)) * stride_v8
+            + ((lane as usize / 8usize) & 1usize);
+        let v_lane = (lane as usize % 16usize) * stride_v8 + (lane as usize / 16usize);
+        let mut bphase = 0u32;
 
         if any_work {
             let mut r = 0u32;
@@ -331,69 +407,60 @@ fn attend_mma_kernel<N: Size>(
                     }
                 }
                 let (s_lo, s_hi) = run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp);
-                let mut t = s_lo;
-                while t < s_hi {
-                    // --- stage K [key][dim] and V^T [dim][key] from run `r` --
-                    #[unroll]
-                    for rr in 0..ks.len() {
-                        if r == rr as u32 {
-                            let k = ks.index(rr);
-                            let v = vs.index(rr);
-                            #[unroll]
-                            for kr in 0..k_rounds {
-                                let i = kr * units + u;
-                                if i < k_total {
-                                    let j = i / head_pairs;
-                                    let dp = i % head_pairs;
-                                    let key = t + j as u32;
-                                    let mut val = Vector::<bf16, N>::cast_from(0.0f32);
-                                    if key < s_hi {
-                                        val =
-                                            k[key as usize * kv_row_pairs + kvh * head_pairs + dp];
-                                    }
-                                    sk[j * k_words + dp] = val;
-                                }
-                            }
-                            #[unroll]
-                            for vr in 0..v_rounds {
-                                let i = vr * units + u;
-                                if i < v_total {
-                                    let dp = (i / 32usize) % comptime!(head_dim / 8) * 4usize
-                                        + i % 4usize;
-                                    let kp = i / comptime!(4 * head_dim) * 8usize
-                                        + (i / 4usize) % 8usize;
-                                    let key = t + (kp * 2usize) as u32;
-                                    let mut v0 = Vector::<bf16, N>::cast_from(0.0f32);
-                                    let mut v1 = Vector::<bf16, N>::cast_from(0.0f32);
-                                    if key < s_hi {
-                                        v0 = v[key as usize * kv_row_pairs + kvh * head_pairs + dp];
-                                    }
-                                    if key + 1u32 < s_hi {
-                                        v1 = v[(key + 1u32) as usize * kv_row_pairs
-                                            + kvh * head_pairs
-                                            + dp];
-                                    }
-                                    let mut w0 = Vector::<bf16, N>::empty();
-                                    let mut w1 = Vector::<bf16, N>::empty();
-                                    w0[0usize] = v0[0usize];
-                                    w0[1usize] = v1[0usize];
-                                    w1[0usize] = v0[1usize];
-                                    w1[1usize] = v1[1usize];
-                                    svt[(dp * 2usize) * V_ROW_WORDS + kp] = w0;
-                                    svt[(dp * 2usize + 1usize) * V_ROW_WORDS + kp] = w1;
-                                }
-                            }
-                        }
-                    }
-                    sync_cube();
+                if s_lo < s_hi {
+                    let first_stage = (bphase & 1u32) as usize;
+                    copy_tile_kv_async(
+                        ks,
+                        vs,
+                        &mut sk,
+                        &mut sv,
+                        r,
+                        s_lo,
+                        s_hi,
+                        kvh,
+                        u,
+                        first_stage * tile_v8,
+                        units,
+                        kv_row_v8,
+                        head_v8,
+                        stride_v8,
+                    );
+                    barrier.commit_copy_async();
+                    barrier.arrive();
 
-                    // --- S = Q K^T (single emitted copy for all runs) --------
-                    #[unroll]
-                    for nt in 0..key_tiles {
-                        let mut c = Array::<Vector<f32, N>>::new(vc_c);
+                    let mut t = s_lo;
+                    while t < s_hi {
+                        let stage = (bphase & 1u32) as usize;
+                        let stage_base = stage * tile_v8;
+                        barrier.wait_parity(bphase & 1u32);
+                        bphase += 1u32;
+
+                        let next = t + comptime!(NK as u32);
+                        if next < s_hi {
+                            let next_stage = (bphase & 1u32) as usize;
+                            copy_tile_kv_async(
+                                ks,
+                                vs,
+                                &mut sk,
+                                &mut sv,
+                                r,
+                                next,
+                                s_hi,
+                                kvh,
+                                u,
+                                next_stage * tile_v8,
+                                units,
+                                kv_row_v8,
+                                head_v8,
+                                stride_v8,
+                            );
+                        }
+                        barrier.commit_copy_async();
+
+                        // --- S = Q K^T via ldmatrix.x4 -----------------------
                         #[unroll]
-                        for i in 0..vc_c {
-                            c[i] = Vector::<f32, N>::cast_from(0.0f32);
+                        for idx in 0..comptime!(key_tiles * vc_c) {
+                            sacc[idx] = Vector::<f32, N>::cast_from(0.0f32);
                         }
                         #[unroll]
                         for kk in 0..k_steps {
@@ -402,227 +469,367 @@ fn attend_mma_kernel<N: Size>(
                             for i in 0..vc_a {
                                 a[i] = qf[kk * vc_a + i];
                             }
-                            let mut b = Array::<Vector<bf16, N>>::new(vc_b);
                             #[unroll]
-                            for i in 0..vc_b {
-                                let (row, col) =
-                                    def.position_of_nth(lane, (i * vs_b) as u32, MatrixIdent::B);
-                                let key = nt * 8usize + col as usize;
-                                let dim = kk * 16usize + row as usize;
-                                b[i] = sk[key * k_words + dim / 2usize];
-                            }
-                            let d = def.execute(&a, &b, &c);
-                            #[unroll]
-                            for i in 0..vc_c {
-                                c[i] = d[i];
-                            }
-                        }
-                        #[unroll]
-                        for i in 0..vc_c {
-                            sacc[nt * vc_c + i] = c[i];
-                        }
-                    }
-
-                    // --- bias, masks and online softmax ----------------------
-                    let near = eff > 0u32 && q_lo < k0 + t + comptime!(NK as u32) + eff;
-                    let full_tile = !near
-                        && t + comptime!(NK as u32) <= s_hi
-                        && q_first + bq <= nq
-                        && k0 + t + comptime!(NK as u32) <= q_lo + 1u32
-                        && (window == 0u32 || q_hi < k0 + t + window);
-
-                    if full_tile {
-                        // Interior unmasked, no-bias fast path (dominant at long context).
-                        let scale_v = Vector::<f32, N>::cast_from(scaling);
-                        #[unroll]
-                        for i in 0..vc_c {
-                            let mut tile_max = f32::new(NEG_INF);
-                            #[unroll]
-                            for nt in 0..key_tiles {
-                                let sv = sacc[nt * vc_c + i] * scale_v;
-                                sacc[nt * vc_c + i] = sv;
+                            for nt2 in 0..key_tile_pairs {
+                                let at = stage_base
+                                    + nt2 * comptime!(16 * stride_v8)
+                                    + kk * 2usize
+                                    + k_lane;
+                                let quad = def.load_matrix::<_, N>(
+                                    &sk.slice(at, at + 1usize),
+                                    MatrixIdent::B,
+                                    4usize,
+                                    false,
+                                );
                                 #[unroll]
-                                for e in 0..vs_c {
-                                    if sv[e] > tile_max {
-                                        tile_max = sv[e];
+                                for h in 0..2usize {
+                                    let nt = nt2 * 2usize + h;
+                                    let mut b = Array::<Vector<bf16, N>>::new(vc_b);
+                                    #[unroll]
+                                    for i in 0..vc_b {
+                                        b[i] = quad[h * vc_b + i];
+                                    }
+                                    let mut c = Array::<Vector<f32, N>>::new(vc_c);
+                                    #[unroll]
+                                    for i in 0..vc_c {
+                                        c[i] = sacc[nt * vc_c + i];
+                                    }
+                                    let d = def.execute(&a, &b, &c);
+                                    #[unroll]
+                                    for i in 0..vc_c {
+                                        sacc[nt * vc_c + i] = d[i];
                                     }
                                 }
                             }
-                            let x1 = plane_shuffle_xor(tile_max, 1u32);
-                            if x1 > tile_max {
-                                tile_max = x1;
-                            }
-                            let x2 = plane_shuffle_xor(tile_max, 2u32);
-                            if x2 > tile_max {
-                                tile_max = x2;
-                            }
-                            let mut m_new = m[i];
-                            if tile_max > m_new {
-                                m_new = tile_max;
-                            }
-                            let alpha = Exp::exp(m[i] - m_new);
-                            let mut row_sum = f32::new(0.0f32);
-                            #[unroll]
-                            for nt in 0..key_tiles {
-                                let mut sv = sacc[nt * vc_c + i];
-                                #[unroll]
-                                for e in 0..vs_c {
-                                    let pe = Exp::exp(sv[e] - m_new);
-                                    sv[e] = pe;
-                                    row_sum += pe;
-                                }
-                                sacc[nt * vc_c + i] = sv;
-                            }
-                            row_sum += plane_shuffle_xor(row_sum, 1u32);
-                            row_sum += plane_shuffle_xor(row_sum, 2u32);
-                            l[i] = l[i] * alpha + row_sum;
-                            m[i] = m_new;
-                            let alpha_v = Vector::<f32, N>::cast_from(alpha);
-                            #[unroll]
-                            for dt in 0..dim_tiles {
-                                of[dt * vc_c + i] = of[dt * vc_c + i] * alpha_v;
-                            }
                         }
-                    } else {
-                        #[unroll]
-                        for i in 0..vc_c {
-                            let (row, col) = def.position_of_nth(
-                                lane,
-                                (i * vs_c) as u32,
-                                MatrixIdent::Accumulator,
-                            );
-                            let qrow = qp + row;
-                            let q_abs = q0 + qrow;
 
-                            // Load this row's relative state once across its 16 keys in this tile.
-                            let mut rs = Array::<Vector<bf16, Const<8>>>::new(d_rel_v8);
-                            if near && qrow < nq {
+                        // --- bias, masks and online softmax ----------------------
+                        let near = eff > 0u32 && q_lo < k0 + t + comptime!(NK as u32) + eff;
+                        let interior = t + comptime!(NK as u32) <= s_hi
+                            && q_first + bq <= nq
+                            && k0 + t + comptime!(NK as u32) <= q_lo + 1u32
+                            && (window == 0u32 || q_hi < k0 + t + window);
+                        let full_tile = !near && interior;
+                        let interior_near = near && interior && q_hi < k0 + t + eff;
+
+                        if full_tile {
+                            // Interior unmasked, no-bias fast path (dominant at long context).
+                            let scale_v = Vector::<f32, N>::cast_from(scaling);
+                            #[unroll]
+                            for i in 0..vc_c {
+                                let mut tile_max = f32::new(NEG_INF);
+                                #[unroll]
+                                for nt in 0..key_tiles {
+                                    let sv = sacc[nt * vc_c + i] * scale_v;
+                                    sacc[nt * vc_c + i] = sv;
+                                    #[unroll]
+                                    for e in 0..vs_c {
+                                        if sv[e] > tile_max {
+                                            tile_max = sv[e];
+                                        }
+                                    }
+                                }
+                                let x1 = plane_shuffle_xor(tile_max, 1u32);
+                                if x1 > tile_max {
+                                    tile_max = x1;
+                                }
+                                let x2 = plane_shuffle_xor(tile_max, 2u32);
+                                if x2 > tile_max {
+                                    tile_max = x2;
+                                }
+                                let mut m_new = m[i];
+                                if tile_max > m_new {
+                                    m_new = tile_max;
+                                }
+                                let alpha = Exp::exp(m[i] - m_new);
+                                let mut row_sum = f32::new(0.0f32);
+                                #[unroll]
+                                for nt in 0..key_tiles {
+                                    let mut sv = sacc[nt * vc_c + i];
+                                    #[unroll]
+                                    for e in 0..vs_c {
+                                        let pe = Exp::exp(sv[e] - m_new);
+                                        sv[e] = pe;
+                                        row_sum += pe;
+                                    }
+                                    sacc[nt * vc_c + i] = sv;
+                                }
+                                row_sum += plane_shuffle_xor(row_sum, 1u32);
+                                row_sum += plane_shuffle_xor(row_sum, 2u32);
+                                l[i] = l[i] * alpha + row_sum;
+                                m[i] = m_new;
+                                let alpha_v = Vector::<f32, N>::cast_from(alpha);
+                                #[unroll]
+                                for dt in 0..dim_tiles {
+                                    of[dt * vc_c + i] = of[dt * vc_c + i] * alpha_v;
+                                }
+                            }
+                        } else if interior_near {
+                            // Interior unmasked, all-in-range relative bias fast path (dominant in sliding layers).
+                            #[unroll]
+                            for i in 0..vc_c {
+                                let (row, col) = def.position_of_nth(
+                                    lane,
+                                    (i * vs_c) as u32,
+                                    MatrixIdent::Accumulator,
+                                );
+                                let qrow = qp + row;
+                                let q_abs = q0 + qrow;
+
+                                let mut rs_f32 = Array::<Vector<f32, Const<4>>>::new(comptime!(
+                                    d_rel_v8 * 2usize
+                                ));
                                 let rbase = (qrow as usize * heads + head) * d_rel_v8;
                                 #[unroll]
                                 for p in 0..d_rel_v8 {
-                                    rs[p] = rel_state[rbase + p];
-                                }
-                            }
-
-                            let mut tile_max = f32::new(NEG_INF);
-                            #[unroll]
-                            for nt in 0..key_tiles {
-                                let mut sv = sacc[nt * vc_c + i];
-                                #[unroll]
-                                for e in 0..vs_c {
-                                    let key = t + (nt * 8usize + e) as u32 + col;
-                                    let key_abs = k0 + key;
-                                    let mut vis = key < s_hi && qrow < nq && key_abs <= q_abs;
-                                    if window > 0u32 && vis && q_abs - key_abs >= window {
-                                        vis = false;
+                                    let rv = rel_state[rbase + p];
+                                    let mut r0 = Vector::<f32, Const<4>>::empty();
+                                    let mut r1 = Vector::<f32, Const<4>>::empty();
+                                    #[unroll]
+                                    for c in 0..4usize {
+                                        r0[c] = f32::cast_from(rv[c]);
+                                        r1[c] = f32::cast_from(rv[c + 4usize]);
                                     }
-                                    let mut s = sv[e] * scaling;
-                                    if vis {
-                                        if near && q_abs - key_abs < eff {
-                                            let wbase = (q_abs - key_abs) as usize * d_rel_v8;
-                                            let mut bias = f32::new(0.0f32);
+                                    rs_f32[p * 2usize] = r0;
+                                    rs_f32[p * 2usize + 1usize] = r1;
+                                }
+
+                                let mut tile_max = f32::new(NEG_INF);
+                                #[unroll]
+                                for nt in 0..key_tiles {
+                                    let mut sv = sacc[nt * vc_c + i];
+                                    #[unroll]
+                                    for e in 0..vs_c {
+                                        let key_abs = k0 + t + (nt * 8usize + e) as u32 + col;
+                                        let wbase = (q_abs - key_abs) as usize * d_rel_v8;
+                                        let mut bacc = Vector::<f32, Const<4>>::cast_from(0.0f32);
+                                        #[unroll]
+                                        for p in 0..d_rel_v8 {
+                                            let wv = rel_w[wbase + p];
+                                            let mut w0 = Vector::<f32, Const<4>>::empty();
+                                            let mut w1 = Vector::<f32, Const<4>>::empty();
                                             #[unroll]
-                                            for p in 0..d_rel_v8 {
-                                                let rv = rs[p];
-                                                let wv = rel_w[wbase + p];
-                                                #[unroll]
-                                                for c in 0..8usize {
-                                                    bias += f32::cast_from(rv[c])
-                                                        * f32::cast_from(wv[c]);
-                                                }
+                                            for c in 0..4usize {
+                                                w0[c] = f32::cast_from(wv[c]);
+                                                w1[c] = f32::cast_from(wv[c + 4usize]);
                                             }
-                                            s += bias;
+                                            bacc += rs_f32[p * 2usize] * w0;
+                                            bacc += rs_f32[p * 2usize + 1usize] * w1;
                                         }
-                                    } else {
-                                        s = f32::new(NEG_INF);
+                                        let bias = (bacc[0usize] + bacc[1usize])
+                                            + (bacc[2usize] + bacc[3usize]);
+                                        let s = sv[e] * scaling + bias;
+                                        sv[e] = s;
+                                        if s > tile_max {
+                                            tile_max = s;
+                                        }
                                     }
-                                    sv[e] = s;
-                                    if s > tile_max {
-                                        tile_max = s;
-                                    }
+                                    sacc[nt * vc_c + i] = sv;
                                 }
-                                sacc[nt * vc_c + i] = sv;
-                            }
-                            let x1 = plane_shuffle_xor(tile_max, 1u32);
-                            if x1 > tile_max {
-                                tile_max = x1;
-                            }
-                            let x2 = plane_shuffle_xor(tile_max, 2u32);
-                            if x2 > tile_max {
-                                tile_max = x2;
-                            }
-                            let mut m_new = m[i];
-                            if tile_max > m_new {
-                                m_new = tile_max;
-                            }
-                            let mut alpha = f32::new(1.0f32);
-                            if m_new > f32::new(NEG_INF) {
-                                alpha = Exp::exp(m[i] - m_new);
-                            }
-                            let mut row_sum = f32::new(0.0f32);
-                            #[unroll]
-                            for nt in 0..key_tiles {
-                                let mut sv = sacc[nt * vc_c + i];
+                                let x1 = plane_shuffle_xor(tile_max, 1u32);
+                                if x1 > tile_max {
+                                    tile_max = x1;
+                                }
+                                let x2 = plane_shuffle_xor(tile_max, 2u32);
+                                if x2 > tile_max {
+                                    tile_max = x2;
+                                }
+                                let mut m_new = m[i];
+                                if tile_max > m_new {
+                                    m_new = tile_max;
+                                }
+                                let alpha = Exp::exp(m[i] - m_new);
+                                let mut row_sum = f32::new(0.0f32);
                                 #[unroll]
-                                for e in 0..vs_c {
-                                    let mut pe = f32::new(0.0f32);
-                                    if sv[e] > f32::new(NEG_INF) {
-                                        pe = Exp::exp(sv[e] - m_new);
+                                for nt in 0..key_tiles {
+                                    let mut sv = sacc[nt * vc_c + i];
+                                    #[unroll]
+                                    for e in 0..vs_c {
+                                        let pe = Exp::exp(sv[e] - m_new);
+                                        sv[e] = pe;
+                                        row_sum += pe;
                                     }
-                                    sv[e] = pe;
-                                    row_sum += pe;
+                                    sacc[nt * vc_c + i] = sv;
                                 }
-                                sacc[nt * vc_c + i] = sv;
+                                row_sum += plane_shuffle_xor(row_sum, 1u32);
+                                row_sum += plane_shuffle_xor(row_sum, 2u32);
+                                l[i] = l[i] * alpha + row_sum;
+                                m[i] = m_new;
+                                let alpha_v = Vector::<f32, N>::cast_from(alpha);
+                                #[unroll]
+                                for dt in 0..dim_tiles {
+                                    of[dt * vc_c + i] = of[dt * vc_c + i] * alpha_v;
+                                }
                             }
-                            row_sum += plane_shuffle_xor(row_sum, 1u32);
-                            row_sum += plane_shuffle_xor(row_sum, 2u32);
-                            l[i] = l[i] * alpha + row_sum;
-                            m[i] = m_new;
-                            let alpha_v = Vector::<f32, N>::cast_from(alpha);
-                            #[unroll]
-                            for dt in 0..dim_tiles {
-                                of[dt * vc_c + i] = of[dt * vc_c + i] * alpha_v;
-                            }
-                        }
-                    }
-
-                    // --- O += P V --------------------------------------------
-                    #[unroll]
-                    for kk in 0..pv_steps {
-                        let mut p = Array::<Vector<bf16, N>>::new(vc_a);
-                        #[unroll]
-                        for i in 0..vc_c {
-                            p[i] = Vector::<bf16, N>::cast_from(sacc[(kk * 2usize) * vc_c + i]);
-                            p[i + vc_c] = Vector::<bf16, N>::cast_from(
-                                sacc[(kk * 2usize + 1usize) * vc_c + i],
-                            );
-                        }
-                        #[unroll]
-                        for dt in 0..dim_tiles {
-                            let mut b = Array::<Vector<bf16, N>>::new(vc_b);
-                            #[unroll]
-                            for i in 0..vc_b {
-                                let (row, col) =
-                                    def.position_of_nth(lane, (i * vs_b) as u32, MatrixIdent::B);
-                                let key = kk * 16usize + row as usize;
-                                let dim = dt * 8usize + col as usize;
-                                b[i] = svt[dim * V_ROW_WORDS + key / 2usize];
-                            }
-                            let mut c = Array::<Vector<f32, N>>::new(vc_c);
+                        } else {
                             #[unroll]
                             for i in 0..vc_c {
-                                c[i] = of[dt * vc_c + i];
-                            }
-                            let d = def.execute(&p, &b, &c);
-                            #[unroll]
-                            for i in 0..vc_c {
-                                of[dt * vc_c + i] = d[i];
+                                let (row, col) = def.position_of_nth(
+                                    lane,
+                                    (i * vs_c) as u32,
+                                    MatrixIdent::Accumulator,
+                                );
+                                let qrow = qp + row;
+                                let q_abs = q0 + qrow;
+
+                                // Load and widen this row's relative state once across its 16 keys.
+                                let mut rs_f32 = Array::<Vector<f32, Const<4>>>::new(comptime!(
+                                    d_rel_v8 * 2usize
+                                ));
+                                if near && qrow < nq {
+                                    let rbase = (qrow as usize * heads + head) * d_rel_v8;
+                                    #[unroll]
+                                    for p in 0..d_rel_v8 {
+                                        let rv = rel_state[rbase + p];
+                                        let mut r0 = Vector::<f32, Const<4>>::empty();
+                                        let mut r1 = Vector::<f32, Const<4>>::empty();
+                                        #[unroll]
+                                        for c in 0..4usize {
+                                            r0[c] = f32::cast_from(rv[c]);
+                                            r1[c] = f32::cast_from(rv[c + 4usize]);
+                                        }
+                                        rs_f32[p * 2usize] = r0;
+                                        rs_f32[p * 2usize + 1usize] = r1;
+                                    }
+                                }
+
+                                let mut tile_max = f32::new(NEG_INF);
+                                #[unroll]
+                                for nt in 0..key_tiles {
+                                    let mut sv = sacc[nt * vc_c + i];
+                                    #[unroll]
+                                    for e in 0..vs_c {
+                                        let key = t + (nt * 8usize + e) as u32 + col;
+                                        let key_abs = k0 + key;
+                                        let mut vis = key < s_hi && qrow < nq && key_abs <= q_abs;
+                                        if window > 0u32 && vis && q_abs - key_abs >= window {
+                                            vis = false;
+                                        }
+                                        let mut s = sv[e] * scaling;
+                                        if vis {
+                                            if near && q_abs - key_abs < eff {
+                                                let wbase = (q_abs - key_abs) as usize * d_rel_v8;
+                                                let mut bacc =
+                                                    Vector::<f32, Const<4>>::cast_from(0.0f32);
+                                                #[unroll]
+                                                for p in 0..d_rel_v8 {
+                                                    let wv = rel_w[wbase + p];
+                                                    let mut w0 = Vector::<f32, Const<4>>::empty();
+                                                    let mut w1 = Vector::<f32, Const<4>>::empty();
+                                                    #[unroll]
+                                                    for c in 0..4usize {
+                                                        w0[c] = f32::cast_from(wv[c]);
+                                                        w1[c] = f32::cast_from(wv[c + 4usize]);
+                                                    }
+                                                    bacc += rs_f32[p * 2usize] * w0;
+                                                    bacc += rs_f32[p * 2usize + 1usize] * w1;
+                                                }
+                                                s += (bacc[0usize] + bacc[1usize])
+                                                    + (bacc[2usize] + bacc[3usize]);
+                                            }
+                                        } else {
+                                            s = f32::new(NEG_INF);
+                                        }
+                                        sv[e] = s;
+                                        if s > tile_max {
+                                            tile_max = s;
+                                        }
+                                    }
+                                    sacc[nt * vc_c + i] = sv;
+                                }
+                                let x1 = plane_shuffle_xor(tile_max, 1u32);
+                                if x1 > tile_max {
+                                    tile_max = x1;
+                                }
+                                let x2 = plane_shuffle_xor(tile_max, 2u32);
+                                if x2 > tile_max {
+                                    tile_max = x2;
+                                }
+                                let mut m_new = m[i];
+                                if tile_max > m_new {
+                                    m_new = tile_max;
+                                }
+                                let mut alpha = f32::new(1.0f32);
+                                if m_new > f32::new(NEG_INF) {
+                                    alpha = Exp::exp(m[i] - m_new);
+                                }
+                                let mut row_sum = f32::new(0.0f32);
+                                #[unroll]
+                                for nt in 0..key_tiles {
+                                    let mut sv = sacc[nt * vc_c + i];
+                                    #[unroll]
+                                    for e in 0..vs_c {
+                                        let mut pe = f32::new(0.0f32);
+                                        if sv[e] > f32::new(NEG_INF) {
+                                            pe = Exp::exp(sv[e] - m_new);
+                                        }
+                                        sv[e] = pe;
+                                        row_sum += pe;
+                                    }
+                                    sacc[nt * vc_c + i] = sv;
+                                }
+                                row_sum += plane_shuffle_xor(row_sum, 1u32);
+                                row_sum += plane_shuffle_xor(row_sum, 2u32);
+                                l[i] = l[i] * alpha + row_sum;
+                                m[i] = m_new;
+                                let alpha_v = Vector::<f32, N>::cast_from(alpha);
+                                #[unroll]
+                                for dt in 0..dim_tiles {
+                                    of[dt * vc_c + i] = of[dt * vc_c + i] * alpha_v;
+                                }
                             }
                         }
-                    }
-                    sync_cube();
 
-                    t += comptime!(NK as u32);
+                        // --- O += P V via ldmatrix.x4.trans ------------------
+                        #[unroll]
+                        for kk in 0..pv_steps {
+                            let mut p = Array::<Vector<bf16, N>>::new(vc_a);
+                            #[unroll]
+                            for i in 0..vc_c {
+                                p[i] = Vector::<bf16, N>::cast_from(sacc[(kk * 2usize) * vc_c + i]);
+                                p[i + vc_c] = Vector::<bf16, N>::cast_from(
+                                    sacc[(kk * 2usize + 1usize) * vc_c + i],
+                                );
+                            }
+                            #[unroll]
+                            for dt2 in 0..dim_tile_pairs {
+                                let at = stage_base
+                                    + kk * comptime!(16 * stride_v8)
+                                    + dt2 * 2usize
+                                    + v_lane;
+                                let quad = def.load_matrix::<_, N>(
+                                    &sv.slice(at, at + 1usize),
+                                    MatrixIdent::B,
+                                    4usize,
+                                    true,
+                                );
+                                #[unroll]
+                                for h in 0..2usize {
+                                    let dt = dt2 * 2usize + h;
+                                    let mut b = Array::<Vector<bf16, N>>::new(vc_b);
+                                    #[unroll]
+                                    for i in 0..vc_b {
+                                        b[i] = quad[h * vc_b + i];
+                                    }
+                                    let mut c = Array::<Vector<f32, N>>::new(vc_c);
+                                    #[unroll]
+                                    for i in 0..vc_c {
+                                        c[i] = of[dt * vc_c + i];
+                                    }
+                                    let d = def.execute(&p, &b, &c);
+                                    #[unroll]
+                                    for i in 0..vc_c {
+                                        of[dt * vc_c + i] = d[i];
+                                    }
+                                }
+                            }
+                        }
+                        barrier.arrive();
+
+                        t = next;
+                    }
+                    barrier.wait_parity(bphase & 1u32);
+                    bphase += 1u32;
                 }
                 r += 1u32;
             }
@@ -886,8 +1093,8 @@ pub(crate) fn attend_mma_launch_with<R: Runtime>(
                 let run = batch[idx];
                 let kv_elems = run.rows * kv_heads * head_dim;
                 unsafe {
-                    ks.push(ArrayArg::from_raw_parts(run.k.clone(), kv_elems));
-                    vs_arg.push(ArrayArg::from_raw_parts(run.v.clone(), kv_elems));
+                    ks.push(ArrayArg::from_raw_parts(run.k.clone(), kv_elems / 8));
+                    vs_arg.push(ArrayArg::from_raw_parts(run.v.clone(), kv_elems / 8));
                 }
                 k0s.push(run.base as u32);
                 khis.push(run.hi as u32);
@@ -895,8 +1102,8 @@ pub(crate) fn attend_mma_launch_with<R: Runtime>(
                 let pad = batch[0];
                 let kv_elems = pad.rows * kv_heads * head_dim;
                 unsafe {
-                    ks.push(ArrayArg::from_raw_parts(pad.k.clone(), kv_elems));
-                    vs_arg.push(ArrayArg::from_raw_parts(pad.v.clone(), kv_elems));
+                    ks.push(ArrayArg::from_raw_parts(pad.k.clone(), kv_elems / 8));
+                    vs_arg.push(ArrayArg::from_raw_parts(pad.v.clone(), kv_elems / 8));
                 }
                 k0s.push(0u32);
                 khis.push(0u32);
