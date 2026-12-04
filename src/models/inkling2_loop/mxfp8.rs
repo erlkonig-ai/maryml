@@ -281,6 +281,7 @@ fn grouped_scaled(
     #[comptime] k: usize,
     #[comptime] n: usize,
     #[comptime] m_run: usize,
+    #[comptime] nrep: usize,
 ) {
     let group = CUBE_POS_Y as usize;
     let raw_cnt = counts[group] as usize;
@@ -289,17 +290,21 @@ fn grouped_scaled(
     }
     let cnt = min(raw_cnt, m_run);
     let t0 = tile0[group] as usize;
-    let col_tile = CUBE_POS_X as usize * 4usize + PLANE_POS as usize;
-    let tile = slots[group] as usize * (n / 8usize) + col_tile;
+    let col_tile0 = (CUBE_POS_X as usize * 4usize + PLANE_POS as usize) * nrep;
+    let tile0_b = slots[group] as usize * (n / 8usize) + col_tile0;
     let def = cmma::MmaDefinition::<e4m3, e4m3, f32>::new_scaled::<cubecl::ue8m0>(
         16usize, 8usize, 32usize, 1usize,
     );
     let lane = UNIT_POS_PLANE;
     let mut aa = Array::<Vector<e4m3, Const<4>>>::new(4usize);
-    let mut bb = Array::<Vector<e4m3, Const<4>>>::new(2usize);
+    let mut bbs = Sequence::<Array<Vector<e4m3, Const<4>>>>::new();
+    #[unroll]
+    for _ in 0..nrep {
+        bbs.push(Array::<Vector<e4m3, Const<4>>>::new(2usize));
+    }
     let mut accs = Sequence::<Array<Vector<f32, Const<2>>>>::new();
     #[unroll]
-    for _ in 0..m_run {
+    for _ in 0..(m_run * nrep) {
         let mut acc = Array::<Vector<f32, Const<2>>>::new(2usize);
         #[unroll]
         for i in 0usize..2usize {
@@ -327,17 +332,23 @@ fn grouped_scaled(
         b_off[i] = (r / 8usize) * 16usize + c as usize * 2usize + (r % 8usize) / 4usize;
     }
     for block in 0usize..k_blocks {
-        let grp = tile * k_blocks + block;
-        let b_base = grp * 64usize;
+        let mut sbs = Sequence::<Vector<cubecl::ue8m0, Const<4>>>::new();
         #[unroll]
-        for i in 0usize..2usize {
-            bb[i] = b[b_base + b_off[i]];
-        }
-        let exp_b = b_scales[grp * 8usize + sb_col];
-        let mut sb = Vector::<cubecl::ue8m0, Const<4>>::empty();
-        #[unroll]
-        for byte in 0usize..4usize {
-            sb[byte] = exp_b;
+        for j in 0..nrep {
+            let grp = (tile0_b + j) * k_blocks + block;
+            let b_base = grp * 64usize;
+            let bb = bbs.index_mut(j);
+            #[unroll]
+            for i in 0usize..2usize {
+                bb[i] = b[b_base + b_off[i]];
+            }
+            let exp_b = b_scales[grp * 8usize + sb_col];
+            let mut sb = Vector::<cubecl::ue8m0, Const<4>>::empty();
+            #[unroll]
+            for byte in 0usize..4usize {
+                sb[byte] = exp_b;
+            }
+            sbs.push(sb);
         }
         let k_vec = block * 8usize;
         #[unroll]
@@ -354,11 +365,16 @@ fn grouped_scaled(
                 for byte in 0usize..4usize {
                     sa[byte] = exp_a;
                 }
-                let d = def.execute_scaled(&aa, &bb, accs.index(ti), sa, sb);
-                let ac = accs.index_mut(ti);
                 #[unroll]
-                for i in 0usize..2usize {
-                    ac[i] = d[i];
+                for j in 0..nrep {
+                    let slot_acc = ti * nrep + j;
+                    let sb = *sbs.index(j);
+                    let d = def.execute_scaled(&aa, bbs.index(j), accs.index(slot_acc), sa, sb);
+                    let ac = accs.index_mut(slot_acc);
+                    #[unroll]
+                    for i in 0usize..2usize {
+                        ac[i] = d[i];
+                    }
                 }
             }
         }
@@ -367,13 +383,16 @@ fn grouped_scaled(
     for ti in 0..m_run {
         if ti < cnt {
             let row0 = (t0 + ti) * 16usize;
-            let ac = accs.index(ti);
             #[unroll]
-            for i in 0usize..2usize {
-                let (r, c) =
-                    def.position_of_nth(lane, (i * 2usize) as u32, MatrixIdent::Accumulator);
-                out[((row0 + r as usize) * n + col_tile * 8usize + c as usize) / 2usize] =
-                    Vector::<bf16, Const<2>>::cast_from(ac[i]);
+            for j in 0..nrep {
+                let ac = accs.index(ti * nrep + j);
+                #[unroll]
+                for i in 0usize..2usize {
+                    let (r, c) =
+                        def.position_of_nth(lane, (i * 2usize) as u32, MatrixIdent::Accumulator);
+                    out[((row0 + r as usize) * n + (col_tile0 + j) * 8usize + c as usize)
+                        / 2usize] = Vector::<bf16, Const<2>>::cast_from(ac[i]);
+                }
             }
         }
     }
@@ -397,6 +416,7 @@ fn grouped_scaled_gate_up_swiglu(
     #[comptime] k: usize,
     #[comptime] n: usize,
     #[comptime] m_run: usize,
+    #[comptime] nrep: usize,
 ) {
     let group = CUBE_POS_Y as usize;
     let raw_cnt = counts[group] as usize;
@@ -405,19 +425,24 @@ fn grouped_scaled_gate_up_swiglu(
     }
     let cnt = min(raw_cnt, m_run);
     let t0 = tile0[group] as usize;
-    let col_tile = CUBE_POS_X as usize * 4usize + PLANE_POS as usize;
-    let tile = slots[group] as usize * (n / 8usize) + col_tile;
+    let col_tile0 = (CUBE_POS_X as usize * 4usize + PLANE_POS as usize) * nrep;
+    let tile0_b = slots[group] as usize * (n / 8usize) + col_tile0;
     let def = cmma::MmaDefinition::<e4m3, e4m3, f32>::new_scaled::<cubecl::ue8m0>(
         16usize, 8usize, 32usize, 1usize,
     );
     let lane = UNIT_POS_PLANE;
     let mut aa = Array::<Vector<e4m3, Const<4>>>::new(4usize);
-    let mut bbg = Array::<Vector<e4m3, Const<4>>>::new(2usize);
-    let mut bbu = Array::<Vector<e4m3, Const<4>>>::new(2usize);
+    let mut bbgs = Sequence::<Array<Vector<e4m3, Const<4>>>>::new();
+    let mut bbus = Sequence::<Array<Vector<e4m3, Const<4>>>>::new();
+    #[unroll]
+    for _ in 0..nrep {
+        bbgs.push(Array::<Vector<e4m3, Const<4>>>::new(2usize));
+        bbus.push(Array::<Vector<e4m3, Const<4>>>::new(2usize));
+    }
     let mut accs_g = Sequence::<Array<Vector<f32, Const<2>>>>::new();
     let mut accs_u = Sequence::<Array<Vector<f32, Const<2>>>>::new();
     #[unroll]
-    for _ in 0..m_run {
+    for _ in 0..(m_run * nrep) {
         let mut ag = Array::<Vector<f32, Const<2>>>::new(2usize);
         let mut au = Array::<Vector<f32, Const<2>>>::new(2usize);
         #[unroll]
@@ -448,22 +473,31 @@ fn grouped_scaled_gate_up_swiglu(
         b_off[i] = (r / 8usize) * 16usize + c as usize * 2usize + (r % 8usize) / 4usize;
     }
     for block in 0usize..k_blocks {
-        let grp = tile * k_blocks + block;
-        let b_base = grp * 64usize;
+        let mut sbgs = Sequence::<Vector<cubecl::ue8m0, Const<4>>>::new();
+        let mut sbus = Sequence::<Vector<cubecl::ue8m0, Const<4>>>::new();
         #[unroll]
-        for i in 0usize..2usize {
-            let idx = b_base + b_off[i];
-            bbg[i] = bg[idx];
-            bbu[i] = bu[idx];
-        }
-        let exp_bg = bg_scales[grp * 8usize + sb_col];
-        let exp_bu = bu_scales[grp * 8usize + sb_col];
-        let mut sbg = Vector::<cubecl::ue8m0, Const<4>>::empty();
-        let mut sbu = Vector::<cubecl::ue8m0, Const<4>>::empty();
-        #[unroll]
-        for byte in 0usize..4usize {
-            sbg[byte] = exp_bg;
-            sbu[byte] = exp_bu;
+        for j in 0..nrep {
+            let grp = (tile0_b + j) * k_blocks + block;
+            let b_base = grp * 64usize;
+            let bbg = bbgs.index_mut(j);
+            let bbu = bbus.index_mut(j);
+            #[unroll]
+            for i in 0usize..2usize {
+                let idx = b_base + b_off[i];
+                bbg[i] = bg[idx];
+                bbu[i] = bu[idx];
+            }
+            let exp_bg = bg_scales[grp * 8usize + sb_col];
+            let exp_bu = bu_scales[grp * 8usize + sb_col];
+            let mut sbg = Vector::<cubecl::ue8m0, Const<4>>::empty();
+            let mut sbu = Vector::<cubecl::ue8m0, Const<4>>::empty();
+            #[unroll]
+            for byte in 0usize..4usize {
+                sbg[byte] = exp_bg;
+                sbu[byte] = exp_bu;
+            }
+            sbgs.push(sbg);
+            sbus.push(sbu);
         }
         let k_vec = block * 8usize;
         #[unroll]
@@ -480,14 +514,20 @@ fn grouped_scaled_gate_up_swiglu(
                 for byte in 0usize..4usize {
                     sa[byte] = exp_a;
                 }
-                let dg = def.execute_scaled(&aa, &bbg, accs_g.index(ti), sa, sbg);
-                let du = def.execute_scaled(&aa, &bbu, accs_u.index(ti), sa, sbu);
-                let ag = accs_g.index_mut(ti);
-                let au = accs_u.index_mut(ti);
                 #[unroll]
-                for i in 0usize..2usize {
-                    ag[i] = dg[i];
-                    au[i] = du[i];
+                for j in 0..nrep {
+                    let slot_acc = ti * nrep + j;
+                    let sbg = *sbgs.index(j);
+                    let sbu = *sbus.index(j);
+                    let dg = def.execute_scaled(&aa, bbgs.index(j), accs_g.index(slot_acc), sa, sbg);
+                    let du = def.execute_scaled(&aa, bbus.index(j), accs_u.index(slot_acc), sa, sbu);
+                    let ag = accs_g.index_mut(slot_acc);
+                    let au = accs_u.index_mut(slot_acc);
+                    #[unroll]
+                    for i in 0usize..2usize {
+                        ag[i] = dg[i];
+                        au[i] = du[i];
+                    }
                 }
             }
         }
@@ -496,29 +536,33 @@ fn grouped_scaled_gate_up_swiglu(
     for ti in 0..m_run {
         if ti < cnt {
             let row0 = (t0 + ti) * 16usize;
-            let ag = accs_g.index(ti);
-            let au = accs_u.index(ti);
             #[unroll]
-            for i in 0usize..2usize {
-                let (r, c) =
-                    def.position_of_nth(lane, (i * 2usize) as u32, MatrixIdent::Accumulator);
-                let gv_raw = ag[i];
-                let uv_raw = au[i];
-                let mut res = Vector::<bf16, Const<2>>::empty();
+            for j in 0..nrep {
+                let ag = accs_g.index(ti * nrep + j);
+                let au = accs_u.index(ti * nrep + j);
                 #[unroll]
-                for v in 0..2usize {
-                    let gv = gv_raw[v];
-                    let uv = uv_raw[v];
-                    let cg = Tanh::tanh(gv / gate_cap) * gate_cap;
-                    let cu = Tanh::tanh(uv / up_cap) * up_cap;
-                    let e = Exp::exp(-Abs::abs(gv));
-                    let mut sig = e / (1.0f32 + e);
-                    if gv >= 0.0f32 {
-                        sig = 1.0f32 / (1.0f32 + e);
+                for i in 0usize..2usize {
+                    let (r, c) =
+                        def.position_of_nth(lane, (i * 2usize) as u32, MatrixIdent::Accumulator);
+                    let gv_raw = ag[i];
+                    let uv_raw = au[i];
+                    let mut res = Vector::<bf16, Const<2>>::empty();
+                    #[unroll]
+                    for v in 0..2usize {
+                        let gv = gv_raw[v];
+                        let uv = uv_raw[v];
+                        let cg = Tanh::tanh(gv / gate_cap) * gate_cap;
+                        let cu = Tanh::tanh(uv / up_cap) * up_cap;
+                        let e = Exp::exp(-Abs::abs(gv));
+                        let mut sig = e / (1.0f32 + e);
+                        if gv >= 0.0f32 {
+                            sig = 1.0f32 / (1.0f32 + e);
+                        }
+                        res[v] = bf16::cast_from(cg * sig * cu);
                     }
-                    res[v] = bf16::cast_from(cg * sig * cu);
+                    out[((row0 + r as usize) * n + (col_tile0 + j) * 8usize + c as usize)
+                        / 2usize] = res;
                 }
-                out[((row0 + r as usize) * n + col_tile * 8usize + c as usize) / 2usize] = res;
             }
         }
     }
@@ -534,12 +578,36 @@ pub(super) fn scaled_project(
     n: usize,
     k: usize,
 ) -> Handle {
+    let nrep = if plan.blocks >= 64 && n % 128 == 0 {
+        4
+    } else if plan.blocks >= 64 && n % 64 == 0 {
+        2
+    } else {
+        1
+    };
+    scaled_project_cfg(client, a, codes, scales, plan, m, n, k, nrep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scaled_project_cfg(
+    client: &Client,
+    a: &(Handle, Handle),
+    codes: &Handle,
+    scales: &Handle,
+    plan: &BlockPlanDev,
+    m: usize,
+    n: usize,
+    k: usize,
+    nrep: usize,
+) -> Handle {
     assert!(plan.planes >= 1 && plan.planes <= 8);
+    assert!(nrep >= 1 && nrep <= 8);
+    assert_eq!(n % (32 * nrep), 0);
     let out = client.empty(m * n * size_of::<bf16>());
     unsafe {
         grouped_scaled::launch_unchecked::<cubecl::cuda::CudaRuntime>(
             client,
-            CubeCount::Static((n / 32) as u32, plan.blocks as u32, 1),
+            CubeCount::Static((n / (32 * nrep)) as u32, plan.blocks as u32, 1),
             CubeDim::new_1d(128),
             AddressType::from_len((m * n.max(k)).max(codes.size() as usize)),
             ArrayArg::from_raw_parts(a.0.clone(), m * k),
@@ -553,6 +621,7 @@ pub(super) fn scaled_project(
             k,
             n,
             plan.planes,
+            nrep,
         );
     }
     out
@@ -571,12 +640,48 @@ pub(super) fn scaled_gate_up_swiglu(
     gate_cap: f32,
     up_cap: f32,
 ) -> Handle {
+    let nrep = if plan.blocks >= 64 && n % 64 == 0 {
+        2
+    } else {
+        1
+    };
+    scaled_gate_up_swiglu_cfg(
+        client,
+        a,
+        (bg_codes, bg_scales),
+        (bu_codes, bu_scales),
+        plan,
+        m,
+        n,
+        k,
+        gate_cap,
+        up_cap,
+        nrep,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scaled_gate_up_swiglu_cfg(
+    client: &Client,
+    a: &(Handle, Handle),
+    (bg_codes, bg_scales): (&Handle, &Handle),
+    (bu_codes, bu_scales): (&Handle, &Handle),
+    plan: &BlockPlanDev,
+    m: usize,
+    n: usize,
+    k: usize,
+    gate_cap: f32,
+    up_cap: f32,
+    nrep: usize,
+) -> Handle {
     assert!(plan.planes >= 1 && plan.planes <= 8);
+    assert!(nrep >= 1 && nrep <= 6);
+    assert_eq!(n % (32 * nrep), 0);
     let out = client.empty(m * n * size_of::<bf16>());
     unsafe {
         grouped_scaled_gate_up_swiglu::launch_unchecked::<cubecl::cuda::CudaRuntime>(
             client,
-            CubeCount::Static((n / 32) as u32, plan.blocks as u32, 1),
+            CubeCount::Static((n / (32 * nrep)) as u32, plan.blocks as u32, 1),
             CubeDim::new_1d(128),
             AddressType::from_len((m * n.max(k)).max(bg_codes.size() as usize)),
             ArrayArg::from_raw_parts(a.0.clone(), m * k),
@@ -594,6 +699,7 @@ pub(super) fn scaled_gate_up_swiglu(
             k,
             n,
             plan.planes,
+            nrep,
         );
     }
     out

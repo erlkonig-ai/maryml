@@ -98,8 +98,10 @@ use crate::models::inkling::fp4quant::{
 };
 use crate::models::inkling::moegroup::{
     BlockPlanDev, bf16_linear_grouped_launch, gather_grouped_bf16, gather_grouped_bf16_from_bf16,
-    scatter_weighted, scatter_weighted_bf16, scatter_weighted_scaled,
+    scatter_weighted, scatter_weighted_bf16,
 };
+#[cfg(test)]
+use crate::models::inkling::moegroup::scatter_weighted_scaled;
 use crate::models::inkling::routetopk::router_topk_launch;
 use crate::models::inkling::seam::{Bk, client_of, handle_of_any, tensor_of};
 use crate::models::inkling::w4a16gemm::{GROUP, MTILE};
@@ -238,8 +240,7 @@ pub fn max_blocks(rows: usize, top_k: usize, experts: usize, m_run: usize) -> us
 /// Tiles per expert block for `rows` input tokens: each row selects an expert
 /// at most once, so `rows <= 16` has at most 1 tile per expert and pays zero
 /// multi-tile register overhead; larger batches reuse each expert's B tiles
-/// across up to 2 M-tiles in registers (keeps accumulator pressure at 16 regs
-/// per warp and beats m_run=4 on 1024-token prefill and MXFP8).
+/// across up to 2 M-tiles in registers.
 fn choose_m_run(rows: usize) -> usize {
     if rows <= MTILE { 1 } else { 2 }
 }
@@ -884,10 +885,11 @@ impl Bank {
                 m,
                 self.inter,
             );
-            let y = super::nvfp4::down_project(
+            let y = super::nvfp4::down_project_bf16_scaled(
                 &client,
                 &sc,
                 &ssc,
+                &alpha2,
                 dc,
                 ds,
                 ds2,
@@ -897,11 +899,10 @@ impl Bank {
                 self.inter,
                 h,
             );
-            scatter_weighted_scaled(
+            scatter_weighted_bf16(
                 &client,
                 &y,
                 &plan.row_w,
-                &alpha2,
                 &plan.tok_rows,
                 &plan.tok_cnt,
                 m,
@@ -2298,32 +2299,44 @@ mod tests {
 
     #[test]
     fn fused_multitile_nvfp4_and_mxfp8_match_unfused() {
-        for (e, rows) in [(16, 64), (128, 40), (128, 1)] {
+        for (e, rows) in [(16, 256), (128, 40), (128, 1)] {
             let d = dims(2304, 1152, e, 8);
             let b = bank(&d, true, 0x9001 + e as u64 + rows as u64);
             let xs = x(rows, d.hidden, 0x9100 + rows as u64);
             let route = b.route(&xs);
             let ref_out = unfused_nvfp4(&b, &xs, &route);
             let client = b.client();
-            for m_run in [1usize, 2, 4] {
+            let mut out1: Option<Vec<f32>> = None;
+            for m_run in [1usize, 2, 4, 8] {
                 let cell = fault_cell(&dev());
                 let plan = b.plan_with_m_run(&client, &route, &cell, None, m_run);
                 let got = host(b.execute_plan(&xs, client.clone(), plan));
                 assert_eq!(read_fault(&cell), None);
-                let diff_bits = ref_out
-                    .iter()
-                    .zip(&got)
-                    .filter(|(p, q)| p.to_bits() != q.to_bits())
-                    .count();
                 let worst = worst_row(&got, &ref_out, d.hidden);
-                eprintln!(
-                    "NVFP4 fused E={e} rows={rows} m_run={m_run}: diff_bits={diff_bits}/{}, worst_rel={worst:.3e}",
-                    ref_out.len()
+                assert!(
+                    worst <= 5e-3,
+                    "NVFP4 fused E={e} rows={rows} m_run={m_run}: worst_rel={worst:.3e} vs F32 unfused"
                 );
-                assert_eq!(
-                    diff_bits, 0,
-                    "NVFP4 fused E={e} rows={rows} m_run={m_run}: {diff_bits} elements differ from unfused"
-                );
+                if let Some(base) = &out1 {
+                    let diff_bits = base
+                        .iter()
+                        .zip(&got)
+                        .filter(|(p, q)| p.to_bits() != q.to_bits())
+                        .count();
+                    eprintln!(
+                        "NVFP4 fused E={e} rows={rows} m_run={m_run}: diff_bits_vs_m1={diff_bits}/{}, worst_rel_vs_f32={worst:.3e}",
+                        base.len()
+                    );
+                    assert_eq!(
+                        diff_bits, 0,
+                        "NVFP4 fused E={e} rows={rows} m_run={m_run}: {diff_bits} elements differ from m_run=1"
+                    );
+                } else {
+                    eprintln!(
+                        "NVFP4 fused E={e} rows={rows} m_run=1: worst_rel_vs_f32={worst:.3e}"
+                    );
+                    out1 = Some(got);
+                }
             }
         }
 
@@ -2332,7 +2345,7 @@ mod tests {
         let d = dims(2304, 1152, 16, 8);
         if let Some(b) = mxfp8_native_bank(&d, 0x8855) {
             use crate::models::inkling::fp4quant::pack_mxfp8;
-            let rows = 64;
+            let rows = 256;
             let xs = x(rows, d.hidden, 0x8866);
             let route = b.route(&xs);
             let client = b.client();
@@ -2396,7 +2409,7 @@ mod tests {
                 worst_vs_unfused < 1e-2,
                 "MXFP8 fused vs unfused diverged: {worst_vs_unfused}"
             );
-            for m_run in [2usize, 4] {
+            for m_run in [2usize, 4, 8] {
                 let pm = b.plan_with_m_run(&client, &route, &fault_cell(&dev()), None, m_run);
                 let outm = host(b.execute_plan(&xs, client.clone(), pm));
                 let diff_bits = out1
@@ -2773,6 +2786,208 @@ mod tests {
                     ));
                 }
                 eprintln!("{line}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Mini 4096-token MoE pure-register (m_run, nrep) sweep (NVFP4 + MXFP8)"]
+    fn moe_prefill_4096_sweep() {
+        use std::time::Instant;
+        let d = dims(2304, 1152, 128, 8);
+        let rows = 4096usize;
+        let b = bank(&d, true, 0x4096_0001);
+        let client = b.client();
+        let sync = || {
+            let _ = client.read_one(u32s(&client, &[0]));
+        };
+        let xs = x(rows, d.hidden, 0x4096_0002).cast(burn::tensor::FloatDType::BF16);
+        let route = b.route(&xs);
+        let cell = fault_cell(&dev());
+        for m_run in [2usize, 4, 8] {
+            let p = b.plan_with_m_run(&client, &route, &cell, None, m_run);
+            let _ = b.execute_plan(&xs, client.clone(), p);
+            sync();
+            let mut ts = Vec::new();
+            for _ in 0..7 {
+                let p = b.plan_with_m_run(&client, &route, &cell, None, m_run);
+                sync();
+                let t0 = Instant::now();
+                let _ = b.execute_plan(&xs, client.clone(), p);
+                sync();
+                ts.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            ts.sort_by(f64::total_cmp);
+            eprintln!(
+                "NVFP4_4096 m_run={m_run:2} med={:.3} ms min={:.3} ms est44={:.1} ms",
+                ts[3],
+                ts[0],
+                ts[3] * 44.0
+            );
+        }
+        let (
+            Stack::Nvfp4 { codes: gc, scales: gs, scale2: gs2 },
+            Stack::Nvfp4 { codes: uc, scales: us, scale2: us2 },
+            Stack::Nvfp4 { codes: dc, scales: ds, scale2: ds2 },
+        ) = (&b.gate.stack, &b.up.stack, &b.down.stack)
+        else {
+            unreachable!()
+        };
+        let (xh, _) = handle_of_any(xs.clone());
+        for (m_run, nrep, planes_n) in [
+            (2usize, 1usize, 4usize),
+            (2, 2, 4),
+            (2, 3, 4),
+            (4, 2, 4),
+        ] {
+            let p = b.plan_with_m_run(&client, &route, &cell, None, m_run);
+            let m = p.max_tiles * MTILE;
+            let (ac, asc, alpha1) = gather_quantize_nvfp4_46_bf16(
+                &client, &xh, &p.tile_slot, &p.row_src, rows, m, d.hidden,
+            );
+            let _ = super::super::nvfp4::gate_up_swiglu_cfg(
+                &client, &ac, &asc, &alpha1, (gc, gs, gs2), (uc, us, us2),
+                &p.blk, d.experts, m, d.hidden, d.inter, b.gate_softcap, b.up_softcap, nrep, planes_n,
+            );
+            sync();
+            let mut ts = Vec::new();
+            for _ in 0..7 {
+                sync();
+                let t0 = Instant::now();
+                let _ = super::super::nvfp4::gate_up_swiglu_cfg(
+                    &client, &ac, &asc, &alpha1, (gc, gs, gs2), (uc, us, us2),
+                    &p.blk, d.experts, m, d.hidden, d.inter, b.gate_softcap, b.up_softcap, nrep, planes_n,
+                );
+                sync();
+                ts.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            ts.sort_by(f64::total_cmp);
+            eprintln!(
+                "  GU_4096   m_run={m_run} nrep={nrep} pn={planes_n}: med={:.3} ms min={:.3} ms est44={:.1} ms",
+                ts[3], ts[0], ts[3] * 44.0
+            );
+        }
+        for (m_run, nrep, planes_n) in [
+            (2usize, 2usize, 4usize),
+            (2, 4, 4),
+            (2, 6, 4),
+            (4, 4, 4),
+        ] {
+            let p = b.plan_with_m_run(&client, &route, &cell, None, m_run);
+            let m = p.max_tiles * MTILE;
+            let (ac, asc, alpha1) = gather_quantize_nvfp4_46_bf16(
+                &client, &xh, &p.tile_slot, &p.row_src, rows, m, d.hidden,
+            );
+            let s = super::super::nvfp4::gate_up_swiglu(
+                &client, &ac, &asc, &alpha1, (gc, gs, gs2), (uc, us, us2),
+                &p.blk, d.experts, m, d.hidden, d.inter, b.gate_softcap, b.up_softcap,
+            );
+            let (sc, ssc, alpha2) = quantize_nvfp4_46_active_bf16(
+                &client, &s, &p.tile_slot, &p.row_src, m, d.inter,
+            );
+            let _ = super::super::nvfp4::down_project_bf16_scaled_cfg(
+                &client, &sc, &ssc, &alpha2, dc, ds, ds2,
+                &p.blk, d.experts, m, d.inter, d.hidden, nrep, planes_n,
+            );
+            sync();
+            let mut ts = Vec::new();
+            for _ in 0..7 {
+                sync();
+                let t0 = Instant::now();
+                let _ = super::super::nvfp4::down_project_bf16_scaled_cfg(
+                    &client, &sc, &ssc, &alpha2, dc, ds, ds2,
+                    &p.blk, d.experts, m, d.inter, d.hidden, nrep, planes_n,
+                );
+                sync();
+                ts.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            ts.sort_by(f64::total_cmp);
+            eprintln!(
+                "  DOWN_4096 m_run={m_run} nrep={nrep} pn={planes_n}: med={:.3} ms min={:.3} ms est44={:.1} ms",
+                ts[3], ts[0], ts[3] * 44.0
+            );
+        }
+        if let Some(mb) = mxfp8_native_bank(&d, 0x4096_0003) {
+            let route = mb.route(&xs);
+            for m_run in [2usize, 4] {
+                let p = mb.plan_with_m_run(&client, &route, &cell, None, m_run);
+                let _ = mb.execute_plan(&xs, client.clone(), p);
+                sync();
+                let mut ts = Vec::new();
+                for _ in 0..7 {
+                    let p = mb.plan_with_m_run(&client, &route, &cell, None, m_run);
+                    sync();
+                    let t0 = Instant::now();
+                    let _ = mb.execute_plan(&xs, client.clone(), p);
+                    sync();
+                    ts.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                ts.sort_by(f64::total_cmp);
+                eprintln!(
+                    "MXFP8_4096 m_run={m_run:2} med={:.3} ms min={:.3} ms est4={:.1} ms",
+                    ts[3],
+                    ts[0],
+                    ts[3] * 4.0
+                );
+            }
+            if let (
+                Stack::Mxfp8 { codes: gc, scales: gs, .. },
+                Stack::Mxfp8 { codes: uc, scales: us, .. },
+                Stack::Mxfp8 { codes: dc, scales: ds, .. },
+            ) = (&mb.gate.stack, &mb.up.stack, &mb.down.stack)
+            {
+                let p = mb.plan_with_m_run(&client, &route, &cell, None, 2);
+                let m = p.max_tiles * MTILE;
+                let aq = gather_pack_mxfp8_bf16(&client, &xh, &p.tile_slot, &p.row_src, rows, m, d.hidden);
+                for nrep in [1usize, 2, 3, 4, 6] {
+                    let _ = super::super::mxfp8::scaled_gate_up_swiglu_cfg(
+                        &client, &aq, (gc, gs), (uc, us), &p.blk, m, d.inter, d.hidden,
+                        mb.gate_softcap, mb.up_softcap, nrep,
+                    );
+                    sync();
+                    let mut ts = Vec::new();
+                    for _ in 0..7 {
+                        sync();
+                        let t0 = Instant::now();
+                        let _ = super::super::mxfp8::scaled_gate_up_swiglu_cfg(
+                            &client, &aq, (gc, gs), (uc, us), &p.blk, m, d.inter, d.hidden,
+                            mb.gate_softcap, mb.up_softcap, nrep,
+                        );
+                        sync();
+                        ts.push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                    ts.sort_by(f64::total_cmp);
+                    eprintln!(
+                        "  MX_GU_4096   m_run=2 nrep={nrep}: med={:.3} ms min={:.3} ms est4={:.1} ms",
+                        ts[3], ts[0], ts[3] * 4.0
+                    );
+                }
+                let s = super::super::mxfp8::scaled_gate_up_swiglu(
+                    &client, &aq, (gc, gs), (uc, us), &p.blk, m, d.inter, d.hidden,
+                    mb.gate_softcap, mb.up_softcap,
+                );
+                let sq = pack_mxfp8_active(&client, &s, &p.tile_slot, &p.row_src, m, d.inter);
+                for nrep in [1usize, 2, 4, 6, 8] {
+                    let _ = super::super::mxfp8::scaled_project_cfg(
+                        &client, &sq, dc, ds, &p.blk, m, d.hidden, d.inter, nrep,
+                    );
+                    sync();
+                    let mut ts = Vec::new();
+                    for _ in 0..7 {
+                        sync();
+                        let t0 = Instant::now();
+                        let _ = super::super::mxfp8::scaled_project_cfg(
+                            &client, &sq, dc, ds, &p.blk, m, d.hidden, d.inter, nrep,
+                        );
+                        sync();
+                        ts.push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                    ts.sort_by(f64::total_cmp);
+                    eprintln!(
+                        "  MX_DOWN_4096 m_run=2 nrep={nrep}: med={:.3} ms min={:.3} ms est4={:.1} ms",
+                        ts[3], ts[0], ts[3] * 4.0
+                    );
+                }
             }
         }
     }
