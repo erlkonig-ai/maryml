@@ -1,6 +1,8 @@
 //! Dense rows share weights. Operations that carry history see only the
 //! rows belonging to the owner of that history.
-use super::attend::{AttnShape, Kv, RelProj, attend_grouped_prepped, attend_prepped};
+use super::attend::{
+    AttnShape, Kv, RelProj, attend_grouped_prepped, attend_prepped, attend_prepped_gated_bf16,
+};
 use super::moe::{Bank, Route};
 use super::rows::{self, RowPos};
 use super::sliding::{State, conv_step_add};
@@ -50,6 +52,22 @@ pub(super) trait VisitRows {
         rel_pad_rows: usize,
         rel_proj: &RelProj,
         sinks: Matrix,
+        query_tile: usize,
+    ) -> Matrix;
+
+    /// Attend and apply `bf16(o * sigmoid(packed[:, gate_off..]))`, fusing the
+    /// gate into `attend_mma` when single-owner MMA runs without key splits.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_prepped_gated_bf16(
+        &self,
+        shape: &AttnShape,
+        q: Tensor<Bk, 3>,
+        rel_bf16: Handle,
+        rel_pad_rows: usize,
+        rel_proj: &RelProj,
+        sinks: Matrix,
+        packed: &Matrix,
+        gate_off: usize,
         query_tile: usize,
     ) -> Matrix;
 
@@ -130,6 +148,33 @@ impl VisitRows for State {
             rel_pad_rows,
             rel_proj,
             sinks,
+            &self.kv,
+            self.pos,
+            query_tile,
+        )
+    }
+
+    fn attend_prepped_gated_bf16(
+        &self,
+        shape: &AttnShape,
+        q: Tensor<Bk, 3>,
+        rel_bf16: Handle,
+        rel_pad_rows: usize,
+        rel_proj: &RelProj,
+        sinks: Matrix,
+        packed: &Matrix,
+        gate_off: usize,
+        query_tile: usize,
+    ) -> Matrix {
+        attend_prepped_gated_bf16(
+            shape,
+            q,
+            rel_bf16,
+            rel_pad_rows,
+            rel_proj,
+            sinks,
+            packed,
+            gate_off,
             &self.kv,
             self.pos,
             query_tile,
@@ -238,6 +283,30 @@ impl VisitRows for Owners<'_> {
             &owners,
             query_tile,
         )
+    }
+
+    fn attend_prepped_gated_bf16(
+        &self,
+        shape: &AttnShape,
+        q: Tensor<Bk, 3>,
+        rel_bf16: Handle,
+        rel_pad_rows: usize,
+        rel_proj: &RelProj,
+        sinks: Matrix,
+        packed: &Matrix,
+        gate_off: usize,
+        query_tile: usize,
+    ) -> Matrix {
+        let o = self.attend_prepped(
+            shape,
+            q,
+            rel_bf16,
+            rel_pad_rows,
+            rel_proj,
+            sinks,
+            query_tile,
+        );
+        rows::gated_sigmoid_to_bf16(o, packed, gate_off)
     }
 
     fn conv_step(

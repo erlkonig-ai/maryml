@@ -632,6 +632,145 @@ pub fn attend_prepped(
     attend(a, q, rel, rel_proj, sinks, kv, first, query_tile)
 }
 
+/// [`attend_prepped`] followed by `bf16(o * sigmoid(packed[:, gate_off..]))`,
+/// fusing the sigmoid gate and BF16 cast into [`attend_mma`]'s finalizing
+/// epilogue whenever `attend_mma` runs with `slots == 1` and even gate alignment.
+#[allow(clippy::too_many_arguments)]
+pub fn attend_prepped_gated_bf16(
+    a: &AttnShape,
+    q: Tensor<Bk, 3>,
+    rel_bf16: Handle,
+    rel_pad_rows: usize,
+    rel_proj: &RelProj,
+    sinks: Tensor<Bk, 2>,
+    packed: &Tensor<Bk, 2>,
+    gate_off: usize,
+    kv: &Kv,
+    first: usize,
+    query_tile: usize,
+) -> Tensor<Bk, 2> {
+    let [t, heads, hd] = q.dims();
+    let [pt, gate_stride] = packed.dims();
+    assert_eq!(pt, t, "attention gate: row count matches queries");
+    if wants_bf16_q(a, t)
+        && attend_mma::applies_rel(rel_proj.padded_k())
+        && gate_stride.is_multiple_of(2)
+        && gate_off.is_multiple_of(2)
+    {
+        assert!(t > 0, "attention operand: no queries");
+        assert_eq!(
+            [heads, hd],
+            [a.heads, a.head_dim],
+            "attention operand: queries of {a:?}"
+        );
+        assert_eq!(
+            sinks.dims(),
+            [t, heads],
+            "attention operand: sinks of {t} queries of {a:?}"
+        );
+        assert_eq!(
+            kv.end(),
+            first + t,
+            "the cache holds exactly the keys up to the call's last query"
+        );
+        let (gate_h, gate_dt) = handle_of_any(packed.clone());
+        if matches!(gate_dt, DType::BF16 | DType::F32) {
+            let dev = q.device();
+            let client = client_of(&q);
+            let scale = (hd as f32).powf(-0.5);
+            let q = if q.dtype() == DType::BF16 {
+                q.reshape([t, heads * hd])
+            } else {
+                q.reshape([t, heads * hd]).cast(DType::BF16)
+            };
+            let held = held_segments(kv);
+            let (rel_w, rel_w_rows, d_rel_pad) = rel_proj.weight();
+            let runs = visible_runs(&held, a.window, first, t);
+            let (q_h, _) = handle_of_any(q);
+            let sink_h = handle_of(sinks);
+            let out = match gate_dt {
+                DType::BF16 => attend_mma::attend_mma_launch_gated_bf16::<_, half::bf16>(
+                    &client,
+                    &q_h,
+                    &runs,
+                    &rel_bf16,
+                    rel_w,
+                    rel_w_rows,
+                    d_rel_pad,
+                    &sink_h,
+                    &gate_h,
+                    gate_stride,
+                    gate_off,
+                    t,
+                    first,
+                    heads,
+                    a.kv_heads,
+                    hd,
+                    a.rel_extent,
+                    a.window,
+                    scale,
+                ),
+                DType::F32 => attend_mma::attend_mma_launch_gated_bf16::<_, f32>(
+                    &client,
+                    &q_h,
+                    &runs,
+                    &rel_bf16,
+                    rel_w,
+                    rel_w_rows,
+                    d_rel_pad,
+                    &sink_h,
+                    &gate_h,
+                    gate_stride,
+                    gate_off,
+                    t,
+                    first,
+                    heads,
+                    a.kv_heads,
+                    hd,
+                    a.rel_extent,
+                    a.window,
+                    scale,
+                ),
+                _ => unreachable!(),
+            };
+            return match out {
+                attend_mma::GatedMmaOut::Bf16(h) => {
+                    tensor_of_dt(client, dev, h, t, heads * hd, DType::BF16)
+                }
+                attend_mma::GatedMmaOut::F32(h) => {
+                    let p_f32 = if packed.dtype() == DType::F32 {
+                        packed.clone()
+                    } else {
+                        packed.clone().cast(DType::F32)
+                    };
+                    rows::gated_sigmoid_to_bf16(
+                        tensor_of(client, dev, h, t, heads * hd),
+                        &p_f32,
+                        gate_off,
+                    )
+                }
+            };
+        }
+    }
+    let o = attend_prepped(
+        a,
+        q,
+        rel_bf16,
+        rel_pad_rows,
+        rel_proj,
+        sinks,
+        kv,
+        first,
+        query_tile,
+    );
+    let p_f32 = if packed.dtype() == DType::F32 {
+        packed.clone()
+    } else {
+        packed.clone().cast(DType::F32)
+    };
+    rows::gated_sigmoid_to_bf16(o, &p_f32, gate_off)
+}
+
 /// Grouped single-token attention across `owners.len()` independent KV caches,
 /// taking packed `[t, heads, head_dim]` `q`, packed pre-padded BF16 `rel_bf16`,
 /// and packed `[t, heads]` `sinks` from a single [`rows::attn_qrs_prep_with_pos`]
@@ -2758,6 +2897,208 @@ mod cost {
                 assert!(
                     err <= 5e-4,
                     "{label} owner {i} pos {pos}: grouped vs single err={err:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn attend_mma_toeplitz_rel_and_fused_gate_parity() {
+        let dev = burn::backend::cuda::CudaDevice::default();
+        let client = client_of(&Tensor::<Bk, 1>::zeros([1], &dev));
+        let seq = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 53 + seed * 29 + 13) % 223) as f32 - 111.0) * 0.012)
+                .collect()
+        };
+        let to_vec = |t: Tensor<Bk, 2>| -> Vec<f32> {
+            t.into_data().convert::<f32>().to_vec::<f32>().unwrap()
+        };
+        let (heads, kv_heads, hd, d_rel, rel_extent) = (24, 8, 128, 16, 1024);
+        let q_dim = heads * hd;
+        let kv_dim = kv_heads * hd;
+
+        let rel_bytes: Vec<u8> = seq(d_rel * rel_extent, 777)
+            .into_iter()
+            .flat_map(|v| half::bf16::from_f32(v * 0.5).to_le_bytes())
+            .collect();
+        let rel_proj = RelProj::new(&client, &rel_bytes, d_rel, rel_extent);
+
+        // Cover:
+        // 1. Sliding window with prior=1024, nq=384 (slots=1, fuse_gate=true, interior_near + boundary_near)
+        // 2. Full attention with prior=0, nq=400 (slots=1, fuse_gate=true, non-multiple of 16/64 tail)
+        // 3. Multi-batch full attention (17 segs > 16, nq=384, slots=1, carry+finalize+fuse_gate=true)
+        // 4. Split-K fallback (prior=1024, nq=130, slots>1, fuse_gate=false -> F32 -> gated_sigmoid)
+        let cases = [
+            (
+                "sliding_fused_slots1",
+                1024usize,
+                384usize,
+                Some(1024usize),
+                1024usize,
+            ),
+            ("full_fused_non_mult16", 0usize, 400usize, None, 1024usize),
+            ("full_fused_multibatch_17", 17 * 64, 384usize, None, 64usize),
+            (
+                "sliding_splitk_fallback",
+                1024usize,
+                130usize,
+                Some(1024usize),
+                1024usize,
+            ),
+        ];
+
+        for (label, prior, nq, window, seg_rows) in cases {
+            let shape = AttnShape {
+                heads,
+                kv_heads,
+                head_dim: hd,
+                rel_extent,
+                window,
+            };
+            let mut kv = Kv::new(seg_rows);
+            let total = prior + nq;
+            let k = Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(seq(total * kv_dim, 11 + prior), [total, kv_dim]),
+                &dev,
+            );
+            let v = Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(seq(total * kv_dim, 29 + prior), [total, kv_dim]),
+                &dev,
+            );
+            kv.append(k, v);
+            let q = Tensor::<Bk, 3>::from_data(
+                burn::tensor::TensorData::new(seq(nq * q_dim, 47 + nq), [nq, heads, hd]),
+                &dev,
+            );
+            let rel = Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(
+                    seq(nq * heads * d_rel, 61 + nq),
+                    [nq * heads, d_rel],
+                ),
+                &dev,
+            );
+            let sinks = Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(seq(nq * heads, 73 + nq), [nq, heads]),
+                &dev,
+            );
+
+            // Reference: materialised exact softmax (`attend` with query_tile = 16 -> non-MMA path
+            // isn't triggered when attend_mma applies, so compare against `attend_fused`/materialised
+            // row-by-row via `attend` slices of 16 queries, which stay below FUSED_MAX_QUERIES=32).
+            let mut ref_rows = Vec::with_capacity(nq * q_dim);
+            let mut row0 = 0;
+            while row0 < nq {
+                let step = 16usize.min(nq - row0);
+                let mut sub_kv = Kv::new(seg_rows);
+                let sub_total = prior + row0 + step;
+                let sk = Tensor::<Bk, 2>::from_data(
+                    burn::tensor::TensorData::new(
+                        seq(total * kv_dim, 11 + prior)[..sub_total * kv_dim].to_vec(),
+                        [sub_total, kv_dim],
+                    ),
+                    &dev,
+                );
+                let sv = Tensor::<Bk, 2>::from_data(
+                    burn::tensor::TensorData::new(
+                        seq(total * kv_dim, 29 + prior)[..sub_total * kv_dim].to_vec(),
+                        [sub_total, kv_dim],
+                    ),
+                    &dev,
+                );
+                sub_kv.append(sk, sv);
+                let o_ref = attend(
+                    &shape,
+                    q.clone().slice([row0..row0 + step, 0..heads, 0..hd]),
+                    rel.clone()
+                        .slice([row0 * heads..(row0 + step) * heads, 0..d_rel]),
+                    &rel_proj,
+                    sinks.clone().slice([row0..row0 + step, 0..heads]),
+                    &sub_kv,
+                    prior + row0,
+                    QUERY_TILE,
+                );
+                ref_rows.extend_from_slice(&to_vec(o_ref));
+                row0 += step;
+            }
+
+            // Unfused MMA output vs reference.
+            let o_mma = attend(
+                &shape,
+                q.clone(),
+                rel.clone(),
+                &rel_proj,
+                sinks.clone(),
+                &kv,
+                prior,
+                QUERY_TILE,
+            );
+            let mma_vec = to_vec(o_mma.clone());
+            let rel_err = ref_rows
+                .iter()
+                .zip(&mma_vec)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                rel_err <= 2e-2,
+                "{label}: Toeplitz MMA vs flash ref max_abs={rel_err:e}"
+            );
+
+            // Fused gate-sigmoid-bf16 (both BF16 and F32 packed gate) vs unfused MMA + gated_sigmoid_to_bf16.
+            let gate_off = q_dim;
+            let stride = q_dim * 2 + 128;
+            let packed_f32 = Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(seq(nq * stride, 99 + nq), [nq, stride]),
+                &dev,
+            );
+            let rel_pad_k = rel_proj.padded_k();
+            let rel_pad_rows = (nq * heads).next_multiple_of(bf16gemm::MTILE);
+            let mut rel_f32 = vec![0.0f32; rel_pad_rows * rel_pad_k];
+            let rel_raw = to_vec(rel.clone());
+            for r in 0..nq * heads {
+                rel_f32[r * rel_pad_k..r * rel_pad_k + d_rel]
+                    .copy_from_slice(&rel_raw[r * d_rel..(r + 1) * d_rel]);
+            }
+            let rel_bf16_bytes: Vec<u8> = rel_f32
+                .iter()
+                .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                .collect();
+
+            let expected_f32 = to_vec(
+                rows::gated_sigmoid_to_bf16(o_mma.clone(), &packed_f32, gate_off).cast(DType::F32),
+            );
+            for (g_label, packed) in [
+                ("bf16_gate", packed_f32.clone().cast(DType::BF16)),
+                ("f32_gate", packed_f32),
+            ] {
+                let rel_h = client.create_from_slice(&rel_bf16_bytes);
+                let got_t = attend_prepped_gated_bf16(
+                    &shape,
+                    q.clone().cast(DType::BF16),
+                    rel_h,
+                    rel_pad_rows,
+                    &rel_proj,
+                    sinks.clone(),
+                    &packed,
+                    gate_off,
+                    &kv,
+                    prior,
+                    QUERY_TILE,
+                );
+                assert_eq!(
+                    got_t.dtype(),
+                    DType::BF16,
+                    "{label}/{g_label}: expected BF16"
+                );
+                let got = to_vec(got_t.cast(DType::F32));
+                let g_err = expected_f32
+                    .iter()
+                    .zip(&got)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    g_err <= 2e-2,
+                    "{label}/{g_label}: fused gate vs unfused max_abs={g_err:e}"
                 );
             }
         }

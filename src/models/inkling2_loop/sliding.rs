@@ -942,13 +942,15 @@ impl SlidingLayer {
             None,
             !state.is_grouped() && wants_bf16_q(&shape, t),
         );
-        let o = state.attend_prepped(
+        let gated_o = state.attend_prepped_gated_bf16(
             &shape,
             q,
             rel_bf16,
             rel_pad_rows,
             &self.rel_proj,
             sinks,
+            &packed,
+            gate_off,
             QUERY_TILE,
         );
         // the next call's first query is `next_query(rows)`; it sees keys from
@@ -957,7 +959,6 @@ impl SlidingLayer {
             st.kv
                 .evict_before((st.next_query(rows) + 1).saturating_sub(d.window));
         });
-        let gated_o = rows::gated_sigmoid_to_bf16(o, &packed, gate_off);
         linear_bf16(gated_o, &self.wo)
     }
 }

@@ -117,9 +117,9 @@ pub fn applies(heads: usize, kv_heads: usize, head_dim: usize) -> bool {
         && shared_bytes(head_dim) <= 48 * 1024
 }
 
-/// Whether inline relative-bias projection covers `d_rel_pad`.
+/// Whether inline relative-bias projection covers `d_rel_pad` (multiple of MMA `k = 16`).
 pub fn applies_rel(d_rel_pad: usize) -> bool {
-    d_rel_pad > 0 && d_rel_pad.is_multiple_of(8) && d_rel_pad <= MAX_D_REL_PAD
+    d_rel_pad > 0 && d_rel_pad.is_multiple_of(16) && d_rel_pad <= MAX_D_REL_PAD
 }
 
 #[cube]
@@ -229,18 +229,242 @@ fn copy_tile_kv_async(
     }
 }
 
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn rel_bias_mma_tile<N: Size>(
+    rf: &Array<Vector<bf16, N>>,
+    rel_w: &Array<Vector<bf16, N>>,
+    q_base: u32,
+    k_end: u32,
+    eff: u32,
+    lane: u32,
+    #[comptime] bt: usize,
+    #[comptime] check_lo: bool,
+    #[comptime] check_hi: bool,
+    #[comptime] rel_k_steps: usize,
+    #[comptime] rel_v2: usize,
+) -> Array<Vector<f32, N>> {
+    let def = cmma::MmaDefinition::<bf16, bf16, f32>::new(16usize, 8usize, 16usize);
+    let ec_a = def.elems_per_lane(MatrixIdent::A);
+    let vs_a = def.vector_size(MatrixIdent::A);
+    let vc_a = comptime!(ec_a / vs_a);
+    let ec_b = def.elems_per_lane(MatrixIdent::B);
+    let vs_b = def.vector_size(MatrixIdent::B);
+    let vc_b = comptime!(ec_b / vs_b);
+    let ec_c = def.elems_per_lane(MatrixIdent::Accumulator);
+    let vs_c = def.vector_size(MatrixIdent::Accumulator);
+    let vc_c = comptime!(ec_c / vs_c);
+    let zero_b = Vector::<bf16, N>::cast_from(0.0f32);
+    let zero_c = Vector::<f32, N>::cast_from(0.0f32);
+    let mut c = Array::<Vector<f32, N>>::new(vc_c);
+    #[unroll]
+    for i in 0..vc_c {
+        c[i] = zero_c;
+    }
+    #[unroll]
+    for rk in 0..rel_k_steps {
+        let mut a = Array::<Vector<bf16, N>>::new(vc_a);
+        #[unroll]
+        for i in 0..vc_a {
+            a[i] = rf[rk * vc_a + i];
+        }
+        let mut b = Array::<Vector<bf16, N>>::new(vc_b);
+        #[unroll]
+        for i in 0..vc_b {
+            let (bk, bn) = def.position_of_nth(lane, (i * vs_b) as u32, MatrixIdent::B);
+            let kvec = rk * 8usize + (bk as usize / 2usize);
+            let d_lhs = q_base + comptime!((bt * 8usize) as u32) + bn;
+            if comptime!(!check_lo && !check_hi) {
+                let d = (d_lhs - k_end) as usize;
+                b[i] = rel_w[d * rel_v2 + kvec];
+            } else if comptime!(!check_lo) {
+                let d = d_lhs - k_end;
+                let mut wv = zero_b;
+                if d < eff {
+                    wv = rel_w[d as usize * rel_v2 + kvec];
+                }
+                b[i] = wv;
+            } else {
+                let mut wv = zero_b;
+                if d_lhs >= k_end && d_lhs - k_end < eff {
+                    let d = (d_lhs - k_end) as usize;
+                    wv = rel_w[d * rel_v2 + kvec];
+                }
+                b[i] = wv;
+            }
+        }
+        let d = def.execute(&a, &b, &c);
+        #[unroll]
+        for i in 0..vc_c {
+            c[i] = d[i];
+        }
+    }
+    c
+}
+
+/// Stream the 6 Toeplitz relative-bias N-tiles through a 2-tile register window
+/// (`b_prev`, `b_curr` = 8 f32 regs instead of 36), applying `sacc * scaling + bias`
+/// directly into `sacc` for all 8 `(nt, i)` slots.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn stream_toeplitz_rel_bias<N: Size>(
+    sacc: &mut Array<Vector<f32, N>>,
+    rel_state: &Array<Vector<bf16, N>>,
+    rel_w: &Array<Vector<bf16, N>>,
+    scaling: f32,
+    qp: u32,
+    nq: u32,
+    q_base: u32,
+    k_end: u32,
+    eff: u32,
+    head: usize,
+    lane: u32,
+    #[comptime] heads: usize,
+    #[comptime] rel_k_steps: usize,
+    #[comptime] rel_v2: usize,
+    #[comptime] bounded: bool,
+) {
+    let def = cmma::MmaDefinition::<bf16, bf16, f32>::new(16usize, 8usize, 16usize);
+    let ec_a = def.elems_per_lane(MatrixIdent::A);
+    let vs_a = def.vector_size(MatrixIdent::A);
+    let vc_a = comptime!(ec_a / vs_a);
+    let ec_c = def.elems_per_lane(MatrixIdent::Accumulator);
+    let vs_c = def.vector_size(MatrixIdent::Accumulator);
+    let vc_c = comptime!(ec_c / vs_c);
+
+    // Load rel_state A-fragments from L1-cached rel_state only when near.
+    let mut rf = Array::<Vector<bf16, N>>::new(comptime!(rel_k_steps * vc_a));
+    #[unroll]
+    for rk in 0..rel_k_steps {
+        #[unroll]
+        for i in 0..vc_a {
+            let (row, col) = def.position_of_nth(lane, (i * vs_a) as u32, MatrixIdent::A);
+            let mut val = Vector::<bf16, N>::cast_from(0.0f32);
+            let qrow = qp + row;
+            if qrow < nq {
+                let at =
+                    (qrow as usize * heads + head) * rel_v2 + rk * 8usize + (col as usize / 2usize);
+                val = rel_state[at];
+            }
+            rf[rk * vc_a + i] = val;
+        }
+    }
+
+    let (row0, col0) = def.position_of_nth(lane, 0u32, MatrixIdent::Accumulator);
+    let (row1, col1) = def.position_of_nth(lane, vs_c as u32, MatrixIdent::Accumulator);
+    let quad_base = lane & 0xFFFF_FFFCu32;
+    let r_even = (row0 & 1u32) == 0u32;
+
+    let mut b_prev = rel_bias_mma_tile(
+        &rf,
+        rel_w,
+        q_base,
+        k_end,
+        eff,
+        lane,
+        0usize,
+        bounded,
+        bounded,
+        rel_k_steps,
+        rel_v2,
+    );
+
+    #[unroll]
+    for step in 0..5usize {
+        let b_curr = rel_bias_mma_tile(
+            &rf,
+            rel_w,
+            q_base,
+            k_end,
+            eff,
+            lane,
+            comptime!(step + 1usize),
+            bounded,
+            comptime!(bounded || step == 4usize),
+            rel_k_steps,
+            rel_v2,
+        );
+        let t1_base = comptime!(((step + 1usize) * 8usize) as u32);
+
+        if comptime!(step < 4usize) {
+            let nt = comptime!(3usize - step);
+            let pv = b_prev[0usize];
+            let cv = b_curr[0usize];
+            let p_e0 = select(r_even, pv[1], pv[0]);
+            let p_e1 = select(r_even, pv[0], pv[1]);
+            let c_e0 = select(r_even, cv[1], cv[0]);
+            let c_e1 = select(r_even, cv[0], cv[1]);
+
+            let u0 = row0 + comptime!((31usize - nt * 8usize) as u32) - col0;
+            let u1 = u0 - 1u32;
+            let src0 = quad_base | ((u0 & 7u32) >> 1u32);
+            let src1 = quad_base | ((u1 & 7u32) >> 1u32);
+            let bias0 = select(
+                u0 >= t1_base,
+                plane_shuffle(c_e0, src0),
+                plane_shuffle(p_e0, src0),
+            );
+            let bias1 = select(
+                u1 >= t1_base,
+                plane_shuffle(c_e1, src1),
+                plane_shuffle(p_e1, src1),
+            );
+            let mut sv = sacc[nt * vc_c];
+            sv[0] = sv[0] * scaling + bias0;
+            sv[1] = sv[1] * scaling + bias1;
+            sacc[nt * vc_c] = sv;
+        }
+
+        if comptime!(step >= 1usize) {
+            let nt = comptime!(4usize - step);
+            let pv = b_prev[1usize];
+            let cv = b_curr[1usize];
+            let p_e0 = select(r_even, pv[1], pv[0]);
+            let p_e1 = select(r_even, pv[0], pv[1]);
+            let c_e0 = select(r_even, cv[1], cv[0]);
+            let c_e1 = select(r_even, cv[0], cv[1]);
+
+            let u0 = row1 + comptime!((31usize - nt * 8usize) as u32) - col1;
+            let u1 = u0 - 1u32;
+            let src0 = quad_base | ((u0 & 7u32) >> 1u32);
+            let src1 = quad_base | ((u1 & 7u32) >> 1u32);
+            let bias0 = select(
+                u0 >= t1_base,
+                plane_shuffle(c_e0, src0),
+                plane_shuffle(p_e0, src0),
+            );
+            let bias1 = select(
+                u1 >= t1_base,
+                plane_shuffle(c_e1, src1),
+                plane_shuffle(p_e1, src1),
+            );
+            let mut sv = sacc[nt * vc_c + 1usize];
+            sv[0] = sv[0] * scaling + bias0;
+            sv[1] = sv[1] * scaling + bias1;
+            sacc[nt * vc_c + 1usize] = sv;
+        }
+
+        #[unroll]
+        for i in 0..vc_c {
+            b_prev[i] = b_curr[i];
+        }
+    }
+}
+
 #[cube(launch_unchecked, fast_math = FastMath::ReducedPrecision | FastMath::NotNaN | FastMath::NotInf)]
 #[allow(clippy::too_many_arguments)]
-fn attend_mma_kernel<N: Size>(
+fn attend_mma_kernel<N: Size, G: Float>(
     q: &Array<Vector<bf16, N>>,
     ks: &Sequence<Array<Vector<bf16, Const<8>>>>,
     vs: &Sequence<Array<Vector<bf16, Const<8>>>>,
     k0s: &Sequence<u32>,
     khis: &Sequence<u32>,
-    rel_state: &Array<Vector<bf16, Const<8>>>,
-    rel_w: &Array<Vector<bf16, Const<8>>>,
+    rel_state: &Array<Vector<bf16, N>>,
+    rel_w: &Array<Vector<bf16, N>>,
     sinks: &Array<f32>,
+    gate: &Array<Vector<G, N>>,
     po: &mut Array<Vector<f32, N>>,
+    po_bf16: &mut Array<Vector<bf16, N>>,
     pml: &mut Array<f32>,
     scaling: f32,
     nq: u32,
@@ -250,7 +474,10 @@ fn attend_mma_kernel<N: Size>(
     window: u32,
     carry: u32,
     finalize: u32,
+    fuse_gate: u32,
     splits: u32,
+    gate_stride_pairs: usize,
+    gate_off_pairs: usize,
     #[comptime] heads: usize,
     #[comptime] kv_heads: usize,
     #[comptime] head_dim: usize,
@@ -304,7 +531,8 @@ fn attend_mma_kernel<N: Size>(
     let key_tiles = comptime!(NK / 8);
     let key_tile_pairs = comptime!(key_tiles / 2);
     let pv_steps = comptime!(NK / 16);
-    let d_rel_v8 = comptime!(d_rel_pad / 8);
+    let rel_k_steps = comptime!(d_rel_pad / 16);
+    let rel_v2 = comptime!(d_rel_pad / 2);
 
     let bq = comptime!((QB * 16) as u32);
     let q_first = qt * bq;
@@ -509,19 +737,43 @@ fn attend_mma_kernel<N: Size>(
                             && q_first + bq <= nq
                             && k0 + t + comptime!(NK as u32) <= q_lo + 1u32
                             && (window == 0u32 || q_hi < k0 + t + window);
-                        let full_tile = !near && interior;
-                        let interior_near = near && interior && q_hi < k0 + t + eff;
+                        let unmasked_fast = interior && (!near || q_hi < k0 + t + eff);
 
-                        if full_tile {
-                            // Interior unmasked, no-bias fast path (dominant at long context).
-                            let scale_v = Vector::<f32, N>::cast_from(scaling);
+                        if unmasked_fast {
+                            // Unmasked interior fast path: either no bias (`!near`, dominant at
+                            // long context) or all-in-range Toeplitz bias (`near`, dominant in
+                            // sliding layers), sharing one unmasked softmax epilogue.
+                            if near {
+                                stream_toeplitz_rel_bias(
+                                    &mut sacc,
+                                    rel_state,
+                                    rel_w,
+                                    scaling,
+                                    qp,
+                                    nq,
+                                    q0 + qp,
+                                    k0 + t + comptime!((NK - 1) as u32),
+                                    eff,
+                                    head,
+                                    lane,
+                                    heads,
+                                    rel_k_steps,
+                                    rel_v2,
+                                    false,
+                                );
+                            } else {
+                                let scale_v = Vector::<f32, N>::cast_from(scaling);
+                                #[unroll]
+                                for idx in 0..comptime!(key_tiles * vc_c) {
+                                    sacc[idx] = sacc[idx] * scale_v;
+                                }
+                            }
                             #[unroll]
                             for i in 0..vc_c {
                                 let mut tile_max = f32::new(NEG_INF);
                                 #[unroll]
                                 for nt in 0..key_tiles {
-                                    let sv = sacc[nt * vc_c + i] * scale_v;
-                                    sacc[nt * vc_c + i] = sv;
+                                    let sv = sacc[nt * vc_c + i];
                                     #[unroll]
                                     for e in 0..vs_c {
                                         if sv[e] > tile_max {
@@ -564,104 +816,38 @@ fn attend_mma_kernel<N: Size>(
                                     of[dt * vc_c + i] = of[dt * vc_c + i] * alpha_v;
                                 }
                             }
-                        } else if interior_near {
-                            // Interior unmasked, all-in-range relative bias fast path (dominant in sliding layers).
-                            #[unroll]
-                            for i in 0..vc_c {
-                                let (row, col) = def.position_of_nth(
+                        } else {
+                            let q_base = q0 + qp;
+                            let k_base = k0 + t;
+                            let k_end = k_base + comptime!((NK - 1) as u32);
+                            let warp_near =
+                                near && q_base + 15u32 >= k_base && q_base < k_end + eff;
+                            if warp_near {
+                                stream_toeplitz_rel_bias(
+                                    &mut sacc,
+                                    rel_state,
+                                    rel_w,
+                                    scaling,
+                                    qp,
+                                    nq,
+                                    q_base,
+                                    k_end,
+                                    eff,
+                                    head,
                                     lane,
-                                    (i * vs_c) as u32,
-                                    MatrixIdent::Accumulator,
+                                    heads,
+                                    rel_k_steps,
+                                    rel_v2,
+                                    true,
                                 );
-                                let qrow = qp + row;
-                                let q_abs = q0 + qrow;
-
-                                let mut rs_f32 = Array::<Vector<f32, Const<4>>>::new(comptime!(
-                                    d_rel_v8 * 2usize
-                                ));
-                                let rbase = (qrow as usize * heads + head) * d_rel_v8;
+                            } else {
+                                let scale_v = Vector::<f32, N>::cast_from(scaling);
                                 #[unroll]
-                                for p in 0..d_rel_v8 {
-                                    let rv = rel_state[rbase + p];
-                                    let mut r0 = Vector::<f32, Const<4>>::empty();
-                                    let mut r1 = Vector::<f32, Const<4>>::empty();
-                                    #[unroll]
-                                    for c in 0..4usize {
-                                        r0[c] = f32::cast_from(rv[c]);
-                                        r1[c] = f32::cast_from(rv[c + 4usize]);
-                                    }
-                                    rs_f32[p * 2usize] = r0;
-                                    rs_f32[p * 2usize + 1usize] = r1;
-                                }
-
-                                let mut tile_max = f32::new(NEG_INF);
-                                #[unroll]
-                                for nt in 0..key_tiles {
-                                    let mut sv = sacc[nt * vc_c + i];
-                                    #[unroll]
-                                    for e in 0..vs_c {
-                                        let key_abs = k0 + t + (nt * 8usize + e) as u32 + col;
-                                        let wbase = (q_abs - key_abs) as usize * d_rel_v8;
-                                        let mut bacc = Vector::<f32, Const<4>>::cast_from(0.0f32);
-                                        #[unroll]
-                                        for p in 0..d_rel_v8 {
-                                            let wv = rel_w[wbase + p];
-                                            let mut w0 = Vector::<f32, Const<4>>::empty();
-                                            let mut w1 = Vector::<f32, Const<4>>::empty();
-                                            #[unroll]
-                                            for c in 0..4usize {
-                                                w0[c] = f32::cast_from(wv[c]);
-                                                w1[c] = f32::cast_from(wv[c + 4usize]);
-                                            }
-                                            bacc += rs_f32[p * 2usize] * w0;
-                                            bacc += rs_f32[p * 2usize + 1usize] * w1;
-                                        }
-                                        let bias = (bacc[0usize] + bacc[1usize])
-                                            + (bacc[2usize] + bacc[3usize]);
-                                        let s = sv[e] * scaling + bias;
-                                        sv[e] = s;
-                                        if s > tile_max {
-                                            tile_max = s;
-                                        }
-                                    }
-                                    sacc[nt * vc_c + i] = sv;
-                                }
-                                let x1 = plane_shuffle_xor(tile_max, 1u32);
-                                if x1 > tile_max {
-                                    tile_max = x1;
-                                }
-                                let x2 = plane_shuffle_xor(tile_max, 2u32);
-                                if x2 > tile_max {
-                                    tile_max = x2;
-                                }
-                                let mut m_new = m[i];
-                                if tile_max > m_new {
-                                    m_new = tile_max;
-                                }
-                                let alpha = Exp::exp(m[i] - m_new);
-                                let mut row_sum = f32::new(0.0f32);
-                                #[unroll]
-                                for nt in 0..key_tiles {
-                                    let mut sv = sacc[nt * vc_c + i];
-                                    #[unroll]
-                                    for e in 0..vs_c {
-                                        let pe = Exp::exp(sv[e] - m_new);
-                                        sv[e] = pe;
-                                        row_sum += pe;
-                                    }
-                                    sacc[nt * vc_c + i] = sv;
-                                }
-                                row_sum += plane_shuffle_xor(row_sum, 1u32);
-                                row_sum += plane_shuffle_xor(row_sum, 2u32);
-                                l[i] = l[i] * alpha + row_sum;
-                                m[i] = m_new;
-                                let alpha_v = Vector::<f32, N>::cast_from(alpha);
-                                #[unroll]
-                                for dt in 0..dim_tiles {
-                                    of[dt * vc_c + i] = of[dt * vc_c + i] * alpha_v;
+                                for idx in 0..comptime!(key_tiles * vc_c) {
+                                    sacc[idx] = sacc[idx] * scale_v;
                                 }
                             }
-                        } else {
+
                             #[unroll]
                             for i in 0..vc_c {
                                 let (row, col) = def.position_of_nth(
@@ -671,28 +857,6 @@ fn attend_mma_kernel<N: Size>(
                                 );
                                 let qrow = qp + row;
                                 let q_abs = q0 + qrow;
-
-                                // Load and widen this row's relative state once across its 16 keys.
-                                let mut rs_f32 = Array::<Vector<f32, Const<4>>>::new(comptime!(
-                                    d_rel_v8 * 2usize
-                                ));
-                                if near && qrow < nq {
-                                    let rbase = (qrow as usize * heads + head) * d_rel_v8;
-                                    #[unroll]
-                                    for p in 0..d_rel_v8 {
-                                        let rv = rel_state[rbase + p];
-                                        let mut r0 = Vector::<f32, Const<4>>::empty();
-                                        let mut r1 = Vector::<f32, Const<4>>::empty();
-                                        #[unroll]
-                                        for c in 0..4usize {
-                                            r0[c] = f32::cast_from(rv[c]);
-                                            r1[c] = f32::cast_from(rv[c + 4usize]);
-                                        }
-                                        rs_f32[p * 2usize] = r0;
-                                        rs_f32[p * 2usize + 1usize] = r1;
-                                    }
-                                }
-
                                 let mut tile_max = f32::new(NEG_INF);
                                 #[unroll]
                                 for nt in 0..key_tiles {
@@ -705,29 +869,8 @@ fn attend_mma_kernel<N: Size>(
                                         if window > 0u32 && vis && q_abs - key_abs >= window {
                                             vis = false;
                                         }
-                                        let mut s = sv[e] * scaling;
-                                        if vis {
-                                            if near && q_abs - key_abs < eff {
-                                                let wbase = (q_abs - key_abs) as usize * d_rel_v8;
-                                                let mut bacc =
-                                                    Vector::<f32, Const<4>>::cast_from(0.0f32);
-                                                #[unroll]
-                                                for p in 0..d_rel_v8 {
-                                                    let wv = rel_w[wbase + p];
-                                                    let mut w0 = Vector::<f32, Const<4>>::empty();
-                                                    let mut w1 = Vector::<f32, Const<4>>::empty();
-                                                    #[unroll]
-                                                    for c in 0..4usize {
-                                                        w0[c] = f32::cast_from(wv[c]);
-                                                        w1[c] = f32::cast_from(wv[c + 4usize]);
-                                                    }
-                                                    bacc += rs_f32[p * 2usize] * w0;
-                                                    bacc += rs_f32[p * 2usize + 1usize] * w1;
-                                                }
-                                                s += (bacc[0usize] + bacc[1usize])
-                                                    + (bacc[2usize] + bacc[3usize]);
-                                            }
-                                        } else {
+                                        let mut s = sv[e];
+                                        if !vis {
                                             s = f32::new(NEG_INF);
                                         }
                                         sv[e] = s;
@@ -856,10 +999,32 @@ fn attend_mma_kernel<N: Size>(
                     let den = Exp::exp(sink - mx) + wt * l[i];
                     let scale_o = Vector::<f32, N>::cast_from(wt / den);
                     let base = cell * comptime!(head_dim as u32);
-                    #[unroll]
-                    for dt in 0..dim_tiles {
-                        po[((base + (dt * 8usize) as u32 + col) / 2u32) as usize] =
-                            of[dt * vc_c + i] * scale_o;
+                    if fuse_gate != 0u32 {
+                        let g_base = qrow as usize * gate_stride_pairs
+                            + gate_off_pairs
+                            + head * head_pairs
+                            + (col as usize / 2usize);
+                        #[unroll]
+                        for dt in 0..dim_tiles {
+                            let ov = of[dt * vc_c + i] * scale_o;
+                            let gv = Vector::<f32, N>::cast_from(gate[g_base + dt * 4usize]);
+                            let mut out_v = Vector::<bf16, N>::empty();
+                            #[unroll]
+                            for e in 0..2usize {
+                                let x = gv[e];
+                                let ex = Exp::exp(-Abs::abs(x));
+                                let sig =
+                                    select(x >= 0.0f32, 1.0f32 / (1.0f32 + ex), ex / (1.0f32 + ex));
+                                out_v[e] = bf16::cast_from(ov[e] * sig);
+                            }
+                            po_bf16[((base + (dt * 8usize) as u32 + col) / 2u32) as usize] = out_v;
+                        }
+                    } else {
+                        #[unroll]
+                        for dt in 0..dim_tiles {
+                            po[((base + (dt * 8usize) as u32 + col) / 2u32) as usize] =
+                                of[dt * vc_c + i] * scale_o;
+                        }
                     }
                 }
             }
@@ -1007,6 +1172,135 @@ pub(crate) fn attend_mma_launch_with<R: Runtime>(
     min_keys_per_split: usize,
     max_scratch_bytes: usize,
 ) -> Handle {
+    let dummy_gate = client.empty(8);
+    attend_mma_launch_inner::<R, f32>(
+        client,
+        q,
+        runs,
+        rel_state,
+        rel_w,
+        rel_w_rows,
+        d_rel_pad,
+        sinks,
+        None,
+        &dummy_gate,
+        0,
+        0,
+        nq,
+        q0,
+        heads,
+        kv_heads,
+        head_dim,
+        eff,
+        window,
+        scaling,
+        target_cubes,
+        min_keys_per_split,
+        max_scratch_bytes,
+    )
+    .expect_f32()
+}
+
+/// Output of [`attend_mma_launch_gated_bf16`]: either already gated and cast
+/// to BF16 in the attention epilogue (`slots == 1`), or raw F32 (`slots > 1`)
+/// for the caller to apply [`super::rows::gated_sigmoid_to_bf16`].
+pub(crate) enum GatedMmaOut {
+    Bf16(Handle),
+    F32(Handle),
+}
+
+impl GatedMmaOut {
+    fn expect_f32(self) -> Handle {
+        match self {
+            GatedMmaOut::F32(h) => h,
+            GatedMmaOut::Bf16(_) => unreachable!("unfused launch returns F32"),
+        }
+    }
+}
+
+/// Like [`attend_mma_launch`], but when `slots == 1` fuses
+/// `bf16(o * sigmoid(gate))` directly into the finalizing attention epilogue,
+/// skipping both the F32 `o` output buffer and `gated_sigmoid_to_bf16`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_mma_launch_gated_bf16<R: Runtime, G: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    q: &Handle,
+    runs: &[KeyRun<'_>],
+    rel_state: &Handle,
+    rel_w: &Handle,
+    rel_w_rows: usize,
+    d_rel_pad: usize,
+    sinks: &Handle,
+    gate: &Handle,
+    gate_stride: usize,
+    gate_off: usize,
+    nq: usize,
+    q0: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    eff: usize,
+    window: Option<usize>,
+    scaling: f32,
+) -> GatedMmaOut {
+    assert!(
+        gate_stride.is_multiple_of(2) && gate_off.is_multiple_of(2),
+        "fused gate requires even stride ({gate_stride}) and offset ({gate_off})"
+    );
+    assert!(gate_off + heads * head_dim <= gate_stride);
+    attend_mma_launch_inner::<R, G>(
+        client,
+        q,
+        runs,
+        rel_state,
+        rel_w,
+        rel_w_rows,
+        d_rel_pad,
+        sinks,
+        Some(gate),
+        gate,
+        gate_stride,
+        gate_off,
+        nq,
+        q0,
+        heads,
+        kv_heads,
+        head_dim,
+        eff,
+        window,
+        scaling,
+        TARGET_MMA_CUBES,
+        MIN_MMA_KEYS_PER_SPLIT,
+        MAX_SPLIT_SCRATCH_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_mma_launch_inner<R: Runtime, G: Float + CubeElement>(
+    client: &ComputeClient<R>,
+    q: &Handle,
+    runs: &[KeyRun<'_>],
+    rel_state: &Handle,
+    rel_w: &Handle,
+    rel_w_rows: usize,
+    d_rel_pad: usize,
+    sinks: &Handle,
+    gate_opt: Option<&Handle>,
+    gate_bind: &Handle,
+    gate_stride: usize,
+    gate_off: usize,
+    nq: usize,
+    q0: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    eff: usize,
+    window: Option<usize>,
+    scaling: f32,
+    target_cubes: usize,
+    min_keys_per_split: usize,
+    max_scratch_bytes: usize,
+) -> GatedMmaOut {
     assert!(
         nq > 0 && !runs.is_empty(),
         "attention of no queries or over no keys"
@@ -1070,13 +1364,21 @@ pub(crate) fn attend_mma_launch_with<R: Runtime>(
 
     let batches: Vec<&[&KeyRun<'_>]> = vis_runs.chunks(MAX_RUNS_PER_LAUNCH).collect();
     let single_direct = slots == 1 && batches.len() == 1;
-    let po_elems = slots * q_elems;
+    let fuse_final = gate_opt.is_some() && slots == 1;
+    let po_elems = if fuse_final && single_direct {
+        2
+    } else {
+        slots * q_elems
+    };
+    let po_bf16_elems = if fuse_final { q_elems } else { 2 };
     let pml_elems = if single_direct {
         2
     } else {
         slots * nq * heads * 2
     };
+    let gate_elems = if fuse_final { nq * gate_stride } else { 2 };
     let po = client.empty(po_elems * core::mem::size_of::<f32>());
+    let po_bf16 = client.empty(po_bf16_elems * core::mem::size_of::<bf16>());
     let pml = client.empty(pml_elems * core::mem::size_of::<f32>());
     let dim = CubeDim::new_1d((heads / kv_heads * QB) as u32 * PLANE);
     let count = CubeCount::Static(q_tiles as u32, kv_heads as u32, slots as u32);
@@ -1111,8 +1413,9 @@ pub(crate) fn attend_mma_launch_with<R: Runtime>(
         }
         let carry = (b > 0) as u32;
         let finalize = (slots == 1 && b + 1 == batches.len()) as u32;
+        let fuse_gate = (fuse_final && finalize != 0) as u32;
         unsafe {
-            attend_mma_kernel::launch_unchecked::<R>(
+            attend_mma_kernel::launch_unchecked::<G, R>(
                 client,
                 count.clone(),
                 dim,
@@ -1122,10 +1425,12 @@ pub(crate) fn attend_mma_launch_with<R: Runtime>(
                 vs_arg,
                 k0s,
                 khis,
-                ArrayArg::from_raw_parts(rel_state.clone(), rel_state_elems / 8),
-                ArrayArg::from_raw_parts(rel_w.clone(), rel_w_elems / 8),
+                ArrayArg::from_raw_parts(rel_state.clone(), rel_state_elems),
+                ArrayArg::from_raw_parts(rel_w.clone(), rel_w_elems),
                 ArrayArg::from_raw_parts(sinks.clone(), nq * heads),
+                ArrayArg::from_raw_parts(gate_bind.clone(), gate_elems),
                 ArrayArg::from_raw_parts(po.clone(), po_elems),
+                ArrayArg::from_raw_parts(po_bf16.clone(), po_bf16_elems),
                 ArrayArg::from_raw_parts(pml.clone(), pml_elems),
                 scaling,
                 nq as u32,
@@ -1135,7 +1440,10 @@ pub(crate) fn attend_mma_launch_with<R: Runtime>(
                 window.unwrap_or(0) as u32,
                 carry,
                 finalize,
+                fuse_gate,
                 slots as u32,
+                gate_stride / 2,
+                gate_off / 2,
                 heads,
                 kv_heads,
                 head_dim,
@@ -1144,8 +1452,11 @@ pub(crate) fn attend_mma_launch_with<R: Runtime>(
         };
     }
 
+    if fuse_final {
+        return GatedMmaOut::Bf16(po_bf16);
+    }
     if slots == 1 {
-        return po;
+        return GatedMmaOut::F32(po);
     }
 
     let out = client.empty(q_elems * core::mem::size_of::<f32>());
@@ -1166,7 +1477,7 @@ pub(crate) fn attend_mma_launch_with<R: Runtime>(
             head_dim as u32,
         )
     };
-    out
+    GatedMmaOut::F32(out)
 }
 
 #[cfg(test)]
