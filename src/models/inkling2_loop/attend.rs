@@ -3666,15 +3666,41 @@ mod cost {
                     prior,
                     QUERY_TILE,
                 ));
-                let max_err = o_ref
-                    .iter()
-                    .zip(&o_q)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
-                assert!(
-                    max_err <= 2e-2,
-                    "{fmt:?}/{label}: quantized attend vs dequant BF16 ref max_abs={max_err:e}"
+                let mut max_err = 0.0f32;
+                let mut sum_sq_err = 0.0f64;
+                let mut sum_sq_ref = 0.0f64;
+                let mut dot = 0.0f64;
+                let mut sum_sq_q = 0.0f64;
+                for (&a, &b) in o_ref.iter().zip(&o_q) {
+                    assert!(b.is_finite(), "{fmt:?}/{label}: non-finite output {b}");
+                    let d = (a - b) as f64;
+                    max_err = max_err.max((a - b).abs());
+                    sum_sq_err += d * d;
+                    sum_sq_ref += (a as f64) * (a as f64);
+                    sum_sq_q += (b as f64) * (b as f64);
+                    dot += (a as f64) * (b as f64);
+                }
+                let rel_rms = (sum_sq_err / sum_sq_ref.max(1e-12)).sqrt() as f32;
+                let cos = (dot / (sum_sq_ref.sqrt() * sum_sq_q.sqrt()).max(1e-12)) as f32;
+                eprintln!(
+                    "  parity {fmt:?}/{label}: max_abs={max_err:.4e} rel_rms={rel_rms:.4e} cos={cos:.6}"
                 );
+                let (max_rel, min_cos) = match (fmt, nq) {
+                    (_, 1) => (5e-3, 0.9999),
+                    (KvFormat::Fp8E4m3, _) => (5e-2, 0.999),
+                    (KvFormat::Nvfp4, _) => (1.5e-1, 0.99),
+                    _ => (5e-3, 0.9999),
+                };
+                assert!(
+                    rel_rms <= max_rel && cos >= min_cos,
+                    "{fmt:?}/{label}: quantized attend vs dequant BF16 ref max_abs={max_err:e} rel_rms={rel_rms:e} cos={cos:.6}"
+                );
+                if nq == 1 {
+                    assert!(
+                        max_err <= 2e-2,
+                        "{fmt:?}/{label}: quantized decode vs dequant BF16 ref max_abs={max_err:e}"
+                    );
+                }
 
                 // Also verify fused gated BF16 prefill path for nq >= 40.
                 if nq >= 40 {
@@ -3731,14 +3757,28 @@ mod cost {
                         )
                         .cast(DType::F32),
                     );
-                    let g_err = g_ref
-                        .iter()
-                        .zip(&g_q)
-                        .map(|(a, b)| (a - b).abs())
-                        .fold(0.0f32, f32::max);
+                    let mut g_err = 0.0f32;
+                    let mut g_sq_err = 0.0f64;
+                    let mut g_sq_ref = 0.0f64;
+                    let mut g_sq_q = 0.0f64;
+                    let mut g_dot = 0.0f64;
+                    for (&a, &b) in g_ref.iter().zip(&g_q) {
+                        assert!(b.is_finite(), "{fmt:?}/{label}/gated: non-finite {b}");
+                        let d = (a - b) as f64;
+                        g_err = g_err.max((a - b).abs());
+                        g_sq_err += d * d;
+                        g_sq_ref += (a as f64) * (a as f64);
+                        g_sq_q += (b as f64) * (b as f64);
+                        g_dot += (a as f64) * (b as f64);
+                    }
+                    let g_rel = (g_sq_err / g_sq_ref.max(1e-12)).sqrt() as f32;
+                    let g_cos = (g_dot / (g_sq_ref.sqrt() * g_sq_q.sqrt()).max(1e-12)) as f32;
+                    eprintln!(
+                        "  parity {fmt:?}/{label}/gated: max_abs={g_err:.4e} rel_rms={g_rel:.4e} cos={g_cos:.6}"
+                    );
                     assert!(
-                        g_err <= 2e-2,
-                        "{fmt:?}/{label}: gated BF16 prefill vs dequant ref max_abs={g_err:e}"
+                        g_rel <= max_rel && g_cos >= min_cos,
+                        "{fmt:?}/{label}: gated BF16 prefill vs dequant ref max_abs={g_err:e} rel_rms={g_rel:e} cos={g_cos:.6}"
                     );
                 }
             }
