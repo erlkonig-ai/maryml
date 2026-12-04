@@ -400,6 +400,11 @@ impl RelProj {
         self.w.k
     }
 
+    /// Transposed BF16 weight `[rel_w_rows, padded_k()]` (row-major per distance `d`).
+    pub(crate) fn weight(&self) -> (&Handle, usize, usize) {
+        (&self.w.h, self.w.n, self.w.k)
+    }
+
     /// Relative-bias table from a pre-padded BF16 `[pad_rows, padded_k()]` buffer.
     fn table_bf16(
         &self,
@@ -543,7 +548,7 @@ pub fn attend_prepped(
     );
     let dev = q.device();
     let client = client_of(&q);
-    if wants_bf16_q(a, t) && (t <= query_tile || (query_tile * heads) % bf16gemm::MTILE == 0) {
+    if wants_bf16_q(a, t) && attend_mma::applies_rel(rel_proj.padded_k()) {
         let scale = (hd as f32).powf(-0.5);
         let q = if q.dtype() == DType::BF16 {
             q.reshape([t, heads * hd])
@@ -551,75 +556,29 @@ pub fn attend_prepped(
             q.reshape([t, heads * hd]).cast(DType::BF16)
         };
         let held = held_segments(kv);
-        if t <= query_tile {
-            let runs = visible_runs(&held, a.window, first, t);
-            let rel_h = rel_proj.table_bf16(&client, &dev, &rel_bf16, t * heads, rel_pad_rows);
-            let (q_h, _) = handle_of_any(q);
-            let sink_h = handle_of(sinks);
-            let out = attend_mma::attend_mma_launch(
-                &client,
-                &q_h,
-                &runs,
-                &rel_h,
-                &sink_h,
-                t,
-                first,
-                heads,
-                a.kv_heads,
-                hd,
-                a.rel_extent,
-                a.window,
-                scale,
-            );
-            return tensor_of(client, dev, out, t, heads * hd);
-        }
-        let rel_t = tensor_of_dt(
-            client.clone(),
-            dev.clone(),
-            rel_bf16,
-            rel_pad_rows,
-            rel_proj.padded_k(),
-            DType::BF16,
+        let (rel_w, rel_w_rows, d_rel_pad) = rel_proj.weight();
+        let runs = visible_runs(&held, a.window, first, t);
+        let (q_h, _) = handle_of_any(q);
+        let sink_h = handle_of(sinks);
+        let out = attend_mma::attend_mma_launch(
+            &client,
+            &q_h,
+            &runs,
+            &rel_bf16,
+            rel_w,
+            rel_w_rows,
+            d_rel_pad,
+            &sink_h,
+            t,
+            first,
+            heads,
+            a.kv_heads,
+            hd,
+            a.rel_extent,
+            a.window,
+            scale,
         );
-        let mut outs = Vec::with_capacity(t.div_ceil(query_tile));
-        let mut i0 = 0;
-        while i0 < t {
-            let tq = query_tile.min(t - i0);
-            let p0 = first + i0;
-            let runs = visible_runs(&held, a.window, p0, tq);
-            let m0 = i0 * heads;
-            let m_tile_pad = (tq * heads).next_multiple_of(bf16gemm::MTILE);
-            let (rel_slice_h, _) = handle_of_any(
-                rel_t
-                    .clone()
-                    .slice([m0..m0 + m_tile_pad, 0..rel_proj.padded_k()]),
-            );
-            let rel_h = rel_proj.table_bf16(&client, &dev, &rel_slice_h, tq * heads, m_tile_pad);
-            let (q_h, _) = handle_of_any(q.clone().slice([i0..i0 + tq, 0..heads * hd]));
-            let sink_h = handle_of(sinks.clone().slice([i0..i0 + tq, 0..heads]));
-            let out = attend_mma::attend_mma_launch(
-                &client,
-                &q_h,
-                &runs,
-                &rel_h,
-                &sink_h,
-                tq,
-                p0,
-                heads,
-                a.kv_heads,
-                hd,
-                a.rel_extent,
-                a.window,
-                scale,
-            );
-            outs.push(tensor_of(client.clone(), dev.clone(), out, tq, heads * hd));
-            i0 += tq;
-        }
-        return if outs.len() == 1 {
-            outs.pop().expect("one block")
-        } else {
-            Tensor::cat(outs, 0)
-        };
+        return tensor_of(client, dev, out, t, heads * hd);
     }
     if t <= FUSED_MAX_QUERIES {
         let rows = flash::decode_rows(heads / a.kv_heads);
@@ -811,8 +770,11 @@ pub fn attend(
         first + t,
         "the cache holds exactly the keys up to the call's last query"
     );
-    if t > FUSED_MAX_QUERIES && attend_mma::applies(heads, a.kv_heads, hd) {
-        return attend_blocks(a, q, rel, rel_proj, sinks, kv, first, query_tile);
+    if t > FUSED_MAX_QUERIES
+        && attend_mma::applies(heads, a.kv_heads, hd)
+        && attend_mma::applies_rel(rel_proj.padded_k())
+    {
+        return attend_blocks(a, q, rel, rel_proj, sinks, kv, first);
     }
     if t <= FUSED_MAX_QUERIES {
         let rows = flash::decode_rows(heads / a.kv_heads);
@@ -914,9 +876,8 @@ pub fn attend(
     }
 }
 
-/// [`attend`] on tensor cores ([`attend_mma`]), a block of `query_tile` queries
-/// at a time: the block's relative-bias table, then one launch per segment it
-/// can see, the running softmax carried between them.
+/// [`attend`] on tensor cores ([`attend_mma`]): pads and casts `rel` to BF16
+/// once and projects relative bias on the fly inside the batched MMA kernel.
 #[allow(clippy::too_many_arguments)]
 fn attend_blocks(
     a: &AttnShape,
@@ -926,50 +887,42 @@ fn attend_blocks(
     sinks: Tensor<Bk, 2>,
     kv: &Kv,
     first: usize,
-    query_tile: usize,
 ) -> Tensor<Bk, 2> {
     let [t, heads, hd] = q.dims();
-    let [_, d_rel] = rel.dims();
+    let [m, d_rel] = rel.dims();
     let dev = q.device();
     let client = client_of(&q);
     let scale = (hd as f32).powf(-0.5);
     let q = q.reshape([t, heads * hd]).cast(DType::BF16);
+    let (rel_w, rel_w_rows, d_rel_pad) = rel_proj.weight();
+    let rel_padded = match d_rel_pad - d_rel {
+        0 => rel,
+        more => Tensor::cat(vec![rel, Tensor::zeros([m, more], &dev)], 1),
+    };
+    let rel_bf16 = to_bf16_launch(&client, &handle_of(rel_padded), m * d_rel_pad, m * d_rel_pad);
     let held = held_segments(kv);
-    let mut outs = Vec::with_capacity(t.div_ceil(query_tile));
-    let mut i0 = 0;
-    while i0 < t {
-        let tq = query_tile.min(t - i0);
-        let p0 = first + i0;
-        let runs = visible_runs(&held, a.window, p0, tq);
-        let rel_h = rel_proj.table(
-            &client,
-            rel.clone().slice([i0 * heads..(i0 + tq) * heads, 0..d_rel]),
-        );
-        let (q_h, _) = handle_of_any(q.clone().slice([i0..i0 + tq, 0..heads * hd]));
-        let sink_h = handle_of(sinks.clone().slice([i0..i0 + tq, 0..heads]));
-        let out = attend_mma::attend_mma_launch(
-            &client,
-            &q_h,
-            &runs,
-            &rel_h,
-            &sink_h,
-            tq,
-            p0,
-            heads,
-            a.kv_heads,
-            hd,
-            a.rel_extent,
-            a.window,
-            scale,
-        );
-        outs.push(tensor_of(client.clone(), dev.clone(), out, tq, heads * hd));
-        i0 += tq;
-    }
-    if outs.len() == 1 {
-        outs.pop().expect("one block")
-    } else {
-        Tensor::cat(outs, 0)
-    }
+    let runs = visible_runs(&held, a.window, first, t);
+    let (q_h, _) = handle_of_any(q);
+    let sink_h = handle_of(sinks);
+    let out = attend_mma::attend_mma_launch(
+        &client,
+        &q_h,
+        &runs,
+        &rel_bf16,
+        rel_w,
+        rel_w_rows,
+        d_rel_pad,
+        &sink_h,
+        t,
+        first,
+        heads,
+        a.kv_heads,
+        hd,
+        a.rel_extent,
+        a.window,
+        scale,
+    );
+    tensor_of(client, dev, out, t, heads * hd)
 }
 
 /// One held segment's handles: keys, values, allocated rows, absolute position
@@ -2132,25 +2085,37 @@ mod tests {
                 &dev,
             )
             .cast(DType::BF16);
-            let rel = Tensor::<Bk, 2>::random(
-                [nq * heads, eff],
+            let d_rel_pad = 16usize;
+            let rel_state = Tensor::<Bk, 2>::random(
+                [nq * heads, d_rel_pad],
                 burn::tensor::Distribution::Normal(0.0, 0.2),
                 &dev,
-            );
+            )
+            .cast(DType::BF16);
+            let rel_w = Tensor::<Bk, 2>::random(
+                [eff, d_rel_pad],
+                burn::tensor::Distribution::Normal(0.0, 0.2),
+                &dev,
+            )
+            .cast(DType::BF16);
             let sinks = Tensor::<Bk, 2>::random(
                 [nq, heads],
                 burn::tensor::Distribution::Normal(0.0, 1.0),
                 &dev,
             );
             let (q_h, _) = handle_of_any(q);
-            let rel_h = handle_of(rel);
+            let (rel_state_h, _) = handle_of_any(rel_state);
+            let (rel_w_h, _) = handle_of_any(rel_w);
             let sink_h = handle_of(sinks);
 
             let base_h = attend_mma::attend_mma_launch_with(
                 &client,
                 &q_h,
                 &runs,
-                &rel_h,
+                &rel_state_h,
+                &rel_w_h,
+                eff,
+                d_rel_pad,
                 &sink_h,
                 nq,
                 prior,
@@ -2172,8 +2137,22 @@ mod tests {
                     .expect("f32");
 
             let split_h = attend_mma::attend_mma_launch(
-                &client, &q_h, &runs, &rel_h, &sink_h, nq, prior, heads, kv_heads, head_dim, eff,
-                window, scale,
+                &client,
+                &q_h,
+                &runs,
+                &rel_state_h,
+                &rel_w_h,
+                eff,
+                d_rel_pad,
+                &sink_h,
+                nq,
+                prior,
+                heads,
+                kv_heads,
+                head_dim,
+                eff,
+                window,
+                scale,
             );
             let split: Vec<f32> =
                 tensor_of(client.clone(), dev.clone(), split_h, nq, heads * head_dim)
@@ -2210,6 +2189,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn batched_multi_run_and_empty_tail_matches_reference() {
+        // 20 segments of 64 keys (1280 total) crosses the 16-run batch boundary
+        // (batch 0: 16 runs covering keys 0..1024, batch 1: 4 runs covering
+        // keys 1024..1280). Launching 400 queries at positions 880..1280 puts
+        // early query tiles (880..1007) strictly before batch 1 so they have
+        // zero visible keys in the finalizing batch while late tiles attend
+        // across both batches.
+        let a = AttnShape {
+            heads: 24,
+            kv_heads: 8,
+            head_dim: 128,
+            rel_extent: 256,
+            window: None,
+        };
+        let case = Case::new(a, 16, 1280, 0x5EED_BA7C);
+        let expected = case.reference();
+        let got = case.tiled(&[880, 400], 64, QUERY_TILE);
+        let mut worst = 0.0f32;
+        for (idx, (&g, &e)) in got.iter().zip(&expected).enumerate() {
+            let d = (g - e).abs();
+            if d > worst {
+                worst = d;
+            }
+            assert!(
+                d <= 6e-3,
+                "batched multi-run mismatch at {idx}: got {g} expected {e} diff {d}"
+            );
+        }
+        println!("batched_multi_run_and_empty_tail max_diff={worst:.3e}");
     }
 }
 
@@ -2381,14 +2392,23 @@ mod cost {
                 &dev,
             )
             .cast(DType::BF16);
-            let rel = Tensor::<Bk, 2>::random(
-                [nq * heads, eff],
+            let d_rel_pad = 16usize;
+            let rel_state = Tensor::<Bk, 2>::random(
+                [nq * heads, d_rel_pad],
                 burn::tensor::Distribution::Normal(0.0, 0.2),
                 &dev,
-            );
+            )
+            .cast(DType::BF16);
+            let rel_w = Tensor::<Bk, 2>::random(
+                [eff, d_rel_pad],
+                burn::tensor::Distribution::Normal(0.0, 0.2),
+                &dev,
+            )
+            .cast(DType::BF16);
             let sinks = Tensor::<Bk, 2>::zeros([nq, heads], &dev);
             let (q_h, _) = handle_of_any(q);
-            let rel_h = handle_of(rel);
+            let (rel_state_h, _) = handle_of_any(rel_state);
+            let (rel_w_h, _) = handle_of_any(rel_w);
             let sink_h = handle_of(sinks);
 
             let mut baseline_out: Option<Vec<f32>> = None;
@@ -2400,7 +2420,10 @@ mod cost {
                         &client,
                         &q_h,
                         &runs,
-                        &rel_h,
+                        &rel_state_h,
+                        &rel_w_h,
+                        eff,
+                        d_rel_pad,
                         &sink_h,
                         nq,
                         prior,
@@ -2440,7 +2463,10 @@ mod cost {
                         &client,
                         &q_h,
                         &runs,
-                        &rel_h,
+                        &rel_state_h,
+                        &rel_w_h,
+                        eff,
+                        d_rel_pad,
                         &sink_h,
                         nq,
                         prior,
@@ -2485,6 +2511,119 @@ mod cost {
                 "EST48 cfg={label:<10} p1000={p1000:6.3}ms p4096={p4096:6.3}ms p8192={p8192:6.3}ms p32768={p32768:6.3}ms"
             );
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn long_prefill_4096_cost() {
+        use burn::tensor::backend::Backend;
+        let dev = Dev::default();
+        let client = client_of(&Tensor::<Bk, 1>::zeros([1], &dev));
+        let heads = 24usize;
+        let kv_heads = 8usize;
+        let head_dim = 128usize;
+        let d_rel = 16usize;
+        let rel_extent = 1024usize;
+        let kvd = kv_heads * head_dim;
+        let proj = RelProj::new(&client, &[0u8; 16 * 1024 * 2], d_rel, rel_extent);
+
+        let bench = |name: &str, prior: usize, window: Option<usize>, reps: usize| -> f64 {
+            let a = AttnShape {
+                heads,
+                kv_heads,
+                head_dim,
+                rel_extent,
+                window,
+            };
+            let nq = 4096usize;
+            let mut kv = Kv::new(KEY_TILE);
+            let total = prior + nq;
+            let mut filled = 0;
+            while filled < total {
+                let take = (total - filled).min(KEY_TILE);
+                let k = Tensor::<Bk, 2>::random(
+                    [take, kvd],
+                    burn::tensor::Distribution::Normal(0.0, 0.5),
+                    &dev,
+                );
+                let v = Tensor::<Bk, 2>::random(
+                    [take, kvd],
+                    burn::tensor::Distribution::Normal(0.0, 0.5),
+                    &dev,
+                );
+                kv.append(k, v);
+                filled += take;
+            }
+            if let Some(w) = window {
+                kv.evict_before((prior + 1).saturating_sub(w));
+            }
+            let q = Tensor::<Bk, 3>::random(
+                [nq, heads, head_dim],
+                burn::tensor::Distribution::Normal(0.0, 1.0),
+                &dev,
+            )
+            .cast(DType::BF16);
+            let rel_bf16_t = Tensor::<Bk, 2>::random(
+                [nq * heads, proj.padded_k()],
+                burn::tensor::Distribution::Normal(0.0, 0.2),
+                &dev,
+            )
+            .cast(DType::BF16);
+            let (rel_bf16, _) = handle_of_any(rel_bf16_t);
+            let sinks = Tensor::<Bk, 2>::zeros([nq, heads], &dev);
+            for _ in 0..3 {
+                let _ = attend_prepped(
+                    &a,
+                    q.clone(),
+                    rel_bf16.clone(),
+                    nq * heads,
+                    &proj,
+                    sinks.clone(),
+                    &kv,
+                    prior,
+                    QUERY_TILE,
+                );
+            }
+            <Bk as Backend>::sync(&dev).expect("sync");
+            let mut times_ms = Vec::with_capacity(reps);
+            for _ in 0..reps {
+                <Bk as Backend>::sync(&dev).expect("sync");
+                let t0 = Instant::now();
+                let _ = attend_prepped(
+                    &a,
+                    q.clone(),
+                    rel_bf16.clone(),
+                    nq * heads,
+                    &proj,
+                    sinks.clone(),
+                    &kv,
+                    prior,
+                    QUERY_TILE,
+                );
+                <Bk as Backend>::sync(&dev).expect("sync");
+                times_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            times_ms.sort_by(f64::total_cmp);
+            let med = times_ms[times_ms.len() / 2];
+            let min_t = times_ms[0];
+            println!("PREFILL4096 case={name:<18} med_ms={med:7.3} min_ms={min_t:7.3}");
+            med
+        };
+
+        let slide_p4k = bench("slide-p4096", 4096, Some(1024), 10);
+        let full_p0 = bench("full-p0", 0, None, 10);
+        let full_p4k = bench("full-p4096", 4096, None, 10);
+        let full_p28k = bench("full-p28672", 28672, None, 8);
+        println!(
+            "EST48_PREFILL4096 p4096={:.2}ms (slide40={:.2} full8={:.2}) p28672={:.2}ms (slide40={:.2} full8={:.2}) [p0_full8={:.2}]",
+            40.0 * slide_p4k + 8.0 * full_p4k,
+            40.0 * slide_p4k,
+            8.0 * full_p4k,
+            40.0 * slide_p4k + 8.0 * full_p28k,
+            40.0 * slide_p4k,
+            8.0 * full_p28k,
+            8.0 * full_p0,
+        );
     }
 
     #[test]
