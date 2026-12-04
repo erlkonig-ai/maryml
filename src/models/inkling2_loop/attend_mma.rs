@@ -28,7 +28,8 @@
 //! # State
 //!
 //! Visible key runs are grouped into batches of up to [`MAX_RUNS_PER_LAUNCH`]
-//! segments (padded to `{1, 2, 4, 8, 16}` to bound JIT variants). When
+//! segments (padded to `{1, 16}` so multi-segment prefill compiles a single
+//! batched kernel once on the first chunk). When
 //! `slots == 1` (all long prefills), the final batch normalizes with `sinks`
 //! directly in the epilogue and writes `out` in place, eliminating
 //! [`flash::flash_combine_sinks_kernel`] and avoiding `po`/`pml` scratch
@@ -85,13 +86,7 @@ const fn k_row_words(head_dim: usize) -> usize {
 }
 
 fn batch_cap(n: usize) -> usize {
-    match n {
-        0..=1 => 1,
-        2 => 2,
-        3..=4 => 4,
-        5..=8 => 8,
-        _ => MAX_RUNS_PER_LAUNCH,
-    }
+    if n <= 1 { 1 } else { MAX_RUNS_PER_LAUNCH }
 }
 
 /// `(head, query)` rows one cube serves.
@@ -353,7 +348,8 @@ fn attend_mma_kernel<N: Size>(
                                     let key = t + j as u32;
                                     let mut val = Vector::<bf16, N>::cast_from(0.0f32);
                                     if key < s_hi {
-                                        val = k[key as usize * kv_row_pairs + kvh * head_pairs + dp];
+                                        val =
+                                            k[key as usize * kv_row_pairs + kvh * head_pairs + dp];
                                     }
                                     sk[j * k_words + dp] = val;
                                 }
@@ -362,8 +358,8 @@ fn attend_mma_kernel<N: Size>(
                             for vr in 0..v_rounds {
                                 let i = vr * units + u;
                                 if i < v_total {
-                                    let dp =
-                                        (i / 32usize) % comptime!(head_dim / 8) * 4usize + i % 4usize;
+                                    let dp = (i / 32usize) % comptime!(head_dim / 8) * 4usize
+                                        + i % 4usize;
                                     let kp = i / comptime!(4 * head_dim) * 8usize
                                         + (i / 4usize) % 8usize;
                                     let key = t + (kp * 2usize) as u32;

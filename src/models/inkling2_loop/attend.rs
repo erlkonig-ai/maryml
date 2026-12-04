@@ -899,7 +899,12 @@ fn attend_blocks(
         0 => rel,
         more => Tensor::cat(vec![rel, Tensor::zeros([m, more], &dev)], 1),
     };
-    let rel_bf16 = to_bf16_launch(&client, &handle_of(rel_padded), m * d_rel_pad, m * d_rel_pad);
+    let rel_bf16 = to_bf16_launch(
+        &client,
+        &handle_of(rel_padded),
+        m * d_rel_pad,
+        m * d_rel_pad,
+    );
     let held = held_segments(kv);
     let runs = visible_runs(&held, a.window, first, t);
     let (q_h, _) = handle_of_any(q);

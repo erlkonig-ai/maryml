@@ -182,10 +182,20 @@ fn nvfp4_gate_up_swiglu_kernel<NA: Size, NC: Size, NS: Size>(
                     let slot_acc = ti * nrep + j;
                     let sbg = *sbgs.index(j);
                     let sbu = *sbus.index(j);
-                    let dg =
-                        def.execute_scaled(&reg_a, regs_bg.index(j), accs_g.index(slot_acc), sa, sbg);
-                    let du =
-                        def.execute_scaled(&reg_a, regs_bu.index(j), accs_u.index(slot_acc), sa, sbu);
+                    let dg = def.execute_scaled(
+                        &reg_a,
+                        regs_bg.index(j),
+                        accs_g.index(slot_acc),
+                        sa,
+                        sbg,
+                    );
+                    let du = def.execute_scaled(
+                        &reg_a,
+                        regs_bu.index(j),
+                        accs_u.index(slot_acc),
+                        sa,
+                        sbu,
+                    );
                     let ag = accs_g.index_mut(slot_acc);
                     let au = accs_u.index_mut(slot_acc);
                     #[unroll]

@@ -96,12 +96,12 @@ use crate::models::inkling::fp4quant::{
     gather_pack_mxfp8_bf16, gather_pack_mxfp8_f32, gather_quantize_nvfp4_46_bf16,
     gather_quantize_nvfp4_46_f32, pack_mxfp8_active, qdq_mxfp8_bf16, quantize_nvfp4_46_active_bf16,
 };
+#[cfg(test)]
+use crate::models::inkling::moegroup::scatter_weighted_scaled;
 use crate::models::inkling::moegroup::{
     BlockPlanDev, bf16_linear_grouped_launch, gather_grouped_bf16, gather_grouped_bf16_from_bf16,
     scatter_weighted, scatter_weighted_bf16,
 };
-#[cfg(test)]
-use crate::models::inkling::moegroup::scatter_weighted_scaled;
 use crate::models::inkling::routetopk::router_topk_launch;
 use crate::models::inkling::seam::{Bk, client_of, handle_of_any, tensor_of};
 use crate::models::inkling::w4a16gemm::{GROUP, MTILE};
@@ -2826,28 +2826,54 @@ mod tests {
             );
         }
         let (
-            Stack::Nvfp4 { codes: gc, scales: gs, scale2: gs2 },
-            Stack::Nvfp4 { codes: uc, scales: us, scale2: us2 },
-            Stack::Nvfp4 { codes: dc, scales: ds, scale2: ds2 },
+            Stack::Nvfp4 {
+                codes: gc,
+                scales: gs,
+                scale2: gs2,
+            },
+            Stack::Nvfp4 {
+                codes: uc,
+                scales: us,
+                scale2: us2,
+            },
+            Stack::Nvfp4 {
+                codes: dc,
+                scales: ds,
+                scale2: ds2,
+            },
         ) = (&b.gate.stack, &b.up.stack, &b.down.stack)
         else {
             unreachable!()
         };
         let (xh, _) = handle_of_any(xs.clone());
-        for (m_run, nrep, planes_n) in [
-            (2usize, 1usize, 4usize),
-            (2, 2, 4),
-            (2, 3, 4),
-            (4, 2, 4),
-        ] {
+        for (m_run, nrep, planes_n) in [(2usize, 1usize, 4usize), (2, 2, 4), (2, 3, 4), (4, 2, 4)] {
             let p = b.plan_with_m_run(&client, &route, &cell, None, m_run);
             let m = p.max_tiles * MTILE;
             let (ac, asc, alpha1) = gather_quantize_nvfp4_46_bf16(
-                &client, &xh, &p.tile_slot, &p.row_src, rows, m, d.hidden,
+                &client,
+                &xh,
+                &p.tile_slot,
+                &p.row_src,
+                rows,
+                m,
+                d.hidden,
             );
             let _ = super::super::nvfp4::gate_up_swiglu_cfg(
-                &client, &ac, &asc, &alpha1, (gc, gs, gs2), (uc, us, us2),
-                &p.blk, d.experts, m, d.hidden, d.inter, b.gate_softcap, b.up_softcap, nrep, planes_n,
+                &client,
+                &ac,
+                &asc,
+                &alpha1,
+                (gc, gs, gs2),
+                (uc, us, us2),
+                &p.blk,
+                d.experts,
+                m,
+                d.hidden,
+                d.inter,
+                b.gate_softcap,
+                b.up_softcap,
+                nrep,
+                planes_n,
             );
             sync();
             let mut ts = Vec::new();
@@ -2855,8 +2881,21 @@ mod tests {
                 sync();
                 let t0 = Instant::now();
                 let _ = super::super::nvfp4::gate_up_swiglu_cfg(
-                    &client, &ac, &asc, &alpha1, (gc, gs, gs2), (uc, us, us2),
-                    &p.blk, d.experts, m, d.hidden, d.inter, b.gate_softcap, b.up_softcap, nrep, planes_n,
+                    &client,
+                    &ac,
+                    &asc,
+                    &alpha1,
+                    (gc, gs, gs2),
+                    (uc, us, us2),
+                    &p.blk,
+                    d.experts,
+                    m,
+                    d.hidden,
+                    d.inter,
+                    b.gate_softcap,
+                    b.up_softcap,
+                    nrep,
+                    planes_n,
                 );
                 sync();
                 ts.push(t0.elapsed().as_secs_f64() * 1e3);
@@ -2864,30 +2903,43 @@ mod tests {
             ts.sort_by(f64::total_cmp);
             eprintln!(
                 "  GU_4096   m_run={m_run} nrep={nrep} pn={planes_n}: med={:.3} ms min={:.3} ms est44={:.1} ms",
-                ts[3], ts[0], ts[3] * 44.0
+                ts[3],
+                ts[0],
+                ts[3] * 44.0
             );
         }
-        for (m_run, nrep, planes_n) in [
-            (2usize, 2usize, 4usize),
-            (2, 4, 4),
-            (2, 6, 4),
-            (4, 4, 4),
-        ] {
+        for (m_run, nrep, planes_n) in [(2usize, 2usize, 4usize), (2, 4, 4), (2, 6, 4), (4, 4, 4)] {
             let p = b.plan_with_m_run(&client, &route, &cell, None, m_run);
             let m = p.max_tiles * MTILE;
             let (ac, asc, alpha1) = gather_quantize_nvfp4_46_bf16(
-                &client, &xh, &p.tile_slot, &p.row_src, rows, m, d.hidden,
+                &client,
+                &xh,
+                &p.tile_slot,
+                &p.row_src,
+                rows,
+                m,
+                d.hidden,
             );
             let s = super::super::nvfp4::gate_up_swiglu(
-                &client, &ac, &asc, &alpha1, (gc, gs, gs2), (uc, us, us2),
-                &p.blk, d.experts, m, d.hidden, d.inter, b.gate_softcap, b.up_softcap,
+                &client,
+                &ac,
+                &asc,
+                &alpha1,
+                (gc, gs, gs2),
+                (uc, us, us2),
+                &p.blk,
+                d.experts,
+                m,
+                d.hidden,
+                d.inter,
+                b.gate_softcap,
+                b.up_softcap,
             );
-            let (sc, ssc, alpha2) = quantize_nvfp4_46_active_bf16(
-                &client, &s, &p.tile_slot, &p.row_src, m, d.inter,
-            );
+            let (sc, ssc, alpha2) =
+                quantize_nvfp4_46_active_bf16(&client, &s, &p.tile_slot, &p.row_src, m, d.inter);
             let _ = super::super::nvfp4::down_project_bf16_scaled_cfg(
-                &client, &sc, &ssc, &alpha2, dc, ds, ds2,
-                &p.blk, d.experts, m, d.inter, d.hidden, nrep, planes_n,
+                &client, &sc, &ssc, &alpha2, dc, ds, ds2, &p.blk, d.experts, m, d.inter, d.hidden,
+                nrep, planes_n,
             );
             sync();
             let mut ts = Vec::new();
@@ -2895,8 +2947,8 @@ mod tests {
                 sync();
                 let t0 = Instant::now();
                 let _ = super::super::nvfp4::down_project_bf16_scaled_cfg(
-                    &client, &sc, &ssc, &alpha2, dc, ds, ds2,
-                    &p.blk, d.experts, m, d.inter, d.hidden, nrep, planes_n,
+                    &client, &sc, &ssc, &alpha2, dc, ds, ds2, &p.blk, d.experts, m, d.inter,
+                    d.hidden, nrep, planes_n,
                 );
                 sync();
                 ts.push(t0.elapsed().as_secs_f64() * 1e3);
@@ -2904,7 +2956,9 @@ mod tests {
             ts.sort_by(f64::total_cmp);
             eprintln!(
                 "  DOWN_4096 m_run={m_run} nrep={nrep} pn={planes_n}: med={:.3} ms min={:.3} ms est44={:.1} ms",
-                ts[3], ts[0], ts[3] * 44.0
+                ts[3],
+                ts[0],
+                ts[3] * 44.0
             );
         }
         if let Some(mb) = mxfp8_native_bank(&d, 0x4096_0003) {
@@ -2931,18 +2985,47 @@ mod tests {
                 );
             }
             if let (
-                Stack::Mxfp8 { codes: gc, scales: gs, .. },
-                Stack::Mxfp8 { codes: uc, scales: us, .. },
-                Stack::Mxfp8 { codes: dc, scales: ds, .. },
+                Stack::Mxfp8 {
+                    codes: gc,
+                    scales: gs,
+                    ..
+                },
+                Stack::Mxfp8 {
+                    codes: uc,
+                    scales: us,
+                    ..
+                },
+                Stack::Mxfp8 {
+                    codes: dc,
+                    scales: ds,
+                    ..
+                },
             ) = (&mb.gate.stack, &mb.up.stack, &mb.down.stack)
             {
                 let p = mb.plan_with_m_run(&client, &route, &cell, None, 2);
                 let m = p.max_tiles * MTILE;
-                let aq = gather_pack_mxfp8_bf16(&client, &xh, &p.tile_slot, &p.row_src, rows, m, d.hidden);
+                let aq = gather_pack_mxfp8_bf16(
+                    &client,
+                    &xh,
+                    &p.tile_slot,
+                    &p.row_src,
+                    rows,
+                    m,
+                    d.hidden,
+                );
                 for nrep in [1usize, 2, 3, 4, 6] {
                     let _ = super::super::mxfp8::scaled_gate_up_swiglu_cfg(
-                        &client, &aq, (gc, gs), (uc, us), &p.blk, m, d.inter, d.hidden,
-                        mb.gate_softcap, mb.up_softcap, nrep,
+                        &client,
+                        &aq,
+                        (gc, gs),
+                        (uc, us),
+                        &p.blk,
+                        m,
+                        d.inter,
+                        d.hidden,
+                        mb.gate_softcap,
+                        mb.up_softcap,
+                        nrep,
                     );
                     sync();
                     let mut ts = Vec::new();
@@ -2950,8 +3033,17 @@ mod tests {
                         sync();
                         let t0 = Instant::now();
                         let _ = super::super::mxfp8::scaled_gate_up_swiglu_cfg(
-                            &client, &aq, (gc, gs), (uc, us), &p.blk, m, d.inter, d.hidden,
-                            mb.gate_softcap, mb.up_softcap, nrep,
+                            &client,
+                            &aq,
+                            (gc, gs),
+                            (uc, us),
+                            &p.blk,
+                            m,
+                            d.inter,
+                            d.hidden,
+                            mb.gate_softcap,
+                            mb.up_softcap,
+                            nrep,
                         );
                         sync();
                         ts.push(t0.elapsed().as_secs_f64() * 1e3);
@@ -2959,12 +3051,22 @@ mod tests {
                     ts.sort_by(f64::total_cmp);
                     eprintln!(
                         "  MX_GU_4096   m_run=2 nrep={nrep}: med={:.3} ms min={:.3} ms est4={:.1} ms",
-                        ts[3], ts[0], ts[3] * 4.0
+                        ts[3],
+                        ts[0],
+                        ts[3] * 4.0
                     );
                 }
                 let s = super::super::mxfp8::scaled_gate_up_swiglu(
-                    &client, &aq, (gc, gs), (uc, us), &p.blk, m, d.inter, d.hidden,
-                    mb.gate_softcap, mb.up_softcap,
+                    &client,
+                    &aq,
+                    (gc, gs),
+                    (uc, us),
+                    &p.blk,
+                    m,
+                    d.inter,
+                    d.hidden,
+                    mb.gate_softcap,
+                    mb.up_softcap,
                 );
                 let sq = pack_mxfp8_active(&client, &s, &p.tile_slot, &p.row_src, m, d.inter);
                 for nrep in [1usize, 2, 4, 6, 8] {
@@ -2985,7 +3087,9 @@ mod tests {
                     ts.sort_by(f64::total_cmp);
                     eprintln!(
                         "  MX_DOWN_4096 m_run=2 nrep={nrep}: med={:.3} ms min={:.3} ms est4={:.1} ms",
-                        ts[3], ts[0], ts[3] * 4.0
+                        ts[3],
+                        ts[0],
+                        ts[3] * 4.0
                     );
                 }
             }

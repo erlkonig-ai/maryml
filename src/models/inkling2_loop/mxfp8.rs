@@ -519,8 +519,10 @@ fn grouped_scaled_gate_up_swiglu(
                     let slot_acc = ti * nrep + j;
                     let sbg = *sbgs.index(j);
                     let sbu = *sbus.index(j);
-                    let dg = def.execute_scaled(&aa, bbgs.index(j), accs_g.index(slot_acc), sa, sbg);
-                    let du = def.execute_scaled(&aa, bbus.index(j), accs_u.index(slot_acc), sa, sbu);
+                    let dg =
+                        def.execute_scaled(&aa, bbgs.index(j), accs_g.index(slot_acc), sa, sbg);
+                    let du =
+                        def.execute_scaled(&aa, bbus.index(j), accs_u.index(slot_acc), sa, sbu);
                     let ag = accs_g.index_mut(slot_acc);
                     let au = accs_u.index_mut(slot_acc);
                     #[unroll]

@@ -1748,8 +1748,7 @@ fn gate_fg_norm_bf16_vec4(
             for k in 0..planes {
                 total += part_ss[rr * planes + k];
             }
-            let inv =
-                Vector::<f32, Const<4>>::cast_from(1.0f32 / Sqrt::sqrt(total * inv_h + eps));
+            let inv = Vector::<f32, Const<4>>::cast_from(1.0f32 / Sqrt::sqrt(total * inv_h + eps));
             let o_base = gr * h_vec;
             #[unroll]
             for t in 0..steps {
@@ -1782,7 +1781,12 @@ pub fn gate_fg_norm_bf16_strided(
     assert_eq!((mt, mh), (rows, h));
     assert!(stream < ms);
     check_gain([rows, h], gain.dims());
-    check_devices(&[d.device(), hidden.device(), messages.device(), gain.device()]);
+    check_devices(&[
+        d.device(),
+        hidden.device(),
+        messages.device(),
+        gain.device(),
+    ]);
     if h % 4 != 0
         || rank == 0
         || rank > 128
@@ -1794,7 +1798,11 @@ pub fn gate_fg_norm_bf16_strided(
         return None;
     }
     let (planes, steps) = choose_vec4_planes(h / 4)?;
-    let r_tile = if rows >= 4 && steps <= 2 { 4usize } else { 1usize };
+    let r_tile = if rows >= 4 && steps <= 2 {
+        4usize
+    } else {
+        1usize
+    };
     let h_vec = h / 4;
     let client = client_of(&hidden);
     let dev = hidden.device();
@@ -2177,9 +2185,9 @@ fn conv_step_kernel(
     }
 }
 
-/// 16-row vertical-strip `Vector<f32, Const<4>>` `conv_step` for `kernel == 4`
-/// and 4-aligned channels: loads the 4x4 weight taps ONCE per 16 rows and slides
-/// a 3-vector rolling register window down the strip, cutting `x` reads ~3.4x.
+/// Flat row-major `Vector<f32, Const<4>>` `conv_step` for `kernel == 4` and
+/// 4-aligned channels: preserves row-major L2 locality with adjacent ops while
+/// issuing 128-bit coalesced loads and stores with zero tail waste.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn conv_step_vec4_kernel(
@@ -2189,87 +2197,84 @@ fn conv_step_vec4_kernel(
     res: &Array<Vector<f32, Const<4>>>,
     out: &mut Array<Vector<f32, Const<4>>>,
     next: &mut Array<Vector<f32, Const<4>>>,
-    rows: usize,
+    rows: u32,
+    span_v: u32,
     scale: f32,
-    src_stride_v: usize,
-    src_off_v: usize,
-    src_row_off: usize,
-    res_row_off: usize,
-    out_row_off: usize,
-    #[comptime] dim_v: usize,
+    src_stride_v: u32,
+    src_off_v: u32,
+    src_row_off: u32,
+    res_row_off: u32,
+    out_row_off: u32,
+    #[comptime] dim_v: u32,
     #[comptime] has_res: bool,
 ) {
-    let cv = CUBE_POS_X as usize * CUBE_DIM_X as usize + UNIT_POS_X as usize;
-    let i0 = CUBE_POS_Y as usize * 16usize;
-    if cv < dim_v && i0 < rows {
-        // w is [dim, 4] f32 -> 4 adjacent Vector<f32, 4> at 4*cv..4*cv+4, transposed in regs.
-        let wc0 = w[4usize * cv];
-        let wc1 = w[4usize * cv + 1usize];
-        let wc2 = w[4usize * cv + 2usize];
-        let wc3 = w[4usize * cv + 3usize];
-        let mut w0 = Vector::<f32, Const<4>>::empty();
-        let mut w1 = Vector::<f32, Const<4>>::empty();
-        let mut w2 = Vector::<f32, Const<4>>::empty();
-        let mut w3 = Vector::<f32, Const<4>>::empty();
-        w0[0] = wc0[0];
-        w0[1] = wc1[0];
-        w0[2] = wc2[0];
-        w0[3] = wc3[0];
-        w1[0] = wc0[1];
-        w1[1] = wc1[1];
-        w1[2] = wc2[1];
-        w1[3] = wc3[1];
-        w2[0] = wc0[2];
-        w2[1] = wc1[2];
-        w2[2] = wc2[2];
-        w2[3] = wc3[2];
-        w3[0] = wc0[3];
-        w3[1] = wc1[3];
-        w3[2] = wc2[3];
-        w3[3] = wc3[3];
+    let p = ABSOLUTE_POS as u32;
+    if p < span_v {
+        let i = p / dim_v;
+        let cv = p % dim_v;
+        let cv_u = cv as usize;
+        if i < rows {
+            let wc0 = w[4usize * cv_u];
+            let wc1 = w[4usize * cv_u + 1usize];
+            let wc2 = w[4usize * cv_u + 2usize];
+            let wc3 = w[4usize * cv_u + 3usize];
+            let mut w0 = Vector::<f32, Const<4>>::empty();
+            let mut w1 = Vector::<f32, Const<4>>::empty();
+            let mut w2 = Vector::<f32, Const<4>>::empty();
+            let mut w3 = Vector::<f32, Const<4>>::empty();
+            w0[0] = wc0[0];
+            w0[1] = wc1[0];
+            w0[2] = wc2[0];
+            w0[3] = wc3[0];
+            w1[0] = wc0[1];
+            w1[1] = wc1[1];
+            w1[2] = wc2[1];
+            w1[3] = wc3[1];
+            w2[0] = wc0[2];
+            w2[1] = wc1[2];
+            w2[2] = wc2[2];
+            w2[3] = wc3[2];
+            w3[0] = wc0[3];
+            w3[1] = wc1[3];
+            w3[2] = wc2[3];
+            w3[3] = wc3[3];
 
-        // Prime rolling window with positions (i0 - 3, i0 - 2, i0 - 1).
-        let mut win = Array::<Vector<f32, Const<4>>>::new(3usize);
-        if i0 < 3usize {
-            win[0] = hist[i0 * dim_v + cv];
-        } else {
-            win[0] = x[(src_row_off + i0 - 3usize) * src_stride_v + src_off_v + cv];
-        }
-        if i0 + 1usize < 3usize {
-            win[1] = hist[(i0 + 1usize) * dim_v + cv];
-        } else {
-            win[1] = x[(src_row_off + i0 - 2usize) * src_stride_v + src_off_v + cv];
-        }
-        if i0 + 2usize < 3usize {
-            win[2] = hist[(i0 + 2usize) * dim_v + cv];
-        } else {
-            win[2] = x[(src_row_off + i0 - 1usize) * src_stride_v + src_off_v + cv];
-        }
-        let scale_v = Vector::<f32, Const<4>>::cast_from(scale);
-        #[unroll]
-        for dr in 0..16usize {
-            let i = i0 + dr;
-            if i < rows {
-                let xv = x[(src_row_off + i) * src_stride_v + src_off_v + cv];
-                let mut acc = w0 * win[0];
-                acc += w1 * win[1];
-                acc += w2 * win[2];
-                acc += w3 * xv;
-                let y = (xv + acc) * scale_v;
-                if comptime!(has_res) {
-                    out[(out_row_off + i) * dim_v + cv] = res[(res_row_off + i) * dim_v + cv] + y;
-                } else {
-                    out[(out_row_off + i) * dim_v + cv] = y;
-                }
-                if i + 3usize >= rows {
-                    next[(i + 3usize - rows) * dim_v + cv] = xv;
-                }
-                let prev1 = win[1];
-                let prev2 = win[2];
-                win[0] = prev1;
-                win[1] = prev2;
-                win[2] = xv;
+            let xv = x[((src_row_off + i) * src_stride_v + src_off_v + cv) as usize];
+            let v0 = if i < 3u32 {
+                hist[(i * dim_v + cv) as usize]
+            } else {
+                x[((src_row_off + i - 3u32) * src_stride_v + src_off_v + cv) as usize]
+            };
+            let v1 = if i + 1u32 < 3u32 {
+                hist[((i + 1u32) * dim_v + cv) as usize]
+            } else {
+                x[((src_row_off + i - 2u32) * src_stride_v + src_off_v + cv) as usize]
+            };
+            let v2 = if i + 2u32 < 3u32 {
+                hist[((i + 2u32) * dim_v + cv) as usize]
+            } else {
+                x[((src_row_off + i - 1u32) * src_stride_v + src_off_v + cv) as usize]
+            };
+            let mut acc = w0 * v0;
+            acc += w1 * v1;
+            acc += w2 * v2;
+            acc += w3 * xv;
+            let y = (xv + acc) * Vector::<f32, Const<4>>::cast_from(scale);
+            let out_idx = ((out_row_off + i) * dim_v + cv) as usize;
+            if comptime!(has_res) {
+                out[out_idx] = res[((res_row_off + i) * dim_v + cv) as usize] + y;
+            } else {
+                out[out_idx] = y;
             }
+        }
+        if i < 3u32 {
+            let a = rows + i;
+            let v = if a < 3u32 {
+                hist[(a * dim_v + cv) as usize]
+            } else {
+                x[((src_row_off + a - 3u32) * src_stride_v + src_off_v + cv) as usize]
+            };
+            next[p as usize] = v;
         }
     }
 }
@@ -2396,18 +2401,15 @@ pub fn conv_step_strided_into(
         None => xh.clone(),
     };
     let next = client.empty(keep * c * 4);
-    if kernel == 4 && rows >= 4 && c % 4 == 0 && src_stride % 4 == 0 && src_off % 4 == 0 {
+    if kernel == 4 && c % 4 == 0 && src_stride % 4 == 0 && src_off % 4 == 0 {
         let c_v = c / 4;
         let src_stride_v = src_stride / 4;
         let src_off_v = src_off / 4;
+        let span_v = rows.max(keep) * c_v;
         unsafe {
             conv_step_vec4_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
                 &client,
-                CubeCount::Static(
-                    (c_v as u32).div_ceil(ELEMS),
-                    (rows as u32).div_ceil(16),
-                    1,
-                ),
+                CubeCount::new_1d((span_v as u32).div_ceil(ELEMS)),
                 CubeDim::new_1d(ELEMS),
                 ArrayArg::from_raw_parts(hh, keep * c_v),
                 ArrayArg::from_raw_parts(xh, x_total_rows * src_stride_v),
@@ -2422,14 +2424,15 @@ pub fn conv_step_strided_into(
                 ),
                 ArrayArg::from_raw_parts(out_buf.clone(), out_total_rows * c_v),
                 ArrayArg::from_raw_parts(next.clone(), keep * c_v),
-                rows,
+                rows as u32,
+                span_v as u32,
                 scale,
-                src_stride_v,
-                src_off_v,
-                src_row_off,
-                res_row_off,
-                out_row_off,
-                c_v,
+                src_stride_v as u32,
+                src_off_v as u32,
+                src_row_off as u32,
+                res_row_off as u32,
+                out_row_off as u32,
+                c_v as u32,
                 has_res,
             );
         }
@@ -4793,8 +4796,8 @@ mod tests {
         let tri =
             block_attention_triple(&qs, &blocks, partial.clone()).expect("block_attention_triple");
         for i in 0..3 {
-            let single = block_attention(qs[i].clone(), &blocks, partial.clone())
-                .expect("block_attention");
+            let single =
+                block_attention(qs[i].clone(), &blocks, partial.clone()).expect("block_attention");
             let gv = to_vec(tri[i].clone());
             let wv = to_vec(single);
             assert!(max_abs(&gv) > 1e-2);
@@ -4814,8 +4817,9 @@ mod tests {
                 fg_col_data[(rank + k) * h + row] = wg[row * rank + k];
             }
         }
-        let fg_col_t = Tensor::<Bk, 2>::from_data(TensorData::new(fg_col_data, [2 * rank, h]), &dev)
-            .cast(burn::tensor::FloatDType::BF16);
+        let fg_col_t =
+            Tensor::<Bk, 2>::from_data(TensorData::new(fg_col_data, [2 * rank, h]), &dev)
+                .cast(burn::tensor::FloatDType::BF16);
         let (fg_col_h, _) = handle_of_any(fg_col_t.clone());
         let wf_t = Tensor::<Bk, 2>::from_data(TensorData::new(wf, [h, rank]), &dev)
             .cast(burn::tensor::FloatDType::BF16)
@@ -4837,8 +4841,7 @@ mod tests {
             1,
         );
         let hs = Tensor::<Bk, 2>::from_data(TensorData::new(seq(t * h, 33), [t, h]), &dev);
-        let msgs =
-            Tensor::<Bk, 3>::from_data(TensorData::new(seq(t * 4 * h, 34), [t, 4, h]), &dev);
+        let msgs = Tensor::<Bk, 3>::from_data(TensorData::new(seq(t * 4 * h, 34), [t, 4, h]), &dev);
         let gain = Tensor::<Bk, 1>::from_data(TensorData::new(seq(h, 35), [h]), &dev);
         let fused = gate_fg_norm_bf16_strided(d_bf16, &fg_col_h, hs.clone(), &msgs, 2, &gain, eps)
             .expect("gate_fg_norm_bf16_strided");
@@ -4933,10 +4936,10 @@ mod tests {
             Tensor::<Bk, 1>::from_data(TensorData::new(seq(h, 23), [h]), &dev),
         ];
         let gain = Tensor::<Bk, 1>::from_data(TensorData::new(seq(h, 24), [h]), &dev);
-        let msgs =
-            Tensor::<Bk, 3>::from_data(TensorData::new(seq(t * 4 * h, 25), [t, 4, h]), &dev);
-        let d_bf16 = Tensor::<Bk, 2>::from_data(TensorData::new(seq(t * rank, 26), [t, rank]), &dev)
-            .cast(burn::tensor::FloatDType::BF16);
+        let msgs = Tensor::<Bk, 3>::from_data(TensorData::new(seq(t * 4 * h, 25), [t, 4, h]), &dev);
+        let d_bf16 =
+            Tensor::<Bk, 2>::from_data(TensorData::new(seq(t * rank, 26), [t, rank]), &dev)
+                .cast(burn::tensor::FloatDType::BF16);
         let fg_col_t =
             Tensor::<Bk, 2>::from_data(TensorData::new(seq(2 * rank * h, 27), [2 * rank, h]), &dev)
                 .cast(burn::tensor::FloatDType::BF16);
@@ -5022,9 +5025,14 @@ mod tests {
             "conv_step_vec4_add",
             7,
             Box::new(|| {
-                let _ =
-                    conv_step_add(&mut hist, partial.clone(), &cw, 0.7071, Some(blocks[0].clone()))
-                        .unwrap();
+                let _ = conv_step_add(
+                    &mut hist,
+                    partial.clone(),
+                    &cw,
+                    0.7071,
+                    Some(blocks[0].clone()),
+                )
+                .unwrap();
             }),
         );
     }
