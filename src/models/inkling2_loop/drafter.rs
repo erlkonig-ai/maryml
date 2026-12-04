@@ -552,11 +552,14 @@ fn dspark_markov_rnn_step_kernel(
     }
 }
 
-/// Fused Markov vocabulary GEMV + bias + base + softcap + cube-level argmax.
+/// Fused Markov vocabulary GEMV + bias + base + softcap + online safe-softmax
+/// + cube-level argmax.
 ///
 /// Each cube has 256 threads = 16 half-warps (16 lanes per vocab row). Every
 /// 32-lane warp executes the same loop count (looping on `v_warp_base < vocab`)
-/// so `plane_shuffle_xor` is always warp-converged. Never writes `[vocab]` to DRAM.
+/// so `plane_shuffle_xor` is always warp-converged. Never writes `[vocab]` to DRAM;
+/// maintaining online `sum_exp` alongside `(best_val, best_idx)` gives exact
+/// `T = 1` softmax probability `p_draft` at zero extra DRAM traffic.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn dspark_markov_vocab_argmax_kernel(
@@ -566,6 +569,7 @@ fn dspark_markov_vocab_argmax_kernel(
     latent: &Array<bf16>,
     partial_val: &mut Array<f32>,
     partial_idx: &mut Array<u32>,
+    partial_sum: &mut Array<f32>,
     step_idx: u32,
     vocab: u32,
     vocab_rows: u32,
@@ -580,6 +584,7 @@ fn dspark_markov_vocab_argmax_kernel(
     let mut s_lat = SharedMemory::<f32>::new(r as usize);
     let mut s_val = SharedMemory::<f32>::new(16usize);
     let mut s_idx = SharedMemory::<u32>::new(16usize);
+    let mut s_sum = SharedMemory::<f32>::new(16usize);
 
     let mut i = tid;
     while i < r {
@@ -590,6 +595,7 @@ fn dspark_markov_vocab_argmax_kernel(
 
     let mut best_val = f32::new(NEG_INF);
     let mut best_idx = 0u32;
+    let mut sum_exp = 0.0f32;
     let base_row_off = step_idx * vocab_rows;
     let inv_cap = 1.0f32 / cap;
     let stride = CUBE_COUNT_X * 16u32;
@@ -624,9 +630,19 @@ fn dspark_markov_vocab_argmax_kernel(
             let base_v = f32::cast_from(base_bf16[(base_row_off + v) as usize]);
             let logit = f32::cast_from(bf16::cast_from(base_v + bias));
             let capped = f32::cast_from(bf16::cast_from(Tanh::tanh(logit * inv_cap) * cap));
-            if capped > best_val || (capped == best_val && v < best_idx) {
+            if capped > best_val {
+                if sum_exp > 0.0f32 {
+                    sum_exp = sum_exp * Exp::exp(best_val - capped) + 1.0f32;
+                } else {
+                    sum_exp = 1.0f32;
+                }
                 best_val = capped;
                 best_idx = v;
+            } else {
+                if capped == best_val && v < best_idx {
+                    best_idx = v;
+                }
+                sum_exp += Exp::exp(capped - best_val);
             }
         }
         v_warp_base += stride;
@@ -635,22 +651,38 @@ fn dspark_markov_vocab_argmax_kernel(
     if sub_lane == 0u32 {
         s_val[sub_id as usize] = best_val;
         s_idx[sub_id as usize] = best_idx;
+        s_sum[sub_id as usize] = sum_exp;
     }
     sync_cube();
 
     if tid == 0u32 {
         let mut cv = s_val[0];
         let mut ci = s_idx[0];
+        let mut cs = s_sum[0];
         for s in 1..16u32 {
             let vv = s_val[s as usize];
             let ii = s_idx[s as usize];
-            if vv > cv || (vv == cv && ii < ci) {
-                cv = vv;
-                ci = ii;
+            let vs = s_sum[s as usize];
+            if vs > 0.0f32 {
+                if cs == 0.0f32 {
+                    cv = vv;
+                    ci = ii;
+                    cs = vs;
+                } else if vv > cv {
+                    cs = cs * Exp::exp(cv - vv) + vs;
+                    cv = vv;
+                    ci = ii;
+                } else {
+                    if vv == cv && ii < ci {
+                        ci = ii;
+                    }
+                    cs += vs * Exp::exp(vv - cv);
+                }
             }
         }
         partial_val[CUBE_POS_X as usize] = cv;
         partial_idx[CUBE_POS_X as usize] = ci;
+        partial_sum[CUBE_POS_X as usize] = cs;
     }
 }
 
@@ -658,66 +690,108 @@ fn dspark_markov_vocab_argmax_kernel(
 fn reduce_argmax_step(
     s_val: &mut SharedMemory<f32>,
     s_idx: &mut SharedMemory<u32>,
+    s_sum: &mut SharedMemory<f32>,
     tid: u32,
     #[comptime] stride: u32,
 ) {
     if tid < stride {
         let vv = s_val[(tid + stride) as usize];
         let ii = s_idx[(tid + stride) as usize];
+        let vs = s_sum[(tid + stride) as usize];
         let cv = s_val[tid as usize];
         let ci = s_idx[tid as usize];
-        if vv > cv || (vv == cv && ii < ci) {
-            s_val[tid as usize] = vv;
-            s_idx[tid as usize] = ii;
+        let cs = s_sum[tid as usize];
+        if vs > 0.0f32 {
+            if cs == 0.0f32 {
+                s_val[tid as usize] = vv;
+                s_idx[tid as usize] = ii;
+                s_sum[tid as usize] = vs;
+            } else if vv > cv {
+                s_val[tid as usize] = vv;
+                s_idx[tid as usize] = ii;
+                s_sum[tid as usize] = cs * Exp::exp(cv - vv) + vs;
+            } else {
+                if vv == cv && ii < ci {
+                    s_idx[tid as usize] = ii;
+                }
+                s_sum[tid as usize] = cs + vs * Exp::exp(vv - cv);
+            }
         }
     }
     sync_cube();
 }
 
-/// Final 1-cube reduction of `num_partials` `(val, idx)` pairs into `prev_buf[0]`
-/// and `drafts_out[step_idx]`.
+/// Final 1-cube reduction of `num_partials` `(val, idx, sum_exp)` triples into
+/// `prev_buf[0]`, `drafts_out[step_idx]`, `probs_out[step_idx]`, and `step_prob[0]`.
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 fn dspark_argmax_reduce_kernel(
     partial_val: &Array<f32>,
     partial_idx: &Array<u32>,
+    partial_sum: &Array<f32>,
     prev_buf: &mut Array<u32>,
     drafts_out: &mut Array<u32>,
+    probs_out: &mut Array<f32>,
+    step_prob: &mut Array<f32>,
     step_idx: u32,
     num_partials: u32,
 ) {
     let tid = UNIT_POS_X;
     let mut s_val = SharedMemory::<f32>::new(BLOCK_256 as usize);
     let mut s_idx = SharedMemory::<u32>::new(BLOCK_256 as usize);
+    let mut s_sum = SharedMemory::<f32>::new(BLOCK_256 as usize);
 
     let mut bv = f32::new(NEG_INF);
     let mut bi = 0u32;
+    let mut bs = 0.0f32;
     let mut i = tid;
     while i < num_partials {
         let vv = partial_val[i as usize];
         let ii = partial_idx[i as usize];
-        if vv > bv || (vv == bv && ii < bi) {
-            bv = vv;
-            bi = ii;
+        let vs = partial_sum[i as usize];
+        if vs > 0.0f32 {
+            if bs == 0.0f32 {
+                bv = vv;
+                bi = ii;
+                bs = vs;
+            } else if vv > bv {
+                bs = bs * Exp::exp(bv - vv) + vs;
+                bv = vv;
+                bi = ii;
+            } else {
+                if vv == bv && ii < bi {
+                    bi = ii;
+                }
+                bs += vs * Exp::exp(vv - bv);
+            }
         }
         i += BLOCK_256;
     }
     s_val[tid as usize] = bv;
     s_idx[tid as usize] = bi;
+    s_sum[tid as usize] = bs;
     sync_cube();
 
-    reduce_argmax_step(&mut s_val, &mut s_idx, tid, 128u32);
-    reduce_argmax_step(&mut s_val, &mut s_idx, tid, 64u32);
-    reduce_argmax_step(&mut s_val, &mut s_idx, tid, 32u32);
-    reduce_argmax_step(&mut s_val, &mut s_idx, tid, 16u32);
-    reduce_argmax_step(&mut s_val, &mut s_idx, tid, 8u32);
-    reduce_argmax_step(&mut s_val, &mut s_idx, tid, 4u32);
-    reduce_argmax_step(&mut s_val, &mut s_idx, tid, 2u32);
-    reduce_argmax_step(&mut s_val, &mut s_idx, tid, 1u32);
+    reduce_argmax_step(&mut s_val, &mut s_idx, &mut s_sum, tid, 128u32);
+    reduce_argmax_step(&mut s_val, &mut s_idx, &mut s_sum, tid, 64u32);
+    reduce_argmax_step(&mut s_val, &mut s_idx, &mut s_sum, tid, 32u32);
+    reduce_argmax_step(&mut s_val, &mut s_idx, &mut s_sum, tid, 16u32);
+    reduce_argmax_step(&mut s_val, &mut s_idx, &mut s_sum, tid, 8u32);
+    reduce_argmax_step(&mut s_val, &mut s_idx, &mut s_sum, tid, 4u32);
+    reduce_argmax_step(&mut s_val, &mut s_idx, &mut s_sum, tid, 2u32);
+    reduce_argmax_step(&mut s_val, &mut s_idx, &mut s_sum, tid, 1u32);
 
     if tid == 0u32 {
         let winner = s_idx[0];
+        let denom = s_sum[0];
+        let mut prob = 0.0f32;
+        if denom > 0.0f32 {
+            prob = 1.0f32 / denom;
+        }
         prev_buf[0] = winner;
         drafts_out[step_idx as usize] = winner;
+        probs_out[step_idx as usize] = prob;
+        step_prob[0] = prob;
     }
 }
 
@@ -783,6 +857,58 @@ pub struct DraftState {
     /// Projected `[1, 3 * r]` F32 `f_rnn @ rnn_ctx_f^T` for the newest committed token.
     f_rnn_proj: Option<Tensor<Bk, 2>>,
     position: usize,
+}
+
+/// Drafted tokens paired with each step's exact `T = 1` Markov softmax
+/// probability `softmax(capped_logits)[token]`, computed inside the fused
+/// vocab argmax pass at zero extra DRAM traffic.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftBlock {
+    pub tokens: Vec<u32>,
+    pub probs: Vec<f32>,
+}
+
+/// Confidence-gating policy for [`Drafter::draft_adaptive`].
+#[derive(Clone, Copy, Debug)]
+pub struct AdaptiveDraftPolicy {
+    /// Minimum drafts emitted regardless of confidence (`0..=max_drafts`).
+    pub min_drafts: usize,
+    /// Maximum drafts emitted (`1..=drafter.depth()`).
+    pub max_drafts: usize,
+    /// Stop once a step's own draft probability falls below this floor.
+    pub min_step_prob: f32,
+    /// Stop once the cumulative probability `prod_{j=0..=step} p_j` falls
+    /// below this floor.
+    pub min_cum_prob: f32,
+    /// When true, exclude the triggering low-confidence token (subject to
+    /// `min_drafts`) so target verification does not pay MoE cost for it.
+    pub drop_trigger: bool,
+}
+
+impl AdaptiveDraftPolicy {
+    /// Default Mini speculative policy: stops early when cumulative draft
+    /// confidence drops below `0.25`, excluding the triggering low-confidence
+    /// token (may emit 0 drafts so the caller runs plain `m = 1` decode).
+    pub fn mini_default(depth: usize) -> Self {
+        Self {
+            min_drafts: 0,
+            max_drafts: depth,
+            min_step_prob: 0.0,
+            min_cum_prob: 0.25,
+            drop_trigger: true,
+        }
+    }
+
+    /// Fixed-depth policy with no early-exit syncs.
+    pub fn fixed(n: usize) -> Self {
+        Self {
+            min_drafts: n,
+            max_drafts: n,
+            min_step_prob: 0.0,
+            min_cum_prob: 0.0,
+            drop_trigger: false,
+        }
+    }
 }
 
 impl DraftState {
@@ -1355,21 +1481,60 @@ impl Drafter {
         anchor: u32,
         n: usize,
     ) -> Result<Vec<u32>> {
-        self.draft_from_embed(model.embed(&[anchor]), state, anchor, n)
+        Ok(self.draft_with_probs(model, state, anchor, n)?.tokens)
     }
 
-    /// [`Self::draft`] taking the pre-looked-up `[1, hidden]` anchor embedding.
+    /// `n` (at most [`Self::depth`]) greedy drafts paired with each step's exact
+    /// `T = 1` Markov softmax probability `p_draft` (zero extra DRAM reads and
+    /// zero mid-loop host syncs).
+    pub fn draft_with_probs(
+        &self,
+        model: &MiniModel,
+        state: &DraftState,
+        anchor: u32,
+        n: usize,
+    ) -> Result<DraftBlock> {
+        self.draft_from_embed(
+            model.embed(&[anchor]),
+            state,
+            anchor,
+            AdaptiveDraftPolicy::fixed(n),
+        )
+    }
+
+    /// Confidence-gated adaptive drafting after `anchor`.
+    ///
+    /// Runs the 3-layer block transformer and unembed once, then checks each
+    /// Markov step's exact online-softmax probability via a 4-byte device read
+    /// and stops early once `policy`'s step or cumulative floor is crossed.
+    pub fn draft_adaptive(
+        &self,
+        model: &MiniModel,
+        state: &DraftState,
+        anchor: u32,
+        policy: AdaptiveDraftPolicy,
+    ) -> Result<DraftBlock> {
+        self.draft_from_embed(model.embed(&[anchor]), state, anchor, policy)
+    }
+
+    /// Core drafting path taking the pre-looked-up `[1, hidden]` anchor embedding.
     fn draft_from_embed(
         &self,
         anchor_embed: Tensor<Bk, 2>,
         state: &DraftState,
         anchor: u32,
-        n: usize,
-    ) -> Result<Vec<u32>> {
+        policy: AdaptiveDraftPolicy,
+    ) -> Result<DraftBlock> {
+        let n = policy.max_drafts;
         ensure!(
             (1..=self.depth()).contains(&n),
             "{n} drafts of a block of {}",
             self.depth()
+        );
+        ensure!(
+            policy.min_drafts <= n,
+            "min_drafts {} exceeds max_drafts {n}",
+            policy.min_drafts
         );
         let f_proj = state
             .f_rnn_proj
@@ -1407,9 +1572,18 @@ impl Drafter {
         let latent_h = client.empty(r * 2);
         let prev_buf = client.create_from_slice(&anchor.to_le_bytes());
         let drafts_out = client.empty(n * 4);
+        let probs_out = client.empty(n * 4);
+        let step_prob = client.empty(4);
         let num_cubes = ARGMAX_CUBES.min((self.vocab as u32).div_ceil(16)).max(1);
         let partial_val = client.empty(num_cubes as usize * 4);
         let partial_idx = client.empty(num_cubes as usize * 4);
+        let partial_sum = client.empty(num_cubes as usize * 4);
+
+        let check_early =
+            policy.min_drafts < n && (policy.min_step_prob > 0.0 || policy.min_cum_prob > 0.0);
+        let mut cum_prob = 1.0f32;
+        let mut kept = n;
+        let mut host_probs = Vec::with_capacity(n);
 
         for step in 0..n {
             unsafe {
@@ -1439,6 +1613,7 @@ impl Drafter {
                     ArrayArg::from_raw_parts(latent_h.clone(), r),
                     ArrayArg::from_raw_parts(partial_val.clone(), num_cubes as usize),
                     ArrayArg::from_raw_parts(partial_idx.clone(), num_cubes as usize),
+                    ArrayArg::from_raw_parts(partial_sum.clone(), num_cubes as usize),
                     step as u32,
                     self.vocab as u32,
                     self.vocab_rows as u32,
@@ -1451,23 +1626,64 @@ impl Drafter {
                     CubeDim::new_1d(BLOCK_256),
                     ArrayArg::from_raw_parts(partial_val.clone(), num_cubes as usize),
                     ArrayArg::from_raw_parts(partial_idx.clone(), num_cubes as usize),
+                    ArrayArg::from_raw_parts(partial_sum.clone(), num_cubes as usize),
                     ArrayArg::from_raw_parts(prev_buf.clone(), 1),
                     ArrayArg::from_raw_parts(drafts_out.clone(), n),
+                    ArrayArg::from_raw_parts(probs_out.clone(), n),
+                    ArrayArg::from_raw_parts(step_prob.clone(), 1),
                     step as u32,
                     num_cubes,
                 );
             }
             std::mem::swap(&mut s_cur, &mut s_nxt);
+
+            if check_early {
+                let pbytes = client
+                    .read_one(step_prob.clone())
+                    .map_err(|e| anyhow!("reading step draft prob from device: {e}"))?;
+                let p = f32::from_le_bytes([pbytes[0], pbytes[1], pbytes[2], pbytes[3]]);
+                cum_prob *= p;
+                host_probs.push(p);
+                let below = p < policy.min_step_prob || cum_prob < policy.min_cum_prob;
+                if below && step + 1 >= policy.min_drafts {
+                    kept = if policy.drop_trigger {
+                        step.max(policy.min_drafts)
+                    } else {
+                        step + 1
+                    };
+                    host_probs.truncate(kept);
+                    break;
+                }
+            }
         }
 
+        if kept == 0 {
+            return Ok(DraftBlock {
+                tokens: Vec::new(),
+                probs: Vec::new(),
+            });
+        }
         let bytes = client
             .read_one(drafts_out)
             .map_err(|e| anyhow!("reading drafted tokens from device: {e}"))?;
-        let ids: Vec<u32> = bytes
+        let tokens: Vec<u32> = bytes
             .chunks_exact(4)
+            .take(kept)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        Ok(ids)
+        let probs = if check_early {
+            host_probs
+        } else {
+            let pbytes = client
+                .read_one(probs_out)
+                .map_err(|e| anyhow!("reading draft probs from device: {e}"))?;
+            pbytes
+                .chunks_exact(4)
+                .take(kept)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        Ok(DraftBlock { tokens, probs })
     }
 }
 
@@ -1922,9 +2138,16 @@ mod tests {
         assert_eq!(fused_state.position(), ref_pos);
         let anchor_id = 42u32;
         let anchor_embed = mk_t2(&det_vec(h, 777, 0.8), 1, h);
-        let fused_ids = drafter
-            .draft_from_embed(anchor_embed.clone(), &fused_state, anchor_id, 7)
+        let fused_block = drafter
+            .draft_from_embed(
+                anchor_embed.clone(),
+                &fused_state,
+                anchor_id,
+                AdaptiveDraftPolicy::fixed(7),
+            )
             .unwrap();
+        let fused_ids = fused_block.tokens.clone();
+        let fused_probs = fused_block.probs.clone();
 
         // Unfused reference draft (exact copy of vLLM 1fd30e4f math).
         let ref_mask = mk_t2(
@@ -1937,7 +2160,7 @@ mod tests {
         );
         let mut residual = Tensor::cat(
             vec![
-                ref_bf16(anchor_embed),
+                ref_bf16(anchor_embed.clone()),
                 ref_mask.repeat_dim(0, block_size - 1),
             ],
             0,
@@ -2042,6 +2265,7 @@ mod tests {
         let mut prev =
             Tensor::<Bk, 1, Int>::from_data(TensorData::new(vec![anchor_id as i32], [1]), &dev);
         let mut ref_ids = Vec::with_capacity(7);
+        let mut ref_probs = Vec::with_capacity(7);
         for step in 0..7 {
             let input = Tensor::cat(vec![s.clone(), w1_t.clone().select(0, prev)], 1);
             let raw = ref_bf16(
@@ -2059,12 +2283,30 @@ mod tests {
             let row = base.clone().slice([step..step + 1, 0..vocab_rows]);
             let logits = ref_bf16(row + bias).slice([0..1, 0..vocab]);
             let logits = ref_bf16((logits / cap).tanh() * cap);
-            prev = logits.argmax(1).reshape([1]);
-            let id: Vec<i32> = prev.clone().into_data().convert::<i32>().to_vec().unwrap();
-            ref_ids.push(id[0] as u32);
+            let row_vals: Vec<f32> = logits
+                .clone()
+                .into_data()
+                .convert::<f32>()
+                .to_vec()
+                .unwrap();
+            let mut max_v = f32::NEG_INFINITY;
+            let mut best_i = 0usize;
+            for (vi, &v) in row_vals.iter().enumerate() {
+                if v > max_v {
+                    max_v = v;
+                    best_i = vi;
+                }
+            }
+            let sum_exp: f64 = row_vals.iter().map(|&v| f64::from(v - max_v).exp()).sum();
+            let p_ref = (1.0f64 / sum_exp) as f32;
+            prev = Tensor::<Bk, 1, Int>::from_data(TensorData::new(vec![best_i as i32], [1]), &dev);
+            ref_ids.push(best_i as u32);
+            ref_probs.push(p_ref);
         }
 
-        eprintln!("SYNTHETIC_DSPARK fused={fused_ids:?} ref={ref_ids:?}");
+        eprintln!(
+            "SYNTHETIC_DSPARK fused={fused_ids:?} ref={ref_ids:?} probs={fused_probs:?} ref_probs={ref_probs:?}"
+        );
         assert!(
             ref_ids.iter().any(|&id| id != 0),
             "synthetic test must not degenerate to all-zero argmax: {ref_ids:?}"
@@ -2077,5 +2319,212 @@ mod tests {
             fused_ids, ref_ids,
             "fused DSpark drafts must match unfused reference"
         );
+        assert_eq!(fused_probs.len(), ref_probs.len());
+        for (step, (&fp, &rp)) in fused_probs.iter().zip(&ref_probs).enumerate() {
+            assert!(
+                fp.is_finite() && fp > 0.0 && fp <= 1.0,
+                "step {step}: invalid draft prob {fp}"
+            );
+            let abs = (fp - rp).abs();
+            assert!(
+                abs < 0.025,
+                "step {step}: fused prob {fp} diverged from unfused ref {rp} (abs={abs})"
+            );
+        }
+
+        // Verify confidence-gated adaptive early-exit honors cumulative floor,
+        // drop_trigger, and min_drafts without perturbing kept prefix tokens/probs.
+        let mut cum = Vec::with_capacity(7);
+        let mut acc = 1.0f32;
+        for &p in &fused_probs {
+            acc *= p;
+            cum.push(acc);
+        }
+        let mid_thresh = 0.5 * (cum[1] + cum[2]);
+        assert!(
+            cum[2] < mid_thresh && mid_thresh < cum[1],
+            "expected strictly decreasing cumulative probs at steps 1..2: {cum:?}"
+        );
+
+        let drop_block = drafter
+            .draft_from_embed(
+                anchor_embed.clone(),
+                &fused_state,
+                anchor_id,
+                AdaptiveDraftPolicy {
+                    min_drafts: 0,
+                    max_drafts: 7,
+                    min_step_prob: 0.0,
+                    min_cum_prob: mid_thresh,
+                    drop_trigger: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(drop_block.tokens, fused_ids[..2]);
+        assert_eq!(drop_block.probs, fused_probs[..2]);
+
+        let keep_block = drafter
+            .draft_from_embed(
+                anchor_embed.clone(),
+                &fused_state,
+                anchor_id,
+                AdaptiveDraftPolicy {
+                    min_drafts: 0,
+                    max_drafts: 7,
+                    min_step_prob: 0.0,
+                    min_cum_prob: mid_thresh,
+                    drop_trigger: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(keep_block.tokens, fused_ids[..3]);
+        assert_eq!(keep_block.probs, fused_probs[..3]);
+
+        let zero_block = drafter
+            .draft_from_embed(
+                anchor_embed.clone(),
+                &fused_state,
+                anchor_id,
+                AdaptiveDraftPolicy {
+                    min_drafts: 0,
+                    max_drafts: 7,
+                    min_step_prob: 1.0,
+                    min_cum_prob: 0.0,
+                    drop_trigger: true,
+                },
+            )
+            .unwrap();
+        assert!(zero_block.tokens.is_empty() && zero_block.probs.is_empty());
+
+        let floor_block = drafter
+            .draft_from_embed(
+                anchor_embed,
+                &fused_state,
+                anchor_id,
+                AdaptiveDraftPolicy {
+                    min_drafts: 2,
+                    max_drafts: 7,
+                    min_step_prob: 1.0,
+                    min_cum_prob: 0.0,
+                    drop_trigger: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(floor_block.tokens, fused_ids[..2]);
+        assert_eq!(floor_block.probs, fused_probs[..2]);
+    }
+
+    #[test]
+    fn dspark_online_softmax_matches_exact_host_softmax() {
+        let dev = burn::backend::cuda::CudaDevice::default();
+        let probe = Tensor::<Bk, 2>::zeros([1, 1], &dev);
+        let client = client_of(&probe);
+
+        let r = 64usize;
+        let cap = 30.0f32;
+        for &(vocab, vocab_rows) in &[(300usize, 320usize), (5003usize, 5008usize)] {
+            let fold_v: Vec<f32> = det_vec(vocab_rows * r, 0xA100 + vocab as u64, 0.35)
+                .into_iter()
+                .map(|x| bf16::from_f32(x).to_f32())
+                .collect();
+            let fold_bias_v: Vec<f32> = det_vec(vocab_rows, 0xA200 + vocab as u64, 0.25)
+                .into_iter()
+                .map(|x| bf16::from_f32(x).to_f32())
+                .collect();
+            let base_v: Vec<f32> = det_vec(vocab_rows, 0xA300 + vocab as u64, 1.5)
+                .into_iter()
+                .map(|x| bf16::from_f32(x).to_f32())
+                .collect();
+            let latent_v: Vec<f32> = det_vec(r, 0xA400 + vocab as u64, 0.5)
+                .into_iter()
+                .map(|x| bf16::from_f32(x).to_f32())
+                .collect();
+
+            let fold_h = client.create_from_slice(&bf16_bytes(&fold_v));
+            let fold_bias_h = client.create_from_slice(&bf16_bytes(&fold_bias_v));
+            let base_h = client.create_from_slice(&bf16_bytes(&base_v));
+            let latent_h = client.create_from_slice(&bf16_bytes(&latent_v));
+            let num_cubes = ARGMAX_CUBES.min((vocab as u32).div_ceil(16)).max(1);
+            let partial_val = client.empty(num_cubes as usize * 4);
+            let partial_idx = client.empty(num_cubes as usize * 4);
+            let partial_sum = client.empty(num_cubes as usize * 4);
+            let prev_buf = client.empty(4);
+            let drafts_out = client.empty(4);
+            let probs_out = client.empty(4);
+            let step_prob = client.empty(4);
+
+            unsafe {
+                dspark_markov_vocab_argmax_kernel::launch_unchecked::<CudaRuntime>(
+                    &client,
+                    CubeCount::new_1d(num_cubes),
+                    CubeDim::new_1d(BLOCK_256),
+                    ArrayArg::from_raw_parts(fold_h, vocab_rows * (r / 8)),
+                    ArrayArg::from_raw_parts(fold_bias_h, vocab_rows),
+                    ArrayArg::from_raw_parts(base_h, vocab_rows),
+                    ArrayArg::from_raw_parts(latent_h, r),
+                    ArrayArg::from_raw_parts(partial_val.clone(), num_cubes as usize),
+                    ArrayArg::from_raw_parts(partial_idx.clone(), num_cubes as usize),
+                    ArrayArg::from_raw_parts(partial_sum.clone(), num_cubes as usize),
+                    0u32,
+                    vocab as u32,
+                    vocab_rows as u32,
+                    cap,
+                    r as u32,
+                );
+                dspark_argmax_reduce_kernel::launch_unchecked::<CudaRuntime>(
+                    &client,
+                    CubeCount::new_1d(1),
+                    CubeDim::new_1d(BLOCK_256),
+                    ArrayArg::from_raw_parts(partial_val, num_cubes as usize),
+                    ArrayArg::from_raw_parts(partial_idx, num_cubes as usize),
+                    ArrayArg::from_raw_parts(partial_sum, num_cubes as usize),
+                    ArrayArg::from_raw_parts(prev_buf, 1),
+                    ArrayArg::from_raw_parts(drafts_out.clone(), 1),
+                    ArrayArg::from_raw_parts(probs_out.clone(), 1),
+                    ArrayArg::from_raw_parts(step_prob.clone(), 1),
+                    0u32,
+                    num_cubes,
+                );
+            }
+
+            let tb = client.read_one(drafts_out).unwrap();
+            let pb = client.read_one(probs_out).unwrap();
+            let sb = client.read_one(step_prob).unwrap();
+            let gpu_tok = u32::from_le_bytes([tb[0], tb[1], tb[2], tb[3]]);
+            let gpu_prob = f32::from_le_bytes([pb[0], pb[1], pb[2], pb[3]]);
+            let gpu_step_prob = f32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]]);
+            assert_eq!(gpu_prob.to_bits(), gpu_step_prob.to_bits());
+
+            // Exact host f64 softmax over the exact kernel formula.
+            let inv_cap = 1.0f32 / cap;
+            let mut capped_logits = Vec::with_capacity(vocab);
+            let mut host_max = f32::NEG_INFINITY;
+            let mut host_tok = 0u32;
+            for v in 0..vocab {
+                let mut dot = 0.0f32;
+                for j in 0..r {
+                    dot += fold_v[v * r + j] * latent_v[j];
+                }
+                let bias = bf16::from_f32(dot + fold_bias_v[v]).to_f32();
+                let logit = bf16::from_f32(base_v[v] + bias).to_f32();
+                let capped = bf16::from_f32((logit * inv_cap).tanh() * cap).to_f32();
+                if capped > host_max {
+                    host_max = capped;
+                    host_tok = v as u32;
+                }
+                capped_logits.push(capped);
+            }
+            let sum_exp: f64 = capped_logits
+                .iter()
+                .map(|&x| f64::from(x - host_max).exp())
+                .sum();
+            let host_prob = (1.0f64 / sum_exp) as f32;
+            let rel = (gpu_prob - host_prob).abs() / host_prob.max(1e-6);
+            assert_eq!(gpu_tok, host_tok, "vocab={vocab}: winner mismatch");
+            assert!(
+                rel < 1e-5,
+                "vocab={vocab}: online softmax prob {gpu_prob} != exact host {host_prob} (rel={rel})"
+            );
+        }
     }
 }
