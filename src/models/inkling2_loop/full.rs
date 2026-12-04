@@ -56,9 +56,7 @@ use burn::tensor::TensorData;
 use crate::models::inkling::bf16gemm::Bf16W;
 use crate::models::inkling::burn::linear_bf16;
 use crate::models::inkling::seam::{Bk, client_of};
-use crate::models::inkling2_loop::attend::{
-    AttnShape, QUERY_TILE, RelProj, attend_prepped, wants_bf16_q,
-};
+use crate::models::inkling2_loop::attend::{AttnShape, QUERY_TILE, RelProj, wants_bf16_q};
 use crate::models::inkling2_loop::config::{AttnKind, Inkling2LoopTextConfig};
 use crate::models::inkling2_loop::layout::{AttnPart, ConvPart, Dtype, LayerPart, Slot, Stream};
 use crate::models::inkling2_loop::messages::DeviceGate;
@@ -66,7 +64,7 @@ use crate::models::inkling2_loop::moe::Bank;
 use crate::models::inkling2_loop::rows;
 use crate::models::inkling2_loop::sliding::{
     Dev, Dims, STREAMS, State, Taps, Weights, bf16_to_f32, bind_bank, bind_gates, block_attention,
-    conv_step, conv_step_add, f32_le, pack_bf16, rms_norm_bf16, want,
+    f32_le, pack_bf16, rms_norm_bf16, want,
 };
 
 /// A full-attention layer's weights, bound on the device.
@@ -364,30 +362,18 @@ impl FullLayer {
                 )
             }),
         };
-        let attn = state.map(|span, st| self.attention(span.split_streams(&normed), st, origin));
+        let attn = self.attention(normed, state, origin);
         let residual = if self.is_block_boundary() {
             blocks.push(block_residual);
-            state.map(|span, st| {
-                let rows = span.rows(&attn);
-                if st.is_recording() {
-                    st.note_conv(2, &rows, 0);
-                }
-                conv_step(&mut st.conv[2], rows, &self.attn_sconv, d.conv_scale())
-            })
+            state.conv_step(&attn, &self.attn_sconv, d.conv_scale(), None, 2)
         } else {
-            state.map(|span, st| {
-                let rows = span.rows(&attn);
-                if st.is_recording() {
-                    st.note_conv(2, &rows, 0);
-                }
-                conv_step_add(
-                    &mut st.conv[2],
-                    rows,
-                    &self.attn_sconv,
-                    d.conv_scale(),
-                    Some(span.rows(&block_residual)),
-                )
-            })
+            state.conv_step(
+                &attn,
+                &self.attn_sconv,
+                d.conv_scale(),
+                Some(&block_residual),
+                2,
+            )
         };
         let mlp_input = block_attention(self.mlp_input.clone(), blocks, residual.clone());
         let mn = match gated {
@@ -397,19 +383,7 @@ impl FullLayer {
             None => rms_norm_bf16(mlp_input, self.mlp_norm.clone(), d.eps),
         };
         let (acc, _) = state.experts(&self.moe, &mn);
-        let out = state.map(|span, st| {
-            let rows = span.rows(&acc);
-            if st.is_recording() {
-                st.note_conv(3, &rows, 0);
-            }
-            conv_step_add(
-                &mut st.conv[3],
-                rows,
-                &self.mlp_sconv,
-                d.conv_scale(),
-                Some(span.rows(&residual)),
-            )
-        });
+        let out = state.conv_step(&acc, &self.mlp_sconv, d.conv_scale(), Some(&residual), 3);
         state.advance(t);
         out
     }
@@ -449,14 +423,8 @@ impl FullLayer {
         };
         let normed =
             [0, 1, 2].map(|i| rms_norm_bf16(streams[i].clone(), self.in_norm[i].clone(), d.eps));
-        let attn = state.map(|span, st| self.attention(span.split_streams(&normed), st, origin));
-        let attn_conv = state.map(|span, st| {
-            let rows = span.rows(&attn);
-            if st.is_recording() {
-                st.note_conv(2, &rows, 0);
-            }
-            conv_step(&mut st.conv[2], rows, &self.attn_sconv, d.conv_scale())
-        });
+        let attn = self.attention(normed, state, origin);
+        let attn_conv = state.conv_step(&attn, &self.attn_sconv, d.conv_scale(), None, 2);
 
         let residual = if self.is_block_boundary() {
             blocks.push(block_residual);
@@ -475,13 +443,7 @@ impl FullLayer {
         let mn = rms_norm_bf16(mlp_in, self.mlp_norm.clone(), d.eps);
 
         let (acc, route) = state.experts(&self.moe, &mn);
-        let mlp_conv = state.map(|span, st| {
-            let rows = span.rows(&acc);
-            if st.is_recording() {
-                st.note_conv(3, &rows, 0);
-            }
-            conv_step(&mut st.conv[3], rows, &self.mlp_sconv, d.conv_scale())
-        });
+        let mlp_conv = state.conv_step(&acc, &self.mlp_sconv, d.conv_scale(), None, 3);
         state.advance(t);
         let out = residual + mlp_conv.clone();
         let rest = Taps {
@@ -499,7 +461,7 @@ impl FullLayer {
     fn attention(
         &self,
         [qn, kn, vn]: [Tensor<Bk, 2>; 3],
-        state: &mut State,
+        state: &mut impl super::visit_rows::VisitRows,
         origin: usize,
     ) -> Tensor<Bk, 2> {
         let d = self.dims;
@@ -515,86 +477,114 @@ impl FullLayer {
         let packed = linear_bf16(qn, &self.qgrs);
         let kp = linear_bf16(kn, &self.wk_proj);
         let vp = linear_bf16(vn, &self.wv_proj);
-        state.note_conv(0, &kp, 0);
-        state.note_conv(1, &vp, 0);
 
-        if let Some((kh, vh, cap, row_off)) = state
-            .kv
-            .try_reserve_single_segment(t, kv_dim, &client, &dev)
-        {
-            let ok_k = rows::dyn_conv_step_into_kv_bf16(
-                &mut state.conv[0],
-                &kp,
-                kv_dim,
-                &self.k_static,
-                &kh,
-                cap,
-                row_off,
-                d.qk_clip,
-                kvh,
-                hd,
-                d.kernel,
-                true,
-            );
-            let ok_v = rows::dyn_conv_step_into_kv_bf16(
-                &mut state.conv[1],
-                &vp,
-                kv_dim,
-                &self.v_static,
-                &vh,
-                cap,
-                row_off,
-                d.eps as f32,
-                kvh,
-                hd,
-                d.kernel,
-                false,
-            );
-            assert!(ok_k && ok_v, "full dyn_conv_step_into_kv_bf16 refused");
-        } else {
-            let dyn_n = kvh * d.kernel;
-            let k = rows::dyn_conv_step_strided(
-                &mut state.conv[0],
-                &kp,
-                kv_dim,
-                &self.k_static,
-                kvh,
-                hd,
-                d.kernel,
-            )
-            .unwrap_or_else(|| {
-                dyn_conv_step(
-                    &mut state.conv[0],
-                    kp.clone().slice([0..t, 0..kv_dim]),
-                    kp.slice([0..t, kv_dim..kv_dim + dyn_n]),
-                    &self.k_static,
-                    kvh,
-                    d.kernel,
-                )
-            });
-            let v = rows::dyn_conv_step_strided(
-                &mut state.conv[1],
-                &vp,
-                kv_dim,
-                &self.v_static,
-                kvh,
-                hd,
-                d.kernel,
-            )
-            .unwrap_or_else(|| {
-                dyn_conv_step(
-                    &mut state.conv[1],
-                    vp.clone().slice([0..t, 0..kv_dim]),
-                    vp.slice([0..t, kv_dim..kv_dim + dyn_n]),
-                    &self.v_static,
-                    kvh,
-                    d.kernel,
-                )
-            });
-            state
+        state.for_each(t, |row_off, rows, st| {
+            st.note_conv_span(0, &kp, row_off, rows, 0);
+            st.note_conv_span(1, &vp, row_off, rows, 0);
+            if let Some((kh, vh, cap, kv_row_off)) = st
                 .kv
-                .append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
-        }
+                .try_reserve_single_segment(rows, kv_dim, &client, &dev)
+            {
+                let ok_k = rows::dyn_conv_step_into_kv_bf16_rows(
+                    &mut st.conv[0],
+                    &kp,
+                    row_off,
+                    rows,
+                    kv_dim,
+                    &self.k_static,
+                    &kh,
+                    cap,
+                    kv_row_off,
+                    d.qk_clip,
+                    kvh,
+                    hd,
+                    d.kernel,
+                    true,
+                );
+                let ok_v = rows::dyn_conv_step_into_kv_bf16_rows(
+                    &mut st.conv[1],
+                    &vp,
+                    row_off,
+                    rows,
+                    kv_dim,
+                    &self.v_static,
+                    &vh,
+                    cap,
+                    kv_row_off,
+                    d.eps as f32,
+                    kvh,
+                    hd,
+                    d.kernel,
+                    false,
+                );
+                assert!(ok_k && ok_v, "full dyn_conv_step_into_kv_bf16_rows refused");
+            } else {
+                let dyn_n = kvh * d.kernel;
+                let k = if row_off == 0 && rows == t {
+                    rows::dyn_conv_step_strided(
+                        &mut st.conv[0],
+                        &kp,
+                        kv_dim,
+                        &self.k_static,
+                        kvh,
+                        hd,
+                        d.kernel,
+                    )
+                    .unwrap_or_else(|| {
+                        dyn_conv_step(
+                            &mut st.conv[0],
+                            kp.clone().slice([0..t, 0..kv_dim]),
+                            kp.clone().slice([0..t, kv_dim..kv_dim + dyn_n]),
+                            &self.k_static,
+                            kvh,
+                            d.kernel,
+                        )
+                    })
+                } else {
+                    dyn_conv_step(
+                        &mut st.conv[0],
+                        kp.clone().slice([row_off..row_off + rows, 0..kv_dim]),
+                        kp.clone()
+                            .slice([row_off..row_off + rows, kv_dim..kv_dim + dyn_n]),
+                        &self.k_static,
+                        kvh,
+                        d.kernel,
+                    )
+                };
+                let v = if row_off == 0 && rows == t {
+                    rows::dyn_conv_step_strided(
+                        &mut st.conv[1],
+                        &vp,
+                        kv_dim,
+                        &self.v_static,
+                        kvh,
+                        hd,
+                        d.kernel,
+                    )
+                    .unwrap_or_else(|| {
+                        dyn_conv_step(
+                            &mut st.conv[1],
+                            vp.clone().slice([0..t, 0..kv_dim]),
+                            vp.clone().slice([0..t, kv_dim..kv_dim + dyn_n]),
+                            &self.v_static,
+                            kvh,
+                            d.kernel,
+                        )
+                    })
+                } else {
+                    dyn_conv_step(
+                        &mut st.conv[1],
+                        vp.clone().slice([row_off..row_off + rows, 0..kv_dim]),
+                        vp.clone()
+                            .slice([row_off..row_off + rows, kv_dim..kv_dim + dyn_n]),
+                        &self.v_static,
+                        kvh,
+                        d.kernel,
+                    )
+                };
+                st.kv.append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
+            }
+        });
 
         let shape = AttnShape {
             heads,
@@ -603,7 +593,7 @@ impl FullLayer {
             rel_extent: d.rel_extent,
             window: None,
         };
-        let (q, rel_bf16, rel_pad_rows, sinks) = rows::attn_qrs_prep(
+        let (q, rel_bf16, rel_pad_rows, sinks) = state.attn_qrs_prep(
             &packed,
             &self.q_scale,
             &self.rel_scale,
@@ -615,19 +605,17 @@ impl FullLayer {
             self.rel_proj.padded_k(),
             d.qk_clip,
             d.rel_clip,
-            origin + state.pos,
+            origin,
             Some((self.log_alpha, self.log_floor)),
-            wants_bf16_q(&shape, t),
+            !state.is_grouped() && wants_bf16_q(&shape, t),
         );
-        let o = attend_prepped(
+        let o = state.attend_prepped(
             &shape,
             q,
             rel_bf16,
             rel_pad_rows,
             &self.rel_proj,
             sinks,
-            &state.kv,
-            state.pos,
             QUERY_TILE,
         );
         let gated_o = rows::gated_sigmoid_to_bf16(o, &packed, gate_off);

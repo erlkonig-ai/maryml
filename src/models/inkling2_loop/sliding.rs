@@ -73,7 +73,7 @@ use crate::models::inkling::bf16gemm::Bf16W;
 use crate::models::inkling::burn::{linear_bf16, short_conv_window};
 use crate::models::inkling::seam::{Bk, client_of};
 use crate::models::inkling2_loop::attend::{
-    AttnShape, KEY_TILE, Kv, QUERY_TILE, RelProj, attend_prepped, wants_bf16_q,
+    AttnShape, KEY_TILE, Kv, QUERY_TILE, RelProj, wants_bf16_q,
 };
 use crate::models::inkling2_loop::config::Inkling2LoopTextConfig;
 use crate::models::inkling2_loop::experts::nvfp4_scale2;
@@ -341,6 +341,27 @@ impl State {
         }
     }
 
+    /// [`Self::note_conv`] for an owner's `[row_off .. row_off + rows]` span
+    /// inside a packed matrix; zero-cost when not recording.
+    pub(super) fn note_conv_span(
+        &mut self,
+        i: usize,
+        x: &Tensor<Bk, 2>,
+        row_off: usize,
+        rows: usize,
+        col_off: usize,
+    ) {
+        if self.undo.is_some() {
+            let [total, width] = x.dims();
+            let slice = if row_off == 0 && rows == total {
+                x.clone()
+            } else {
+                x.clone().slice([row_off..row_off + rows, 0..width])
+            };
+            self.note_conv(i, &slice, col_off);
+        }
+    }
+
     /// The first absolute position the next visit's queries can start at, after
     /// a visit of `t` rows: `pos + t`, or `pos + 1` when all but the first row
     /// may still be taken back.
@@ -593,32 +614,18 @@ impl SlidingLayer {
                 g[j].apply_norm_bf16_strided(h.clone(), m, STREAMS[j], &self.attn_norm, d.eps)
             }),
         };
-        let attn = prof::span("attention", &x.device(), || {
-            state.map(|span, st| self.attention(span.split_streams(&qkv), st))
-        });
+        let attn = prof::span("attention", &x.device(), || self.attention(qkv, state));
         let residual = if self.is_block_boundary() {
             blocks.push(block_residual);
-            state.map(|span, st| {
-                let rows = span.rows(&attn);
-                if st.is_recording() {
-                    st.note_conv(2, &rows, 0);
-                }
-                conv_step(&mut st.conv[2], rows, &self.attn_sconv, d.conv_scale())
-            })
+            state.conv_step(&attn, &self.attn_sconv, d.conv_scale(), None, 2)
         } else {
-            state.map(|span, st| {
-                let rows = span.rows(&attn);
-                if st.is_recording() {
-                    st.note_conv(2, &rows, 0);
-                }
-                conv_step_add(
-                    &mut st.conv[2],
-                    rows,
-                    &self.attn_sconv,
-                    d.conv_scale(),
-                    Some(span.rows(&block_residual)),
-                )
-            })
+            state.conv_step(
+                &attn,
+                &self.attn_sconv,
+                d.conv_scale(),
+                Some(&block_residual),
+                2,
+            )
         };
         let mlp_input = block_attention(self.mlp_input.clone(), blocks, residual.clone());
         let mn = match gated {
@@ -628,19 +635,7 @@ impl SlidingLayer {
             None => rms_norm_bf16(mlp_input, self.mlp_norm.clone(), d.eps),
         };
         let (acc, _) = state.experts(&self.moe, &mn);
-        let out = state.map(|span, st| {
-            let rows = span.rows(&acc);
-            if st.is_recording() {
-                st.note_conv(3, &rows, 0);
-            }
-            conv_step_add(
-                &mut st.conv[3],
-                rows,
-                &self.mlp_sconv,
-                d.conv_scale(),
-                Some(span.rows(&residual)),
-            )
-        });
+        let out = state.conv_step(&acc, &self.mlp_sconv, d.conv_scale(), Some(&residual), 3);
         state.advance(t);
         out
     }
@@ -688,16 +683,8 @@ impl SlidingLayer {
                 qkv
             }
         };
-        let attn = prof::span("attention", &x.device(), || {
-            state.map(|span, st| self.attention(span.split_streams(&qkv), st))
-        });
-        let attn_conv = state.map(|span, st| {
-            let rows = span.rows(&attn);
-            if st.is_recording() {
-                st.note_conv(2, &rows, 0);
-            }
-            conv_step(&mut st.conv[2], rows, &self.attn_sconv, d.conv_scale())
-        });
+        let attn = prof::span("attention", &x.device(), || self.attention(qkv, state));
+        let attn_conv = state.conv_step(&attn, &self.attn_sconv, d.conv_scale(), None, 2);
 
         let residual = if self.is_block_boundary() {
             blocks.push(block_residual);
@@ -716,13 +703,7 @@ impl SlidingLayer {
         let mn = rms_norm_bf16(mlp_in, self.mlp_norm.clone(), d.eps);
 
         let (acc, route) = state.experts(&self.moe, &mn);
-        let mlp_conv = state.map(|span, st| {
-            let rows = span.rows(&acc);
-            if st.is_recording() {
-                st.note_conv(3, &rows, 0);
-            }
-            conv_step(&mut st.conv[3], rows, &self.mlp_sconv, d.conv_scale())
-        });
+        let mlp_conv = state.conv_step(&acc, &self.mlp_sconv, d.conv_scale(), None, 3);
         state.advance(t);
         let out = residual + mlp_conv.clone();
         let taps = Taps {
@@ -746,7 +727,11 @@ impl SlidingLayer {
     /// Attention over the three normed inputs: `qn` drives the queries, the
     /// relative bias, the sink and the output gate; `kn` and `vn` the keys and
     /// values. Outside a gated visit the three are the same tensor.
-    fn attention(&self, [hn, kn, vn]: [Tensor<Bk, 2>; 3], state: &mut State) -> Tensor<Bk, 2> {
+    fn attention(
+        &self,
+        [hn, kn, vn]: [Tensor<Bk, 2>; 3],
+        state: &mut impl super::visit_rows::VisitRows,
+    ) -> Tensor<Bk, 2> {
         let d = self.dims;
         let [t, _] = hn.dims();
         let (heads, kvh, hd) = (d.heads, d.kv_heads, d.head_dim);
@@ -762,131 +747,174 @@ impl SlidingLayer {
                 let packed = linear_bf16(hn, w);
                 let k_off = sink_off + heads;
                 let v_off = k_off + kv_dim;
-                state.note_conv(0, &packed, k_off);
-                state.note_conv(1, &packed, v_off);
-                if let Some((kh, vh, cap, row_off)) = state
-                    .kv
-                    .try_reserve_single_segment(t, kv_dim, &client, &dev)
-                {
-                    let ok_k = rows::conv_step_into_kv_bf16(
-                        &mut state.conv[0],
-                        &packed,
-                        k_off,
-                        &self.k_sconv,
-                        &kh,
-                        cap,
-                        row_off,
-                        d.conv_scale(),
-                        d.qk_clip,
-                        kvh,
-                        hd,
-                        true,
-                    );
-                    let ok_v = rows::conv_step_into_kv_bf16(
-                        &mut state.conv[1],
-                        &packed,
-                        v_off,
-                        &self.v_sconv,
-                        &vh,
-                        cap,
-                        row_off,
-                        d.conv_scale(),
-                        d.eps as f32,
-                        kvh,
-                        hd,
-                        false,
-                    );
-                    assert!(
-                        ok_k && ok_v,
-                        "sliding packed conv_step_into_kv_bf16 refused"
-                    );
-                } else {
-                    let k = rows::conv_step_strided_add(
-                        &mut state.conv[0],
-                        &packed,
-                        k_off,
-                        kv_dim,
-                        &self.k_sconv,
-                        d.conv_scale(),
-                        None,
-                    )
-                    .unwrap_or_else(|| {
-                        conv_step(
-                            &mut state.conv[0],
-                            packed.clone().slice([0..t, k_off..k_off + kv_dim]),
-                            &self.k_sconv,
-                            d.conv_scale(),
-                        )
-                    });
-                    let v = rows::conv_step_strided_add(
-                        &mut state.conv[1],
-                        &packed,
-                        v_off,
-                        kv_dim,
-                        &self.v_sconv,
-                        d.conv_scale(),
-                        None,
-                    )
-                    .unwrap_or_else(|| {
-                        conv_step(
-                            &mut state.conv[1],
-                            packed.clone().slice([0..t, v_off..v_off + kv_dim]),
-                            &self.v_sconv,
-                            d.conv_scale(),
-                        )
-                    });
-                    state
+                state.for_each(t, |row_off, rows, st| {
+                    st.note_conv_span(0, &packed, row_off, rows, k_off);
+                    st.note_conv_span(1, &packed, row_off, rows, v_off);
+                    if let Some((kh, vh, cap, kv_row_off)) = st
                         .kv
-                        .append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
-                }
+                        .try_reserve_single_segment(rows, kv_dim, &client, &dev)
+                    {
+                        let ok_k = rows::conv_step_into_kv_bf16_rows(
+                            &mut st.conv[0],
+                            &packed,
+                            row_off,
+                            rows,
+                            k_off,
+                            &self.k_sconv,
+                            &kh,
+                            cap,
+                            kv_row_off,
+                            d.conv_scale(),
+                            d.qk_clip,
+                            kvh,
+                            hd,
+                            true,
+                        );
+                        let ok_v = rows::conv_step_into_kv_bf16_rows(
+                            &mut st.conv[1],
+                            &packed,
+                            row_off,
+                            rows,
+                            v_off,
+                            &self.v_sconv,
+                            &vh,
+                            cap,
+                            kv_row_off,
+                            d.conv_scale(),
+                            d.eps as f32,
+                            kvh,
+                            hd,
+                            false,
+                        );
+                        assert!(
+                            ok_k && ok_v,
+                            "sliding packed conv_step_into_kv_bf16_rows refused"
+                        );
+                    } else {
+                        let k = if row_off == 0 && rows == t {
+                            rows::conv_step_strided_add(
+                                &mut st.conv[0],
+                                &packed,
+                                k_off,
+                                kv_dim,
+                                &self.k_sconv,
+                                d.conv_scale(),
+                                None,
+                            )
+                            .unwrap_or_else(|| {
+                                conv_step(
+                                    &mut st.conv[0],
+                                    packed.clone().slice([0..t, k_off..k_off + kv_dim]),
+                                    &self.k_sconv,
+                                    d.conv_scale(),
+                                )
+                            })
+                        } else {
+                            conv_step(
+                                &mut st.conv[0],
+                                packed
+                                    .clone()
+                                    .slice([row_off..row_off + rows, k_off..k_off + kv_dim]),
+                                &self.k_sconv,
+                                d.conv_scale(),
+                            )
+                        };
+                        let v = if row_off == 0 && rows == t {
+                            rows::conv_step_strided_add(
+                                &mut st.conv[1],
+                                &packed,
+                                v_off,
+                                kv_dim,
+                                &self.v_sconv,
+                                d.conv_scale(),
+                                None,
+                            )
+                            .unwrap_or_else(|| {
+                                conv_step(
+                                    &mut st.conv[1],
+                                    packed.clone().slice([0..t, v_off..v_off + kv_dim]),
+                                    &self.v_sconv,
+                                    d.conv_scale(),
+                                )
+                            })
+                        } else {
+                            conv_step(
+                                &mut st.conv[1],
+                                packed
+                                    .clone()
+                                    .slice([row_off..row_off + rows, v_off..v_off + kv_dim]),
+                                &self.v_sconv,
+                                d.conv_scale(),
+                            )
+                        };
+                        st.kv.append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
+                    }
+                });
                 packed
             }
             SlidingProj::SplitKv { qgrs, wk, wv } => {
                 let packed = linear_bf16(hn, qgrs);
                 let kp = linear_bf16(kn, wk);
                 let vp = linear_bf16(vn, wv);
-                state.note_conv(0, &kp, 0);
-                state.note_conv(1, &vp, 0);
-                if let Some((kh, vh, cap, row_off)) = state
-                    .kv
-                    .try_reserve_single_segment(t, kv_dim, &client, &dev)
-                {
-                    let ok_k = rows::conv_step_into_kv_bf16(
-                        &mut state.conv[0],
-                        &kp,
-                        0,
-                        &self.k_sconv,
-                        &kh,
-                        cap,
-                        row_off,
-                        d.conv_scale(),
-                        d.qk_clip,
-                        kvh,
-                        hd,
-                        true,
-                    );
-                    let ok_v = rows::conv_step_into_kv_bf16(
-                        &mut state.conv[1],
-                        &vp,
-                        0,
-                        &self.v_sconv,
-                        &vh,
-                        cap,
-                        row_off,
-                        d.conv_scale(),
-                        d.eps as f32,
-                        kvh,
-                        hd,
-                        false,
-                    );
-                    assert!(ok_k && ok_v, "sliding split conv_step_into_kv_bf16 refused");
-                } else {
-                    let k = conv_step(&mut state.conv[0], kp, &self.k_sconv, d.conv_scale());
-                    let v = conv_step(&mut state.conv[1], vp, &self.v_sconv, d.conv_scale());
-                    state
+                state.for_each(t, |row_off, rows, st| {
+                    st.note_conv_span(0, &kp, row_off, rows, 0);
+                    st.note_conv_span(1, &vp, row_off, rows, 0);
+                    if let Some((kh, vh, cap, kv_row_off)) = st
                         .kv
-                        .append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
-                }
+                        .try_reserve_single_segment(rows, kv_dim, &client, &dev)
+                    {
+                        let ok_k = rows::conv_step_into_kv_bf16_rows(
+                            &mut st.conv[0],
+                            &kp,
+                            row_off,
+                            rows,
+                            0,
+                            &self.k_sconv,
+                            &kh,
+                            cap,
+                            kv_row_off,
+                            d.conv_scale(),
+                            d.qk_clip,
+                            kvh,
+                            hd,
+                            true,
+                        );
+                        let ok_v = rows::conv_step_into_kv_bf16_rows(
+                            &mut st.conv[1],
+                            &vp,
+                            row_off,
+                            rows,
+                            0,
+                            &self.v_sconv,
+                            &vh,
+                            cap,
+                            kv_row_off,
+                            d.conv_scale(),
+                            d.eps as f32,
+                            kvh,
+                            hd,
+                            false,
+                        );
+                        assert!(
+                            ok_k && ok_v,
+                            "sliding split conv_step_into_kv_bf16_rows refused"
+                        );
+                    } else {
+                        let k_in = if row_off == 0 && rows == t {
+                            kp.clone()
+                        } else {
+                            kp.clone().slice([row_off..row_off + rows, 0..kv_dim])
+                        };
+                        let v_in = if row_off == 0 && rows == t {
+                            vp.clone()
+                        } else {
+                            vp.clone().slice([row_off..row_off + rows, 0..kv_dim])
+                        };
+                        let k = conv_step(&mut st.conv[0], k_in, &self.k_sconv, d.conv_scale());
+                        let v = conv_step(&mut st.conv[1], v_in, &self.v_sconv, d.conv_scale());
+                        st.kv.append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
+                    }
+                });
                 packed
             }
         };
@@ -898,7 +926,7 @@ impl SlidingLayer {
             rel_extent: d.rel_extent,
             window: Some(d.window),
         };
-        let (q, rel_bf16, rel_pad_rows, sinks) = rows::attn_qrs_prep(
+        let (q, rel_bf16, rel_pad_rows, sinks) = state.attn_qrs_prep(
             &packed,
             &self.q_scale,
             &self.rel_scale,
@@ -910,26 +938,25 @@ impl SlidingLayer {
             self.rel_proj.padded_k(),
             d.qk_clip,
             d.rel_clip,
-            state.pos,
+            0,
             None,
-            wants_bf16_q(&shape, t),
+            !state.is_grouped() && wants_bf16_q(&shape, t),
         );
-        let o = attend_prepped(
+        let o = state.attend_prepped(
             &shape,
             q,
             rel_bf16,
             rel_pad_rows,
             &self.rel_proj,
             sinks,
-            &state.kv,
-            state.pos,
             QUERY_TILE,
         );
-        // the next call's first query is `next_query(t)`; it sees keys from
-        // `next_query(t) + 1 - window`
-        state
-            .kv
-            .evict_before((state.next_query(t) + 1).saturating_sub(d.window));
+        // the next call's first query is `next_query(rows)`; it sees keys from
+        // `next_query(rows) + 1 - window`
+        state.for_each(t, |_row_off, rows, st| {
+            st.kv
+                .evict_before((st.next_query(rows) + 1).saturating_sub(d.window));
+        });
         let gated_o = rows::gated_sigmoid_to_bf16(o, &packed, gate_off);
         linear_bf16(gated_o, &self.wo)
     }

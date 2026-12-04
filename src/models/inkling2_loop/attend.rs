@@ -673,6 +673,117 @@ pub fn attend_prepped(
     attend(a, q, rel, rel_proj, sinks, kv, first, query_tile)
 }
 
+/// Grouped single-token attention across `owners.len()` independent KV caches,
+/// taking packed `[t, heads, head_dim]` `q`, packed pre-padded BF16 `rel_bf16`,
+/// and packed `[t, heads]` `sinks` from a single [`rows::attn_qrs_prep_with_pos`]
+/// launch. Computes `rel_proj.table_bf16` once across all owners and writes
+/// every owner's output directly into one pre-allocated `[t, heads * head_dim]`
+/// buffer via [`flash::flash_decode_bf16_sinked_into`] when the BF16 decode
+/// kernel applies, with zero per-owner slices or `Tensor::cat`.
+#[allow(clippy::too_many_arguments)]
+pub fn attend_grouped_prepped(
+    a: &AttnShape,
+    q: Tensor<Bk, 3>,
+    rel_bf16: Handle,
+    rel_pad_rows: usize,
+    rel_proj: &RelProj,
+    sinks: Tensor<Bk, 2>,
+    owners: &[(&Kv, usize)],
+    query_tile: usize,
+) -> Tensor<Bk, 2> {
+    let [t, heads, hd] = q.dims();
+    assert!(t > 0, "attention operand: no queries");
+    assert_eq!(t, owners.len(), "grouped attention: one row per owner");
+    assert_eq!(
+        [heads, hd],
+        [a.heads, a.head_dim],
+        "attention operand: queries of {a:?}"
+    );
+    assert_eq!(
+        sinks.dims(),
+        [t, heads],
+        "attention operand: sinks of {t} queries of {a:?}"
+    );
+    let dev = q.device();
+    let client = client_of(&q);
+    let q_f32 = if q.dtype() == DType::F32 {
+        q
+    } else {
+        q.cast(DType::F32)
+    };
+    if flash::decode_bf16_supported(heads, a.kv_heads, hd, 1) {
+        let rel_h = rel_proj.table_bf16(&client, &dev, &rel_bf16, t * heads, rel_pad_rows);
+        let q_h = handle_of(q_f32.reshape([t, heads * hd]));
+        let sink_h = handle_of(sinks);
+        let out_buf = client.empty(t * heads * hd * core::mem::size_of::<f32>());
+        let scale = (hd as f32).powf(-0.5);
+        for (i, &(kv, pos)) in owners.iter().enumerate() {
+            assert_eq!(
+                kv.end(),
+                pos + 1,
+                "the cache holds exactly the keys up to the call's last query"
+            );
+            let held = held_segments(kv);
+            let runs = visible_runs(&held, a.window, pos, 1);
+            let ok = flash::flash_decode_bf16_sinked_into(
+                &client,
+                &q_h,
+                t,
+                i,
+                &runs,
+                &rel_h,
+                t,
+                &sink_h,
+                t,
+                &out_buf,
+                t,
+                i,
+                1,
+                pos,
+                heads,
+                a.kv_heads,
+                hd,
+                a.rel_extent,
+                a.window,
+                scale,
+            );
+            assert!(
+                ok,
+                "grouped flash_decode_bf16_sinked_into refused owner {i} at pos {pos}"
+            );
+        }
+        return tensor_of(client, dev, out_buf, t, heads * hd);
+    }
+
+    let rel = tensor_of_dt(
+        client,
+        dev,
+        rel_bf16,
+        rel_pad_rows,
+        rel_proj.padded_k(),
+        DType::BF16,
+    )
+    .slice([0..t * heads, 0..rel_proj.d_rel])
+    .cast(DType::F32);
+    let outs: Vec<_> = owners
+        .iter()
+        .enumerate()
+        .map(|(i, &(kv, pos))| {
+            let qi = q_f32.clone().slice([i..i + 1, 0..heads, 0..hd]);
+            let ri = rel
+                .clone()
+                .slice([i * heads..(i + 1) * heads, 0..rel_proj.d_rel]);
+            let si = sinks.clone().slice([i..i + 1, 0..heads]);
+            attend(a, qi, ri, rel_proj, si, kv, pos, query_tile)
+        })
+        .collect();
+    if outs.len() == 1 {
+        outs.into_iter().next().expect("one owner")
+    } else {
+        Tensor::cat(outs, 0)
+    }
+}
+
 /// Attention of `t` queries at absolute positions `first ..` over every key in
 /// `kv`, which already holds the call's own rows.
 ///
@@ -2373,6 +2484,138 @@ mod cost {
             println!(
                 "EST48 cfg={label:<10} p1000={p1000:6.3}ms p4096={p4096:6.3}ms p8192={p8192:6.3}ms p32768={p32768:6.3}ms"
             );
+        }
+    }
+
+    #[test]
+    fn attend_grouped_prepped_matches_single_owner_heterogeneous() {
+        let dev = burn::backend::cuda::CudaDevice::default();
+        let probe = Tensor::<Bk, 1>::zeros([1], &dev);
+        let client = client_of(&probe);
+        let seq = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 53 + seed * 29 + 13) % 223) as f32 - 111.0) * 0.012)
+                .collect()
+        };
+        let to_vec = |t: Tensor<Bk, 2>| -> Vec<f32> {
+            t.into_data().convert::<f32>().to_vec::<f32>().unwrap()
+        };
+
+        let (heads, kv_heads, hd, d_rel) = (24usize, 8usize, 128usize, 64usize);
+        let kv_dim = kv_heads * hd;
+        let q_dim = heads * hd;
+        // Covers direct_out=true (pos=0, 12) and multi-split combine across 1..2 segments (pos=511, 1024, 1500).
+        let owner_pos = [0usize, 12, 511, 1024, 1500];
+        let n = owner_pos.len();
+
+        for (label, rel_extent, window) in [
+            ("sliding", 512usize, Some(512usize)),
+            ("full", 2048usize, None),
+        ] {
+            let shape = AttnShape {
+                heads,
+                kv_heads,
+                head_dim: hd,
+                rel_extent,
+                window,
+            };
+            let rel_bytes: Vec<u8> = seq(d_rel * rel_extent, 100 + rel_extent)
+                .into_iter()
+                .flat_map(|v| half::bf16::from_f32(v).to_le_bytes())
+                .collect();
+            let rel_proj = RelProj::new(&client, &rel_bytes, d_rel, rel_extent);
+
+            let mut kvs: Vec<Kv> = Vec::with_capacity(n);
+            for (i, &pos) in owner_pos.iter().enumerate() {
+                let mut kv = Kv::new(KEY_TILE);
+                let len = pos + 1;
+                let k = Tensor::<Bk, 2>::from_data(
+                    burn::tensor::TensorData::new(seq(len * kv_dim, 200 + i * 7), [len, kv_dim]),
+                    &dev,
+                );
+                let v = Tensor::<Bk, 2>::from_data(
+                    burn::tensor::TensorData::new(seq(len * kv_dim, 300 + i * 7), [len, kv_dim]),
+                    &dev,
+                );
+                kv.append(k, v);
+                if let Some(w) = window {
+                    kv.evict_before((pos + 1).saturating_sub(w));
+                }
+                kvs.push(kv);
+            }
+
+            let q_all = Tensor::<Bk, 3>::from_data(
+                burn::tensor::TensorData::new(seq(n * q_dim, 400), [n, heads, hd]),
+                &dev,
+            );
+            let rel_pad_k = rel_proj.padded_k();
+            let rel_pad_rows = (n * heads).next_multiple_of(bf16gemm::MTILE);
+            let mut rel_f32 = vec![0.0f32; rel_pad_rows * rel_pad_k];
+            let rel_raw = seq(n * heads * d_rel, 401);
+            for r in 0..n * heads {
+                rel_f32[r * rel_pad_k..r * rel_pad_k + d_rel]
+                    .copy_from_slice(&rel_raw[r * d_rel..(r + 1) * d_rel]);
+            }
+            let rel_bf16_bytes: Vec<u8> = rel_f32
+                .iter()
+                .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                .collect();
+            let rel_bf16_all = client.create_from_slice(&rel_bf16_bytes);
+            let sinks_all = Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(seq(n * heads, 402), [n, heads]),
+                &dev,
+            );
+
+            let owner_refs: Vec<(&Kv, usize)> = kvs
+                .iter()
+                .zip(owner_pos)
+                .map(|(kv, pos)| (kv, pos))
+                .collect();
+            let got = to_vec(attend_grouped_prepped(
+                &shape,
+                q_all.clone(),
+                rel_bf16_all,
+                rel_pad_rows,
+                &rel_proj,
+                sinks_all.clone(),
+                &owner_refs,
+                QUERY_TILE,
+            ));
+
+            for (i, &pos) in owner_pos.iter().enumerate() {
+                let qi = q_all.clone().slice([i..i + 1, 0..heads, 0..hd]);
+                let si = sinks_all.clone().slice([i..i + 1, 0..heads]);
+                let one_pad = heads.next_multiple_of(bf16gemm::MTILE);
+                let mut one_f32 = vec![0.0f32; one_pad * rel_pad_k];
+                for h in 0..heads {
+                    let src_r = i * heads + h;
+                    one_f32[h * rel_pad_k..h * rel_pad_k + d_rel]
+                        .copy_from_slice(&rel_raw[src_r * d_rel..(src_r + 1) * d_rel]);
+                }
+                let one_bytes: Vec<u8> = one_f32
+                    .iter()
+                    .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                    .collect();
+                let one_rel = client.create_from_slice(&one_bytes);
+                let expected = to_vec(attend_prepped(
+                    &shape, qi, one_rel, one_pad, &rel_proj, si, &kvs[i], pos, QUERY_TILE,
+                ));
+                let got_row = &got[i * q_dim..(i + 1) * q_dim];
+                let max_mag = expected.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+                let err = got_row
+                    .iter()
+                    .zip(&expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_mag > 1e-2,
+                    "{label} owner {i} pos {pos}: degenerate output max_mag={max_mag}"
+                );
+                assert!(
+                    err <= 5e-4,
+                    "{label} owner {i} pos {pos}: grouped vs single err={err:e}"
+                );
+            }
         }
     }
 }

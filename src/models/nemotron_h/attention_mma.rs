@@ -1044,6 +1044,7 @@ pub(crate) fn launch_planned<R: Runtime>(client: &ComputeClient<R>, q: &Handle,
             ArrayArg::from_raw_parts(out.clone(), q_elems),
             slots as u32,
             nq as u32,
+            0u32,
             HEADS as u32,
             HEAD_DIM as u32,
         )

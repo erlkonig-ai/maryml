@@ -684,6 +684,8 @@ pub(crate) fn attend_mma_launch_with<R: Runtime>(
             ArrayArg::from_raw_parts(out.clone(), q_elems),
             slots as u32,
             nq as u32,
+            0u32,
+            0u32,
             heads as u32,
             head_dim as u32,
         )

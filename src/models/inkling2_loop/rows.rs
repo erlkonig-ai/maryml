@@ -1101,6 +1101,9 @@ fn conv_step_kernel(
     scale: f32,
     src_stride: u32,
     src_off: u32,
+    src_row_off: u32,
+    res_row_off: u32,
+    out_row_off: u32,
     #[comptime] dim: u32,
     #[comptime] kernel: u32,
     #[comptime] has_res: bool,
@@ -1111,7 +1114,7 @@ fn conv_step_kernel(
         let d = p % dim;
         let keep = comptime!(kernel - 1);
         if i < rows {
-            let xv = x[(i * src_stride + src_off + d) as usize];
+            let xv = x[((src_row_off + i) * src_stride + src_off + d) as usize];
             let mut acc = 0.0f32;
             #[unroll]
             for j in 0..keep {
@@ -1120,7 +1123,7 @@ fn conv_step_kernel(
                 if a < keep {
                     v = hist[(a * dim + d) as usize];
                 } else {
-                    v = x[((a - keep) * src_stride + src_off + d) as usize];
+                    v = x[((src_row_off + a - keep) * src_stride + src_off + d) as usize];
                 }
                 // from zero: the first fused multiply-add rounds the first
                 // product once, as the batched kernel's plain first product does
@@ -1129,9 +1132,10 @@ fn conv_step_kernel(
             acc += w[(d * kernel + keep) as usize] * xv;
             let y = (xv + acc) * scale;
             if comptime!(has_res) {
-                out[p as usize] = res[p as usize] + y;
+                out[((out_row_off + i) * dim + d) as usize] =
+                    res[((res_row_off + i) * dim + d) as usize] + y;
             } else {
-                out[p as usize] = y;
+                out[((out_row_off + i) * dim + d) as usize] = y;
             }
         }
         if i < keep {
@@ -1140,7 +1144,7 @@ fn conv_step_kernel(
             if a < keep {
                 v = hist[(a * dim + d) as usize];
             } else {
-                v = x[((a - keep) * src_stride + src_off + d) as usize];
+                v = x[((src_row_off + a - keep) * src_stride + src_off + d) as usize];
             }
             next[p as usize] = v;
         }
@@ -1180,33 +1184,81 @@ pub fn conv_step_strided_add(
     scale: f32,
     residual: Option<Tensor<Bk, 2>>,
 ) -> Option<Tensor<Bk, 2>> {
-    let [t, src_stride] = x.dims();
+    let [t, _] = x.dims();
+    let client = client_of(x);
+    let dev = x.device();
+    let out = client.empty(t * c * 4);
+    if !conv_step_strided_into(
+        hist,
+        x,
+        0,
+        t,
+        src_off,
+        c,
+        w,
+        scale,
+        residual.as_ref(),
+        0,
+        &out,
+        t,
+        0,
+    ) {
+        return None;
+    }
+    Some(tensor_of(client, dev, out, t, c))
+}
+
+/// [`conv_step_strided_add`] reading `rows` rows starting at `src_row_off` of `x`
+/// (and optionally `res_row_off` of `residual`), writing directly into
+/// `out_buf` (`[out_total_rows, c]` f32) at `out_row_off`, and updating `hist`.
+#[allow(clippy::too_many_arguments)]
+pub fn conv_step_strided_into(
+    hist: &mut Tensor<Bk, 2>,
+    x: &Tensor<Bk, 2>,
+    src_row_off: usize,
+    rows: usize,
+    src_off: usize,
+    c: usize,
+    w: &Tensor<Bk, 2>,
+    scale: f32,
+    residual: Option<&Tensor<Bk, 2>>,
+    res_row_off: usize,
+    out_buf: &Handle,
+    out_total_rows: usize,
+    out_row_off: usize,
+) -> bool {
+    let [x_total_rows, src_stride] = x.dims();
     let [keep, hc] = hist.dims();
     let [wc, kernel] = w.dims();
-    if let Some(ref r) = residual {
-        assert_eq!(
-            r.dims(),
-            [t, c],
-            "row kernels: conv_step residual shape mismatch"
+    let res_total_rows = if let Some(r) = residual {
+        let [rt, rc] = r.dims();
+        assert_eq!(rc, c, "row kernels: conv_step residual width mismatch");
+        assert!(
+            res_row_off + rows <= rt,
+            "row kernels: conv_step residual rows out of bounds"
         );
         check_devices(&[x.device(), hist.device(), w.device(), r.device()]);
         if !is_f32(r) {
-            return None;
+            return false;
         }
+        rt
     } else {
         check_devices(&[x.device(), hist.device(), w.device()]);
-    }
+        0
+    };
     if !is_f32(x)
         || !is_f32(hist)
         || !is_f32(w)
-        || t == 0
+        || rows == 0
+        || src_row_off + rows > x_total_rows
+        || out_row_off + rows > out_total_rows
         || src_off + c > src_stride
         || hc != c
         || wc != c
         || kernel != keep + 1
         || keep == 0
     {
-        return None;
+        return false;
     }
     let client = client_of(x);
     let dev = x.device();
@@ -1217,35 +1269,44 @@ pub fn conv_step_strided_add(
     );
     let has_res = residual.is_some();
     let rh = match residual {
-        Some(r) => f32_handle(r).expect("f32"),
+        Some(r) => f32_handle(r.clone()).expect("f32"),
         None => xh.clone(),
     };
-    let out = client.empty(t * c * 4);
     let next = client.empty(keep * c * 4);
-    let span = t.max(keep) * c;
+    let span = rows.max(keep) * c;
     unsafe {
         conv_step_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
             &client,
             CubeCount::new_1d((span as u32).div_ceil(ELEMS)),
             CubeDim::new_1d(ELEMS),
             ArrayArg::from_raw_parts(hh, keep * c),
-            ArrayArg::from_raw_parts(xh, t * src_stride),
+            ArrayArg::from_raw_parts(xh, x_total_rows * src_stride),
             ArrayArg::from_raw_parts(wh, c * kernel),
-            ArrayArg::from_raw_parts(rh, if has_res { t * c } else { t * src_stride }),
-            ArrayArg::from_raw_parts(out.clone(), t * c),
+            ArrayArg::from_raw_parts(
+                rh,
+                if has_res {
+                    res_total_rows * c
+                } else {
+                    x_total_rows * src_stride
+                },
+            ),
+            ArrayArg::from_raw_parts(out_buf.clone(), out_total_rows * c),
             ArrayArg::from_raw_parts(next.clone(), keep * c),
-            t as u32,
+            rows as u32,
             span as u32,
             scale,
             src_stride as u32,
             src_off as u32,
+            src_row_off as u32,
+            res_row_off as u32,
+            out_row_off as u32,
             c as u32,
             kernel as u32,
             has_res,
         );
     }
-    *hist = tensor_of(client.clone(), dev.clone(), next, keep, c);
-    Some(tensor_of(client, dev, out, t, c))
+    *hist = tensor_of(client, dev, next, keep, c);
+    true
 }
 
 /// Fused static short-conv + per-head L2-clip (`is_l2_clip`) or unit-RMS
@@ -1263,6 +1324,7 @@ fn conv_step_kv_bf16_kernel(
     cells: u32,
     src_stride: u32,
     src_off: u32,
+    src_row_off: u32,
     kv_row_off: u32,
     scale: f32,
     param: f32,
@@ -1286,7 +1348,7 @@ fn conv_step_kv_bf16_kernel(
                 let j = l + s * 32u32;
                 if j < hd {
                     let d = h * hd + j;
-                    let xv = src[(r * src_stride + src_off + d) as usize];
+                    let xv = src[((src_row_off + r) * src_stride + src_off + d) as usize];
                     let mut acc = 0.0f32;
                     #[unroll]
                     for tap in 0..keep {
@@ -1295,7 +1357,7 @@ fn conv_step_kv_bf16_kernel(
                         if a < keep {
                             v = hist[(a * kv_dim + d) as usize];
                         } else {
-                            v = src[((a - keep) * src_stride + src_off + d) as usize];
+                            v = src[((src_row_off + a - keep) * src_stride + src_off + d) as usize];
                         }
                         acc += w[(d * kernel + tap) as usize] * v;
                     }
@@ -1334,7 +1396,7 @@ fn conv_step_kv_bf16_kernel(
                     if a < keep {
                         v = hist[(a * kv_dim + d) as usize];
                     } else {
-                        v = src[((a - keep) * src_stride + src_off + d) as usize];
+                        v = src[((src_row_off + a - keep) * src_stride + src_off + d) as usize];
                     }
                     next[(r * kv_dim + d) as usize] = v;
                 }
@@ -1359,6 +1421,7 @@ fn dyn_conv_step_kv_bf16_kernel(
     cells: u32,
     src_stride: u32,
     dyn_off: u32,
+    src_row_off: u32,
     kv_row_off: u32,
     inv_scale: f32,
     param: f32,
@@ -1382,7 +1445,7 @@ fn dyn_conv_step_kv_bf16_kernel(
                 let j = l + s * 32u32;
                 if j < hd {
                     let d = h * hd + j;
-                    let xv = src[(r * src_stride + d) as usize];
+                    let xv = src[((src_row_off + r) * src_stride + d) as usize];
                     let mut acc = 0.0f32;
                     #[unroll]
                     for lag in 0..kernel {
@@ -1391,10 +1454,11 @@ fn dyn_conv_step_kv_bf16_kernel(
                         if a < keep {
                             v = hist[(a * kv_dim + d) as usize];
                         } else {
-                            v = src[((a - keep) * src_stride + d) as usize];
+                            v = src[((src_row_off + a - keep) * src_stride + d) as usize];
                         }
                         let ws = stat[(lag * kv_dim + d) as usize];
-                        let wd = src[(r * src_stride + dyn_off + h * kernel + lag) as usize];
+                        let wd = src[((src_row_off + r) * src_stride + dyn_off + h * kernel + lag)
+                            as usize];
                         acc = acc + v * ws + v * wd;
                     }
                     let y = (acc + xv) * inv_scale;
@@ -1431,7 +1495,7 @@ fn dyn_conv_step_kv_bf16_kernel(
                     if a < keep {
                         v = hist[(a * kv_dim + d) as usize];
                     } else {
-                        v = src[((a - keep) * src_stride + d) as usize];
+                        v = src[((src_row_off + a - keep) * src_stride + d) as usize];
                     }
                     next[(r * kv_dim + d) as usize] = v;
                 }
@@ -1564,18 +1628,56 @@ pub fn conv_step_into_kv_bf16(
     hd: usize,
     is_l2_clip: bool,
 ) -> bool {
+    let [t, _] = src.dims();
+    conv_step_into_kv_bf16_rows(
+        hist,
+        src,
+        0,
+        t,
+        src_off,
+        w,
+        kv_seg,
+        kv_cap_rows,
+        kv_row_off,
+        scale,
+        param,
+        kvh,
+        hd,
+        is_l2_clip,
+    )
+}
+
+/// [`conv_step_into_kv_bf16`] reading `rows` rows starting at `src_row_off` of `src`.
+#[allow(clippy::too_many_arguments)]
+pub fn conv_step_into_kv_bf16_rows(
+    hist: &mut Tensor<Bk, 2>,
+    src: &Tensor<Bk, 2>,
+    src_row_off: usize,
+    rows: usize,
+    src_off: usize,
+    w: &Tensor<Bk, 2>,
+    kv_seg: &Handle,
+    kv_cap_rows: usize,
+    kv_row_off: usize,
+    scale: f32,
+    param: f32,
+    kvh: usize,
+    hd: usize,
+    is_l2_clip: bool,
+) -> bool {
     let kv_dim = kvh * hd;
-    let [t, src_stride] = src.dims();
+    let [src_total_rows, src_stride] = src.dims();
     let [keep, hc] = hist.dims();
     let [wc, kernel] = w.dims();
     check_devices(&[src.device(), hist.device(), w.device()]);
     if !is_f32(src)
         || !is_f32(hist)
         || !is_f32(w)
-        || t == 0
+        || rows == 0
+        || src_row_off + rows > src_total_rows
         || kv_dim == 0
         || src_off + kv_dim > src_stride
-        || kv_row_off + t > kv_cap_rows
+        || kv_row_off + rows > kv_cap_rows
         || hc != kv_dim
         || wc != kv_dim
         || kernel != keep + 1
@@ -1591,21 +1693,22 @@ pub fn conv_step_into_kv_bf16(
         f32_handle(w.clone()).expect("f32"),
     );
     let next = client.empty(keep * kv_dim * 4);
-    let cells = t.max(keep) * kvh;
+    let cells = rows.max(keep) * kvh;
     unsafe {
         conv_step_kv_bf16_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
             &client,
             CubeCount::new_1d(cells as u32),
             CubeDim::new_1d(PLANE),
             ArrayArg::from_raw_parts(hh, keep * kv_dim),
-            ArrayArg::from_raw_parts(sh, t * src_stride),
+            ArrayArg::from_raw_parts(sh, src_total_rows * src_stride),
             ArrayArg::from_raw_parts(wh, kv_dim * kernel),
             ArrayArg::from_raw_parts(kv_seg.clone(), kv_cap_rows * kv_dim),
             ArrayArg::from_raw_parts(next.clone(), keep * kv_dim),
-            t as u32,
+            rows as u32,
             cells as u32,
             src_stride as u32,
             src_off as u32,
+            src_row_off as u32,
             kv_row_off as u32,
             scale,
             param,
@@ -1635,19 +1738,57 @@ pub fn dyn_conv_step_into_kv_bf16(
     kernel: usize,
     is_l2_clip: bool,
 ) -> bool {
+    let [t, _] = src.dims();
+    dyn_conv_step_into_kv_bf16_rows(
+        hist,
+        src,
+        0,
+        t,
+        dyn_off,
+        stat,
+        kv_seg,
+        kv_cap_rows,
+        kv_row_off,
+        param,
+        kvh,
+        hd,
+        kernel,
+        is_l2_clip,
+    )
+}
+
+/// [`dyn_conv_step_into_kv_bf16`] reading `rows` rows starting at `src_row_off` of `src`.
+#[allow(clippy::too_many_arguments)]
+pub fn dyn_conv_step_into_kv_bf16_rows(
+    hist: &mut Tensor<Bk, 2>,
+    src: &Tensor<Bk, 2>,
+    src_row_off: usize,
+    rows: usize,
+    dyn_off: usize,
+    stat: &Tensor<Bk, 2>,
+    kv_seg: &Handle,
+    kv_cap_rows: usize,
+    kv_row_off: usize,
+    param: f32,
+    kvh: usize,
+    hd: usize,
+    kernel: usize,
+    is_l2_clip: bool,
+) -> bool {
     let kv_dim = kvh * hd;
-    let [t, src_stride] = src.dims();
+    let [src_total_rows, src_stride] = src.dims();
     let [keep, hc] = hist.dims();
     let [sk, sc] = stat.dims();
     check_devices(&[src.device(), hist.device(), stat.device()]);
     if !is_f32(src)
         || !is_f32(hist)
         || !is_f32(stat)
-        || t == 0
+        || rows == 0
+        || src_row_off + rows > src_total_rows
         || kv_dim == 0
         || dyn_off < kv_dim
         || dyn_off + kvh * kernel > src_stride
-        || kv_row_off + t > kv_cap_rows
+        || kv_row_off + rows > kv_cap_rows
         || hc != kv_dim
         || sk != kernel
         || sc != kv_dim
@@ -1664,7 +1805,7 @@ pub fn dyn_conv_step_into_kv_bf16(
         f32_handle(stat.clone()).expect("f32"),
     );
     let next = client.empty(keep * kv_dim * 4);
-    let cells = t.max(keep) * kvh;
+    let cells = rows.max(keep) * kvh;
     let inv_scale = 1.0 / ((2 * kernel + 1) as f32).sqrt();
     unsafe {
         dyn_conv_step_kv_bf16_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
@@ -1672,14 +1813,15 @@ pub fn dyn_conv_step_into_kv_bf16(
             CubeCount::new_1d(cells as u32),
             CubeDim::new_1d(PLANE),
             ArrayArg::from_raw_parts(hh, keep * kv_dim),
-            ArrayArg::from_raw_parts(sh, t * src_stride),
+            ArrayArg::from_raw_parts(sh, src_total_rows * src_stride),
             ArrayArg::from_raw_parts(sth, kernel * kv_dim),
             ArrayArg::from_raw_parts(kv_seg.clone(), kv_cap_rows * kv_dim),
             ArrayArg::from_raw_parts(next.clone(), keep * kv_dim),
-            t as u32,
+            rows as u32,
             cells as u32,
             src_stride as u32,
             dyn_off as u32,
+            src_row_off as u32,
             kv_row_off as u32,
             inv_scale,
             param,
@@ -1803,6 +1945,15 @@ pub fn scale_into_kv_bf16(
     }
 }
 
+/// Per-row sequence positions for [`attn_qrs_prep_with_pos`].
+pub enum RowPos<'a> {
+    /// Consecutive positions `first .. first + t` of one sequence.
+    Consecutive(usize),
+    /// Device `[t]` `u32` buffer carrying each row's absolute position (used for
+    /// grouped decode across heterogeneous-position residents).
+    DeviceBuf(&'a Handle),
+}
+
 /// Fused Q/Rel/Sink prep directly from a packed `[t, stride]` projection
 /// buffer: applies `q_scale` + L2-clip + optional inline log-scale to `q`,
 /// `rel_scale` + L2-clip + optional inline log-scale into padded BF16 `rel`,
@@ -1813,6 +1964,7 @@ fn attn_qrs_prep_kernel<Q: Float>(
     packed: &Array<f32>,
     q_scale: &Array<f32>,
     rel_scale: &Array<f32>,
+    row_pos: &Array<u32>,
     q_out: &mut Array<Q>,
     rel_out: &mut Array<bf16>,
     sinks_out: &mut Array<f32>,
@@ -1831,6 +1983,7 @@ fn attn_qrs_prep_kernel<Q: Float>(
     #[comptime] d_rel: u32,
     #[comptime] d_rel_pad: u32,
     #[comptime] use_log_scale: bool,
+    #[comptime] pos_from_buf: bool,
 ) {
     let cell = CUBE_POS_X;
     let l = UNIT_POS_PLANE;
@@ -1840,7 +1993,12 @@ fn attn_qrs_prep_kernel<Q: Float>(
         let h = cell % heads;
         let mut tau = 1.0f32;
         if comptime!(use_log_scale) {
-            let mut p = f32::cast_from(first_pos + r + 1u32) / log_floor;
+            let pos = if comptime!(pos_from_buf) {
+                row_pos[r as usize]
+            } else {
+                first_pos + r
+            };
+            let mut p = f32::cast_from(pos + 1u32) / log_floor;
             if p < 1.0f32 {
                 p = 1.0f32;
             }
@@ -1932,6 +2090,43 @@ pub fn attn_qrs_prep(
     log_scale: Option<(f32, f32)>,
     q_bf16: bool,
 ) -> (Tensor<Bk, 3>, Handle, usize, Tensor<Bk, 2>) {
+    attn_qrs_prep_with_pos(
+        packed,
+        q_scale,
+        rel_scale,
+        rel_off,
+        sink_off,
+        heads,
+        hd,
+        d_rel,
+        d_rel_pad,
+        qk_clip,
+        rel_clip,
+        RowPos::Consecutive(first_pos),
+        log_scale,
+        q_bf16,
+    )
+}
+
+/// [`attn_qrs_prep`] accepting either consecutive positions or a `[t]` `u32`
+/// device buffer of per-row positions for grouped decode.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_qrs_prep_with_pos(
+    packed: &Tensor<Bk, 2>,
+    q_scale: &Tensor<Bk, 3>,
+    rel_scale: &Tensor<Bk, 3>,
+    rel_off: usize,
+    sink_off: usize,
+    heads: usize,
+    hd: usize,
+    d_rel: usize,
+    d_rel_pad: usize,
+    qk_clip: f32,
+    rel_clip: f32,
+    positions: RowPos<'_>,
+    log_scale: Option<(f32, f32)>,
+    q_bf16: bool,
+) -> (Tensor<Bk, 3>, Handle, usize, Tensor<Bk, 2>) {
     let [t, stride] = packed.dims();
     assert_eq!(q_scale.dims(), [1, heads, hd]);
     assert_eq!(rel_scale.dims(), [1, heads, d_rel]);
@@ -1957,6 +2152,11 @@ pub fn attn_qrs_prep(
         Some((a, fl)) => (true, a, fl),
         None => (false, 0.0f32, 1.0f32),
     };
+    let (pos_from_buf, first_pos, row_pos_h, row_pos_len) = match positions {
+        RowPos::Consecutive(p0) => (false, p0, ph.clone(), 1usize),
+        RowPos::DeviceBuf(h) if use_log_scale => (true, 0usize, h.clone(), t.max(1)),
+        RowPos::DeviceBuf(_) => (false, 0usize, ph.clone(), 1usize),
+    };
     if pad_rows > 0 {
         macro_rules! launch {
             ($q:ty) => {
@@ -1968,6 +2168,7 @@ pub fn attn_qrs_prep(
                         ArrayArg::from_raw_parts(ph, t * stride),
                         ArrayArg::from_raw_parts(qsh, heads * hd),
                         ArrayArg::from_raw_parts(rsh, heads * d_rel),
+                        ArrayArg::from_raw_parts(row_pos_h, row_pos_len),
                         ArrayArg::from_raw_parts(q_out.clone(), t * heads * hd),
                         ArrayArg::from_raw_parts(rel_out.clone(), pad_rows * d_rel_pad),
                         ArrayArg::from_raw_parts(sinks_out.clone(), t * heads),
@@ -1986,6 +2187,7 @@ pub fn attn_qrs_prep(
                         d_rel as u32,
                         d_rel_pad as u32,
                         use_log_scale,
+                        pos_from_buf,
                     );
                 }
             };
@@ -3019,6 +3221,318 @@ mod tests {
             assert!(
                 e_all <= 1e-2 && e_qgrs <= 1e-2 && e_wkp <= 1e-2,
                 "m={m} packed linear_bf16 mismatch: e_all={e_all} e_qgrs={e_qgrs} e_wkp={e_wkp}"
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_row_offset_kernels_match_single_row() {
+        use burn::tensor::TensorData;
+        use cubecl::prelude::CubeElement;
+
+        let dev = Dev::default();
+        let seq = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 41 + seed * 19 + 11) % 211) as f32 - 105.0) * 0.015)
+                .collect()
+        };
+        let to_vec = |t: Tensor<Bk, 2>| -> Vec<f32> {
+            t.into_data().convert::<f32>().to_vec::<f32>().unwrap()
+        };
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            assert_eq!(a.len(), b.len());
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let max_abs = |a: &[f32]| -> f32 { a.iter().map(|x| x.abs()).fold(0.0f32, f32::max) };
+
+        let n = 4usize;
+        let (heads, kvh, hd, d_rel, kernel) = (24usize, 8usize, 128usize, 64usize, 4usize);
+        let (q_dim, kv_dim, rel_dim) = (heads * hd, kvh * hd, heads * d_rel);
+        let keep = kernel - 1;
+        let scale = 1.0 / ((kernel + 1) as f32).sqrt();
+        let probe = Tensor::<Bk, 1>::zeros([1], &dev);
+        let client = client_of(&probe);
+
+        // 1. conv_step_strided_into (with and without residual) across 4 owners.
+        let c = 256usize;
+        let x_all = Tensor::<Bk, 2>::from_data(TensorData::new(seq(n * c, 1), [n, c]), &dev);
+        let r_all = Tensor::<Bk, 2>::from_data(TensorData::new(seq(n * c, 2), [n, c]), &dev);
+        let w_conv =
+            Tensor::<Bk, 2>::from_data(TensorData::new(seq(c * kernel, 3), [c, kernel]), &dev);
+        for with_res in [false, true] {
+            let out_buf = client.empty(n * c * 4);
+            let mut h_grp: Vec<_> = (0..n)
+                .map(|i| {
+                    Tensor::<Bk, 2>::from_data(
+                        TensorData::new(seq(keep * c, 10 + i), [keep, c]),
+                        &dev,
+                    )
+                })
+                .collect();
+            let mut h_ref = h_grp.clone();
+            let mut ref_rows = Vec::with_capacity(n);
+            for i in 0..n {
+                let ok = conv_step_strided_into(
+                    &mut h_grp[i],
+                    &x_all,
+                    i,
+                    1,
+                    0,
+                    c,
+                    &w_conv,
+                    scale,
+                    with_res.then_some(&r_all),
+                    i,
+                    &out_buf,
+                    n,
+                    i,
+                );
+                assert!(ok, "conv_step_strided_into refused owner {i}");
+                let xi = x_all.clone().slice([i..i + 1, 0..c]);
+                let ri = with_res.then(|| r_all.clone().slice([i..i + 1, 0..c]));
+                ref_rows.push(conv_step_add(&mut h_ref[i], xi, &w_conv, scale, ri).unwrap());
+                assert_eq!(
+                    max_diff(&to_vec(h_grp[i].clone()), &to_vec(h_ref[i].clone())),
+                    0.0,
+                    "conv_step_strided_into hist mismatch owner {i}"
+                );
+            }
+            let got = to_vec(tensor_of(client.clone(), dev.clone(), out_buf, n, c));
+            let expected = to_vec(Tensor::cat(ref_rows, 0));
+            assert!(
+                max_abs(&expected) > 1e-2,
+                "degenerate conv_step_strided_into"
+            );
+            assert_eq!(
+                max_diff(&got, &expected),
+                0.0,
+                "conv_step_strided_into output mismatch (with_res={with_res})"
+            );
+        }
+
+        // 2. conv_step_into_kv_bf16_rows (both L2-clip K and unit-RMS V) with non-zero src_off.
+        let stride = kv_dim + 64;
+        let src_off = 32usize;
+        let src_all =
+            Tensor::<Bk, 2>::from_data(TensorData::new(seq(n * stride, 20), [n, stride]), &dev);
+        let w_kv = Tensor::<Bk, 2>::from_data(
+            TensorData::new(seq(kv_dim * kernel, 21), [kv_dim, kernel]),
+            &dev,
+        );
+        for is_l2 in [true, false] {
+            let param = if is_l2 { 1.5f32 } else { 1e-6f32 };
+            for i in 0..n {
+                let cap = 16usize;
+                let kv_off = i * 3 + 1;
+                let mut h_grp = Tensor::<Bk, 2>::from_data(
+                    TensorData::new(seq(keep * kv_dim, 30 + i), [keep, kv_dim]),
+                    &dev,
+                );
+                let mut h_ref = h_grp.clone();
+                let seg_grp = client.empty(cap * kv_dim * 2);
+                let seg_ref = client.empty(cap * kv_dim * 2);
+                assert!(conv_step_into_kv_bf16_rows(
+                    &mut h_grp, &src_all, i, 1, src_off, &w_kv, &seg_grp, cap, kv_off, scale,
+                    param, kvh, hd, is_l2,
+                ));
+                let row_slice = src_all.clone().slice([i..i + 1, 0..stride]);
+                assert!(conv_step_into_kv_bf16(
+                    &mut h_ref, &row_slice, src_off, &w_kv, &seg_ref, cap, kv_off, scale, param,
+                    kvh, hd, is_l2,
+                ));
+                let got_row = to_vec(
+                    tensor_of_dt(
+                        client.clone(),
+                        dev.clone(),
+                        seg_grp,
+                        cap,
+                        kv_dim,
+                        DType::BF16,
+                    )
+                    .slice([kv_off..kv_off + 1, 0..kv_dim])
+                    .cast(DType::F32),
+                );
+                let ref_row = to_vec(
+                    tensor_of_dt(
+                        client.clone(),
+                        dev.clone(),
+                        seg_ref,
+                        cap,
+                        kv_dim,
+                        DType::BF16,
+                    )
+                    .slice([kv_off..kv_off + 1, 0..kv_dim])
+                    .cast(DType::F32),
+                );
+                assert!(
+                    max_abs(&ref_row) > 1e-2,
+                    "degenerate conv_step_into_kv_bf16_rows"
+                );
+                assert_eq!(
+                    max_diff(&got_row, &ref_row),
+                    0.0,
+                    "conv_step_into_kv_bf16_rows mismatch owner {i} is_l2={is_l2}"
+                );
+                assert_eq!(max_diff(&to_vec(h_grp), &to_vec(h_ref)), 0.0);
+            }
+        }
+
+        // 3. dyn_conv_step_into_kv_bf16_rows (both L2-clip K and unit-RMS V).
+        let dyn_stride = kv_dim + kvh * kernel;
+        let dyn_src = Tensor::<Bk, 2>::from_data(
+            TensorData::new(seq(n * dyn_stride, 40), [n, dyn_stride]),
+            &dev,
+        );
+        let stat = Tensor::<Bk, 2>::from_data(
+            TensorData::new(seq(kernel * kv_dim, 41), [kernel, kv_dim]),
+            &dev,
+        );
+        for is_l2 in [true, false] {
+            let param = if is_l2 { 1.5f32 } else { 1e-6f32 };
+            for i in 0..n {
+                let cap = 16usize;
+                let kv_off = i * 2 + 3;
+                let mut h_grp = Tensor::<Bk, 2>::from_data(
+                    TensorData::new(seq(keep * kv_dim, 50 + i), [keep, kv_dim]),
+                    &dev,
+                );
+                let mut h_ref = h_grp.clone();
+                let seg_grp = client.empty(cap * kv_dim * 2);
+                let seg_ref = client.empty(cap * kv_dim * 2);
+                assert!(dyn_conv_step_into_kv_bf16_rows(
+                    &mut h_grp, &dyn_src, i, 1, kv_dim, &stat, &seg_grp, cap, kv_off, param, kvh,
+                    hd, kernel, is_l2,
+                ));
+                let row_slice = dyn_src.clone().slice([i..i + 1, 0..dyn_stride]);
+                assert!(dyn_conv_step_into_kv_bf16(
+                    &mut h_ref, &row_slice, kv_dim, &stat, &seg_ref, cap, kv_off, param, kvh, hd,
+                    kernel, is_l2,
+                ));
+                let got_row = to_vec(
+                    tensor_of_dt(
+                        client.clone(),
+                        dev.clone(),
+                        seg_grp,
+                        cap,
+                        kv_dim,
+                        DType::BF16,
+                    )
+                    .slice([kv_off..kv_off + 1, 0..kv_dim])
+                    .cast(DType::F32),
+                );
+                let ref_row = to_vec(
+                    tensor_of_dt(
+                        client.clone(),
+                        dev.clone(),
+                        seg_ref,
+                        cap,
+                        kv_dim,
+                        DType::BF16,
+                    )
+                    .slice([kv_off..kv_off + 1, 0..kv_dim])
+                    .cast(DType::F32),
+                );
+                assert!(
+                    max_abs(&ref_row) > 1e-2,
+                    "degenerate dyn_conv_step_into_kv_bf16_rows"
+                );
+                assert_eq!(
+                    max_diff(&got_row, &ref_row),
+                    0.0,
+                    "dyn_conv_step_into_kv_bf16_rows mismatch owner {i} is_l2={is_l2}"
+                );
+                assert_eq!(max_diff(&to_vec(h_grp), &to_vec(h_ref)), 0.0);
+            }
+        }
+
+        // 4. attn_qrs_prep_with_pos with heterogeneous DeviceBuf positions + log_scale.
+        let rel_off = 2 * q_dim;
+        let sink_off = rel_off + rel_dim;
+        let p_stride = sink_off + heads;
+        let packed =
+            Tensor::<Bk, 2>::from_data(TensorData::new(seq(n * p_stride, 60), [n, p_stride]), &dev);
+        let q_scale =
+            Tensor::<Bk, 3>::from_data(TensorData::new(seq(heads * hd, 61), [1, heads, hd]), &dev);
+        let rel_scale = Tensor::<Bk, 3>::from_data(
+            TensorData::new(seq(heads * d_rel, 62), [1, heads, d_rel]),
+            &dev,
+        );
+        let positions: [u32; 4] = [0, 17, 512, 4099];
+        let pos_h = client.create_from_slice(u32::as_bytes(&positions));
+        let log_scale = Some((0.25f32, 64.0f32));
+        let (q_grp, rel_grp_h, rel_pad_grp, s_grp) = attn_qrs_prep_with_pos(
+            &packed,
+            &q_scale,
+            &rel_scale,
+            rel_off,
+            sink_off,
+            heads,
+            hd,
+            d_rel,
+            d_rel,
+            2.0,
+            2.0,
+            RowPos::DeviceBuf(&pos_h),
+            log_scale,
+            false,
+        );
+        let rel_grp = to_vec(
+            tensor_of_dt(
+                client.clone(),
+                dev.clone(),
+                rel_grp_h,
+                rel_pad_grp,
+                d_rel,
+                DType::BF16,
+            )
+            .slice([0..n * heads, 0..d_rel])
+            .cast(DType::F32),
+        );
+        let q_grp_v = to_vec(q_grp.reshape([n, heads * hd]));
+        let s_grp_v = to_vec(s_grp);
+        for (i, &pos) in positions.iter().enumerate() {
+            let row = packed.clone().slice([i..i + 1, 0..p_stride]);
+            let (qr, rrh, rpr, sr) = attn_qrs_prep(
+                &row,
+                &q_scale,
+                &rel_scale,
+                rel_off,
+                sink_off,
+                heads,
+                hd,
+                d_rel,
+                d_rel,
+                2.0,
+                2.0,
+                pos as usize,
+                log_scale,
+                false,
+            );
+            let qrv = to_vec(qr.reshape([1, heads * hd]));
+            let rrv = to_vec(
+                tensor_of_dt(client.clone(), dev.clone(), rrh, rpr, d_rel, DType::BF16)
+                    .slice([0..heads, 0..d_rel])
+                    .cast(DType::F32),
+            );
+            let srv = to_vec(sr);
+            assert!(max_abs(&qrv) > 1e-2 && max_abs(&rrv) > 1e-2);
+            assert_eq!(
+                max_diff(&q_grp_v[i * q_dim..(i + 1) * q_dim], &qrv),
+                0.0,
+                "attn_qrs_prep_with_pos Q mismatch owner {i} pos {pos}"
+            );
+            assert_eq!(
+                max_diff(&rel_grp[i * rel_dim..(i + 1) * rel_dim], &rrv),
+                0.0,
+                "attn_qrs_prep_with_pos rel mismatch owner {i} pos {pos}"
+            );
+            assert_eq!(
+                max_diff(&s_grp_v[i * heads..(i + 1) * heads], &srv),
+                0.0,
+                "attn_qrs_prep_with_pos sinks mismatch owner {i} pos {pos}"
             );
         }
     }

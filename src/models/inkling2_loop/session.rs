@@ -752,7 +752,13 @@ impl MiniModel {
         }
         prof::at(usize::MAX, 0);
         // The head needs only the requested trailing rows unless taps are requested.
-        let tail = |v: Tensor<Bk, 2>| v.slice([n - rows..n, 0..h]);
+        let tail = |v: Tensor<Bk, 2>| {
+            if rows == n {
+                v
+            } else {
+                v.slice([n - rows..n, 0..h])
+            }
+        };
         let logits = match taps {
             None => self
                 .head
