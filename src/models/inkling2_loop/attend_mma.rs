@@ -48,6 +48,7 @@
 //! accumulator is f32, and the denominator is the unrounded softmax's.
 
 use cubecl::{
+    e4m3,
     ir::{FastMath, MatrixIdent},
     prelude::barrier::{Barrier, copy_async_checked},
     prelude::*,
@@ -55,7 +56,12 @@ use cubecl::{
 };
 use half::bf16;
 
-use crate::models::inkling::flash::{self, KeyRun, NEG_INF, PLANE};
+use crate::models::inkling::flash::{self, KeyRun, KvElem, NEG_INF, PLANE};
+use crate::models::inkling::fp4quant::e2m1_bits;
+
+const KV_BF16: u32 = 0;
+const KV_FP8: u32 = 1;
+const KV_NVFP4: u32 = 2;
 
 /// Keys per staged tile.
 const NK: usize = 32;
@@ -223,6 +229,119 @@ fn copy_tile_kv_async(
                         &mut sv.slice_mut(dst, dst + 1usize),
                         8u32,
                     );
+                }
+            }
+        }
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn load_tile_kv_fp8(
+    ks: &Sequence<Array<Vector<e4m3, Const<8>>>>,
+    vs: &Sequence<Array<Vector<e4m3, Const<8>>>>,
+    sk: &mut SharedMemory<Vector<bf16, Const<8>>>,
+    sv: &mut SharedMemory<Vector<bf16, Const<8>>>,
+    r: u32,
+    tile_t: u32,
+    s_hi: u32,
+    kvh: usize,
+    u: usize,
+    stage_base: usize,
+    #[comptime] units: usize,
+    #[comptime] kv_row_v8: usize,
+    #[comptime] head_v8: usize,
+    #[comptime] stride_v8: usize,
+) {
+    let tile_v8_active = comptime!(NK * head_v8);
+    let rounds = comptime!(tile_v8_active.div_ceil(units));
+    #[unroll]
+    for rr in 0..ks.len() {
+        if r == rr as u32 {
+            let k = ks.index(rr);
+            let v = vs.index(rr);
+            #[unroll]
+            for rd in 0..rounds {
+                let i = rd * units + u;
+                if i < tile_v8_active {
+                    let j = i / head_v8;
+                    let d8 = i % head_v8;
+                    let key = tile_t + j as u32;
+                    let dst = stage_base + j * stride_v8 + d8;
+                    if key < s_hi {
+                        let src = key as usize * kv_row_v8 + kvh * head_v8 + d8;
+                        sk[dst] = Vector::<bf16, Const<8>>::cast_from(
+                            Vector::<f32, Const<8>>::cast_from(k[src]),
+                        );
+                        sv[dst] = Vector::<bf16, Const<8>>::cast_from(
+                            Vector::<f32, Const<8>>::cast_from(v[src]),
+                        );
+                    } else {
+                        sk[dst] = Vector::<bf16, Const<8>>::cast_from(0.0f32);
+                        sv[dst] = Vector::<bf16, Const<8>>::cast_from(0.0f32);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cube]
+fn unpack_nvfp4_bf16_v8(word: u32, scale: f32) -> Vector<bf16, Const<8>> {
+    let mut out = Vector::<bf16, Const<8>>::empty();
+    #[unroll]
+    for i in 0..8usize {
+        out[i] = bf16::cast_from(e2m1_bits((word >> ((i * 4) as u32)) & 15u32) * scale);
+    }
+    out
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn load_tile_kv_nvfp4(
+    ks: &Sequence<Array<u32>>,
+    vs: &Sequence<Array<u32>>,
+    ks_sc: &Sequence<Array<e4m3>>,
+    vs_sc: &Sequence<Array<e4m3>>,
+    sk: &mut SharedMemory<Vector<bf16, Const<8>>>,
+    sv: &mut SharedMemory<Vector<bf16, Const<8>>>,
+    r: u32,
+    tile_t: u32,
+    s_hi: u32,
+    kvh: usize,
+    u: usize,
+    stage_base: usize,
+    #[comptime] units: usize,
+    #[comptime] kv_row_v8: usize,
+    #[comptime] head_v8: usize,
+    #[comptime] stride_v8: usize,
+) {
+    let tile_v8_active = comptime!(NK * head_v8);
+    let rounds = comptime!(tile_v8_active.div_ceil(units));
+    #[unroll]
+    for rr in 0..ks.len() {
+        if r == rr as u32 {
+            let k = ks.index(rr);
+            let v = vs.index(rr);
+            let ksc = ks_sc.index(rr);
+            let vsc = vs_sc.index(rr);
+            #[unroll]
+            for rd in 0..rounds {
+                let i = rd * units + u;
+                if i < tile_v8_active {
+                    let j = i / head_v8;
+                    let d8 = i % head_v8;
+                    let key = tile_t + j as u32;
+                    let dst = stage_base + j * stride_v8 + d8;
+                    if key < s_hi {
+                        let src = key as usize * kv_row_v8 + kvh * head_v8 + d8;
+                        let s_src = src / 2usize;
+                        sk[dst] = unpack_nvfp4_bf16_v8(k[src], f32::cast_from(ksc[s_src]));
+                        sv[dst] = unpack_nvfp4_bf16_v8(v[src], f32::cast_from(vsc[s_src]));
+                    } else {
+                        sk[dst] = Vector::<bf16, Const<8>>::cast_from(0.0f32);
+                        sv[dst] = Vector::<bf16, Const<8>>::cast_from(0.0f32);
+                    }
                 }
             }
         }
@@ -457,6 +576,12 @@ fn attend_mma_kernel<N: Size, G: Float>(
     q: &Array<Vector<bf16, N>>,
     ks: &Sequence<Array<Vector<bf16, Const<8>>>>,
     vs: &Sequence<Array<Vector<bf16, Const<8>>>>,
+    ks_fp8: &Sequence<Array<Vector<e4m3, Const<8>>>>,
+    vs_fp8: &Sequence<Array<Vector<e4m3, Const<8>>>>,
+    ks_fp4: &Sequence<Array<u32>>,
+    vs_fp4: &Sequence<Array<u32>>,
+    ks_sc: &Sequence<Array<e4m3>>,
+    vs_sc: &Sequence<Array<e4m3>>,
     k0s: &Sequence<u32>,
     khis: &Sequence<u32>,
     rel_state: &Array<Vector<bf16, N>>,
@@ -482,6 +607,7 @@ fn attend_mma_kernel<N: Size, G: Float>(
     #[comptime] kv_heads: usize,
     #[comptime] head_dim: usize,
     #[comptime] d_rel_pad: usize,
+    #[comptime] kv_mode: u32,
 ) {
     let def = cmma::MmaDefinition::<bf16, bf16, f32>::new(16usize, 8usize, 16usize);
     // Created in the entry block so CubeCL places the mbarrier at shared
@@ -489,12 +615,13 @@ fn attend_mma_kernel<N: Size, G: Float>(
     let barrier = Barrier::shared(CUBE_DIM, UNIT_POS == 0);
     let stride_v8 = comptime!(row_v8(head_dim));
     let tile_v8 = comptime!(NK * stride_v8);
+    let stages = comptime!(if kv_mode == KV_BF16 { STAGES } else { 1usize });
     let mut sk = SharedMemory::<Vector<bf16, Const<8>>>::new_aligned(
-        comptime!(STAGES * NK * stride_v8),
+        comptime!(stages * NK * stride_v8),
         16usize,
     );
     let mut sv = SharedMemory::<Vector<bf16, Const<8>>>::new_aligned(
-        comptime!(STAGES * NK * stride_v8),
+        comptime!(stages * NK * stride_v8),
         16usize,
     );
 
@@ -548,7 +675,7 @@ fn attend_mma_kernel<N: Size, G: Float>(
     // Check whether any run in this batch has visible keys for this (qt, sp).
     let mut any_work = false;
     #[unroll]
-    for rr in 0..ks.len() {
+    for rr in 0..k0s.len() {
         if (rr as u32) < n_runs {
             let k0 = *k0s.index(rr);
             let khi = *khis.index(rr);
@@ -628,7 +755,7 @@ fn attend_mma_kernel<N: Size, G: Float>(
                 let mut k0 = 0u32;
                 let mut khi = 0u32;
                 #[unroll]
-                for rr in 0..ks.len() {
+                for rr in 0..k0s.len() {
                     if r == rr as u32 {
                         k0 = *k0s.index(rr);
                         khi = *khis.index(rr);
@@ -636,54 +763,71 @@ fn attend_mma_kernel<N: Size, G: Float>(
                 }
                 let (s_lo, s_hi) = run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp);
                 if s_lo < s_hi {
-                    let first_stage = (bphase & 1u32) as usize;
-                    copy_tile_kv_async(
-                        ks,
-                        vs,
-                        &mut sk,
-                        &mut sv,
-                        r,
-                        s_lo,
-                        s_hi,
-                        kvh,
-                        u,
-                        first_stage * tile_v8,
-                        units,
-                        kv_row_v8,
-                        head_v8,
-                        stride_v8,
-                    );
-                    barrier.commit_copy_async();
-                    barrier.arrive();
+                    if comptime!(kv_mode == KV_BF16) {
+                        let first_stage = (bphase & 1u32) as usize;
+                        copy_tile_kv_async(
+                            ks,
+                            vs,
+                            &mut sk,
+                            &mut sv,
+                            r,
+                            s_lo,
+                            s_hi,
+                            kvh,
+                            u,
+                            first_stage * tile_v8,
+                            units,
+                            kv_row_v8,
+                            head_v8,
+                            stride_v8,
+                        );
+                        barrier.commit_copy_async();
+                        barrier.arrive();
+                    }
 
                     let mut t = s_lo;
                     while t < s_hi {
-                        let stage = (bphase & 1u32) as usize;
-                        let stage_base = stage * tile_v8;
-                        barrier.wait_parity(bphase & 1u32);
-                        bphase += 1u32;
-
+                        let mut stage_base = 0usize;
                         let next = t + comptime!(NK as u32);
-                        if next < s_hi {
-                            let next_stage = (bphase & 1u32) as usize;
-                            copy_tile_kv_async(
-                                ks,
-                                vs,
-                                &mut sk,
-                                &mut sv,
-                                r,
-                                next,
-                                s_hi,
-                                kvh,
-                                u,
-                                next_stage * tile_v8,
-                                units,
-                                kv_row_v8,
-                                head_v8,
-                                stride_v8,
+                        if comptime!(kv_mode == KV_BF16) {
+                            let stage = (bphase & 1u32) as usize;
+                            stage_base = stage * tile_v8;
+                            barrier.wait_parity(bphase & 1u32);
+                            bphase += 1u32;
+
+                            if next < s_hi {
+                                let next_stage = (bphase & 1u32) as usize;
+                                copy_tile_kv_async(
+                                    ks,
+                                    vs,
+                                    &mut sk,
+                                    &mut sv,
+                                    r,
+                                    next,
+                                    s_hi,
+                                    kvh,
+                                    u,
+                                    next_stage * tile_v8,
+                                    units,
+                                    kv_row_v8,
+                                    head_v8,
+                                    stride_v8,
+                                );
+                            }
+                            barrier.commit_copy_async();
+                        } else if comptime!(kv_mode == KV_FP8) {
+                            load_tile_kv_fp8(
+                                ks_fp8, vs_fp8, &mut sk, &mut sv, r, t, s_hi, kvh, u, 0usize,
+                                units, kv_row_v8, head_v8, stride_v8,
                             );
+                            sync_cube();
+                        } else {
+                            load_tile_kv_nvfp4(
+                                ks_fp4, vs_fp4, ks_sc, vs_sc, &mut sk, &mut sv, r, t, s_hi, kvh, u,
+                                0usize, units, kv_row_v8, head_v8, stride_v8,
+                            );
+                            sync_cube();
                         }
-                        barrier.commit_copy_async();
 
                         // --- S = Q K^T via ldmatrix.x4 -----------------------
                         #[unroll]
@@ -967,12 +1111,18 @@ fn attend_mma_kernel<N: Size, G: Float>(
                                 }
                             }
                         }
-                        barrier.arrive();
+                        if comptime!(kv_mode == KV_BF16) {
+                            barrier.arrive();
+                        } else {
+                            sync_cube();
+                        }
 
                         t = next;
                     }
-                    barrier.wait_parity(bphase & 1u32);
-                    bphase += 1u32;
+                    if comptime!(kv_mode == KV_BF16) {
+                        barrier.wait_parity(bphase & 1u32);
+                        bphase += 1u32;
+                    }
                 }
                 r += 1u32;
             }
@@ -1127,10 +1277,11 @@ pub fn attend_mma_launch<R: Runtime>(
     window: Option<usize>,
     scaling: f32,
 ) -> Handle {
-    attend_mma_launch_with(
+    attend_mma_launch_kv(
         client,
         q,
         runs,
+        KvElem::Bf16,
         rel_state,
         rel_w,
         rel_w_rows,
@@ -1144,10 +1295,57 @@ pub fn attend_mma_launch<R: Runtime>(
         eff,
         window,
         scaling,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attend_mma_launch_kv<R: Runtime>(
+    client: &ComputeClient<R>,
+    q: &Handle,
+    runs: &[KeyRun<'_>],
+    kv: KvElem,
+    rel_state: &Handle,
+    rel_w: &Handle,
+    rel_w_rows: usize,
+    d_rel_pad: usize,
+    sinks: &Handle,
+    nq: usize,
+    q0: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    eff: usize,
+    window: Option<usize>,
+    scaling: f32,
+) -> Handle {
+    let dummy_gate = client.empty(8);
+    attend_mma_launch_inner::<R, f32>(
+        client,
+        q,
+        runs,
+        kv,
+        rel_state,
+        rel_w,
+        rel_w_rows,
+        d_rel_pad,
+        sinks,
+        None,
+        &dummy_gate,
+        0,
+        0,
+        nq,
+        q0,
+        heads,
+        kv_heads,
+        head_dim,
+        eff,
+        window,
+        scaling,
         TARGET_MMA_CUBES,
         MIN_MMA_KEYS_PER_SPLIT,
         MAX_SPLIT_SCRATCH_BYTES,
     )
+    .expect_f32()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1177,6 +1375,7 @@ pub(crate) fn attend_mma_launch_with<R: Runtime>(
         client,
         q,
         runs,
+        KvElem::Bf16,
         rel_state,
         rel_w,
         rel_w_rows,
@@ -1218,7 +1417,7 @@ impl GatedMmaOut {
     }
 }
 
-/// Like [`attend_mma_launch`], but when `slots == 1` fuses
+/// Like [`attend_mma_launch_kv`], but when `slots == 1` fuses
 /// `bf16(o * sigmoid(gate))` directly into the finalizing attention epilogue,
 /// skipping both the F32 `o` output buffer and `gated_sigmoid_to_bf16`.
 #[allow(clippy::too_many_arguments)]
@@ -1226,6 +1425,7 @@ pub(crate) fn attend_mma_launch_gated_bf16<R: Runtime, G: Float + CubeElement>(
     client: &ComputeClient<R>,
     q: &Handle,
     runs: &[KeyRun<'_>],
+    kv: KvElem,
     rel_state: &Handle,
     rel_w: &Handle,
     rel_w_rows: usize,
@@ -1252,6 +1452,7 @@ pub(crate) fn attend_mma_launch_gated_bf16<R: Runtime, G: Float + CubeElement>(
         client,
         q,
         runs,
+        kv,
         rel_state,
         rel_w,
         rel_w_rows,
@@ -1280,6 +1481,7 @@ fn attend_mma_launch_inner<R: Runtime, G: Float + CubeElement>(
     client: &ComputeClient<R>,
     q: &Handle,
     runs: &[KeyRun<'_>],
+    kv: KvElem,
     rel_state: &Handle,
     rel_w: &Handle,
     rel_w_rows: usize,
@@ -1383,30 +1585,62 @@ fn attend_mma_launch_inner<R: Runtime, G: Float + CubeElement>(
     let dim = CubeDim::new_1d((heads / kv_heads * QB) as u32 * PLANE);
     let count = CubeCount::Static(q_tiles as u32, kv_heads as u32, slots as u32);
 
+    let kv_mode = match kv {
+        KvElem::Bf16 => KV_BF16,
+        KvElem::Fp8E4m3 => KV_FP8,
+        KvElem::Nvfp4 => KV_NVFP4,
+        KvElem::F32 => panic!("attend_mma does not accept F32 KV"),
+    };
+    let packed = kv == KvElem::Nvfp4;
     for (b, batch) in batches.iter().enumerate() {
         let n_runs = batch.len();
         let cap = batch_cap(n_runs);
         let mut ks = SequenceArg::new();
         let mut vs_arg = SequenceArg::new();
+        let mut ks_fp8 = SequenceArg::new();
+        let mut vs_fp8 = SequenceArg::new();
+        let mut ks_fp4 = SequenceArg::new();
+        let mut vs_fp4 = SequenceArg::new();
+        let mut ks_sc = SequenceArg::new();
+        let mut vs_sc = SequenceArg::new();
         let mut k0s = SequenceArg::new();
         let mut khis = SequenceArg::new();
         for idx in 0..cap {
-            if idx < n_runs {
-                let run = batch[idx];
-                let kv_elems = run.rows * kv_heads * head_dim;
-                unsafe {
-                    ks.push(ArrayArg::from_raw_parts(run.k.clone(), kv_elems / 8));
-                    vs_arg.push(ArrayArg::from_raw_parts(run.v.clone(), kv_elems / 8));
+            let run = if idx < n_runs { batch[idx] } else { batch[0] };
+            let kv_elems = run.rows * kv_heads * head_dim;
+            assert!(
+                run.k_scales.is_some() == packed && run.v_scales.is_some() == packed,
+                "attend_mma scale-handle presence must match KvElem::{kv:?}"
+            );
+            unsafe {
+                match kv_mode {
+                    KV_BF16 => {
+                        ks.push(ArrayArg::from_raw_parts(run.k.clone(), kv_elems / 8));
+                        vs_arg.push(ArrayArg::from_raw_parts(run.v.clone(), kv_elems / 8));
+                    }
+                    KV_FP8 => {
+                        ks_fp8.push(ArrayArg::from_raw_parts(run.k.clone(), kv_elems / 8));
+                        vs_fp8.push(ArrayArg::from_raw_parts(run.v.clone(), kv_elems / 8));
+                    }
+                    KV_NVFP4 => {
+                        ks_fp4.push(ArrayArg::from_raw_parts(run.k.clone(), kv_elems / 8));
+                        vs_fp4.push(ArrayArg::from_raw_parts(run.v.clone(), kv_elems / 8));
+                        ks_sc.push(ArrayArg::from_raw_parts(
+                            run.k_scales.unwrap().clone(),
+                            kv_elems / 16,
+                        ));
+                        vs_sc.push(ArrayArg::from_raw_parts(
+                            run.v_scales.unwrap().clone(),
+                            kv_elems / 16,
+                        ));
+                    }
+                    _ => unreachable!(),
                 }
+            }
+            if idx < n_runs {
                 k0s.push(run.base as u32);
                 khis.push(run.hi as u32);
             } else {
-                let pad = batch[0];
-                let kv_elems = pad.rows * kv_heads * head_dim;
-                unsafe {
-                    ks.push(ArrayArg::from_raw_parts(pad.k.clone(), kv_elems / 8));
-                    vs_arg.push(ArrayArg::from_raw_parts(pad.v.clone(), kv_elems / 8));
-                }
                 k0s.push(0u32);
                 khis.push(0u32);
             }
@@ -1423,6 +1657,12 @@ fn attend_mma_launch_inner<R: Runtime, G: Float + CubeElement>(
                 ArrayArg::from_raw_parts(q.clone(), q_elems),
                 ks,
                 vs_arg,
+                ks_fp8,
+                vs_fp8,
+                ks_fp4,
+                vs_fp4,
+                ks_sc,
+                vs_sc,
                 k0s,
                 khis,
                 ArrayArg::from_raw_parts(rel_state.clone(), rel_state_elems),
@@ -1448,6 +1688,7 @@ fn attend_mma_launch_inner<R: Runtime, G: Float + CubeElement>(
                 kv_heads,
                 head_dim,
                 d_rel_pad,
+                kv_mode,
             )
         };
     }

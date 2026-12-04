@@ -56,7 +56,9 @@ use burn::tensor::TensorData;
 use crate::models::inkling::bf16gemm::Bf16W;
 use crate::models::inkling::burn::linear_bf16;
 use crate::models::inkling::seam::{Bk, client_of};
-use crate::models::inkling2_loop::attend::{AttnShape, QUERY_TILE, RelProj, wants_bf16_q};
+use crate::models::inkling2_loop::attend::{
+    AttnShape, KvReserve, QUERY_TILE, RelProj, wants_bf16_q,
+};
 use crate::models::inkling2_loop::config::{AttnKind, Inkling2LoopTextConfig};
 use crate::models::inkling2_loop::layout::{AttnPart, ConvPart, Dtype, LayerPart, Slot, Stream};
 use crate::models::inkling2_loop::messages::DeviceGate;
@@ -481,43 +483,139 @@ impl FullLayer {
         state.for_each(t, |row_off, rows, st| {
             st.note_conv_span(0, &kp, row_off, rows, 0);
             st.note_conv_span(1, &vp, row_off, rows, 0);
-            if let Some((kh, vh, cap, kv_row_off)) = st
+            if let Some(res) = st
                 .kv
-                .try_reserve_single_segment(rows, kv_dim, &client, &dev)
+                .try_reserve_single_segment_any(rows, kv_dim, &client, &dev)
             {
-                let ok_k = rows::dyn_conv_step_into_kv_bf16_rows(
-                    &mut st.conv[0],
-                    &kp,
-                    row_off,
-                    rows,
-                    kv_dim,
-                    &self.k_static,
-                    &kh,
-                    cap,
-                    kv_row_off,
-                    d.qk_clip,
-                    kvh,
-                    hd,
-                    d.kernel,
-                    true,
-                );
-                let ok_v = rows::dyn_conv_step_into_kv_bf16_rows(
-                    &mut st.conv[1],
-                    &vp,
-                    row_off,
-                    rows,
-                    kv_dim,
-                    &self.v_static,
-                    &vh,
-                    cap,
-                    kv_row_off,
-                    d.eps as f32,
-                    kvh,
-                    hd,
-                    d.kernel,
-                    false,
-                );
-                assert!(ok_k && ok_v, "full dyn_conv_step_into_kv_bf16_rows refused");
+                match res {
+                    KvReserve::Bf16 {
+                        k: kh,
+                        v: vh,
+                        cap,
+                        row_off: kv_row_off,
+                    } => {
+                        let ok_k = rows::dyn_conv_step_into_kv_bf16_rows(
+                            &mut st.conv[0],
+                            &kp,
+                            row_off,
+                            rows,
+                            kv_dim,
+                            &self.k_static,
+                            &kh,
+                            cap,
+                            kv_row_off,
+                            d.qk_clip,
+                            kvh,
+                            hd,
+                            d.kernel,
+                            true,
+                        );
+                        let ok_v = rows::dyn_conv_step_into_kv_bf16_rows(
+                            &mut st.conv[1],
+                            &vp,
+                            row_off,
+                            rows,
+                            kv_dim,
+                            &self.v_static,
+                            &vh,
+                            cap,
+                            kv_row_off,
+                            d.eps as f32,
+                            kvh,
+                            hd,
+                            d.kernel,
+                            false,
+                        );
+                        assert!(ok_k && ok_v, "full dyn_conv_step_into_kv_bf16_rows refused");
+                    }
+                    KvReserve::Fp8E4m3 {
+                        k: kh,
+                        v: vh,
+                        cap,
+                        row_off: kv_row_off,
+                    } => {
+                        let ok_k = rows::dyn_conv_step_into_kv_fp8_rows(
+                            &mut st.conv[0],
+                            &kp,
+                            row_off,
+                            rows,
+                            kv_dim,
+                            &self.k_static,
+                            &kh,
+                            cap,
+                            kv_row_off,
+                            d.qk_clip,
+                            kvh,
+                            hd,
+                            d.kernel,
+                            true,
+                        );
+                        let ok_v = rows::dyn_conv_step_into_kv_fp8_rows(
+                            &mut st.conv[1],
+                            &vp,
+                            row_off,
+                            rows,
+                            kv_dim,
+                            &self.v_static,
+                            &vh,
+                            cap,
+                            kv_row_off,
+                            d.eps as f32,
+                            kvh,
+                            hd,
+                            d.kernel,
+                            false,
+                        );
+                        assert!(ok_k && ok_v, "full dyn_conv_step_into_kv_fp8_rows refused");
+                    }
+                    KvReserve::Nvfp4 {
+                        k_codes,
+                        k_scales,
+                        v_codes,
+                        v_scales,
+                        cap,
+                        row_off: kv_row_off,
+                    } => {
+                        let ok_k = rows::dyn_conv_step_into_kv_nvfp4_rows(
+                            &mut st.conv[0],
+                            &kp,
+                            row_off,
+                            rows,
+                            kv_dim,
+                            &self.k_static,
+                            &k_codes,
+                            &k_scales,
+                            cap,
+                            kv_row_off,
+                            d.qk_clip,
+                            kvh,
+                            hd,
+                            d.kernel,
+                            true,
+                        );
+                        let ok_v = rows::dyn_conv_step_into_kv_nvfp4_rows(
+                            &mut st.conv[1],
+                            &vp,
+                            row_off,
+                            rows,
+                            kv_dim,
+                            &self.v_static,
+                            &v_codes,
+                            &v_scales,
+                            cap,
+                            kv_row_off,
+                            d.eps as f32,
+                            kvh,
+                            hd,
+                            d.kernel,
+                            false,
+                        );
+                        assert!(
+                            ok_k && ok_v,
+                            "full dyn_conv_step_into_kv_nvfp4_rows refused"
+                        );
+                    }
+                }
             } else {
                 let dyn_n = kvh * d.kernel;
                 let k = if row_off == 0 && rows == t {

@@ -95,6 +95,7 @@ use crate::models::inkling::bf16gemm::Bf16W;
 use crate::models::inkling::burn::{linear_bf16, rms_norm};
 use crate::models::inkling::seam::Bk;
 use crate::models::inkling::seam::client_of;
+use crate::models::inkling2_loop::attend::KvFormat;
 use crate::models::inkling2_loop::config::{AttnKind, Inkling2LoopConfig, Inkling2LoopTextConfig};
 use crate::models::inkling2_loop::full::FullLayer;
 use crate::models::inkling2_loop::head::{self, Head};
@@ -168,10 +169,12 @@ impl Outer {
         }
     }
 
-    fn new_state(&self, dev: &Dev, fault: &FaultCell) -> State {
+    fn new_state(&self, dev: &Dev, fault: &FaultCell, global_kv_format: KvFormat) -> State {
         match self {
             Outer::Sliding(l) => State::sharing_fault(&l.dims, dev, fault),
-            Outer::Full(l) => State::sharing_fault(&l.dims, dev, fault),
+            Outer::Full(l) => {
+                State::sharing_fault_with_kv_format(&l.dims, dev, fault, global_kv_format)
+            }
         }
     }
 
@@ -556,20 +559,24 @@ impl MiniModel {
     }
 
     /// Fresh caches for one sequence: every visit's state, and the one router
-    /// fault cell all of them write.
-    fn fresh(&self) -> Caches {
+    /// fault cell all of them write, with global visits using `global_kv_format`.
+    fn fresh_with_global_kv_format(&self, global_kv_format: KvFormat) -> Caches {
         let fault = fault_cell(&self.dev);
         Caches {
             pre: self
                 .pre
                 .iter()
-                .map(|l| l.new_state(&self.dev, &fault))
+                .map(|l| l.new_state(&self.dev, &fault, global_kv_format))
                 .collect(),
-            core: self.core.new_state_sharing_fault(&self.dev, &fault),
+            core: self.core.new_state_sharing_fault_with_kv_format(
+                &self.dev,
+                &fault,
+                global_kv_format,
+            ),
             post: self
                 .post
                 .iter()
-                .map(|l| l.new_state(&self.dev, &fault))
+                .map(|l| l.new_state(&self.dev, &fault, global_kv_format))
                 .collect(),
             fault,
             #[cfg(test)]
@@ -973,6 +980,7 @@ impl VisitDigest {
 pub struct MiniSession {
     model: Arc<MiniModel>,
     caches: Caches,
+    global_kv_format: KvFormat,
     position: usize,
     poisoned: bool,
     /// Tokens of the last call that [`MiniSession::retract`] may still take back.
@@ -980,16 +988,76 @@ pub struct MiniSession {
 }
 
 impl MiniSession {
-    /// A fresh sequence at position 0 against `model`'s warm weights.
+    /// A fresh sequence at position 0 against `model`'s warm weights, using
+    /// BF16 global KV caches by default.
     pub fn new(model: Arc<MiniModel>) -> MiniSession {
-        let caches = model.fresh();
+        Self::with_global_kv_format(model, KvFormat::Bf16)
+    }
+
+    /// A fresh sequence at position 0 against `model`'s warm weights, storing
+    /// global (full-attention) KV cache segments in `format` while keeping
+    /// sliding-window KV caches in BF16.
+    pub fn with_global_kv_format(model: Arc<MiniModel>, format: KvFormat) -> MiniSession {
+        let caches = model.fresh_with_global_kv_format(format);
         MiniSession {
             model,
             caches,
+            global_kv_format: format,
             position: 0,
             poisoned: false,
             open: 0,
         }
+    }
+
+    /// Storage format configured for this session's global (full-attention) KV caches.
+    pub fn global_kv_format(&self) -> KvFormat {
+        self.global_kv_format
+    }
+
+    /// Bytes currently allocated on the device by all global (full-attention)
+    /// visits' KV cache segments in this session.
+    pub fn global_kv_bytes(&self) -> usize {
+        let pre: usize = self
+            .model
+            .pre
+            .iter()
+            .zip(&self.caches.pre)
+            .filter(|(l, _)| matches!(l, Outer::Full(_)))
+            .map(|(_, st)| st.kv.allocated_bytes())
+            .sum();
+        let core = self.model.core.global_kv_bytes(&self.caches.core);
+        let post: usize = self
+            .model
+            .post
+            .iter()
+            .zip(&self.caches.post)
+            .filter(|(l, _)| matches!(l, Outer::Full(_)))
+            .map(|(_, st)| st.kv.allocated_bytes())
+            .sum();
+        pre + core + post
+    }
+
+    /// Bytes currently allocated on the device by all sliding-window visits' KV
+    /// cache segments in this session.
+    pub fn sliding_kv_bytes(&self) -> usize {
+        let pre: usize = self
+            .model
+            .pre
+            .iter()
+            .zip(&self.caches.pre)
+            .filter(|(l, _)| matches!(l, Outer::Sliding(_)))
+            .map(|(_, st)| st.kv.allocated_bytes())
+            .sum();
+        let core = self.model.core.sliding_kv_bytes(&self.caches.core);
+        let post: usize = self
+            .model
+            .post
+            .iter()
+            .zip(&self.caches.post)
+            .filter(|(l, _)| matches!(l, Outer::Sliding(_)))
+            .map(|(_, st)| st.kv.allocated_bytes())
+            .sum();
+        pre + core + post
     }
 
     pub fn model(&self) -> &Arc<MiniModel> {
@@ -1007,9 +1075,12 @@ impl MiniSession {
         self.poisoned
     }
 
-    /// Drop every cache and return to position 0. The weights stay bound.
+    /// Drop every cache and return to position 0. The weights stay bound and
+    /// the configured [`Self::global_kv_format`] is preserved.
     pub fn reset(&mut self) {
-        self.caches = self.model.fresh();
+        self.caches = self
+            .model
+            .fresh_with_global_kv_format(self.global_kv_format);
         self.position = 0;
         self.poisoned = false;
         self.open = 0;

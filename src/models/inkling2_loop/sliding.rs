@@ -73,7 +73,7 @@ use crate::models::inkling::bf16gemm::Bf16W;
 use crate::models::inkling::burn::{linear_bf16, short_conv_window};
 use crate::models::inkling::seam::{Bk, client_of};
 use crate::models::inkling2_loop::attend::{
-    AttnShape, KEY_TILE, Kv, QUERY_TILE, RelProj, wants_bf16_q,
+    AttnShape, KEY_TILE, Kv, KvFormat, QUERY_TILE, RelProj, wants_bf16_q,
 };
 use crate::models::inkling2_loop::config::Inkling2LoopTextConfig;
 use crate::models::inkling2_loop::experts::nvfp4_scale2;
@@ -302,6 +302,16 @@ impl State {
     /// A fresh state writing its router faults into `fault`, a cell shared
     /// with the other visits of one sequence, so the sequence reads one cell.
     pub fn sharing_fault(d: &Dims, dev: &Dev, fault: &FaultCell) -> State {
+        Self::sharing_fault_with_kv_format(d, dev, fault, KvFormat::Bf16)
+    }
+
+    /// [`Self::sharing_fault`], allocating its KV cache segments in `kv_format`.
+    pub fn sharing_fault_with_kv_format(
+        d: &Dims,
+        dev: &Dev,
+        fault: &FaultCell,
+        kv_format: KvFormat,
+    ) -> State {
         assert!(
             fault.device() == dev,
             "state: a fault cell on {:?} for a state on {dev:?}",
@@ -309,7 +319,7 @@ impl State {
         );
         State {
             pos: 0,
-            kv: Kv::new(KEY_TILE),
+            kv: Kv::with_format(KEY_TILE, kv_format),
             conv: Self::zero_conv(d, dev),
             fault: fault.clone(),
             undo: None,

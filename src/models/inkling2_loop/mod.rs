@@ -103,4 +103,6 @@ pub mod vision_input;
 #[cfg(feature = "inkling-cuda")]
 mod visit_rows;
 
+#[cfg(feature = "inkling-cuda")]
+pub use attend::KvFormat;
 pub use config::{Family, Inkling2LoopConfig, family_of, family_of_str};

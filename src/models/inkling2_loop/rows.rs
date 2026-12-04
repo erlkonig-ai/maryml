@@ -17,11 +17,13 @@
 //! the Burn composition.
 
 use burn::tensor::{DType, Tensor};
+use cubecl::e4m3;
 use cubecl::ir::MatrixIdent;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use half::bf16;
 
+use crate::models::inkling::fp4quant::{e2m1_bits, recip_or_zero};
 use crate::models::inkling::seam::{Bk, client_of, handle_of_any, tensor_of, tensor_of_dt};
 
 const PLANE: u32 = 32;
@@ -3394,6 +3396,815 @@ pub fn scale_into_kv_bf16(
             is_l2_clip,
         );
     }
+}
+
+#[cube]
+fn clamp_e4m3(v: f32) -> e4m3 {
+    e4m3::cast_from(max(min(v, 448.0f32), -448.0f32))
+}
+
+/// Exact round-to-nearest-even from `f32` to 4-bit E2M1 code (bits 0..3).
+#[cube]
+fn e2m1_encode_rn(v: f32) -> u32 {
+    let a = Abs::abs(v);
+    let mut c = 0u32;
+    if a > 0.25f32 {
+        c = 1u32;
+    }
+    if a >= 0.75f32 {
+        c = 2u32;
+    }
+    if a > 1.25f32 {
+        c = 3u32;
+    }
+    if a >= 1.75f32 {
+        c = 4u32;
+    }
+    if a > 2.5f32 {
+        c = 5u32;
+    }
+    if a >= 3.5f32 {
+        c = 6u32;
+    }
+    if a > 5.0f32 {
+        c = 7u32;
+    }
+    if v < 0.0f32 {
+        c |= 8u32;
+    }
+    c
+}
+
+/// Warp-uniform Four-Over-Six NVFP4 quantization over two independent 16-lane
+/// half-warps (`l / 16` in `{0, 1}`), `alpha = 1.0`.
+///
+/// Returns `(packed_u32, block_scale_e4m3)` where `packed_u32` holds 8 packed
+/// 4-bit E2M1 codes for each 8-lane quarter-warp (valid on `l & 7 == 0`) and
+/// `block_scale_e4m3` holds the block-16 E4M3 scale (valid on `l & 15 == 0`).
+#[cube]
+fn quantize_halfwarp_nvfp4_46(y: f32, l: u32) -> (u32, e4m3) {
+    let mut amax = Abs::abs(y);
+    amax = max(amax, plane_shuffle_xor(amax, 8u32));
+    amax = max(amax, plane_shuffle_xor(amax, 4u32));
+    amax = max(amax, plane_shuffle_xor(amax, 2u32));
+    amax = max(amax, plane_shuffle_xor(amax, 1u32));
+
+    let s6 = clamp_e4m3(amax / 6.0f32);
+    let a6 = f32::cast_from(s6);
+    let c6 = e2m1_encode_rn(y * recip_or_zero(a6));
+    let mut e6 = Abs::abs(e2m1_bits(c6) * a6 - y);
+    e6 += plane_shuffle_xor(e6, 8u32);
+    e6 += plane_shuffle_xor(e6, 4u32);
+    e6 += plane_shuffle_xor(e6, 2u32);
+    e6 += plane_shuffle_xor(e6, 1u32);
+
+    let s4 = clamp_e4m3(amax / 4.0f32);
+    let a4 = f32::cast_from(s4);
+    let c4 = e2m1_encode_rn(y * recip_or_zero(a4));
+    let mut e4 = Abs::abs(e2m1_bits(c4) * a4 - y);
+    e4 += plane_shuffle_xor(e4, 8u32);
+    e4 += plane_shuffle_xor(e4, 4u32);
+    e4 += plane_shuffle_xor(e4, 2u32);
+    e4 += plane_shuffle_xor(e4, 1u32);
+
+    let mut se = e4m3::cast_from(0.0f32);
+    let mut code = 0u32;
+    if amax > 0.0f32 {
+        se = s6;
+        code = c6;
+        if e4 < e6 {
+            se = s4;
+            code = c4;
+        }
+    }
+
+    let sub8 = l & 7u32;
+    let mut packed = code << (sub8 * 4u32);
+    packed |= plane_shuffle_xor(packed, 1u32);
+    packed |= plane_shuffle_xor(packed, 2u32);
+    packed |= plane_shuffle_xor(packed, 4u32);
+    (packed, se)
+}
+
+/// Fused dynamic short-conv + per-head L2-clip or unit-RMS directly into an
+/// unscaled FP8 E4M3 KV segment at `kv_row_off`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn dyn_conv_step_kv_fp8_kernel(
+    hist: &Array<f32>,
+    src: &Array<f32>,
+    stat: &Array<f32>,
+    kv_out: &mut Array<e4m3>,
+    next: &mut Array<f32>,
+    rows: u32,
+    cells: u32,
+    src_stride: u32,
+    dyn_off: u32,
+    src_row_off: u32,
+    kv_row_off: u32,
+    inv_scale: f32,
+    param: f32,
+    #[comptime] kvh: u32,
+    #[comptime] hd: u32,
+    #[comptime] kernel: u32,
+    #[comptime] is_l2_clip: bool,
+) {
+    let cell = CUBE_POS_X;
+    if cell < cells {
+        let l = UNIT_POS_PLANE;
+        let r = cell / kvh;
+        let h = cell % kvh;
+        let kv_dim = comptime!(kvh * hd);
+        let keep = comptime!(kernel - 1);
+        let steps = comptime!(hd.div_ceil(32));
+        if r < rows {
+            let mut vals = Array::<f32>::new(comptime!(hd.div_ceil(32) as usize));
+            let mut ss = 0.0f32;
+            for s in 0..steps {
+                let j = l + s * 32u32;
+                if j < hd {
+                    let d = h * hd + j;
+                    let xv = src[((src_row_off + r) * src_stride + d) as usize];
+                    let mut acc = 0.0f32;
+                    #[unroll]
+                    for lag in 0..kernel {
+                        let a = r + keep - lag;
+                        let mut v = 0.0f32;
+                        if a < keep {
+                            v = hist[(a * kv_dim + d) as usize];
+                        } else {
+                            v = src[((src_row_off + a - keep) * src_stride + d) as usize];
+                        }
+                        let ws = stat[(lag * kv_dim + d) as usize];
+                        let wd = src[((src_row_off + r) * src_stride + dyn_off + h * kernel + lag)
+                            as usize];
+                        acc = acc + v * ws + v * wd;
+                    }
+                    let y = (acc + xv) * inv_scale;
+                    vals[s as usize] = y;
+                    ss += y * y;
+                }
+            }
+            let total = plane_sum(ss);
+            let mut f = 1.0f32;
+            if comptime!(is_l2_clip) {
+                f = param / (Sqrt::sqrt(total) + 1e-6f32);
+                if f > 1.0f32 {
+                    f = 1.0f32;
+                }
+            } else {
+                f = 1.0f32 / Sqrt::sqrt(total / f32::cast_from(hd) + param);
+            }
+            for s in 0..steps {
+                let j = l + s * 32u32;
+                if j < hd {
+                    let d = h * hd + j;
+                    kv_out[((kv_row_off + r) * kv_dim + d) as usize] =
+                        clamp_e4m3(vals[s as usize] * f);
+                }
+            }
+        }
+        if r < keep {
+            for s in 0..steps {
+                let j = l + s * 32u32;
+                if j < hd {
+                    let d = h * hd + j;
+                    let a = rows + r;
+                    let mut v = 0.0f32;
+                    if a < keep {
+                        v = hist[(a * kv_dim + d) as usize];
+                    } else {
+                        v = src[((src_row_off + a - keep) * src_stride + d) as usize];
+                    }
+                    next[(r * kv_dim + d) as usize] = v;
+                }
+            }
+        }
+    }
+}
+
+/// Fused dynamic short-conv + per-head L2-clip or unit-RMS directly into a
+/// packed NVFP4 KV segment (`codes` `[cap, kv_dim / 8] u32`, `scales` `[cap, kv_dim / 16] e4m3`)
+/// with Four-Over-Six MAE selection (`alpha = 1.0`, requires `hd % 16 == 0`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn dyn_conv_step_kv_nvfp4_kernel(
+    hist: &Array<f32>,
+    src: &Array<f32>,
+    stat: &Array<f32>,
+    kv_codes: &mut Array<u32>,
+    kv_scales: &mut Array<e4m3>,
+    next: &mut Array<f32>,
+    rows: u32,
+    cells: u32,
+    src_stride: u32,
+    dyn_off: u32,
+    src_row_off: u32,
+    kv_row_off: u32,
+    inv_scale: f32,
+    param: f32,
+    #[comptime] kvh: u32,
+    #[comptime] hd: u32,
+    #[comptime] kernel: u32,
+    #[comptime] is_l2_clip: bool,
+) {
+    let cell = CUBE_POS_X;
+    if cell < cells {
+        let l = UNIT_POS_PLANE;
+        let r = cell / kvh;
+        let h = cell % kvh;
+        let kv_dim = comptime!(kvh * hd);
+        let keep = comptime!(kernel - 1);
+        let steps = comptime!(hd.div_ceil(32));
+        if r < rows {
+            let mut vals = Array::<f32>::new(comptime!(hd.div_ceil(32) as usize));
+            let mut ss = 0.0f32;
+            for s in 0..steps {
+                let j = l + s * 32u32;
+                let mut y = 0.0f32;
+                if j < hd {
+                    let d = h * hd + j;
+                    let xv = src[((src_row_off + r) * src_stride + d) as usize];
+                    let mut acc = 0.0f32;
+                    #[unroll]
+                    for lag in 0..kernel {
+                        let a = r + keep - lag;
+                        let mut v = 0.0f32;
+                        if a < keep {
+                            v = hist[(a * kv_dim + d) as usize];
+                        } else {
+                            v = src[((src_row_off + a - keep) * src_stride + d) as usize];
+                        }
+                        let ws = stat[(lag * kv_dim + d) as usize];
+                        let wd = src[((src_row_off + r) * src_stride + dyn_off + h * kernel + lag)
+                            as usize];
+                        acc = acc + v * ws + v * wd;
+                    }
+                    y = (acc + xv) * inv_scale;
+                    ss += y * y;
+                }
+                vals[s as usize] = y;
+            }
+            let total = plane_sum(ss);
+            let mut f = 1.0f32;
+            if comptime!(is_l2_clip) {
+                f = param / (Sqrt::sqrt(total) + 1e-6f32);
+                if f > 1.0f32 {
+                    f = 1.0f32;
+                }
+            } else {
+                f = 1.0f32 / Sqrt::sqrt(total / f32::cast_from(hd) + param);
+            }
+            for s in 0..steps {
+                let j = l + s * 32u32;
+                let y = vals[s as usize] * f;
+                let (packed, se) = quantize_halfwarp_nvfp4_46(y, l);
+                if j < hd {
+                    let elem_idx = (kv_row_off + r) * kv_dim + h * hd + j;
+                    if (l & 7u32) == 0u32 {
+                        kv_codes[(elem_idx / 8u32) as usize] = packed;
+                    }
+                    if (l & 15u32) == 0u32 {
+                        kv_scales[(elem_idx / 16u32) as usize] = se;
+                    }
+                }
+            }
+        }
+        if r < keep {
+            for s in 0..steps {
+                let j = l + s * 32u32;
+                if j < hd {
+                    let d = h * hd + j;
+                    let a = rows + r;
+                    let mut v = 0.0f32;
+                    if a < keep {
+                        v = hist[(a * kv_dim + d) as usize];
+                    } else {
+                        v = src[((src_row_off + a - keep) * src_stride + d) as usize];
+                    }
+                    next[(r * kv_dim + d) as usize] = v;
+                }
+            }
+        }
+    }
+}
+
+/// Per-head L2-clip or unit-RMS writing a slice of `[t, kv_dim]` f32 directly
+/// into an unscaled FP8 E4M3 KV segment at `kv_row_off`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn scale_into_kv_fp8_kernel(
+    x: &Array<f32>,
+    kv_out: &mut Array<e4m3>,
+    cells: u32,
+    src_row_off: u32,
+    kv_row_off: u32,
+    param: f32,
+    #[comptime] kvh: u32,
+    #[comptime] hd: u32,
+    #[comptime] is_l2_clip: bool,
+) {
+    let cell = CUBE_POS_X;
+    if cell < cells {
+        let l = UNIT_POS_PLANE;
+        let r = cell / kvh;
+        let h = cell % kvh;
+        let kv_dim = comptime!(kvh * hd);
+        let steps = comptime!(hd.div_ceil(32));
+        let mut ss = 0.0f32;
+        for s in 0..steps {
+            let j = l + s * 32u32;
+            if j < hd {
+                let v = x[((src_row_off + r) * kv_dim + h * hd + j) as usize];
+                ss += v * v;
+            }
+        }
+        let total = plane_sum(ss);
+        let mut f = 1.0f32;
+        if comptime!(is_l2_clip) {
+            f = param / (Sqrt::sqrt(total) + 1e-6f32);
+            if f > 1.0f32 {
+                f = 1.0f32;
+            }
+        } else {
+            f = 1.0f32 / Sqrt::sqrt(total / f32::cast_from(hd) + param);
+        }
+        for s in 0..steps {
+            let j = l + s * 32u32;
+            if j < hd {
+                let d = h * hd + j;
+                let v = x[((src_row_off + r) * kv_dim + d) as usize];
+                kv_out[((kv_row_off + r) * kv_dim + d) as usize] = clamp_e4m3(v * f);
+            }
+        }
+    }
+}
+
+/// Per-head L2-clip or unit-RMS writing a slice of `[t, kv_dim]` f32 directly
+/// into a packed NVFP4 KV segment at `kv_row_off` (Four-Over-Six, `alpha = 1.0`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn scale_into_kv_nvfp4_kernel(
+    x: &Array<f32>,
+    kv_codes: &mut Array<u32>,
+    kv_scales: &mut Array<e4m3>,
+    cells: u32,
+    src_row_off: u32,
+    kv_row_off: u32,
+    param: f32,
+    #[comptime] kvh: u32,
+    #[comptime] hd: u32,
+    #[comptime] is_l2_clip: bool,
+) {
+    let cell = CUBE_POS_X;
+    if cell < cells {
+        let l = UNIT_POS_PLANE;
+        let r = cell / kvh;
+        let h = cell % kvh;
+        let kv_dim = comptime!(kvh * hd);
+        let steps = comptime!(hd.div_ceil(32));
+        let mut ss = 0.0f32;
+        for s in 0..steps {
+            let j = l + s * 32u32;
+            if j < hd {
+                let v = x[((src_row_off + r) * kv_dim + h * hd + j) as usize];
+                ss += v * v;
+            }
+        }
+        let total = plane_sum(ss);
+        let mut f = 1.0f32;
+        if comptime!(is_l2_clip) {
+            f = param / (Sqrt::sqrt(total) + 1e-6f32);
+            if f > 1.0f32 {
+                f = 1.0f32;
+            }
+        } else {
+            f = 1.0f32 / Sqrt::sqrt(total / f32::cast_from(hd) + param);
+        }
+        for s in 0..steps {
+            let j = l + s * 32u32;
+            let mut y = 0.0f32;
+            if j < hd {
+                y = x[((src_row_off + r) * kv_dim + h * hd + j) as usize] * f;
+            }
+            let (packed, se) = quantize_halfwarp_nvfp4_46(y, l);
+            if j < hd {
+                let elem_idx = (kv_row_off + r) * kv_dim + h * hd + j;
+                if (l & 7u32) == 0u32 {
+                    kv_codes[(elem_idx / 8u32) as usize] = packed;
+                }
+                if (l & 15u32) == 0u32 {
+                    kv_scales[(elem_idx / 16u32) as usize] = se;
+                }
+            }
+        }
+    }
+}
+
+/// Direct f32 -> unscaled FP8 E4M3 quantization into a KV segment slice.
+#[cube(launch_unchecked)]
+fn quantize_into_kv_fp8_kernel(
+    x: &Array<f32>,
+    kv_out: &mut Array<e4m3>,
+    span: u32,
+    src_elem_off: u32,
+    kv_elem_off: u32,
+) {
+    let p = ABSOLUTE_POS as u32;
+    if p < span {
+        kv_out[(kv_elem_off + p) as usize] = clamp_e4m3(x[(src_elem_off + p) as usize]);
+    }
+}
+
+/// Direct f32 -> packed NVFP4 (Four-Over-Six, `alpha = 1.0`) quantization into a
+/// KV segment slice (`cols % 16 == 0`).
+#[cube(launch_unchecked)]
+fn quantize_into_kv_nvfp4_kernel(
+    x: &Array<f32>,
+    kv_codes: &mut Array<u32>,
+    kv_scales: &mut Array<e4m3>,
+    rows: u32,
+    src_row_off: u32,
+    kv_row_off: u32,
+    #[comptime] cols: u32,
+) {
+    let r = CUBE_POS_X;
+    if r < rows {
+        let l = UNIT_POS_PLANE;
+        let steps = comptime!(cols.div_ceil(32));
+        for s in 0..steps {
+            let j = l + s * 32u32;
+            let mut y = 0.0f32;
+            if j < cols {
+                y = x[((src_row_off + r) * cols + j) as usize];
+            }
+            let (packed, se) = quantize_halfwarp_nvfp4_46(y, l);
+            if j < cols {
+                let elem_idx = (kv_row_off + r) * cols + j;
+                if (l & 7u32) == 0u32 {
+                    kv_codes[(elem_idx / 8u32) as usize] = packed;
+                }
+                if (l & 15u32) == 0u32 {
+                    kv_scales[(elem_idx / 16u32) as usize] = se;
+                }
+            }
+        }
+    }
+}
+
+/// Diagnostic dequantization: unscaled FP8 E4M3 `[rows, cols]` -> f32.
+#[cube(launch_unchecked)]
+fn dequant_kv_fp8_to_f32_kernel(src: &Array<e4m3>, out: &mut Array<f32>, span: u32) {
+    let p = ABSOLUTE_POS as u32;
+    if p < span {
+        out[p as usize] = f32::cast_from(src[p as usize]);
+    }
+}
+
+/// Fused dynamic short-conv + L2-clip/unit-RMS straight into one FP8 E4M3 KV segment.
+#[allow(clippy::too_many_arguments)]
+pub fn dyn_conv_step_into_kv_fp8_rows(
+    hist: &mut Tensor<Bk, 2>,
+    src: &Tensor<Bk, 2>,
+    src_row_off: usize,
+    rows: usize,
+    dyn_off: usize,
+    stat: &Tensor<Bk, 2>,
+    kv_seg: &Handle,
+    kv_cap_rows: usize,
+    kv_row_off: usize,
+    param: f32,
+    kvh: usize,
+    hd: usize,
+    kernel: usize,
+    is_l2_clip: bool,
+) -> bool {
+    let kv_dim = kvh * hd;
+    let [src_total_rows, src_stride] = src.dims();
+    let [keep, hc] = hist.dims();
+    let [sk, sc] = stat.dims();
+    check_devices(&[src.device(), hist.device(), stat.device()]);
+    if !is_f32(src)
+        || !is_f32(hist)
+        || !is_f32(stat)
+        || rows == 0
+        || src_row_off + rows > src_total_rows
+        || kv_dim == 0
+        || dyn_off < kv_dim
+        || dyn_off + kvh * kernel > src_stride
+        || kv_row_off + rows > kv_cap_rows
+        || hc != kv_dim
+        || sk != kernel
+        || sc != kv_dim
+        || kernel != keep + 1
+        || keep == 0
+    {
+        return false;
+    }
+    let client = client_of(src);
+    let dev = src.device();
+    let (hh, sh, sth) = (
+        f32_handle(hist.clone()).expect("f32"),
+        f32_handle(src.clone()).expect("f32"),
+        f32_handle(stat.clone()).expect("f32"),
+    );
+    let next = client.empty(keep * kv_dim * 4);
+    let cells = rows.max(keep) * kvh;
+    let inv_scale = 1.0 / ((2 * kernel + 1) as f32).sqrt();
+    unsafe {
+        dyn_conv_step_kv_fp8_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+            &client,
+            CubeCount::new_1d(cells as u32),
+            CubeDim::new_1d(PLANE),
+            ArrayArg::from_raw_parts(hh, keep * kv_dim),
+            ArrayArg::from_raw_parts(sh, src_total_rows * src_stride),
+            ArrayArg::from_raw_parts(sth, kernel * kv_dim),
+            ArrayArg::from_raw_parts(kv_seg.clone(), kv_cap_rows * kv_dim),
+            ArrayArg::from_raw_parts(next.clone(), keep * kv_dim),
+            rows as u32,
+            cells as u32,
+            src_stride as u32,
+            dyn_off as u32,
+            src_row_off as u32,
+            kv_row_off as u32,
+            inv_scale,
+            param,
+            kvh as u32,
+            hd as u32,
+            kernel as u32,
+            is_l2_clip,
+        );
+    }
+    *hist = tensor_of(client, dev, next, keep, kv_dim);
+    true
+}
+
+/// Fused dynamic short-conv + L2-clip/unit-RMS straight into one packed NVFP4 KV segment.
+#[allow(clippy::too_many_arguments)]
+pub fn dyn_conv_step_into_kv_nvfp4_rows(
+    hist: &mut Tensor<Bk, 2>,
+    src: &Tensor<Bk, 2>,
+    src_row_off: usize,
+    rows: usize,
+    dyn_off: usize,
+    stat: &Tensor<Bk, 2>,
+    kv_codes: &Handle,
+    kv_scales: &Handle,
+    kv_cap_rows: usize,
+    kv_row_off: usize,
+    param: f32,
+    kvh: usize,
+    hd: usize,
+    kernel: usize,
+    is_l2_clip: bool,
+) -> bool {
+    let kv_dim = kvh * hd;
+    let [src_total_rows, src_stride] = src.dims();
+    let [keep, hc] = hist.dims();
+    let [sk, sc] = stat.dims();
+    check_devices(&[src.device(), hist.device(), stat.device()]);
+    if !is_f32(src)
+        || !is_f32(hist)
+        || !is_f32(stat)
+        || rows == 0
+        || src_row_off + rows > src_total_rows
+        || kv_dim == 0
+        || !hd.is_multiple_of(16)
+        || dyn_off < kv_dim
+        || dyn_off + kvh * kernel > src_stride
+        || kv_row_off + rows > kv_cap_rows
+        || hc != kv_dim
+        || sk != kernel
+        || sc != kv_dim
+        || kernel != keep + 1
+        || keep == 0
+    {
+        return false;
+    }
+    let client = client_of(src);
+    let dev = src.device();
+    let (hh, sh, sth) = (
+        f32_handle(hist.clone()).expect("f32"),
+        f32_handle(src.clone()).expect("f32"),
+        f32_handle(stat.clone()).expect("f32"),
+    );
+    let next = client.empty(keep * kv_dim * 4);
+    let cells = rows.max(keep) * kvh;
+    let inv_scale = 1.0 / ((2 * kernel + 1) as f32).sqrt();
+    unsafe {
+        dyn_conv_step_kv_nvfp4_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+            &client,
+            CubeCount::new_1d(cells as u32),
+            CubeDim::new_1d(PLANE),
+            ArrayArg::from_raw_parts(hh, keep * kv_dim),
+            ArrayArg::from_raw_parts(sh, src_total_rows * src_stride),
+            ArrayArg::from_raw_parts(sth, kernel * kv_dim),
+            ArrayArg::from_raw_parts(kv_codes.clone(), kv_cap_rows * (kv_dim / 8)),
+            ArrayArg::from_raw_parts(kv_scales.clone(), kv_cap_rows * (kv_dim / 16)),
+            ArrayArg::from_raw_parts(next.clone(), keep * kv_dim),
+            rows as u32,
+            cells as u32,
+            src_stride as u32,
+            dyn_off as u32,
+            src_row_off as u32,
+            kv_row_off as u32,
+            inv_scale,
+            param,
+            kvh as u32,
+            hd as u32,
+            kernel as u32,
+            is_l2_clip,
+        );
+    }
+    *hist = tensor_of(client, dev, next, keep, kv_dim);
+    true
+}
+
+/// Write `count` rows starting at `src_row_off` of `x` (`[t, kv_dim]` f32) into
+/// `kv_seg` (`[kv_cap_rows, kv_dim]` FP8 E4M3) at `kv_row_off` with per-head
+/// L2-clip or unit-RMS.
+#[allow(clippy::too_many_arguments)]
+pub fn scale_into_kv_fp8(
+    x: &Tensor<Bk, 2>,
+    src_row_off: usize,
+    count: usize,
+    kv_seg: &Handle,
+    kv_cap_rows: usize,
+    kv_row_off: usize,
+    param: f32,
+    kvh: usize,
+    hd: usize,
+    is_l2_clip: bool,
+) {
+    let kv_dim = kvh * hd;
+    let [t, c] = x.dims();
+    assert_eq!(c, kv_dim);
+    assert!(src_row_off + count <= t);
+    assert!(kv_row_off + count <= kv_cap_rows);
+    if count == 0 {
+        return;
+    }
+    let client = client_of(x);
+    let xh = f32_handle(x.clone()).expect("f32");
+    let cells = count * kvh;
+    unsafe {
+        scale_into_kv_fp8_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+            &client,
+            CubeCount::new_1d(cells as u32),
+            CubeDim::new_1d(PLANE),
+            ArrayArg::from_raw_parts(xh, t * kv_dim),
+            ArrayArg::from_raw_parts(kv_seg.clone(), kv_cap_rows * kv_dim),
+            cells as u32,
+            src_row_off as u32,
+            kv_row_off as u32,
+            param,
+            kvh as u32,
+            hd as u32,
+            is_l2_clip,
+        );
+    }
+}
+
+/// Write `count` rows starting at `src_row_off` of `x` (`[t, kv_dim]` f32) into
+/// packed NVFP4 (`kv_codes` + `kv_scales`) at `kv_row_off` with per-head
+/// L2-clip or unit-RMS (Four-Over-Six, `alpha = 1.0`).
+#[allow(clippy::too_many_arguments)]
+pub fn scale_into_kv_nvfp4(
+    x: &Tensor<Bk, 2>,
+    src_row_off: usize,
+    count: usize,
+    kv_codes: &Handle,
+    kv_scales: &Handle,
+    kv_cap_rows: usize,
+    kv_row_off: usize,
+    param: f32,
+    kvh: usize,
+    hd: usize,
+    is_l2_clip: bool,
+) {
+    let kv_dim = kvh * hd;
+    let [t, c] = x.dims();
+    assert_eq!(c, kv_dim);
+    assert!(hd.is_multiple_of(16), "NVFP4 requires head_dim % 16 == 0");
+    assert!(src_row_off + count <= t);
+    assert!(kv_row_off + count <= kv_cap_rows);
+    if count == 0 {
+        return;
+    }
+    let client = client_of(x);
+    let xh = f32_handle(x.clone()).expect("f32");
+    let cells = count * kvh;
+    unsafe {
+        scale_into_kv_nvfp4_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+            &client,
+            CubeCount::new_1d(cells as u32),
+            CubeDim::new_1d(PLANE),
+            ArrayArg::from_raw_parts(xh, t * kv_dim),
+            ArrayArg::from_raw_parts(kv_codes.clone(), kv_cap_rows * (kv_dim / 8)),
+            ArrayArg::from_raw_parts(kv_scales.clone(), kv_cap_rows * (kv_dim / 16)),
+            cells as u32,
+            src_row_off as u32,
+            kv_row_off as u32,
+            param,
+            kvh as u32,
+            hd as u32,
+            is_l2_clip,
+        );
+    }
+}
+
+/// Quantize `count` rows of `x` (`[t, cols]` f32) directly into unscaled FP8 E4M3
+/// segment `kv_seg` at `kv_row_off`.
+pub fn quantize_into_kv_fp8(
+    x: &Tensor<Bk, 2>,
+    src_row_off: usize,
+    count: usize,
+    kv_seg: &Handle,
+    kv_cap_rows: usize,
+    kv_row_off: usize,
+) {
+    let [t, cols] = x.dims();
+    assert!(src_row_off + count <= t);
+    assert!(kv_row_off + count <= kv_cap_rows);
+    if count == 0 {
+        return;
+    }
+    let client = client_of(x);
+    let xh = f32_handle(x.clone()).expect("f32");
+    let span = count * cols;
+    unsafe {
+        quantize_into_kv_fp8_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+            &client,
+            CubeCount::new_1d((span as u32).div_ceil(ELEMS)),
+            CubeDim::new_1d(ELEMS),
+            ArrayArg::from_raw_parts(xh, t * cols),
+            ArrayArg::from_raw_parts(kv_seg.clone(), kv_cap_rows * cols),
+            span as u32,
+            (src_row_off * cols) as u32,
+            (kv_row_off * cols) as u32,
+        );
+    }
+}
+
+/// Quantize `count` rows of `x` (`[t, cols]` f32) directly into packed NVFP4
+/// (`kv_codes` + `kv_scales`, Four-Over-Six, `alpha = 1.0`) at `kv_row_off`.
+pub fn quantize_into_kv_nvfp4(
+    x: &Tensor<Bk, 2>,
+    src_row_off: usize,
+    count: usize,
+    kv_codes: &Handle,
+    kv_scales: &Handle,
+    kv_cap_rows: usize,
+    kv_row_off: usize,
+) {
+    let [t, cols] = x.dims();
+    assert!(cols.is_multiple_of(16), "NVFP4 requires cols % 16 == 0");
+    assert!(src_row_off + count <= t);
+    assert!(kv_row_off + count <= kv_cap_rows);
+    if count == 0 {
+        return;
+    }
+    let client = client_of(x);
+    let xh = f32_handle(x.clone()).expect("f32");
+    unsafe {
+        quantize_into_kv_nvfp4_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+            &client,
+            CubeCount::new_1d(count as u32),
+            CubeDim::new_1d(PLANE),
+            ArrayArg::from_raw_parts(xh, t * cols),
+            ArrayArg::from_raw_parts(kv_codes.clone(), kv_cap_rows * (cols / 8)),
+            ArrayArg::from_raw_parts(kv_scales.clone(), kv_cap_rows * (cols / 16)),
+            count as u32,
+            src_row_off as u32,
+            kv_row_off as u32,
+            cols as u32,
+        );
+    }
+}
+
+/// Diagnostic readback: dequantize the first `rows` of an FP8 E4M3 segment to f32.
+pub fn dequant_kv_fp8_to_f32(
+    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
+    dev: &burn::backend::cuda::CudaDevice,
+    src: &Handle,
+    rows: usize,
+    cols: usize,
+) -> Tensor<Bk, 2> {
+    let span = rows * cols;
+    let out = client.empty(span * 4);
+    if span > 0 {
+        unsafe {
+            dequant_kv_fp8_to_f32_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                client,
+                CubeCount::new_1d((span as u32).div_ceil(ELEMS)),
+                CubeDim::new_1d(ELEMS),
+                ArrayArg::from_raw_parts(src.clone(), span),
+                ArrayArg::from_raw_parts(out.clone(), span),
+                span as u32,
+            );
+        }
+    }
+    tensor_of(client.clone(), dev.clone(), out, rows, cols)
 }
 
 /// Per-row sequence positions for [`attn_qrs_prep_with_pos`].

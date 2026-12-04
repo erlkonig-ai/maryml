@@ -32,14 +32,17 @@ use std::collections::BTreeMap;
 use burn::prelude::*;
 
 use crate::models::inkling::seam::Bk;
-use crate::models::inkling2_loop::prof;
+use crate::models::inkling2_loop::attend::KvFormat;
 use crate::models::inkling2_loop::config::{AttnKind, Inkling2LoopTextConfig};
 use crate::models::inkling2_loop::full::FullLayer;
 use crate::models::inkling2_loop::layout::{Dtype, Slot};
 use crate::models::inkling2_loop::messages::{DeviceQueries, MessageQueries, MessageSources};
 use crate::models::inkling2_loop::moe::{FaultCell, fault_cell};
+use crate::models::inkling2_loop::prof;
 use crate::models::inkling2_loop::schedule::CacheId;
-use crate::models::inkling2_loop::sliding::{Dev, SlidingLayer, State, Taps, Weights, f32_le, want};
+use crate::models::inkling2_loop::sliding::{
+    Dev, SlidingLayer, State, Taps, Weights, f32_le, want,
+};
 
 /// One core layer, bound once.
 pub enum CoreLayer {
@@ -55,10 +58,12 @@ impl CoreLayer {
         }
     }
 
-    fn new_state(&self, dev: &Dev, fault: &FaultCell) -> State {
+    fn new_state(&self, dev: &Dev, fault: &FaultCell, global_kv_format: KvFormat) -> State {
         match self {
             CoreLayer::Sliding(l) => State::sharing_fault(&l.dims, dev, fault),
-            CoreLayer::Full(l) => State::sharing_fault(&l.dims, dev, fault),
+            CoreLayer::Full(l) => {
+                State::sharing_fault_with_kv_format(&l.dims, dev, fault, global_kv_format)
+            }
         }
     }
 
@@ -145,7 +150,9 @@ impl Core {
                 Ok(bound)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let f32_of = |s: Slot| -> Result<Vec<f32>, String> { Ok(f32_le(want(w, s, Dtype::F32, &[2 * core, h])?.bytes)) };
+        let f32_of = |s: Slot| -> Result<Vec<f32>, String> {
+            Ok(f32_le(want(w, s, Dtype::F32, &[2 * core, h])?.bytes))
+        };
         let queries = MessageQueries::from_checkpoint(
             &f32_of(Slot::CrossPassQueries)?,
             &f32_of(Slot::CrossPassKvQueries)?,
@@ -153,7 +160,13 @@ impl Core {
             h,
         )?;
         let device_queries = DeviceQueries::new(&queries, dev);
-        Ok(Core { layers, queries, device_queries, passes: l.num_passes, hidden: h })
+        Ok(Core {
+            layers,
+            queries,
+            device_queries,
+            passes: l.num_passes,
+            hidden: h,
+        })
     }
 
     /// Fresh state for every visit, `passes x layers`, all writing one
@@ -164,13 +177,66 @@ impl Core {
 
     /// [`Self::new_state`], every visit writing its router faults into `fault`.
     pub fn new_state_sharing_fault(&self, dev: &Dev, fault: &FaultCell) -> CoreState {
+        self.new_state_sharing_fault_with_kv_format(dev, fault, KvFormat::Bf16)
+    }
+
+    /// [`Self::new_state_sharing_fault`], allocating global (full-attention)
+    /// visits' KV segments in `global_kv_format` while sliding visits stay BF16.
+    pub fn new_state_sharing_fault_with_kv_format(
+        &self,
+        dev: &Dev,
+        fault: &FaultCell,
+        global_kv_format: KvFormat,
+    ) -> CoreState {
         let mut visits = BTreeMap::new();
         for pass in 0..self.passes {
             for l in &self.layers {
-                visits.insert(CacheId { layer: l.layer(), pass }, l.new_state(dev, fault));
+                visits.insert(
+                    CacheId {
+                        layer: l.layer(),
+                        pass,
+                    },
+                    l.new_state(dev, fault, global_kv_format),
+                );
             }
         }
         CoreState { visits }
+    }
+
+    /// Bytes currently allocated by all global (full-attention) core visits' KV segments.
+    pub fn global_kv_bytes(&self, state: &CoreState) -> usize {
+        let mut total = 0usize;
+        for pass in 0..self.passes {
+            for l in &self.layers {
+                if matches!(l, CoreLayer::Full(_))
+                    && let Some(st) = state.visits.get(&CacheId {
+                        layer: l.layer(),
+                        pass,
+                    })
+                {
+                    total += st.kv.allocated_bytes();
+                }
+            }
+        }
+        total
+    }
+
+    /// Bytes currently allocated by all sliding core visits' KV segments.
+    pub fn sliding_kv_bytes(&self, state: &CoreState) -> usize {
+        let mut total = 0usize;
+        for pass in 0..self.passes {
+            for l in &self.layers {
+                if matches!(l, CoreLayer::Sliding(_))
+                    && let Some(st) = state.visits.get(&CacheId {
+                        layer: l.layer(),
+                        pass,
+                    })
+                {
+                    total += st.kv.allocated_bytes();
+                }
+            }
+        }
+        total
     }
 
     /// Run the core over `x` (`[t, H]`, the pre-loop hidden state) and the
@@ -226,8 +292,15 @@ impl Core {
                 _ => (x.clone(), blocks.to_vec()),
             };
             for (i, layer) in self.layers.iter().enumerate() {
-                let q = if plant == Some(Plant::SharedQuery) { 0 } else { i };
-                let id = CacheId { layer: layer.layer(), pass };
+                let q = if plant == Some(Plant::SharedQuery) {
+                    0
+                } else {
+                    i
+                };
+                let id = CacheId {
+                    layer: layer.layer(),
+                    pass,
+                };
                 prof::at(id.layer, pass);
                 let dev = hs.device();
                 let messages = prof::span("msg_read", &dev, || {
@@ -244,7 +317,10 @@ impl Core {
             if let Some(t0) = prev_t0 {
                 prof::add("pass_sources", t0.elapsed().as_secs_f64());
             }
-            passes.push(PassOut { hidden: hs, blocks: bs });
+            passes.push(PassOut {
+                hidden: hs,
+                blocks: bs,
+            });
         }
         passes
     }

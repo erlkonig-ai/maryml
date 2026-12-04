@@ -574,7 +574,7 @@ fn nvfp4_at(codes: &Array<u32>, scales: &Array<e4m3>, idx: u32) -> f32 {
 /// pointer, not a register.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn flash_kernel<KV: Numeric>(
+fn flash_kernel<KV: Scalar + Cast>(
     k_second: &Array<KV>,
     v_second: &Array<KV>,
     q: &Array<f32>,
@@ -1053,6 +1053,16 @@ const DECODE_BF16_NUM_HW: usize = 8;
 const DECODE_BF16_TARGET_CUBES: usize = 192;
 const DECODE_BF16_MIN_KEYS_PER_SPLIT: usize = 32;
 
+#[cube]
+fn unpack_nvfp4_vec8(word: u32, scale: f32) -> Vector<f32, Const<8>> {
+    let mut out = Vector::<f32, Const<8>>::empty();
+    #[unroll]
+    for i in 0..8usize {
+        out[i] = e2m1_bits((word >> ((i * 4) as u32)) & 15u32) * scale;
+    }
+    out
+}
+
 fn decode_bf16_applies(
     kv: KvElem,
     gapped: bool,
@@ -1062,7 +1072,11 @@ fn decode_bf16_applies(
     head_dim: usize,
     num_hw: usize,
 ) -> bool {
-    if kv != KvElem::Bf16 || gapped || nq == 0 || nq > DECODE_BF16_MAX_NQ {
+    if !matches!(kv, KvElem::Bf16 | KvElem::Fp8E4m3 | KvElem::Nvfp4)
+        || gapped
+        || nq == 0
+        || nq > DECODE_BF16_MAX_NQ
+    {
         return false;
     }
     if heads == 0 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
@@ -1082,29 +1096,47 @@ fn decode_bf16_applies(
     smem_bytes <= 48 * 1024
 }
 
-/// Vectorized BF16 FlashDecoding kernel for short query blocks (`nq <= 16`)
-/// with `head_dim % 128 == 0` and `1 <= groups <= 4`.
+/// Vectorized FlashDecoding kernel for short query blocks (`nq <= 16`)
+/// with `head_dim % 128 == 0` and `1 <= groups <= 4`, supporting BF16,
+/// unscaled FP8 E4M3, and packed NVFP4 (with block-16 E4M3 scales) directly.
 ///
 /// Each cube serves one `(query row, kv_head, key split)` with `num_hw`
 /// half-warps (16 lanes each). Every sub-lane owns 8 contiguous dimensions per
-/// 128-dim chunk (`Vector<bf16, Const<8>>` = 16-byte coalesced load), so each
-/// half-warp reads a full K or V vector with zero shared memory and zero
-/// `sync_cube` inside the key loop. Up to four arbitrary runs are concatenated
-/// along the split axis (`num_runs` in `1..=4`); when `direct_out` is set
-/// (single launch, single split), the sink is applied and normalized output is
-/// written directly to `out`, avoiding `po`/`pml` and the combine kernel.
+/// 128-dim chunk, reading either `Vector<KV, Const<8>>` (`bf16`/`e4m3`) or one
+/// `u32` (8 packed E2M1 nibbles) + `e4m3` scale per block of 16, with zero
+/// shared memory and zero `sync_cube` inside the key loop. Up to four arbitrary
+/// runs are concatenated along the split axis (`num_runs` in `1..=4`); when
+/// `direct_out` is set (single launch, single split), the sink is applied and
+/// normalized output is written directly to `out`, avoiding `po`/`pml` and the
+/// combine kernel.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn flash_decode_bf16_kernel(
+fn flash_decode_bf16_kernel<KV: Scalar + Cast>(
     q: &Array<Vector<f32, Const<8>>>,
-    k0_buf: &Array<Vector<half::bf16, Const<8>>>,
-    v0_buf: &Array<Vector<half::bf16, Const<8>>>,
-    k1_buf: &Array<Vector<half::bf16, Const<8>>>,
-    v1_buf: &Array<Vector<half::bf16, Const<8>>>,
-    k2_buf: &Array<Vector<half::bf16, Const<8>>>,
-    v2_buf: &Array<Vector<half::bf16, Const<8>>>,
-    k3_buf: &Array<Vector<half::bf16, Const<8>>>,
-    v3_buf: &Array<Vector<half::bf16, Const<8>>>,
+    k0_buf: &Array<Vector<KV, Const<8>>>,
+    v0_buf: &Array<Vector<KV, Const<8>>>,
+    k1_buf: &Array<Vector<KV, Const<8>>>,
+    v1_buf: &Array<Vector<KV, Const<8>>>,
+    k2_buf: &Array<Vector<KV, Const<8>>>,
+    v2_buf: &Array<Vector<KV, Const<8>>>,
+    k3_buf: &Array<Vector<KV, Const<8>>>,
+    v3_buf: &Array<Vector<KV, Const<8>>>,
+    k0_codes: &Array<u32>,
+    k0_scales: &Array<e4m3>,
+    v0_codes: &Array<u32>,
+    v0_scales: &Array<e4m3>,
+    k1_codes: &Array<u32>,
+    k1_scales: &Array<e4m3>,
+    v1_codes: &Array<u32>,
+    v1_scales: &Array<e4m3>,
+    k2_codes: &Array<u32>,
+    k2_scales: &Array<e4m3>,
+    v2_codes: &Array<u32>,
+    v2_scales: &Array<e4m3>,
+    k3_codes: &Array<u32>,
+    k3_scales: &Array<e4m3>,
+    v3_codes: &Array<u32>,
+    v3_scales: &Array<e4m3>,
     rel: &Array<f32>,
     sinks: &Array<f32>,
     out: &mut Array<Vector<f32, Const<8>>>,
@@ -1137,6 +1169,7 @@ fn flash_decode_bf16_kernel(
     #[comptime] num_runs: usize,
     #[comptime] has_sink: bool,
     #[comptime] direct_out: bool,
+    #[comptime] packed: bool,
 ) {
     let groups = comptime!(heads / kv_heads);
     let d_vecs = comptime!(head_dim / DECODE_BF16_VEC);
@@ -1239,7 +1272,18 @@ fn flash_decode_bf16_kernel(
             #[unroll]
             for ds in 0..d_steps {
                 let off = kv_base + ds * DECODE_BF16_SUB_LANES + sl;
-                let kv = if comptime![num_runs >= 4] && run_id == 3u32 {
+                let kv = if comptime![packed] {
+                    let s_off = off / 2usize;
+                    if comptime![num_runs >= 4] && run_id == 3u32 {
+                        unpack_nvfp4_vec8(k3_codes[off], f32::cast_from(k3_scales[s_off]))
+                    } else if comptime![num_runs >= 3] && run_id == 2u32 {
+                        unpack_nvfp4_vec8(k2_codes[off], f32::cast_from(k2_scales[s_off]))
+                    } else if comptime![num_runs >= 2] && run_id == 1u32 {
+                        unpack_nvfp4_vec8(k1_codes[off], f32::cast_from(k1_scales[s_off]))
+                    } else {
+                        unpack_nvfp4_vec8(k0_codes[off], f32::cast_from(k0_scales[s_off]))
+                    }
+                } else if comptime![num_runs >= 4] && run_id == 3u32 {
                     Vector::<f32, Const<8>>::cast_from(k3_buf[off])
                 } else if comptime![num_runs >= 3] && run_id == 2u32 {
                     Vector::<f32, Const<8>>::cast_from(k2_buf[off])
@@ -1294,7 +1338,18 @@ fn flash_decode_bf16_kernel(
             #[unroll]
             for ds in 0..d_steps {
                 let off = kv_base + ds * DECODE_BF16_SUB_LANES + sl;
-                let vv = if comptime![num_runs >= 4] && run_id == 3u32 {
+                let vv = if comptime![packed] {
+                    let s_off = off / 2usize;
+                    if comptime![num_runs >= 4] && run_id == 3u32 {
+                        unpack_nvfp4_vec8(v3_codes[off], f32::cast_from(v3_scales[s_off]))
+                    } else if comptime![num_runs >= 3] && run_id == 2u32 {
+                        unpack_nvfp4_vec8(v2_codes[off], f32::cast_from(v2_scales[s_off]))
+                    } else if comptime![num_runs >= 2] && run_id == 1u32 {
+                        unpack_nvfp4_vec8(v1_codes[off], f32::cast_from(v1_scales[s_off]))
+                    } else {
+                        unpack_nvfp4_vec8(v0_codes[off], f32::cast_from(v0_scales[s_off]))
+                    }
+                } else if comptime![num_runs >= 4] && run_id == 3u32 {
                     Vector::<f32, Const<8>>::cast_from(v3_buf[off])
                 } else if comptime![num_runs >= 3] && run_id == 2u32 {
                     Vector::<f32, Const<8>>::cast_from(v2_buf[off])
@@ -1412,17 +1467,81 @@ fn flash_decode_bf16_kernel(
     }
 }
 
+/// Whether the vectorized FlashDecoding path supports this KV element and shape.
+pub fn decode_supported(
+    kv: KvElem,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    nq: usize,
+) -> bool {
+    decode_bf16_applies(kv, false, nq, heads, kv_heads, head_dim, DECODE_BF16_NUM_HW)
+}
+
 /// Whether the vectorized BF16 FlashDecoding path supports this shape.
 pub fn decode_bf16_supported(heads: usize, kv_heads: usize, head_dim: usize, nq: usize) -> bool {
-    decode_bf16_applies(
-        KvElem::Bf16,
-        false,
+    decode_supported(KvElem::Bf16, heads, kv_heads, head_dim, nq)
+}
+
+/// Launch the vectorized FlashDecoding kernel (`Bf16`, `Fp8E4m3`, or `Nvfp4`)
+/// reading `nq` queries from row `q_row_off` of `[q_total_rows, heads * head_dim]`
+/// (`q`), `[rel_total_rows, heads, eff]` (`rel`), and `[sinks_total_rows, heads]`
+/// (`sinks`), writing directly into row `out_row_off` of pre-allocated
+/// `[out_total_rows, heads * head_dim]` (`out`).
+///
+/// Returns `false` (leaving `out` untouched) when the element, shape, or runs
+/// are outside the vectorized decode kernel's domain.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_decode_sinked_into<R: Runtime>(
+    client: &ComputeClient<R>,
+    q: &Handle,
+    q_total_rows: usize,
+    q_row_off: usize,
+    runs: &[KeyRun<'_>],
+    rel: &Handle,
+    rel_total_rows: usize,
+    sinks: &Handle,
+    sinks_total_rows: usize,
+    out: &Handle,
+    out_total_rows: usize,
+    out_row_off: usize,
+    kv: KvElem,
+    nq: usize,
+    q0: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    eff: usize,
+    window: Option<usize>,
+    scaling: f32,
+) -> bool {
+    if runs.is_empty() || !decode_supported(kv, heads, kv_heads, head_dim, nq) {
+        return false;
+    }
+    flash_decode_bf16_launch_into(
+        client,
+        q,
+        q_total_rows,
+        q_row_off,
+        runs,
+        rel,
+        rel_total_rows,
+        kv,
         nq,
+        q0,
         heads,
         kv_heads,
         head_dim,
+        eff,
+        window,
+        scaling,
+        Some((sinks, sinks_total_rows)),
+        Some((out, out_total_rows, out_row_off)),
         DECODE_BF16_NUM_HW,
+        DECODE_BF16_TARGET_CUBES,
+        DECODE_BF16_MIN_KEYS_PER_SPLIT,
     )
+    .is_some()
 }
 
 /// Launch the vectorized BF16 FlashDecoding kernel reading `nq` queries from row
@@ -1455,10 +1574,7 @@ pub fn flash_decode_bf16_sinked_into<R: Runtime>(
     window: Option<usize>,
     scaling: f32,
 ) -> bool {
-    if runs.is_empty() || !decode_bf16_supported(heads, kv_heads, head_dim, nq) {
-        return false;
-    }
-    flash_decode_bf16_launch_into(
+    flash_decode_sinked_into(
         client,
         q,
         q_total_rows,
@@ -1466,6 +1582,12 @@ pub fn flash_decode_bf16_sinked_into<R: Runtime>(
         runs,
         rel,
         rel_total_rows,
+        sinks,
+        sinks_total_rows,
+        out,
+        out_total_rows,
+        out_row_off,
+        KvElem::Bf16,
         nq,
         q0,
         heads,
@@ -1474,13 +1596,7 @@ pub fn flash_decode_bf16_sinked_into<R: Runtime>(
         eff,
         window,
         scaling,
-        Some((sinks, sinks_total_rows)),
-        Some((out, out_total_rows, out_row_off)),
-        DECODE_BF16_NUM_HW,
-        DECODE_BF16_TARGET_CUBES,
-        DECODE_BF16_MIN_KEYS_PER_SPLIT,
     )
-    .is_some()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1489,6 +1605,7 @@ fn flash_decode_bf16_launch_with<R: Runtime>(
     q: &Handle,
     runs: &[KeyRun<'_>],
     rel: &Handle,
+    kv: KvElem,
     nq: usize,
     q0: usize,
     heads: usize,
@@ -1510,6 +1627,7 @@ fn flash_decode_bf16_launch_with<R: Runtime>(
         runs,
         rel,
         nq,
+        kv,
         nq,
         q0,
         heads,
@@ -1536,6 +1654,7 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
     runs: &[KeyRun<'_>],
     rel: &Handle,
     rel_total_rows: usize,
+    kv: KvElem,
     nq: usize,
     q0: usize,
     heads: usize,
@@ -1592,15 +1711,39 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
             run.hi,
             run.rows
         );
+        let packed = kv == KvElem::Nvfp4;
         assert!(
-            run.k_scales.is_none() && run.v_scales.is_none(),
-            "BF16 decode kernel received block-scale handles"
+            run.k_scales.is_some() == packed && run.v_scales.is_some() == packed,
+            "decode kernel scale-handle presence must match KvElem::{kv:?}"
         );
-        let bytes = kv_elems as u64 * core::mem::size_of::<half::bf16>() as u64;
-        assert!(
-            run.k.size_in_used() >= bytes && run.v.size_in_used() >= bytes,
-            "BF16 key/value handle shorter than run extent"
-        );
+        match kv {
+            KvElem::Bf16 => {
+                let bytes = kv_elems as u64 * core::mem::size_of::<half::bf16>() as u64;
+                assert!(
+                    run.k.size_in_used() >= bytes && run.v.size_in_used() >= bytes,
+                    "BF16 key/value handle shorter than run extent"
+                );
+            }
+            KvElem::Fp8E4m3 => {
+                let bytes = kv_elems as u64;
+                assert!(
+                    run.k.size_in_used() >= bytes && run.v.size_in_used() >= bytes,
+                    "FP8 E4M3 key/value handle shorter than run extent"
+                );
+            }
+            KvElem::Nvfp4 => {
+                let code_bytes = (kv_elems / super::fp4quant::CODES_PER_WORD) as u64 * 4;
+                let scale_bytes = (kv_elems / super::fp4quant::GROUP) as u64;
+                assert!(
+                    run.k.size_in_used() >= code_bytes
+                        && run.v.size_in_used() >= code_bytes
+                        && run.k_scales.unwrap().size_in_used() >= scale_bytes
+                        && run.v_scales.unwrap().size_in_used() >= scale_bytes,
+                    "NVFP4 key/value or scale handle shorter than run extent"
+                );
+            }
+            KvElem::F32 => unreachable!("decode kernel does not accept F32"),
+        }
         let mut lo = run.lo;
         let mut hi = run.hi;
         if q_hi + 1 <= run.base {
@@ -1687,69 +1830,120 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
     };
 
     let dim = CubeDim::new_1d((num_hw * DECODE_BF16_SUB_LANES) as u32);
+    let packed = kv == KvElem::Nvfp4;
     let mut slot0 = 0usize;
     for g in &groups_out {
         let num_runs = g.items.len();
         let (r0, lo0, span0) = g.items[0];
         let kv_vecs_of = |r: &KeyRun<'_>| (r.rows * kv_heads * head_dim) / DECODE_BF16_VEC;
-        let arg_of = |idx: usize| -> (&Handle, &Handle, usize, usize, usize, usize) {
+        let r0_ks = r0.k_scales.unwrap_or(r0.k);
+        let r0_vs = r0.v_scales.unwrap_or(r0.v);
+        let arg_of = |idx: usize| -> (
+            &Handle,
+            &Handle,
+            &Handle,
+            &Handle,
+            usize,
+            usize,
+            usize,
+            usize,
+        ) {
             if let Some(&(r, lo, span)) = g.items.get(idx) {
-                (r.k, r.v, kv_vecs_of(r), r.base, lo, span)
+                (
+                    r.k,
+                    r.v,
+                    r.k_scales.unwrap_or(r.k),
+                    r.v_scales.unwrap_or(r.v),
+                    kv_vecs_of(r),
+                    r.base,
+                    lo,
+                    span,
+                )
             } else {
-                (r0.k, r0.v, 1usize, 0usize, 0usize, 0usize)
+                (r0.k, r0.v, r0_ks, r0_vs, 1usize, 0usize, 0usize, 0usize)
             }
         };
-        let (k1_h, v1_h, kv1_vecs, base1, lo1, span1) = arg_of(1);
-        let (k2_h, v2_h, kv2_vecs, base2, lo2, span2) = arg_of(2);
-        let (k3_h, v3_h, kv3_vecs, base3, lo3, span3) = arg_of(3);
+        let kv0_vecs = kv_vecs_of(r0);
+        let (k1_h, v1_h, ks1_h, vs1_h, kv1_vecs, base1, lo1, span1) = arg_of(1);
+        let (k2_h, v2_h, ks2_h, vs2_h, kv2_vecs, base2, lo2, span2) = arg_of(2);
+        let (k3_h, v3_h, ks3_h, vs3_h, kv3_vecs, base3, lo3, span3) = arg_of(3);
         let count = CubeCount::Static(nq as u32, kv_heads as u32, g.splits as u32);
-        unsafe {
-            flash_decode_bf16_kernel::launch_unchecked::<R>(
-                client,
-                count,
-                dim,
-                ArrayArg::from_raw_parts(q.clone(), q_all_elems / DECODE_BF16_VEC),
-                ArrayArg::from_raw_parts(r0.k.clone(), kv_vecs_of(r0)),
-                ArrayArg::from_raw_parts(r0.v.clone(), kv_vecs_of(r0)),
-                ArrayArg::from_raw_parts(k1_h.clone(), kv1_vecs),
-                ArrayArg::from_raw_parts(v1_h.clone(), kv1_vecs),
-                ArrayArg::from_raw_parts(k2_h.clone(), kv2_vecs),
-                ArrayArg::from_raw_parts(v2_h.clone(), kv2_vecs),
-                ArrayArg::from_raw_parts(k3_h.clone(), kv3_vecs),
-                ArrayArg::from_raw_parts(v3_h.clone(), kv3_vecs),
-                ArrayArg::from_raw_parts(rel.clone(), rel_all_elems),
-                ArrayArg::from_raw_parts(sink_h.clone(), sink_len),
-                ArrayArg::from_raw_parts(out_buf.clone(), out_vecs),
-                ArrayArg::from_raw_parts(pml_buf.clone(), pml_len),
-                scaling,
-                nq as u32,
-                q0 as u32,
-                q_row_off as u32,
-                kernel_out_row_off as u32,
-                r0.base as u32,
-                lo0 as u32,
-                span0 as u32,
-                base1 as u32,
-                lo1 as u32,
-                span1 as u32,
-                base2 as u32,
-                lo2 as u32,
-                span2 as u32,
-                base3 as u32,
-                lo3 as u32,
-                span3 as u32,
-                eff as u32,
-                window.unwrap_or(0) as u32,
-                slot0 as u32,
-                g.splits as u32,
-                heads,
-                kv_heads,
-                head_dim,
-                num_hw,
-                num_runs,
-                has_sink,
-                direct_out,
-            );
+        let dense_len = |v: usize| if packed { 1 } else { v };
+        let code_len = |v: usize| if packed { v } else { 1 };
+        let scale_len = |v: usize| if packed { (v / 2).max(1) } else { 1 };
+        macro_rules! go_decode {
+            ($kv_ty:ty) => {
+                unsafe {
+                    flash_decode_bf16_kernel::launch_unchecked::<$kv_ty, R>(
+                        client,
+                        count,
+                        dim,
+                        ArrayArg::from_raw_parts(q.clone(), q_all_elems / DECODE_BF16_VEC),
+                        ArrayArg::from_raw_parts(r0.k.clone(), dense_len(kv0_vecs)),
+                        ArrayArg::from_raw_parts(r0.v.clone(), dense_len(kv0_vecs)),
+                        ArrayArg::from_raw_parts(k1_h.clone(), dense_len(kv1_vecs)),
+                        ArrayArg::from_raw_parts(v1_h.clone(), dense_len(kv1_vecs)),
+                        ArrayArg::from_raw_parts(k2_h.clone(), dense_len(kv2_vecs)),
+                        ArrayArg::from_raw_parts(v2_h.clone(), dense_len(kv2_vecs)),
+                        ArrayArg::from_raw_parts(k3_h.clone(), dense_len(kv3_vecs)),
+                        ArrayArg::from_raw_parts(v3_h.clone(), dense_len(kv3_vecs)),
+                        ArrayArg::from_raw_parts(r0.k.clone(), code_len(kv0_vecs)),
+                        ArrayArg::from_raw_parts(r0_ks.clone(), scale_len(kv0_vecs)),
+                        ArrayArg::from_raw_parts(r0.v.clone(), code_len(kv0_vecs)),
+                        ArrayArg::from_raw_parts(r0_vs.clone(), scale_len(kv0_vecs)),
+                        ArrayArg::from_raw_parts(k1_h.clone(), code_len(kv1_vecs)),
+                        ArrayArg::from_raw_parts(ks1_h.clone(), scale_len(kv1_vecs)),
+                        ArrayArg::from_raw_parts(v1_h.clone(), code_len(kv1_vecs)),
+                        ArrayArg::from_raw_parts(vs1_h.clone(), scale_len(kv1_vecs)),
+                        ArrayArg::from_raw_parts(k2_h.clone(), code_len(kv2_vecs)),
+                        ArrayArg::from_raw_parts(ks2_h.clone(), scale_len(kv2_vecs)),
+                        ArrayArg::from_raw_parts(v2_h.clone(), code_len(kv2_vecs)),
+                        ArrayArg::from_raw_parts(vs2_h.clone(), scale_len(kv2_vecs)),
+                        ArrayArg::from_raw_parts(k3_h.clone(), code_len(kv3_vecs)),
+                        ArrayArg::from_raw_parts(ks3_h.clone(), scale_len(kv3_vecs)),
+                        ArrayArg::from_raw_parts(v3_h.clone(), code_len(kv3_vecs)),
+                        ArrayArg::from_raw_parts(vs3_h.clone(), scale_len(kv3_vecs)),
+                        ArrayArg::from_raw_parts(rel.clone(), rel_all_elems),
+                        ArrayArg::from_raw_parts(sink_h.clone(), sink_len),
+                        ArrayArg::from_raw_parts(out_buf.clone(), out_vecs),
+                        ArrayArg::from_raw_parts(pml_buf.clone(), pml_len),
+                        scaling,
+                        nq as u32,
+                        q0 as u32,
+                        q_row_off as u32,
+                        kernel_out_row_off as u32,
+                        r0.base as u32,
+                        lo0 as u32,
+                        span0 as u32,
+                        base1 as u32,
+                        lo1 as u32,
+                        span1 as u32,
+                        base2 as u32,
+                        lo2 as u32,
+                        span2 as u32,
+                        base3 as u32,
+                        lo3 as u32,
+                        span3 as u32,
+                        eff as u32,
+                        window.unwrap_or(0) as u32,
+                        slot0 as u32,
+                        g.splits as u32,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        num_hw,
+                        num_runs,
+                        has_sink,
+                        direct_out,
+                        packed,
+                    );
+                }
+            };
+        }
+        match kv {
+            KvElem::Bf16 | KvElem::Nvfp4 => go_decode!(half::bf16),
+            KvElem::Fp8E4m3 => go_decode!(e4m3),
+            KvElem::F32 => unreachable!("decode kernel does not accept F32"),
         }
         slot0 += g.splits;
     }
@@ -1819,6 +2013,8 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
 pub enum KvElem {
     F32,
     Bf16,
+    /// Unscaled FP8 E4M3 (`e4m3`, 1 byte per element).
+    Fp8E4m3,
     /// Packed NVFP4: the run's `k`/`v` are the E2M1 code words and its
     /// `k_scales`/`v_scales` are the E4M3 block scales beside them. Nothing is
     /// expanded before the kernel runs.
@@ -2110,6 +2306,7 @@ fn flash_attention_inner<R: Runtime>(
             q,
             runs,
             rel,
+            kv,
             nq,
             q0,
             heads,
@@ -2306,6 +2503,7 @@ fn flash_attention_legacy_inner<R: Runtime>(
         match kv {
             KvElem::F32 => go!(f32),
             KvElem::Bf16 => go!(half::bf16),
+            KvElem::Fp8E4m3 => go!(e4m3),
             // The element type is dead on this arm — the reader is the packed
             // one — so it names the widest thing the launcher already knows
             // how to instantiate rather than adding a third instantiation.
@@ -3655,6 +3853,7 @@ mod device_tests {
                 &qh,
                 &runs,
                 &rh,
+                KvElem::Bf16,
                 c.nq,
                 c.q0,
                 c.heads,
@@ -3929,6 +4128,7 @@ mod device_tests {
                     &qh,
                     &banks_runs[0],
                     &rh,
+                    KvElem::Bf16,
                     sc.nq,
                     q0,
                     heads,
@@ -3955,6 +4155,7 @@ mod device_tests {
                         &qh,
                         &banks_runs[i % sc.banks],
                         &rh,
+                        KvElem::Bf16,
                         sc.nq,
                         q0,
                         heads,
@@ -3977,6 +4178,7 @@ mod device_tests {
                         &qh,
                         &banks_runs[i % sc.banks],
                         &rh,
+                        KvElem::Bf16,
                         sc.nq,
                         q0,
                         heads,

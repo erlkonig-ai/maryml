@@ -48,6 +48,7 @@ use cubecl::server::Handle;
 
 use crate::models::inkling::bf16gemm::{self, Bf16W, bf16_linear_launch, to_bf16_launch};
 use crate::models::inkling::flash::{self, KeyRun, KvElem};
+use crate::models::inkling::fp4quant;
 use crate::models::inkling::seam::{
     Bk, client_of, handle_of, handle_of_any, tensor_of, tensor_of_dt,
 };
@@ -67,27 +68,208 @@ pub const QUERY_TILE: usize = 1024;
 /// loop below, which launches a chain of about twenty per segment.
 pub const FUSED_MAX_QUERIES: usize = 16;
 
+/// Element storage format for a [`Kv`] cache.
+///
+/// Sliding-window visits always use [`KvFormat::Bf16`]. Global-attention visits
+/// default to [`KvFormat::Bf16`] and may opt into [`KvFormat::Fp8E4m3`] (unscaled
+/// E4M3, 2.00x smaller) or [`KvFormat::Nvfp4`] (packed E2M1 codes + block-16 E4M3
+/// scales with Four-Over-Six selection, 3.556x smaller) via
+/// [`super::session::MiniSession::with_global_kv_format`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvFormat {
+    #[default]
+    Bf16,
+    Fp8E4m3,
+    Nvfp4,
+}
+
+impl KvFormat {
+    /// Corresponding kernel element type for [`flash`] and [`attend_mma`].
+    pub fn kv_elem(self) -> KvElem {
+        match self {
+            KvFormat::Bf16 => KvElem::Bf16,
+            KvFormat::Fp8E4m3 => KvElem::Fp8E4m3,
+            KvFormat::Nvfp4 => KvElem::Nvfp4,
+        }
+    }
+
+    /// Exact allocated device bytes for one K+V page pair of `[tile, kv_dim]`.
+    pub fn bytes_per_page(self, tile: usize, kv_dim: usize) -> usize {
+        match self {
+            KvFormat::Bf16 => 2 * tile * kv_dim * 2,
+            KvFormat::Fp8E4m3 => 2 * tile * kv_dim,
+            KvFormat::Nvfp4 => {
+                assert!(
+                    kv_dim.is_multiple_of(16),
+                    "NVFP4 KV requires kv_dim ({kv_dim}) divisible by 16"
+                );
+                2 * (tile * (kv_dim / 8) * 4 + tile * (kv_dim / 16))
+            }
+        }
+    }
+}
+
+/// Reservation of `t` contiguous rows inside one KV segment for fused direct writes.
+pub(super) enum KvReserve {
+    Bf16 {
+        k: Handle,
+        v: Handle,
+        cap: usize,
+        row_off: usize,
+    },
+    Fp8E4m3 {
+        k: Handle,
+        v: Handle,
+        cap: usize,
+        row_off: usize,
+    },
+    Nvfp4 {
+        k_codes: Handle,
+        k_scales: Handle,
+        v_codes: Handle,
+        v_scales: Handle,
+        cap: usize,
+        row_off: usize,
+    },
+}
+
+enum KvSegment {
+    Bf16 {
+        k: Tensor<Bk, 2>,
+        v: Tensor<Bk, 2>,
+    },
+    Fp8E4m3 {
+        k: Handle,
+        v: Handle,
+        rows: usize,
+        cols: usize,
+        client: ComputeClient<CudaRuntime>,
+        dev: burn::backend::cuda::CudaDevice,
+    },
+    Nvfp4 {
+        k_codes: Handle,
+        k_scales: Handle,
+        v_codes: Handle,
+        v_scales: Handle,
+        rows: usize,
+        cols: usize,
+        client: ComputeClient<CudaRuntime>,
+        dev: burn::backend::cuda::CudaDevice,
+    },
+}
+
+impl KvSegment {
+    fn dims(&self) -> [usize; 2] {
+        match self {
+            KvSegment::Bf16 { k, .. } => k.dims(),
+            KvSegment::Fp8E4m3 { rows, cols, .. } | KvSegment::Nvfp4 { rows, cols, .. } => {
+                [*rows, *cols]
+            }
+        }
+    }
+
+    fn device(&self) -> burn::backend::cuda::CudaDevice {
+        match self {
+            KvSegment::Bf16 { k, .. } => k.device(),
+            KvSegment::Fp8E4m3 { dev, .. } | KvSegment::Nvfp4 { dev, .. } => dev.clone(),
+        }
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        let [rows, cols] = self.dims();
+        match self {
+            KvSegment::Bf16 { .. } => KvFormat::Bf16.bytes_per_page(rows, cols),
+            KvSegment::Fp8E4m3 { .. } => KvFormat::Fp8E4m3.bytes_per_page(rows, cols),
+            KvSegment::Nvfp4 { .. } => KvFormat::Nvfp4.bytes_per_page(rows, cols),
+        }
+    }
+
+    fn to_tensors(&self, filled: usize) -> (Tensor<Bk, 2>, Tensor<Bk, 2>) {
+        match self {
+            KvSegment::Bf16 { k, v } => {
+                let [_, c] = k.dims();
+                (
+                    k.clone().slice([0..filled, 0..c]),
+                    v.clone().slice([0..filled, 0..c]),
+                )
+            }
+            KvSegment::Fp8E4m3 {
+                k,
+                v,
+                cols,
+                client,
+                dev,
+                ..
+            } => (
+                rows::dequant_kv_fp8_to_f32(client, dev, k, filled, *cols),
+                rows::dequant_kv_fp8_to_f32(client, dev, v, filled, *cols),
+            ),
+            KvSegment::Nvfp4 {
+                k_codes,
+                k_scales,
+                v_codes,
+                v_scales,
+                cols,
+                client,
+                dev,
+                ..
+            } => {
+                if filled == 0 {
+                    (
+                        Tensor::<Bk, 2>::zeros([0, *cols], dev),
+                        Tensor::<Bk, 2>::zeros([0, *cols], dev),
+                    )
+                } else {
+                    let kh = fp4quant::dequantize_nvfp4(client, k_codes, k_scales, filled, *cols);
+                    let vh = fp4quant::dequantize_nvfp4(client, v_codes, v_scales, filled, *cols);
+                    (
+                        tensor_of(client.clone(), dev.clone(), kh, filled, *cols),
+                        tensor_of(client.clone(), dev.clone(), vh, filled, *cols),
+                    )
+                }
+            }
+        }
+    }
+}
+
 /// One visit's keys and values: post-clip K and post-norm V `[rows, kv_dim]`
-/// in BF16 (upstream's clip and norm hand back the layer's dtype, and its
-/// cache holds that), in segments of `tile` rows, oldest first, from absolute position `base`.
+/// in [`KvFormat`] (BF16 by default, or opt-in FP8 E4M3 / packed NVFP4 for
+/// global visits), in segments of `tile` rows, oldest first, from absolute
+/// position `base`.
 pub struct Kv {
     tile: usize,
+    format: KvFormat,
     base: usize,
     /// Every segment but the last is full.
-    segs: Vec<[Tensor<Bk, 2>; 2]>,
+    segs: Vec<KvSegment>,
     /// Rows filled in the last segment.
     last: usize,
 }
 
 impl Kv {
     pub fn new(tile: usize) -> Kv {
+        Self::with_format(tile, KvFormat::Bf16)
+    }
+
+    pub fn with_format(tile: usize, format: KvFormat) -> Kv {
         assert!(tile > 0, "a segment holds at least one row");
         Kv {
             tile,
+            format,
             base: 0,
             segs: Vec::new(),
             last: 0,
         }
+    }
+
+    /// Storage format of every segment in this cache.
+    pub fn format(&self) -> KvFormat {
+        self.format
+    }
+
+    /// Corresponding kernel element type for attention launches.
+    pub fn kv_elem(&self) -> KvElem {
+        self.format.kv_elem()
     }
 
     /// Absolute position of the first row held.
@@ -114,48 +296,86 @@ impl Kv {
         self.segs.len() * self.tile
     }
 
+    /// Total allocated device bytes across all segments (K + V, including scales
+    /// for [`KvFormat::Nvfp4`]).
+    pub fn allocated_bytes(&self) -> usize {
+        self.segs.iter().map(KvSegment::allocated_bytes).sum()
+    }
+
     fn alloc_empty_segment(
         &mut self,
         c: usize,
         client: &ComputeClient<CudaRuntime>,
         dev: &burn::backend::cuda::CudaDevice,
     ) {
-        let bytes = self.tile * c * 2;
-        let k = tensor_of_dt(
-            client.clone(),
-            dev.clone(),
-            client.empty(bytes),
-            self.tile,
-            c,
-            DType::BF16,
-        );
-        let v = tensor_of_dt(
-            client.clone(),
-            dev.clone(),
-            client.empty(bytes),
-            self.tile,
-            c,
-            DType::BF16,
-        );
-        self.segs.push([k, v]);
+        let seg = match self.format {
+            KvFormat::Bf16 => {
+                let bytes = self.tile * c * 2;
+                let k = tensor_of_dt(
+                    client.clone(),
+                    dev.clone(),
+                    client.empty(bytes),
+                    self.tile,
+                    c,
+                    DType::BF16,
+                );
+                let v = tensor_of_dt(
+                    client.clone(),
+                    dev.clone(),
+                    client.empty(bytes),
+                    self.tile,
+                    c,
+                    DType::BF16,
+                );
+                KvSegment::Bf16 { k, v }
+            }
+            KvFormat::Fp8E4m3 => {
+                let bytes = self.tile * c;
+                KvSegment::Fp8E4m3 {
+                    k: client.empty(bytes),
+                    v: client.empty(bytes),
+                    rows: self.tile,
+                    cols: c,
+                    client: client.clone(),
+                    dev: dev.clone(),
+                }
+            }
+            KvFormat::Nvfp4 => {
+                assert!(
+                    c.is_multiple_of(16),
+                    "NVFP4 KV cache requires kv_dim ({c}) divisible by 16"
+                );
+                let code_bytes = self.tile * (c / 8) * 4;
+                let scale_bytes = self.tile * (c / 16);
+                KvSegment::Nvfp4 {
+                    k_codes: client.empty(code_bytes),
+                    k_scales: client.empty(scale_bytes),
+                    v_codes: client.empty(code_bytes),
+                    v_scales: client.empty(scale_bytes),
+                    rows: self.tile,
+                    cols: c,
+                    client: client.clone(),
+                    dev: dev.clone(),
+                }
+            }
+        };
+        self.segs.push(seg);
         self.last = 0;
     }
 
-    /// Reserve `t` contiguous rows inside a single BF16 KV segment, returning
-    /// `(k_handle, v_handle, cap_rows, row_off)` when `t` fits without crossing
-    /// a segment boundary. Returns `None` if `t == 0` or `t` would span
-    /// multiple segments (leaving `self` unchanged).
-    pub fn try_reserve_single_segment(
+    /// Reserve `t` contiguous rows inside a single segment of any [`KvFormat`],
+    /// returning `None` if `t == 0` or `t` would span multiple segments.
+    pub(super) fn try_reserve_single_segment_any(
         &mut self,
         t: usize,
         c: usize,
         client: &ComputeClient<CudaRuntime>,
         dev: &burn::backend::cuda::CudaDevice,
-    ) -> Option<(Handle, Handle, usize, usize)> {
+    ) -> Option<KvReserve> {
         if t == 0 || t > self.tile {
             return None;
         }
-        if let Some([held, _]) = self.segs.last() {
+        if let Some(held) = self.segs.last() {
             assert_eq!(held.dims()[1], c, "the cache holds rows of one width");
         }
         let need_new = self.segs.is_empty() || self.last == self.tile;
@@ -165,13 +385,63 @@ impl Kv {
         if need_new {
             self.alloc_empty_segment(c, client, dev);
         }
-        let [sk, sv] = self.segs.last().expect("a segment to fill");
-        let (kh, kdt) = handle_of_any(sk.clone());
-        let (vh, vdt) = handle_of_any(sv.clone());
-        debug_assert_eq!((kdt, vdt), (DType::BF16, DType::BF16));
         let row_off = self.last;
         self.last += t;
-        Some((kh, vh, self.tile, row_off))
+        let cap = self.tile;
+        let seg = self.segs.last().expect("a segment to fill");
+        Some(match seg {
+            KvSegment::Bf16 { k, v } => {
+                let (kh, kdt) = handle_of_any(k.clone());
+                let (vh, vdt) = handle_of_any(v.clone());
+                debug_assert_eq!((kdt, vdt), (DType::BF16, DType::BF16));
+                KvReserve::Bf16 {
+                    k: kh,
+                    v: vh,
+                    cap,
+                    row_off,
+                }
+            }
+            KvSegment::Fp8E4m3 { k, v, .. } => KvReserve::Fp8E4m3 {
+                k: k.clone(),
+                v: v.clone(),
+                cap,
+                row_off,
+            },
+            KvSegment::Nvfp4 {
+                k_codes,
+                k_scales,
+                v_codes,
+                v_scales,
+                ..
+            } => KvReserve::Nvfp4 {
+                k_codes: k_codes.clone(),
+                k_scales: k_scales.clone(),
+                v_codes: v_codes.clone(),
+                v_scales: v_scales.clone(),
+                cap,
+                row_off,
+            },
+        })
+    }
+
+    /// Reserve `t` contiguous rows inside a single BF16 KV segment, returning
+    /// `(k_handle, v_handle, cap_rows, row_off)` when `t` fits without crossing
+    /// a segment boundary. Returns `None` if `t == 0`, the cache is not BF16,
+    /// or `t` would span multiple segments (leaving `self` unchanged).
+    pub fn try_reserve_single_segment(
+        &mut self,
+        t: usize,
+        c: usize,
+        client: &ComputeClient<CudaRuntime>,
+        dev: &burn::backend::cuda::CudaDevice,
+    ) -> Option<(Handle, Handle, usize, usize)> {
+        if self.format != KvFormat::Bf16 {
+            return None;
+        }
+        match self.try_reserve_single_segment_any(t, c, client, dev)? {
+            KvReserve::Bf16 { k, v, cap, row_off } => Some((k, v, cap, row_off)),
+            _ => unreachable!(),
+        }
     }
 
     /// Reserve up to `max_rows` contiguous rows inside the tail BF16 segment
@@ -184,26 +454,37 @@ impl Kv {
         client: &ComputeClient<CudaRuntime>,
         dev: &burn::backend::cuda::CudaDevice,
     ) -> (Handle, Handle, usize, usize, usize) {
+        assert_eq!(
+            self.format,
+            KvFormat::Bf16,
+            "reserve_chunk is BF16-only (sliding layers)"
+        );
         assert!(max_rows > 0, "reserve_chunk requires at least one row");
-        if let Some([held, _]) = self.segs.last() {
+        if let Some(held) = self.segs.last() {
             assert_eq!(held.dims()[1], c, "the cache holds rows of one width");
         }
         if self.segs.is_empty() || self.last == self.tile {
             self.alloc_empty_segment(c, client, dev);
         }
         let take = (self.tile - self.last).min(max_rows);
-        let [sk, sv] = self.segs.last().expect("a segment to fill");
-        let (kh, kdt) = handle_of_any(sk.clone());
-        let (vh, vdt) = handle_of_any(sv.clone());
-        debug_assert_eq!((kdt, vdt), (DType::BF16, DType::BF16));
+        let seg = self.segs.last().expect("a segment to fill");
+        let (kh, vh) = match seg {
+            KvSegment::Bf16 { k, v } => {
+                let (kh, kdt) = handle_of_any(k.clone());
+                let (vh, vdt) = handle_of_any(v.clone());
+                debug_assert_eq!((kdt, vdt), (DType::BF16, DType::BF16));
+                (kh, vh)
+            }
+            _ => unreachable!(),
+        };
         let row_off = self.last;
         self.last += take;
         (kh, vh, self.tile, row_off, take)
     }
 
     /// Append pre-clip f32 keys `k` and pre-norm f32 values `v` (`[t, kvh * hd]`),
-    /// applying per-head L2-clip to `k` and unit-RMS to `v` and writing BF16
-    /// directly into the cache segments.
+    /// applying per-head L2-clip to `k` and unit-RMS to `v` and writing directly
+    /// into the cache segments in `self.format` without BF16 materialization.
     pub fn append_scaled_f32(
         &mut self,
         k: &Tensor<Bk, 2>,
@@ -216,7 +497,7 @@ impl Kv {
         let [t, c] = k.dims();
         assert_eq!(c, kvh * hd);
         assert_eq!(v.dims(), [t, c], "keys and values are the same shape");
-        if let Some([held, _]) = self.segs.last() {
+        if let Some(held) = self.segs.last() {
             assert_eq!(held.dims()[1], c, "the cache holds rows of one width");
         }
         let client = client_of(k);
@@ -227,44 +508,143 @@ impl Kv {
                 self.alloc_empty_segment(c, &client, &dev);
             }
             let take = (self.tile - self.last).min(t - i);
-            let [sk, sv] = self.segs.last().expect("a segment to fill");
-            let (kh, _) = handle_of_any(sk.clone());
-            let (vh, _) = handle_of_any(sv.clone());
-            rows::scale_into_kv_bf16(
-                k, i, take, &kh, self.tile, self.last, qk_clip, kvh, hd, true,
-            );
-            rows::scale_into_kv_bf16(
-                v, i, take, &vh, self.tile, self.last, eps as f32, kvh, hd, false,
-            );
+            let seg = self.segs.last().expect("a segment to fill");
+            match seg {
+                KvSegment::Bf16 { k: sk, v: sv } => {
+                    let (kh, _) = handle_of_any(sk.clone());
+                    let (vh, _) = handle_of_any(sv.clone());
+                    rows::scale_into_kv_bf16(
+                        k, i, take, &kh, self.tile, self.last, qk_clip, kvh, hd, true,
+                    );
+                    rows::scale_into_kv_bf16(
+                        v, i, take, &vh, self.tile, self.last, eps as f32, kvh, hd, false,
+                    );
+                }
+                KvSegment::Fp8E4m3 { k: kh, v: vh, .. } => {
+                    rows::scale_into_kv_fp8(
+                        k, i, take, kh, self.tile, self.last, qk_clip, kvh, hd, true,
+                    );
+                    rows::scale_into_kv_fp8(
+                        v, i, take, vh, self.tile, self.last, eps as f32, kvh, hd, false,
+                    );
+                }
+                KvSegment::Nvfp4 {
+                    k_codes,
+                    k_scales,
+                    v_codes,
+                    v_scales,
+                    ..
+                } => {
+                    rows::scale_into_kv_nvfp4(
+                        k, i, take, k_codes, k_scales, self.tile, self.last, qk_clip, kvh, hd, true,
+                    );
+                    rows::scale_into_kv_nvfp4(
+                        v, i, take, v_codes, v_scales, self.tile, self.last, eps as f32, kvh, hd,
+                        false,
+                    );
+                }
+            }
             self.last += take;
             i += take;
         }
     }
 
-    /// Append `k` and `v` (`[t, kv_dim]`) at positions `end() ..`, rounded to
-    /// BF16.
+    /// Append `k` and `v` (`[t, kv_dim]`) at positions `end() ..`, quantized to
+    /// `self.format`.
     pub fn append(&mut self, k: Tensor<Bk, 2>, v: Tensor<Bk, 2>) {
-        let (k, v) = (k.cast(DType::BF16), v.cast(DType::BF16));
         let [t, c] = k.dims();
         assert_eq!(v.dims(), [t, c], "keys and values are the same shape");
-        if let Some([held, _]) = self.segs.last() {
+        if let Some(held) = self.segs.last() {
             assert_eq!(held.dims()[1], c, "the cache holds rows of one width");
         }
         let client = client_of(&k);
         let dev = k.device();
-        let mut i = 0;
-        while i < t {
-            if self.segs.is_empty() || self.last == self.tile {
-                self.alloc_empty_segment(c, &client, &dev);
+        match self.format {
+            KvFormat::Bf16 => {
+                let (k, v) = (k.cast(DType::BF16), v.cast(DType::BF16));
+                let mut i = 0;
+                while i < t {
+                    if self.segs.is_empty() || self.last == self.tile {
+                        self.alloc_empty_segment(c, &client, &dev);
+                    }
+                    let take = (self.tile - self.last).min(t - i);
+                    let rows_range = self.last..self.last + take;
+                    let seg = self.segs.pop().expect("a segment to fill");
+                    let (sk, sv) = match seg {
+                        KvSegment::Bf16 { k, v } => (k, v),
+                        _ => unreachable!(),
+                    };
+                    let sk = sk.slice_assign(
+                        [rows_range.clone(), 0..c],
+                        k.clone().slice([i..i + take, 0..c]),
+                    );
+                    let sv =
+                        sv.slice_assign([rows_range, 0..c], v.clone().slice([i..i + take, 0..c]));
+                    self.segs.push(KvSegment::Bf16 { k: sk, v: sv });
+                    self.last += take;
+                    i += take;
+                }
             }
-            let take = (self.tile - self.last).min(t - i);
-            let rows = self.last..self.last + take;
-            let [sk, sv] = self.segs.pop().expect("a segment to fill");
-            let sk = sk.slice_assign([rows.clone(), 0..c], k.clone().slice([i..i + take, 0..c]));
-            let sv = sv.slice_assign([rows, 0..c], v.clone().slice([i..i + take, 0..c]));
-            self.segs.push([sk, sv]);
-            self.last += take;
-            i += take;
+            KvFormat::Fp8E4m3 => {
+                let k = if k.dtype() == DType::F32 {
+                    k
+                } else {
+                    k.cast(DType::F32)
+                };
+                let v = if v.dtype() == DType::F32 {
+                    v
+                } else {
+                    v.cast(DType::F32)
+                };
+                let mut i = 0;
+                while i < t {
+                    if self.segs.is_empty() || self.last == self.tile {
+                        self.alloc_empty_segment(c, &client, &dev);
+                    }
+                    let take = (self.tile - self.last).min(t - i);
+                    let (kh, vh) = match self.segs.last().expect("a segment to fill") {
+                        KvSegment::Fp8E4m3 { k, v, .. } => (k, v),
+                        _ => unreachable!(),
+                    };
+                    rows::quantize_into_kv_fp8(&k, i, take, kh, self.tile, self.last);
+                    rows::quantize_into_kv_fp8(&v, i, take, vh, self.tile, self.last);
+                    self.last += take;
+                    i += take;
+                }
+            }
+            KvFormat::Nvfp4 => {
+                let k = if k.dtype() == DType::F32 {
+                    k
+                } else {
+                    k.cast(DType::F32)
+                };
+                let v = if v.dtype() == DType::F32 {
+                    v
+                } else {
+                    v.cast(DType::F32)
+                };
+                let mut i = 0;
+                while i < t {
+                    if self.segs.is_empty() || self.last == self.tile {
+                        self.alloc_empty_segment(c, &client, &dev);
+                    }
+                    let take = (self.tile - self.last).min(t - i);
+                    let (kc, ks, vc, vs) = match self.segs.last().expect("a segment to fill") {
+                        KvSegment::Nvfp4 {
+                            k_codes,
+                            k_scales,
+                            v_codes,
+                            v_scales,
+                            ..
+                        } => (k_codes, k_scales, v_codes, v_scales),
+                        _ => unreachable!(),
+                    };
+                    rows::quantize_into_kv_nvfp4(&k, i, take, kc, ks, self.tile, self.last);
+                    rows::quantize_into_kv_nvfp4(&v, i, take, vc, vs, self.tile, self.last);
+                    self.last += take;
+                    i += take;
+                }
+            }
         }
     }
 
@@ -295,29 +675,32 @@ impl Kv {
     }
 
     /// `(absolute position of row 0, keys, values)` of each segment, cut to
-    /// its filled rows.
+    /// its filled rows. For quantized formats, dequantizes on-demand to f32
+    /// (diagnostic/fallback path only).
     pub fn segments(&self) -> impl Iterator<Item = (usize, Tensor<Bk, 2>, Tensor<Bk, 2>)> + '_ {
         let n = self.segs.len();
-        self.segs.iter().enumerate().map(move |(s, [k, v])| {
+        self.segs.iter().enumerate().map(move |(s, seg)| {
             let rows = if s + 1 == n { self.last } else { self.tile };
-            let [_, c] = k.dims();
-            (
-                self.base + s * self.tile,
-                k.clone().slice([0..rows, 0..c]),
-                v.clone().slice([0..rows, 0..c]),
-            )
+            let (k, v) = seg.to_tensors(rows);
+            (self.base + s * self.tile, k, v)
         })
     }
 
-    /// `(absolute position of row 0, keys, values, filled rows)` of each
-    /// segment, whole: the buffers as allocated, `tile` rows each.
+    /// Whole allocated BF16 segments `(base, k_full, v_full, filled_rows)` without slicing,
+    /// for BF16 callers (such as the drafter) that pass full segment buffers directly to kernels.
     pub(super) fn whole_segments(
         &self,
     ) -> impl Iterator<Item = (usize, &Tensor<Bk, 2>, &Tensor<Bk, 2>, usize)> + '_ {
         let n = self.segs.len();
-        self.segs.iter().enumerate().map(move |(s, [k, v])| {
+        self.segs.iter().enumerate().map(move |(s, seg)| {
             let rows = if s + 1 == n { self.last } else { self.tile };
-            (self.base + s * self.tile, k, v, rows)
+            match seg {
+                KvSegment::Bf16 { k, v } => (self.base + s * self.tile, k, v, rows),
+                _ => panic!(
+                    "whole_segments requires BF16 KV cache (found {:?})",
+                    self.format
+                ),
+            }
         })
     }
 
@@ -330,7 +713,7 @@ impl Kv {
     }
 
     /// Every key held, `[rows, kv_dim]`, as one f32 tensor: for the comparison
-    /// binaries, which line a short cache up with upstream's.
+    /// binaries and [`super::session::VisitDigest`].
     pub fn keys(&self) -> Option<Tensor<Bk, 2>> {
         self.joined(0)
     }
@@ -493,17 +876,16 @@ impl AttnShape {
                 "attention operand: the {what} are on {d:?}, the queries on {dev:?}"
             );
         }
-        for [k, v] in &kv.segs {
+        for seg in &kv.segs {
             assert_eq!(
-                k.dims(),
+                seg.dims(),
                 [kv.tile, kv_heads * head_dim],
                 "attention operand: keys of {self:?}"
             );
-            assert_eq!(v.dims(), k.dims(), "attention operand: values of {self:?}");
             assert!(
-                k.device() == dev && v.device() == dev,
+                seg.device() == dev,
                 "attention operand: the cache is on {:?}, the queries on {dev:?}",
-                k.device()
+                seg.device()
             );
         }
     }
@@ -560,10 +942,11 @@ pub fn attend_prepped(
         let runs = visible_runs(&held, a.window, first, t);
         let (q_h, _) = handle_of_any(q);
         let sink_h = handle_of(sinks);
-        let out = attend_mma::attend_mma_launch(
+        let out = attend_mma::attend_mma_launch_kv(
             &client,
             &q_h,
             &runs,
+            kv.kv_elem(),
             &rel_bf16,
             rel_w,
             rel_w_rows,
@@ -600,7 +983,7 @@ pub fn attend_prepped(
                 &runs,
                 &rel_h,
                 &sink_h,
-                KvElem::Bf16,
+                kv.kv_elem(),
                 t,
                 first,
                 heads,
@@ -693,6 +1076,7 @@ pub fn attend_prepped_gated_bf16(
                     &client,
                     &q_h,
                     &runs,
+                    kv.kv_elem(),
                     &rel_bf16,
                     rel_w,
                     rel_w_rows,
@@ -714,6 +1098,7 @@ pub fn attend_prepped_gated_bf16(
                     &client,
                     &q_h,
                     &runs,
+                    kv.kv_elem(),
                     &rel_bf16,
                     rel_w,
                     rel_w_rows,
@@ -809,7 +1194,10 @@ pub fn attend_grouped_prepped(
     } else {
         q.cast(DType::F32)
     };
-    if flash::decode_bf16_supported(heads, a.kv_heads, hd, 1) {
+    if owners
+        .iter()
+        .all(|&(kv, _)| flash::decode_supported(kv.kv_elem(), heads, a.kv_heads, hd, 1))
+    {
         let rel_h = rel_proj.table_bf16(&client, &dev, &rel_bf16, t * heads, rel_pad_rows);
         let q_h = handle_of(q_f32.reshape([t, heads * hd]));
         let sink_h = handle_of(sinks);
@@ -823,7 +1211,7 @@ pub fn attend_grouped_prepped(
             );
             let held = held_segments(kv);
             let runs = visible_runs(&held, a.window, pos, 1);
-            let ok = flash::flash_decode_bf16_sinked_into(
+            let ok = flash::flash_decode_sinked_into(
                 &client,
                 &q_h,
                 t,
@@ -836,6 +1224,7 @@ pub fn attend_grouped_prepped(
                 &out_buf,
                 t,
                 i,
+                kv.kv_elem(),
                 1,
                 pos,
                 heads,
@@ -847,7 +1236,7 @@ pub fn attend_grouped_prepped(
             );
             assert!(
                 ok,
-                "grouped flash_decode_bf16_sinked_into refused owner {i} at pos {pos}"
+                "grouped flash_decode_sinked_into refused owner {i} at pos {pos}"
             );
         }
         return tensor_of(client, dev, out_buf, t, heads * hd);
@@ -1048,10 +1437,11 @@ fn attend_blocks(
     let runs = visible_runs(&held, a.window, first, t);
     let (q_h, _) = handle_of_any(q);
     let sink_h = handle_of(sinks);
-    let out = attend_mma::attend_mma_launch(
+    let out = attend_mma::attend_mma_launch_kv(
         &client,
         &q_h,
         &runs,
+        kv.kv_elem(),
         &rel_bf16,
         rel_w,
         rel_w_rows,
@@ -1069,33 +1459,70 @@ fn attend_blocks(
     tensor_of(client, dev, out, t, heads * hd)
 }
 
-/// One held segment's handles: keys, values, allocated rows, absolute position
-/// of row 0, filled rows.
+/// One held segment's handles: keys, values, optional NVFP4 block scales,
+/// allocated rows, absolute position of row 0, filled rows.
 struct Held {
     k: Handle,
     v: Handle,
+    k_scales: Option<Handle>,
+    v_scales: Option<Handle>,
     rows: usize,
     base: usize,
     filled: usize,
 }
 
 fn held_segments(kv: &Kv) -> Vec<Held> {
-    kv.whole_segments()
-        .map(|(base, k, v, filled)| {
-            let [rows, _] = k.dims();
-            let (k, dt) = handle_of_any(k.clone());
-            let (v, vdt) = handle_of_any(v.clone());
-            assert_eq!(
-                (dt, vdt),
-                (DType::BF16, DType::BF16),
-                "the cache holds BF16"
-            );
-            Held {
-                k,
-                v,
-                rows,
-                base,
-                filled,
+    let n = kv.segs.len();
+    kv.segs
+        .iter()
+        .enumerate()
+        .map(|(s, seg)| {
+            let filled = if s + 1 == n { kv.last } else { kv.tile };
+            let base = kv.base + s * kv.tile;
+            let [rows, _] = seg.dims();
+            match seg {
+                KvSegment::Bf16 { k, v } => {
+                    let (k, dt) = handle_of_any(k.clone());
+                    let (v, vdt) = handle_of_any(v.clone());
+                    assert_eq!(
+                        (dt, vdt),
+                        (DType::BF16, DType::BF16),
+                        "the BF16 cache holds BF16"
+                    );
+                    Held {
+                        k,
+                        v,
+                        k_scales: None,
+                        v_scales: None,
+                        rows,
+                        base,
+                        filled,
+                    }
+                }
+                KvSegment::Fp8E4m3 { k, v, .. } => Held {
+                    k: k.clone(),
+                    v: v.clone(),
+                    k_scales: None,
+                    v_scales: None,
+                    rows,
+                    base,
+                    filled,
+                },
+                KvSegment::Nvfp4 {
+                    k_codes,
+                    k_scales,
+                    v_codes,
+                    v_scales,
+                    ..
+                } => Held {
+                    k: k_codes.clone(),
+                    v: v_codes.clone(),
+                    k_scales: Some(k_scales.clone()),
+                    v_scales: Some(v_scales.clone()),
+                    rows,
+                    base,
+                    filled,
+                },
             }
         })
         .collect()
@@ -1108,8 +1535,8 @@ fn visible_runs(held: &[Held], window: Option<usize>, p0: usize, tq: usize) -> V
         .map(|s| KeyRun {
             k: &s.k,
             v: &s.v,
-            k_scales: None,
-            v_scales: None,
+            k_scales: s.k_scales.as_ref(),
+            v_scales: s.v_scales.as_ref(),
             rows: s.rows,
             base: s.base,
             lo: 0,
@@ -1151,7 +1578,7 @@ fn attend_fused(
         &runs,
         &rel_h,
         &sink_h,
-        KvElem::Bf16,
+        kv.kv_elem(),
         t,
         first,
         heads,
@@ -3101,6 +3528,416 @@ mod cost {
                     "{label}/{g_label}: fused gate vs unfused max_abs={g_err:e}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn kv_format_bytes_per_page_and_allocation() {
+        assert_eq!(KvFormat::Bf16.bytes_per_page(1024, 1024), 4_194_304);
+        assert_eq!(KvFormat::Fp8E4m3.bytes_per_page(1024, 1024), 2_097_152);
+        assert_eq!(KvFormat::Nvfp4.bytes_per_page(1024, 1024), 1_179_648);
+
+        let dev = burn::backend::cuda::CudaDevice::default();
+        let kv_dim = 8 * 128;
+        let data = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 37 + seed * 19 + 7) % 199) as f32 - 99.0) * 0.03)
+                .collect()
+        };
+        let k1 = Tensor::<Bk, 2>::from_data(
+            burn::tensor::TensorData::new(data(1500 * kv_dim, 1), [1500, kv_dim]),
+            &dev,
+        );
+        let v1 = Tensor::<Bk, 2>::from_data(
+            burn::tensor::TensorData::new(data(1500 * kv_dim, 2), [1500, kv_dim]),
+            &dev,
+        );
+        for fmt in [KvFormat::Bf16, KvFormat::Fp8E4m3, KvFormat::Nvfp4] {
+            let mut kv = Kv::with_format(1024, fmt);
+            assert_eq!(kv.allocated_bytes(), 0);
+            kv.append(k1.clone(), v1.clone());
+            assert_eq!(kv.rows(), 1500);
+            assert_eq!(kv.allocated_rows(), 2048);
+            assert_eq!(kv.allocated_bytes(), 2 * fmt.bytes_per_page(1024, kv_dim));
+            // Truncate back inside first page drops second page.
+            kv.truncate(900);
+            assert_eq!(kv.rows(), 900);
+            assert_eq!(kv.allocated_rows(), 1024);
+            assert_eq!(kv.allocated_bytes(), fmt.bytes_per_page(1024, kv_dim));
+            let k_back = kv
+                .keys()
+                .expect("keys")
+                .into_data()
+                .convert::<f32>()
+                .to_vec::<f32>()
+                .unwrap();
+            assert_eq!(k_back.len(), 900 * kv_dim);
+            assert!(k_back.iter().all(|x| x.is_finite()));
+        }
+    }
+
+    #[test]
+    fn quantized_kv_attend_mma_decode_and_grouped_match_dequant_bf16_reference() {
+        let dev = burn::backend::cuda::CudaDevice::default();
+        let client = client_of(&Tensor::<Bk, 1>::zeros([1], &dev));
+        let seq = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 41 + seed * 31 + 11) % 211) as f32 - 105.0) * 0.015)
+                .collect()
+        };
+        let to_vec = |t: Tensor<Bk, 2>| -> Vec<f32> {
+            t.into_data().convert::<f32>().to_vec::<f32>().unwrap()
+        };
+        let (heads, kv_heads, hd, d_rel, rel_extent) = (24, 8, 128, 16, 1024);
+        let q_dim = heads * hd;
+        let kv_dim = kv_heads * hd;
+        let shape = AttnShape {
+            heads,
+            kv_heads,
+            head_dim: hd,
+            rel_extent,
+            window: None,
+        };
+        let rel_bytes: Vec<u8> = seq(d_rel * rel_extent, 313)
+            .into_iter()
+            .flat_map(|v| half::bf16::from_f32(v * 0.4).to_le_bytes())
+            .collect();
+        let rel_proj = RelProj::new(&client, &rel_bytes, d_rel, rel_extent);
+
+        // Multi-segment global KV (tile=1024, prior=1050 across 2 segments).
+        for fmt in [KvFormat::Fp8E4m3, KvFormat::Nvfp4] {
+            for (label, prior, nq) in [
+                ("splitk_nq40", 1050usize, 40usize),
+                ("prefill_nq128", 1040usize, 128usize),
+                ("decode_nq1", 1050usize, 1usize),
+            ] {
+                let total = prior + nq;
+                let k_all = Tensor::<Bk, 2>::from_data(
+                    burn::tensor::TensorData::new(seq(total * kv_dim, 17 + nq), [total, kv_dim]),
+                    &dev,
+                );
+                let v_all = Tensor::<Bk, 2>::from_data(
+                    burn::tensor::TensorData::new(seq(total * kv_dim, 53 + nq), [total, kv_dim]),
+                    &dev,
+                );
+                let mut kv_q = Kv::with_format(1024, fmt);
+                kv_q.append_scaled_f32(&k_all, &v_all, 22.627, 1e-6, kv_heads, hd);
+                assert_eq!(kv_q.rows(), total);
+
+                // Exact reference: dequantized K and V held in a BF16 Kv cache.
+                let k_deq = kv_q.keys().expect("dequant keys");
+                let v_deq = kv_q.values().expect("dequant values");
+                let mut kv_ref = Kv::with_format(1024, KvFormat::Bf16);
+                kv_ref.append(k_deq, v_deq);
+
+                let q = Tensor::<Bk, 3>::from_data(
+                    burn::tensor::TensorData::new(seq(nq * q_dim, 71 + nq), [nq, heads, hd]),
+                    &dev,
+                );
+                let rel = Tensor::<Bk, 2>::from_data(
+                    burn::tensor::TensorData::new(
+                        seq(nq * heads * d_rel, 89 + nq),
+                        [nq * heads, d_rel],
+                    ),
+                    &dev,
+                );
+                let sinks = Tensor::<Bk, 2>::from_data(
+                    burn::tensor::TensorData::new(seq(nq * heads, 101 + nq), [nq, heads]),
+                    &dev,
+                );
+
+                let o_ref = to_vec(attend(
+                    &shape,
+                    q.clone(),
+                    rel.clone(),
+                    &rel_proj,
+                    sinks.clone(),
+                    &kv_ref,
+                    prior,
+                    QUERY_TILE,
+                ));
+                let o_q = to_vec(attend(
+                    &shape,
+                    q.clone(),
+                    rel.clone(),
+                    &rel_proj,
+                    sinks.clone(),
+                    &kv_q,
+                    prior,
+                    QUERY_TILE,
+                ));
+                let max_err = o_ref
+                    .iter()
+                    .zip(&o_q)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err <= 2e-2,
+                    "{fmt:?}/{label}: quantized attend vs dequant BF16 ref max_abs={max_err:e}"
+                );
+
+                // Also verify fused gated BF16 prefill path for nq >= 40.
+                if nq >= 40 {
+                    let gate_off = q_dim;
+                    let stride = q_dim * 2 + 128;
+                    let packed = Tensor::<Bk, 2>::from_data(
+                        burn::tensor::TensorData::new(seq(nq * stride, 131 + nq), [nq, stride]),
+                        &dev,
+                    )
+                    .cast(DType::BF16);
+                    let rel_pad_k = rel_proj.padded_k();
+                    let rel_pad_rows = (nq * heads).next_multiple_of(bf16gemm::MTILE);
+                    let mut rel_f32 = vec![0.0f32; rel_pad_rows * rel_pad_k];
+                    let rel_raw = to_vec(rel.clone());
+                    for r in 0..nq * heads {
+                        rel_f32[r * rel_pad_k..r * rel_pad_k + d_rel]
+                            .copy_from_slice(&rel_raw[r * d_rel..(r + 1) * d_rel]);
+                    }
+                    let rel_bf16_bytes: Vec<u8> = rel_f32
+                        .iter()
+                        .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                        .collect();
+                    let rel_h_ref = client.create_from_slice(&rel_bf16_bytes);
+                    let rel_h_q = client.create_from_slice(&rel_bf16_bytes);
+                    let g_ref = to_vec(
+                        attend_prepped_gated_bf16(
+                            &shape,
+                            q.clone().cast(DType::BF16),
+                            rel_h_ref,
+                            rel_pad_rows,
+                            &rel_proj,
+                            sinks.clone(),
+                            &packed,
+                            gate_off,
+                            &kv_ref,
+                            prior,
+                            QUERY_TILE,
+                        )
+                        .cast(DType::F32),
+                    );
+                    let g_q = to_vec(
+                        attend_prepped_gated_bf16(
+                            &shape,
+                            q.clone().cast(DType::BF16),
+                            rel_h_q,
+                            rel_pad_rows,
+                            &rel_proj,
+                            sinks.clone(),
+                            &packed,
+                            gate_off,
+                            &kv_q,
+                            prior,
+                            QUERY_TILE,
+                        )
+                        .cast(DType::F32),
+                    );
+                    let g_err = g_ref
+                        .iter()
+                        .zip(&g_q)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        g_err <= 2e-2,
+                        "{fmt:?}/{label}: gated BF16 prefill vs dequant ref max_abs={g_err:e}"
+                    );
+                }
+            }
+        }
+
+        // Mixed-format grouped decode (`attend_grouped_prepped`) with 3 owners: Bf16, Fp8E4m3, Nvfp4.
+        let lens = [1051usize, 1052usize, 1053usize];
+        let fmts = [KvFormat::Bf16, KvFormat::Fp8E4m3, KvFormat::Nvfp4];
+        let mut kvs = Vec::new();
+        for (i, (&len, &fmt)) in lens.iter().zip(&fmts).enumerate() {
+            let mut kv = Kv::with_format(1024, fmt);
+            let k = Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(seq(len * kv_dim, 200 + i), [len, kv_dim]),
+                &dev,
+            );
+            let v = Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(seq(len * kv_dim, 300 + i), [len, kv_dim]),
+                &dev,
+            );
+            kv.append_scaled_f32(&k, &v, 22.627, 1e-6, kv_heads, hd);
+            kvs.push(kv);
+        }
+        let n_own = kvs.len();
+        let q_g = Tensor::<Bk, 3>::from_data(
+            burn::tensor::TensorData::new(seq(n_own * q_dim, 401), [n_own, heads, hd]),
+            &dev,
+        );
+        let rel_g = Tensor::<Bk, 2>::from_data(
+            burn::tensor::TensorData::new(seq(n_own * heads * d_rel, 402), [n_own * heads, d_rel]),
+            &dev,
+        );
+        let sinks_g = Tensor::<Bk, 2>::from_data(
+            burn::tensor::TensorData::new(seq(n_own * heads, 403), [n_own, heads]),
+            &dev,
+        );
+        let rel_pad_k = rel_proj.padded_k();
+        let rel_pad_rows = (n_own * heads).next_multiple_of(bf16gemm::MTILE);
+        let mut rel_f32 = vec![0.0f32; rel_pad_rows * rel_pad_k];
+        let rel_raw = to_vec(rel_g.clone());
+        for r in 0..n_own * heads {
+            rel_f32[r * rel_pad_k..r * rel_pad_k + d_rel]
+                .copy_from_slice(&rel_raw[r * d_rel..(r + 1) * d_rel]);
+        }
+        let rel_bf16_bytes: Vec<u8> = rel_f32
+            .iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect();
+        let rel_h = client.create_from_slice(&rel_bf16_bytes);
+        let owners: Vec<(&Kv, usize)> = kvs.iter().zip(lens).map(|(kv, l)| (kv, l - 1)).collect();
+        let grouped = to_vec(attend_grouped_prepped(
+            &shape,
+            q_g.clone(),
+            rel_h,
+            rel_pad_rows,
+            &rel_proj,
+            sinks_g.clone(),
+            &owners,
+            QUERY_TILE,
+        ));
+        for (i, (kv, &len)) in kvs.iter().zip(&lens).enumerate() {
+            let single = to_vec(attend(
+                &shape,
+                q_g.clone().slice([i..i + 1, 0..heads, 0..hd]),
+                rel_g.clone().slice([i * heads..(i + 1) * heads, 0..d_rel]),
+                &rel_proj,
+                sinks_g.clone().slice([i..i + 1, 0..heads]),
+                kv,
+                len - 1,
+                QUERY_TILE,
+            ));
+            let err = single
+                .iter()
+                .zip(&grouped[i * q_dim..(i + 1) * q_dim])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                err <= 5e-4,
+                "mixed grouped owner {i} ({:?}) err={err:e}",
+                fmts[i]
+            );
+        }
+    }
+
+    #[test]
+    fn quantized_kv_fused_dyn_conv_matches_unfused_append_scaled() {
+        let dev = burn::backend::cuda::CudaDevice::default();
+        let client = client_of(&Tensor::<Bk, 1>::zeros([1], &dev));
+        let (kvh, hd, kernel, rows) = (8usize, 128usize, 4usize, 37usize);
+        let kv_dim = kvh * hd;
+        let dyn_n = kvh * kernel;
+        let stride = kv_dim + dyn_n;
+        let seq = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 29 + seed * 17 + 5) % 193) as f32 - 96.0) * 0.025)
+                .collect()
+        };
+        let to_vec = |t: Tensor<Bk, 2>| -> Vec<f32> {
+            t.into_data().convert::<f32>().to_vec::<f32>().unwrap()
+        };
+        let kp = Tensor::<Bk, 2>::from_data(
+            burn::tensor::TensorData::new(seq(rows * stride, 11), [rows, stride]),
+            &dev,
+        );
+        let vp = Tensor::<Bk, 2>::from_data(
+            burn::tensor::TensorData::new(seq(rows * stride, 22), [rows, stride]),
+            &dev,
+        );
+        let k_stat = Tensor::<Bk, 2>::from_data(
+            burn::tensor::TensorData::new(seq(kernel * kv_dim, 33), [kernel, kv_dim]),
+            &dev,
+        );
+        let v_stat = Tensor::<Bk, 2>::from_data(
+            burn::tensor::TensorData::new(seq(kernel * kv_dim, 44), [kernel, kv_dim]),
+            &dev,
+        );
+        let h0_k = Tensor::<Bk, 2>::from_data(
+            burn::tensor::TensorData::new(seq((kernel - 1) * kv_dim, 55), [kernel - 1, kv_dim]),
+            &dev,
+        );
+        let h0_v = Tensor::<Bk, 2>::from_data(
+            burn::tensor::TensorData::new(seq((kernel - 1) * kv_dim, 66), [kernel - 1, kv_dim]),
+            &dev,
+        );
+
+        for fmt in [KvFormat::Fp8E4m3, KvFormat::Nvfp4] {
+            // Unfused path: dyn_conv_step_strided + Kv::append_scaled_f32
+            let mut hk_ref = h0_k.clone();
+            let mut hv_ref = h0_v.clone();
+            let k_f32 =
+                rows::dyn_conv_step_strided(&mut hk_ref, &kp, kv_dim, &k_stat, kvh, hd, kernel)
+                    .expect("k strided");
+            let v_f32 =
+                rows::dyn_conv_step_strided(&mut hv_ref, &vp, kv_dim, &v_stat, kvh, hd, kernel)
+                    .expect("v strided");
+            let mut kv_ref = Kv::with_format(1024, fmt);
+            kv_ref.append_scaled_f32(&k_f32, &v_f32, 22.627, 1e-6, kvh, hd);
+
+            // Fused path: try_reserve_single_segment_any + dyn_conv_step_into_kv_*_rows
+            let mut hk_f = h0_k.clone();
+            let mut hv_f = h0_v.clone();
+            let mut kv_f = Kv::with_format(1024, fmt);
+            match kv_f
+                .try_reserve_single_segment_any(rows, kv_dim, &client, &dev)
+                .expect("reserve single seg")
+            {
+                KvReserve::Fp8E4m3 { k, v, cap, row_off } => {
+                    assert!(rows::dyn_conv_step_into_kv_fp8_rows(
+                        &mut hk_f, &kp, 0, rows, kv_dim, &k_stat, &k, cap, row_off, 22.627, kvh,
+                        hd, kernel, true,
+                    ));
+                    assert!(rows::dyn_conv_step_into_kv_fp8_rows(
+                        &mut hv_f, &vp, 0, rows, kv_dim, &v_stat, &v, cap, row_off, 1e-6, kvh, hd,
+                        kernel, false,
+                    ));
+                }
+                KvReserve::Nvfp4 {
+                    k_codes,
+                    k_scales,
+                    v_codes,
+                    v_scales,
+                    cap,
+                    row_off,
+                } => {
+                    assert!(rows::dyn_conv_step_into_kv_nvfp4_rows(
+                        &mut hk_f, &kp, 0, rows, kv_dim, &k_stat, &k_codes, &k_scales, cap,
+                        row_off, 22.627, kvh, hd, kernel, true,
+                    ));
+                    assert!(rows::dyn_conv_step_into_kv_nvfp4_rows(
+                        &mut hv_f, &vp, 0, rows, kv_dim, &v_stat, &v_codes, &v_scales, cap,
+                        row_off, 1e-6, kvh, hd, kernel, false,
+                    ));
+                }
+                KvReserve::Bf16 { .. } => unreachable!(),
+            }
+
+            let dk = to_vec(kv_ref.keys().unwrap())
+                .into_iter()
+                .zip(to_vec(kv_f.keys().unwrap()))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let dv = to_vec(kv_ref.values().unwrap())
+                .into_iter()
+                .zip(to_vec(kv_f.values().unwrap()))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let dhk = to_vec(hk_ref)
+                .into_iter()
+                .zip(to_vec(hk_f))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let dhv = to_vec(hv_ref)
+                .into_iter()
+                .zip(to_vec(hv_f))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(dk, 0.0, "{fmt:?}: fused vs unfused K diff={dk:e}");
+            assert_eq!(dv, 0.0, "{fmt:?}: fused vs unfused V diff={dv:e}");
+            assert_eq!(dhk, 0.0, "{fmt:?}: fused vs unfused hist K diff={dhk:e}");
+            assert_eq!(dhv, 0.0, "{fmt:?}: fused vs unfused hist V diff={dhv:e}");
         }
     }
 }
