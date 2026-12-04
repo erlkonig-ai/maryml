@@ -280,6 +280,11 @@ pub struct State {
     /// one u32 on the device, `1 + logit` once a row's router logits were not
     /// finite. Nothing clears it; whoever owns the state reads it ([`State::fault`]).
     fault: FaultCell,
+    /// `Some` while the call running is one that may be partly taken back
+    /// ([`State::record`]): each convolution's history before the call, the
+    /// call's own input tensor, and the starting column offset within that
+    /// input tensor. Tensor clones, so nothing is copied unless retracted.
+    undo: Option<[Option<(Tensor<Bk, 2>, Tensor<Bk, 2>, usize)>; 4]>,
 }
 
 impl State {
@@ -290,6 +295,7 @@ impl State {
             kv: Kv::new(KEY_TILE),
             conv: Self::zero_conv(d, dev),
             fault: fault_cell(dev),
+            undo: None,
         }
     }
 
@@ -306,12 +312,69 @@ impl State {
             kv: Kv::new(KEY_TILE),
             conv: Self::zero_conv(d, dev),
             fault: fault.clone(),
+            undo: None,
         }
     }
 
     /// The router fault cell this state's visits write.
     pub fn fault(&self) -> &FaultCell {
         &self.fault
+    }
+
+    /// Whether the next visit keeps what [`State::retract`] needs. A recorded
+    /// visit also holds back eviction, so every key a retracted position can
+    /// see is still there.
+    pub fn record(&mut self, on: bool) {
+        self.undo = on.then(|| [const { None }; 4]);
+    }
+
+    /// Whether this visit is currently recording undo state for [`State::retract`].
+    pub(super) fn is_recording(&self) -> bool {
+        self.undo.is_some()
+    }
+
+    /// Remember convolution `i`'s history and its call's inputs (starting at
+    /// column `col_off`), when recording.
+    pub(super) fn note_conv(&mut self, i: usize, x: &Tensor<Bk, 2>, col_off: usize) {
+        if let Some(undo) = self.undo.as_mut() {
+            undo[i] = Some((self.conv[i].clone(), x.clone(), col_off));
+        }
+    }
+
+    /// The first absolute position the next visit's queries can start at, after
+    /// a visit of `t` rows: `pos + t`, or `pos + 1` when all but the first row
+    /// may still be taken back.
+    pub(super) fn next_query(&self, t: usize) -> usize {
+        self.pos + if self.undo.is_some() { 1 } else { t }
+    }
+
+    /// Take back all but the first `keep` (`>= 1`) of the last, recorded,
+    /// visit's `t` rows.
+    pub fn retract(&mut self, t: usize, keep: usize) {
+        assert!(keep >= 1 && keep <= t, "keep {keep} of {t} rows");
+        let undo = self.undo.take().expect("retract needs a recorded visit");
+        if keep == t {
+            return;
+        }
+        self.pos -= t - keep;
+        self.kv.truncate(self.pos);
+        for (hist, undo) in self.conv.iter_mut().zip(undo) {
+            let (before, x, col_off) = undo.expect("a recorded visit notes every convolution");
+            let ([h, c], [rows, _]) = (before.dims(), x.dims());
+            assert_eq!(rows, t, "the recorded convolution input is the visit's");
+            let col_end = col_off + c;
+            *hist = if keep >= h {
+                x.slice([keep - h..keep, col_off..col_end])
+            } else {
+                Tensor::cat(
+                    vec![
+                        before.slice([keep..h, 0..c]),
+                        x.slice([0..keep, col_off..col_end]),
+                    ],
+                    0,
+                )
+            };
+        }
     }
 
     fn zero_conv(d: &Dims, dev: &Dev) -> [Tensor<Bk, 2>; 4] {
@@ -544,18 +607,21 @@ impl SlidingLayer {
         let residual = if self.is_block_boundary() {
             blocks.push(block_residual);
             state.map(|span, st| {
-                conv_step(
-                    &mut st.conv[2],
-                    span.rows(&attn),
-                    &self.attn_sconv,
-                    d.conv_scale(),
-                )
+                let rows = span.rows(&attn);
+                if st.is_recording() {
+                    st.note_conv(2, &rows, 0);
+                }
+                conv_step(&mut st.conv[2], rows, &self.attn_sconv, d.conv_scale())
             })
         } else {
             state.map(|span, st| {
+                let rows = span.rows(&attn);
+                if st.is_recording() {
+                    st.note_conv(2, &rows, 0);
+                }
                 conv_step_add(
                     &mut st.conv[2],
-                    span.rows(&attn),
+                    rows,
                     &self.attn_sconv,
                     d.conv_scale(),
                     Some(span.rows(&block_residual)),
@@ -571,9 +637,13 @@ impl SlidingLayer {
         };
         let (acc, _) = state.experts(&self.moe, &mn);
         let out = state.map(|span, st| {
+            let rows = span.rows(&acc);
+            if st.is_recording() {
+                st.note_conv(3, &rows, 0);
+            }
             conv_step_add(
                 &mut st.conv[3],
-                span.rows(&acc),
+                rows,
                 &self.mlp_sconv,
                 d.conv_scale(),
                 Some(span.rows(&residual)),
@@ -630,12 +700,11 @@ impl SlidingLayer {
             state.map(|span, st| self.attention(span.split_streams(&qkv), st))
         });
         let attn_conv = state.map(|span, st| {
-            conv_step(
-                &mut st.conv[2],
-                span.rows(&attn),
-                &self.attn_sconv,
-                d.conv_scale(),
-            )
+            let rows = span.rows(&attn);
+            if st.is_recording() {
+                st.note_conv(2, &rows, 0);
+            }
+            conv_step(&mut st.conv[2], rows, &self.attn_sconv, d.conv_scale())
         });
 
         let residual = if self.is_block_boundary() {
@@ -656,12 +725,11 @@ impl SlidingLayer {
 
         let (acc, route) = state.experts(&self.moe, &mn);
         let mlp_conv = state.map(|span, st| {
-            conv_step(
-                &mut st.conv[3],
-                span.rows(&acc),
-                &self.mlp_sconv,
-                d.conv_scale(),
-            )
+            let rows = span.rows(&acc);
+            if st.is_recording() {
+                st.note_conv(3, &rows, 0);
+            }
+            conv_step(&mut st.conv[3], rows, &self.mlp_sconv, d.conv_scale())
         });
         state.advance(t);
         let out = residual + mlp_conv.clone();
@@ -702,6 +770,8 @@ impl SlidingLayer {
                 let packed = linear_bf16(hn, w);
                 let k_off = sink_off + heads;
                 let v_off = k_off + kv_dim;
+                state.note_conv(0, &packed, k_off);
+                state.note_conv(1, &packed, v_off);
                 if let Some((kh, vh, cap, row_off)) = state
                     .kv
                     .try_reserve_single_segment(t, kv_dim, &client, &dev)
@@ -783,6 +853,8 @@ impl SlidingLayer {
                 let packed = linear_bf16(hn, qgrs);
                 let kp = linear_bf16(kn, wk);
                 let vp = linear_bf16(vn, wv);
+                state.note_conv(0, &kp, 0);
+                state.note_conv(1, &vp, 0);
                 if let Some((kh, vh, cap, row_off)) = state
                     .kv
                     .try_reserve_single_segment(t, kv_dim, &client, &dev)
@@ -861,10 +933,11 @@ impl SlidingLayer {
             state.pos,
             QUERY_TILE,
         );
-        // the next call's first query is `pos + t`; it sees keys from `pos + t + 1 - window`
+        // the next call's first query is `next_query(t)`; it sees keys from
+        // `next_query(t) + 1 - window`
         state
             .kv
-            .evict_before((state.pos + t + 1).saturating_sub(d.window));
+            .evict_before((state.next_query(t) + 1).saturating_sub(d.window));
         let gated_o = rows::gated_sigmoid_to_bf16(o, &packed, gate_off);
         linear_bf16(gated_o, &self.wo)
     }
@@ -1471,6 +1544,112 @@ mod tests {
                 }
             });
             assert_eq!(err, Err("stop".to_string()));
+        }
+    }
+
+    #[test]
+    fn state_retract_restores_conv_and_kv_across_tile_and_col_offset() {
+        let dev = Dev::default();
+        let d = Dims {
+            hidden: 8,
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 4,
+            d_rel: 4,
+            rel_extent: 4,
+            window: 32,
+            kernel: 4,
+            experts: 1,
+            top_k: 1,
+            inter: 8,
+            eps: 1e-6,
+            qk_clip: 10.0,
+            rel_clip: 10.0,
+            gate_softcap: 15.0,
+            up_softcap: 15.0,
+            route_scale: 1.0,
+            block: 2,
+        };
+        let kvd = d.kv_dim();
+        let h = d.hidden;
+        let mk = |rows: usize, cols: usize, off: f32| {
+            let vals: Vec<f32> = (0..rows * cols).map(|i| off + (i as f32) * 0.25).collect();
+            Tensor::<Bk, 2>::from_data(TensorData::new(vals, [rows, cols]), &dev)
+        };
+        let to_vec = |t: &Tensor<Bk, 2>| {
+            t.clone()
+                .into_data()
+                .convert::<f32>()
+                .to_vec::<f32>()
+                .unwrap()
+        };
+
+        // Test both keep < kernel-1 (blends prior conv history) and keep >= kernel-1,
+        // crossing KEY_TILE = 256 in the KV cache and reading k/v from non-zero column offsets.
+        for (prefill, t, keep) in [(254usize, 6usize, 2usize), (253usize, 8usize, 4usize)] {
+            let mut ctrl = State::new(&d, &dev);
+            let mut rev = State::new(&d, &dev);
+            let k_pre = mk(prefill, kvd, 1.0);
+            let v_pre = mk(prefill, kvd, 2.0);
+            ctrl.kv.append(k_pre.clone(), v_pre.clone());
+            rev.kv.append(k_pre, v_pre);
+            ctrl.pos = prefill;
+            rev.pos = prefill;
+            for i in 0..4 {
+                let w = if i < 2 { kvd } else { h };
+                let hist = mk(d.kernel - 1, w, 10.0 + i as f32);
+                ctrl.conv[i] = hist.clone();
+                rev.conv[i] = hist;
+            }
+
+            // Packed [t, 3 + kvd + kvd] to exercise non-zero col_off for conv[0] & conv[1].
+            let packed = mk(t, 3 + 2 * kvd, 100.0);
+            let k_full = packed.clone().slice([0..t, 3..3 + kvd]);
+            let v_full = packed.clone().slice([0..t, 3 + kvd..3 + 2 * kvd]);
+            let a_full = mk(t, h, 200.0);
+            let m_full = mk(t, h, 300.0);
+
+            // Control advances only by `keep`.
+            ctrl.kv.append(
+                k_full.clone().slice([0..keep, 0..kvd]),
+                v_full.clone().slice([0..keep, 0..kvd]),
+            );
+            ctrl.pos += keep;
+            let update_hist = |hist: &mut Tensor<Bk, 2>, x: Tensor<Bk, 2>| {
+                let [rows, c] = x.dims();
+                let [kh, _] = hist.dims();
+                let all = Tensor::cat(vec![hist.clone(), x], 0);
+                *hist = all.slice([rows..rows + kh, 0..c]);
+            };
+            update_hist(&mut ctrl.conv[0], k_full.clone().slice([0..keep, 0..kvd]));
+            update_hist(&mut ctrl.conv[1], v_full.clone().slice([0..keep, 0..kvd]));
+            update_hist(&mut ctrl.conv[2], a_full.clone().slice([0..keep, 0..h]));
+            update_hist(&mut ctrl.conv[3], m_full.clone().slice([0..keep, 0..h]));
+
+            // Revocable advances by `t` (crossing KEY_TILE = 256), then retracts to `keep`.
+            rev.record(true);
+            rev.note_conv(0, &packed, 3);
+            rev.note_conv(1, &packed, 3 + kvd);
+            rev.kv.append(k_full.clone(), v_full.clone());
+            rev.pos += t;
+            update_hist(&mut rev.conv[0], k_full);
+            update_hist(&mut rev.conv[1], v_full);
+            rev.note_conv(2, &a_full, 0);
+            update_hist(&mut rev.conv[2], a_full);
+            rev.note_conv(3, &m_full, 0);
+            update_hist(&mut rev.conv[3], m_full);
+
+            rev.retract(t, keep);
+            assert_eq!(rev.pos, ctrl.pos);
+            assert_eq!(rev.kv.end(), ctrl.kv.end());
+            assert_eq!(rev.kv.rows(), ctrl.kv.rows());
+            for i in 0..4 {
+                assert_eq!(
+                    to_vec(&rev.conv[i]),
+                    to_vec(&ctrl.conv[i]),
+                    "conv[{i}] mismatch for keep={keep}"
+                );
+            }
         }
     }
 }

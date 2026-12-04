@@ -66,6 +66,8 @@ mod attend_mma;
 pub mod chat;
 pub mod checkpoint;
 pub mod config;
+#[cfg(feature = "inkling2-session")]
+pub mod drafter;
 pub mod experts;
 #[cfg(feature = "inkling-cuda")]
 pub mod full;

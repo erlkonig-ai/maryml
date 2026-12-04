@@ -174,6 +174,33 @@ impl Kv {
         Some((kh, vh, self.tile, row_off))
     }
 
+    /// Reserve up to `max_rows` contiguous rows inside the tail BF16 segment
+    /// (allocating a fresh segment if empty or full), returning
+    /// `(k_handle, v_handle, cap_rows, row_off, take)`.
+    pub(super) fn reserve_chunk(
+        &mut self,
+        max_rows: usize,
+        c: usize,
+        client: &ComputeClient<CudaRuntime>,
+        dev: &burn::backend::cuda::CudaDevice,
+    ) -> (Handle, Handle, usize, usize, usize) {
+        assert!(max_rows > 0, "reserve_chunk requires at least one row");
+        if let Some([held, _]) = self.segs.last() {
+            assert_eq!(held.dims()[1], c, "the cache holds rows of one width");
+        }
+        if self.segs.is_empty() || self.last == self.tile {
+            self.alloc_empty_segment(c, client, dev);
+        }
+        let take = (self.tile - self.last).min(max_rows);
+        let [sk, sv] = self.segs.last().expect("a segment to fill");
+        let (kh, kdt) = handle_of_any(sk.clone());
+        let (vh, vdt) = handle_of_any(sv.clone());
+        debug_assert_eq!((kdt, vdt), (DType::BF16, DType::BF16));
+        let row_off = self.last;
+        self.last += take;
+        (kh, vh, self.tile, row_off, take)
+    }
+
     /// Append pre-clip f32 keys `k` and pre-norm f32 values `v` (`[t, kvh * hd]`),
     /// applying per-head L2-clip to `k` and unit-RMS to `v` and writing BF16
     /// directly into the cache segments.
@@ -241,6 +268,23 @@ impl Kv {
         }
     }
 
+    /// Forget every row at absolute position `end` and after. The rows left
+    /// are untouched; what is past them in the last segment is dead.
+    pub fn truncate(&mut self, end: usize) {
+        assert!(
+            end >= self.base && end <= self.end(),
+            "truncate to {end} outside {}..{}",
+            self.base,
+            self.end()
+        );
+        let rows = end - self.base;
+        self.segs.truncate(rows.div_ceil(self.tile));
+        self.last = match self.segs.len() {
+            0 => 0,
+            s => rows - (s - 1) * self.tile,
+        };
+    }
+
     /// Drop every whole segment whose rows all sit before absolute position
     /// `first`. The segment holding `first`, and the one being filled, stay.
     pub fn evict_before(&mut self, first: usize) {
@@ -267,7 +311,7 @@ impl Kv {
 
     /// `(absolute position of row 0, keys, values, filled rows)` of each
     /// segment, whole: the buffers as allocated, `tile` rows each.
-    fn whole_segments(
+    pub(super) fn whole_segments(
         &self,
     ) -> impl Iterator<Item = (usize, &Tensor<Bk, 2>, &Tensor<Bk, 2>, usize)> + '_ {
         let n = self.segs.len();

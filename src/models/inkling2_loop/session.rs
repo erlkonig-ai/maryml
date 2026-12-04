@@ -69,6 +69,7 @@
 //! Logits are the release's: `unpadded_vocab_size` softcapped f32 values per
 //! row. Nothing here samples.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -92,11 +93,8 @@ pub fn finish_model_host_uploads() -> Result<usize> {
 
 use crate::models::inkling::bf16gemm::Bf16W;
 use crate::models::inkling::burn::{linear_bf16, rms_norm};
-use crate::models::inkling::seam::client_of;
-use burn::tensor::FloatDType;
-use burn::tensor::activation::softmax;
 use crate::models::inkling::seam::Bk;
-use crate::models::inkling2_loop::prof;
+use crate::models::inkling::seam::client_of;
 use crate::models::inkling2_loop::config::{AttnKind, Inkling2LoopConfig, Inkling2LoopTextConfig};
 use crate::models::inkling2_loop::full::FullLayer;
 use crate::models::inkling2_loop::head::{self, Head};
@@ -104,10 +102,13 @@ use crate::models::inkling2_loop::layout::{Dtype, Slot};
 use crate::models::inkling2_loop::loop_core::{Core, CoreState};
 use crate::models::inkling2_loop::moe::{FaultCell, fault_cell, read_fault};
 use crate::models::inkling2_loop::pile::MiniRoot;
-use crate::models::inkling2_loop::schedule::CacheId;
+use crate::models::inkling2_loop::prof;
+use crate::models::inkling2_loop::schedule::{CacheId, Schedule, Segment};
 use crate::models::inkling2_loop::sliding::{Dev, SlidingLayer, State, Weights, bf16_to_f32, want};
 use crate::models::inkling2_loop::vision::{ImageFeatures, VisionTower};
 use crate::models::inkling2_loop::vision_input::ImageTokens;
+use burn::tensor::FloatDType;
+use burn::tensor::activation::softmax;
 
 /// The most logit rows one call returns, so a long prefill cannot ask for
 /// `rows x 200058` floats on the host by accident.
@@ -148,7 +149,12 @@ enum Outer {
 }
 
 impl Outer {
-    fn bind(w: &dyn Weights, t: &Inkling2LoopTextConfig, layer: usize, dev: &Dev) -> Result<Outer, String> {
+    fn bind(
+        w: &dyn Weights,
+        t: &Inkling2LoopTextConfig,
+        layer: usize,
+        dev: &Dev,
+    ) -> Result<Outer, String> {
         Ok(match t.attn_kind(layer) {
             AttnKind::Global => Outer::Full(FullLayer::bind(w, t, layer, dev)?),
             _ => Outer::Sliding(SlidingLayer::bind(w, t, layer, dev)?),
@@ -222,12 +228,24 @@ impl DeviceHead {
         let (_, _, query) = root.tensor(head::QUERY).map_err(|e| anyhow!(e))?;
         let (_, _, norm) = root.tensor(head::NORM).map_err(|e| anyhow!(e))?;
         let (_, _, unembed) = root.tensor(head::UNEMBED).map_err(|e| anyhow!(e))?;
-        let query: Vec<f32> = query.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let query: Vec<f32> = query
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
         let query = Tensor::<Bk, 1>::from_data(TensorData::new(query, [h]), dev);
         let gain = Tensor::<Bk, 1>::from_data(TensorData::new(bf16_to_f32(norm), [h]), dev);
-        ensure!(Bf16W::tileable(t.vocab_size, h), "the unembedding {}x{h} does not tile", t.vocab_size);
+        ensure!(
+            Bf16W::tileable(t.vocab_size, h),
+            "the unembedding {}x{h} does not tile",
+            t.vocab_size
+        );
         let client = client_of(&query);
-        let unembed = Bf16W { h: client.create_from_slice(unembed), n: t.vocab_size, k: h, align: 16 };
+        let unembed = Bf16W {
+            h: client.create_from_slice(unembed),
+            n: t.vocab_size,
+            k: h,
+            align: 16,
+        };
         Ok(DeviceHead {
             query,
             gain,
@@ -241,20 +259,50 @@ impl DeviceHead {
     /// `blocks` and `partial` are `[rows, hidden]` each; returns the
     /// softcapped `[rows, vocab]` logits.
     fn forward(&self, blocks: Vec<Tensor<Bk, 2>>, partial: Tensor<Bk, 2>) -> Tensor<Bk, 2> {
+        self.logits(self.normed(blocks, partial))
+    }
+
+    /// The normed final state, in BF16: what the unembedding reads.
+    /// Chunks along rows when `rows > 1024` so tapping a long prefill keeps
+    /// transient block-stack memory bounded.
+    fn normed(&self, blocks: Vec<Tensor<Bk, 2>>, partial: Tensor<Bk, 2>) -> Tensor<Bk, 2> {
         let [rows, h] = partial.dims();
         let mut states = blocks;
         states.push(partial);
         let n = states.len();
-        // the one-query block residual over the unweighted-normed states
-        let x = Tensor::stack::<3>(states, 1);
-        let ms = x.clone().powf_scalar(2.0).mean_dim(2);
-        let normed = x / ms.add_scalar(head::RESIDUAL_EPS).sqrt();
-        let scores = (normed.clone() * self.query.clone().reshape([1, 1, h])).sum_dim(2) * (h as f32).powf(-0.5);
-        let w = softmax(scores, 1);
-        let selected = (normed * w).sum_dim(1).reshape([rows, h]);
         debug_assert!(n > 0);
+        let norm_chunk = |chunk: Vec<Tensor<Bk, 2>>, r: usize| -> Tensor<Bk, 2> {
+            let x = Tensor::stack::<3>(chunk, 1);
+            let ms = x.clone().powf_scalar(2.0).mean_dim(2);
+            let normed = x / ms.add_scalar(head::RESIDUAL_EPS).sqrt();
+            let scores = (normed.clone() * self.query.clone().reshape([1, 1, h])).sum_dim(2)
+                * (h as f32).powf(-0.5);
+            let w = softmax(scores, 1);
+            let selected = (normed * w).sum_dim(1).reshape([r, h]);
+            super::sliding::rms_norm_bf16(selected, self.gain.clone(), self.eps)
+        };
+        const CHUNK: usize = 1024;
+        if rows <= CHUNK {
+            return norm_chunk(states, rows);
+        }
+        let mut parts = Vec::with_capacity(rows.div_ceil(CHUNK));
+        let mut start = 0;
+        while start < rows {
+            let end = (start + CHUNK).min(rows);
+            let slice: Vec<Tensor<Bk, 2>> = states
+                .iter()
+                .map(|s| s.clone().slice([start..end, 0..h]))
+                .collect();
+            parts.push(norm_chunk(slice, end - start));
+            start = end;
+        }
+        Tensor::cat(parts, 0)
+    }
+
+    /// The softcapped logits of [`Self::normed`] rows.
+    fn logits(&self, y: Tensor<Bk, 2>) -> Tensor<Bk, 2> {
+        let [rows, _] = y.dims();
         let bf16 = |x: Tensor<Bk, 2>| x.cast(FloatDType::BF16).cast(FloatDType::F32);
-        let y = super::sliding::rms_norm_bf16(selected, self.gain.clone(), self.eps);
         let raw = bf16(linear_bf16(y, &self.unembed).slice([0..rows, 0..self.vocab]));
         (raw / self.cap).tanh() * self.cap
     }
@@ -275,23 +323,31 @@ impl MiniModel {
     /// mapping until bound; binding uploads them.
     pub fn open(path: &Path, collection: CollectionHandle, root: Id) -> Result<MiniModel> {
         let root = MiniRoot::open(path, collection, root).context("open the Mini model root")?;
-        let cfg = Inkling2LoopConfig::from_json(&root.config().context("config facts")?.to_string())
-            .map_err(|e| anyhow!("config: {e}"))?;
+        let cfg =
+            Inkling2LoopConfig::from_json(&root.config().context("config facts")?.to_string())
+                .map_err(|e| anyhow!("config: {e}"))?;
         let tok = root.tokenizer_root();
         let tokenizer = crate::tokenizer::build_tokenizer(root.facts(), root.store(), tok)
             .map_err(|e| anyhow!("build the tokenizer from the root's graph: {e:?}"))?;
-        let content_tokenizer = crate::tokenizer::build_tokenizer_with_added(root.facts(), root.store(), tok, false)
-            .map_err(|e| anyhow!("build the content-only tokenizer from the root's graph: {e:?}"))?;
+        let content_tokenizer =
+            crate::tokenizer::build_tokenizer_with_added(root.facts(), root.store(), tok, false)
+                .map_err(|e| {
+                    anyhow!("build the content-only tokenizer from the root's graph: {e:?}")
+                })?;
         let dev = Dev::default();
         let t = &cfg.text_config;
         let l = &t.loop_config;
         let h = t.hidden_size;
         let gain = want(&root, Slot::EmbedNorm, Dtype::Bf16, &[h]).map_err(|e| anyhow!(e))?;
-        let embed_gain = Tensor::<Bk, 1>::from_data(TensorData::new(bf16_to_f32(gain.bytes), [h]), &dev);
+        let embed_gain =
+            Tensor::<Bk, 1>::from_data(TensorData::new(bf16_to_f32(gain.bytes), [h]), &dev);
         want(&root, Slot::Embed, Dtype::Bf16, &[t.vocab_size, h]).map_err(|e| anyhow!(e))?;
         let outer = |range: std::ops::Range<usize>| -> Result<Vec<Outer>> {
             range
-                .map(|layer| Outer::bind(&root, t, layer, &dev).map_err(|e| anyhow!("bind layer {layer}: {e}")))
+                .map(|layer| {
+                    Outer::bind(&root, t, layer, &dev)
+                        .map_err(|e| anyhow!("bind layer {layer}: {e}"))
+                })
                 .collect()
         };
         let pre = outer(0..l.core_start)?;
@@ -299,7 +355,19 @@ impl MiniModel {
         let post = outer(l.core_end..t.num_hidden_layers)?;
         let head = DeviceHead::bind(t, &root, &dev)?;
         let vision = Mutex::new(None);
-        Ok(MiniModel { root, cfg, tokenizer, content_tokenizer, dev, embed_gain, pre, core, post, head, vision })
+        Ok(MiniModel {
+            root,
+            cfg,
+            tokenizer,
+            content_tokenizer,
+            dev,
+            embed_gain,
+            pre,
+            core,
+            post,
+            head,
+            vision,
+        })
     }
 
     /// The image placeholder ID: each image token's slot in a call's IDs.
@@ -311,7 +379,10 @@ impl MiniModel {
     /// time it is asked for. A failed bind is not kept; the next call tries
     /// again.
     fn vision(&self) -> Result<Arc<VisionTower>> {
-        let mut slot = self.vision.lock().map_err(|_| anyhow!("the vision tower's lock is poisoned"))?;
+        let mut slot = self
+            .vision
+            .lock()
+            .map_err(|_| anyhow!("the vision tower's lock is poisoned"))?;
         if let Some(tower) = slot.as_ref() {
             return Ok(Arc::clone(tower));
         }
@@ -368,9 +439,11 @@ impl MiniModel {
         }
         let tower = self.vision()?;
         let h = self.config().hidden_size;
-        let feats = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tower.forward_images(images)))
-            .map_err(|cause| anyhow!("the vision tower failed: {}", panic_text(&*cause)))?
-            .map_err(|e| anyhow!("project images: {e}"))?;
+        let feats = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tower.forward_images(images)
+        }))
+        .map_err(|cause| anyhow!("the vision tower failed: {}", panic_text(&*cause)))?
+        .map_err(|e| anyhow!("project images: {e}"))?;
         for (i, f) in feats.iter().enumerate() {
             ensure!(
                 f.width == h && f.values.len() == f.tokens * h,
@@ -391,9 +464,14 @@ impl MiniModel {
     #[doc(hidden)]
     pub fn decoder_inputs(&self, ids: &[u32], image_rows: &[f32]) -> Result<Vec<f32>> {
         self.check_input(ids, image_rows)?;
-        let x = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.embed_merged(ids, image_rows)))
-            .map_err(|cause| anyhow!("embedding failed: {}", panic_text(&*cause)))?;
-        x.into_data().convert::<f32>().to_vec().map_err(|e| anyhow!("read the decoder inputs: {e:?}"))
+        let x = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.embed_merged(ids, image_rows)
+        }))
+        .map_err(|cause| anyhow!("embedding failed: {}", panic_text(&*cause)))?;
+        x.into_data()
+            .convert::<f32>()
+            .to_vec()
+            .map_err(|e| anyhow!("read the decoder inputs: {e:?}"))
     }
 
     /// Placeholders in `ids`, checked against `image_rows`: every ID inside
@@ -401,20 +479,30 @@ impl MiniModel {
     fn check_input(&self, ids: &[u32], image_rows: &[f32]) -> Result<usize> {
         ensure!(!ids.is_empty(), "append needs at least one token");
         let limit = self.embedding_rows();
-        if let Some((i, &id)) = ids.iter().enumerate().find(|(_, id)| **id as usize >= limit) {
+        if let Some((i, &id)) = ids
+            .iter()
+            .enumerate()
+            .find(|(_, id)| **id as usize >= limit)
+        {
             bail!("token {i} is id {id}, the embedding has {limit} rows");
         }
         let image = self.image_token_id();
         let k = ids.iter().filter(|&&id| id == image).count();
         let h = self.config().hidden_size;
-        let want = k.checked_mul(h).ok_or_else(|| anyhow!("{k} image rows of {h} overflow"))?;
+        let want = k
+            .checked_mul(h)
+            .ok_or_else(|| anyhow!("{k} image rows of {h} overflow"))?;
         ensure!(
             image_rows.len() == want,
             "{k} image placeholders (id {image}) need {k} rows of {h} = {want} values; {} arrived",
             image_rows.len()
         );
         if let Some(i) = image_rows.iter().position(|v| !v.is_finite()) {
-            bail!("image row {} holds a non-finite value at column {}", i / h, i % h);
+            bail!(
+                "image row {} holds a non-finite value at column {}",
+                i / h,
+                i % h
+            );
         }
         Ok(k)
     }
@@ -472,18 +560,27 @@ impl MiniModel {
     fn fresh(&self) -> Caches {
         let fault = fault_cell(&self.dev);
         Caches {
-            pre: self.pre.iter().map(|l| l.new_state(&self.dev, &fault)).collect(),
+            pre: self
+                .pre
+                .iter()
+                .map(|l| l.new_state(&self.dev, &fault))
+                .collect(),
             core: self.core.new_state_sharing_fault(&self.dev, &fault),
-            post: self.post.iter().map(|l| l.new_state(&self.dev, &fault)).collect(),
+            post: self
+                .post
+                .iter()
+                .map(|l| l.new_state(&self.dev, &fault))
+                .collect(),
             fault,
             #[cfg(test)]
             nan_input: false,
         }
     }
 
-    fn embed(&self, ids: &[u32]) -> Tensor<Bk, 2> {
+    pub(super) fn embed(&self, ids: &[u32]) -> Tensor<Bk, 2> {
         let h = self.config().hidden_size;
-        let table = Weights::tensor(&self.root, &Slot::Embed.tensor_name()).expect("checked at open");
+        let table =
+            Weights::tensor(&self.root, &Slot::Embed.tensor_name()).expect("checked at open");
         let mut v = Vec::with_capacity(ids.len() * h);
         for &id in ids {
             let id = id as usize;
@@ -491,6 +588,16 @@ impl MiniModel {
         }
         let x = Tensor::<Bk, 2>::from_data(TensorData::new(v, [ids.len(), h]), &self.dev);
         rms_norm(x, self.embed_gain.clone(), self.config().rms_norm_eps)
+    }
+
+    /// The bound BF16 unembedding matrix (`[vocab_size, hidden_size]`), shared
+    /// cheaply by handle clone with [`super::drafter::Drafter`].
+    pub(super) fn unembed(&self) -> Bf16W {
+        self.head.unembed.clone()
+    }
+
+    pub(super) fn device(&self) -> &Dev {
+        &self.dev
     }
 
     /// [`Self::embed`] with each placeholder's row replaced by the next of
@@ -566,7 +673,14 @@ impl MiniModel {
     /// The whole forward of `ids` (with `image_rows` at its placeholders)
     /// through `caches`, and the head on the last `rows` rows. Input is
     /// checked by the caller.
-    fn forward(&self, ids: &[u32], image_rows: &[f32], caches: &mut Caches, rows: usize) -> Logits {
+    fn forward(
+        &self,
+        ids: &[u32],
+        image_rows: &[f32],
+        caches: &mut Caches,
+        rows: usize,
+        taps: Option<(&TapPoints, &mut Vec<Tensor<Bk, 2>>)>,
+    ) -> Logits {
         prof::at(usize::MAX, 0);
         let x = prof::span("embed", &self.dev, || self.embed_merged(ids, image_rows));
         #[cfg(test)]
@@ -575,7 +689,7 @@ impl MiniModel {
         } else {
             x
         };
-        self.layer_rows(x, Vec::new(), rows, &mut SingleCaches(caches))
+        self.layer_rows(x, Vec::new(), rows, &mut SingleCaches(caches), taps)
     }
 
     /// The same forward taking already-projected device image features.
@@ -587,14 +701,16 @@ impl MiniModel {
         rows: usize,
     ) -> Logits {
         prof::at(usize::MAX, 0);
-        let x = prof::span("embed", &self.dev, || self.embed_merged_device(ids, image_rows));
+        let x = prof::span("embed", &self.dev, || {
+            self.embed_merged_device(ids, image_rows)
+        });
         #[cfg(test)]
         let x = if std::mem::take(&mut caches.nan_input) {
             x.mul_scalar(f32::NAN)
         } else {
             x
         };
-        self.layer_rows(x, Vec::new(), rows, &mut SingleCaches(caches))
+        self.layer_rows(x, Vec::new(), rows, &mut SingleCaches(caches), None)
     }
 
     fn layer_rows(
@@ -603,16 +719,30 @@ impl MiniModel {
         mut blocks: Vec<Tensor<Bk, 2>>,
         rows: usize,
         caches: &mut impl VisitCaches,
+        taps: Option<(&TapPoints, &mut Vec<Tensor<Bk, 2>>)>,
     ) -> Logits {
         let [n, h] = x.dims();
+        let mut seen: BTreeMap<CacheId, Tensor<Bk, 2>> = BTreeMap::new();
+        let points = taps.as_ref().map(|(p, _)| *p);
         for (i, layer) in self.pre.iter().enumerate() {
             prof::at(layer.layer(), 0);
             x = caches.outer(true, i, layer, x, &mut blocks);
+            let id = CacheId {
+                layer: layer.layer(),
+                pass: 0,
+            };
+            if points.is_some_and(|p| p.after.contains(&id)) {
+                seen.insert(id, x.clone());
+            }
         }
         let mut passes = self
             .core
             .forward_with(x, &blocks, None, |id, layer, x, bs, msgs| {
-                caches.core(id, layer, x, bs, msgs)
+                let out = caches.core(id, layer, x, bs, msgs);
+                if points.is_some_and(|p| p.after.contains(&id)) {
+                    seen.insert(id, out.clone());
+                }
+                out
             });
         let last = passes.pop().expect("at least one core pass");
         let (mut x, mut blocks) = (last.hidden, last.blocks);
@@ -621,15 +751,67 @@ impl MiniModel {
             x = caches.outer(false, i, layer, x, &mut blocks);
         }
         prof::at(usize::MAX, 0);
-        // The head needs only the requested trailing rows.
+        // The head needs only the requested trailing rows unless taps are requested.
         let tail = |v: Tensor<Bk, 2>| v.slice([n - rows..n, 0..h]);
-        let logits = self.head.forward(blocks.into_iter().map(tail).collect(), tail(x));
+        let logits = match taps {
+            None => self
+                .head
+                .forward(blocks.into_iter().map(tail).collect(), tail(x)),
+            Some((points, out)) => {
+                let y = self.head.normed(blocks, x);
+                *out = points
+                    .after
+                    .iter()
+                    .map(|id| seen.remove(id).expect("a tapped visit ran"))
+                    .collect();
+                out.push(y.clone());
+                self.head.logits(tail(y))
+            }
+        };
         let values = logits.into_data().convert::<f32>().to_vec().expect("f32");
         Logits {
             rows,
             vocab: self.head.vocab,
             values,
         }
+    }
+}
+
+/// Where a forward's hidden states are read for a drafter: the outputs of these
+/// visits, which are the inputs of the logical visits the drafter names, then
+/// the normed final state.
+pub struct TapPoints {
+    after: Vec<CacheId>,
+}
+
+impl TapPoints {
+    /// `ids` as a release lists them: logical visits, each read at its input,
+    /// then the number of visits for the normed final state. A visit whose
+    /// input is not the previous visit's output (a pass's first), or one after
+    /// the core, is refused.
+    pub fn new(t: &Inkling2LoopTextConfig, ids: &[usize]) -> Result<TapPoints> {
+        let schedule = Schedule::of(t);
+        let visits = schedule.visits();
+        let (last, inner) = ids.split_last().context("no tapped visits")?;
+        ensure!(
+            *last == visits.len(),
+            "the last tap is {last}, the model has {} visits",
+            visits.len()
+        );
+        let after = inner
+            .iter()
+            .map(|&v| {
+                ensure!(v > 0 && v < visits.len(), "no visit {v} with one before it");
+                let (prev, this) = (&visits[v - 1], &visits[v]);
+                ensure!(
+                    this.segment != Segment::PostLoop && prev.cache.pass == this.cache.pass,
+                    "visit {v} does not start from visit {}'s output",
+                    v - 1
+                );
+                Ok(prev.cache)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(TapPoints { after })
     }
 }
 
@@ -712,6 +894,13 @@ struct Caches {
 }
 
 impl Caches {
+    fn states(&mut self) -> impl Iterator<Item = &mut State> {
+        self.pre
+            .iter_mut()
+            .chain(self.core.visits.values_mut())
+            .chain(self.post.iter_mut())
+    }
+
     /// The panic of `Route::picks`, after a forward: a set cell is a non-finite router logit somewhere in
     /// the call. The read is a sync; the head has already synced by then.
     fn check_router(&self) {
@@ -747,7 +936,10 @@ impl VisitDigest {
             let mut h = blake3::Hasher::new();
             h.update(format!("{:?} {:?}\n", d.dtype, d.shape).as_bytes());
             h.update(d.as_bytes());
-            let v: Vec<f32> = d.convert::<f32>().to_vec().map_err(|e| anyhow!("read a carried state: {e:?}"))?;
+            let v: Vec<f32> = d
+                .convert::<f32>()
+                .to_vec()
+                .map_err(|e| anyhow!("read a carried state: {e:?}"))?;
             finite &= v.iter().all(|x| x.is_finite());
             Ok(h.finalize().to_hex().to_string())
         };
@@ -759,7 +951,14 @@ impl VisitDigest {
             digest(Some(s.conv[2].clone()))?,
             digest(Some(s.conv[3].clone()))?,
         ];
-        Ok(VisitDigest { id, pos: s.pos, base: s.kv.base(), end: s.kv.end(), finite, parts })
+        Ok(VisitDigest {
+            id,
+            pos: s.pos,
+            base: s.kv.base(),
+            end: s.kv.end(),
+            finite,
+            parts,
+        })
     }
 }
 
@@ -770,13 +969,21 @@ pub struct MiniSession {
     caches: Caches,
     position: usize,
     poisoned: bool,
+    /// Tokens of the last call that [`MiniSession::retract`] may still take back.
+    open: usize,
 }
 
 impl MiniSession {
     /// A fresh sequence at position 0 against `model`'s warm weights.
     pub fn new(model: Arc<MiniModel>) -> MiniSession {
         let caches = model.fresh();
-        MiniSession { model, caches, position: 0, poisoned: false }
+        MiniSession {
+            model,
+            caches,
+            position: 0,
+            poisoned: false,
+            open: 0,
+        }
     }
 
     pub fn model(&self) -> &Arc<MiniModel> {
@@ -799,13 +1006,25 @@ impl MiniSession {
         self.caches = self.model.fresh();
         self.position = 0;
         self.poisoned = false;
+        self.open = 0;
     }
 
     /// The state identities this session holds, in execution order.
     pub fn cache_ids(&self) -> Vec<CacheId> {
-        let mut ids: Vec<CacheId> = self.model.pre.iter().map(|l| CacheId { layer: l.layer(), pass: 0 }).collect();
+        let mut ids: Vec<CacheId> = self
+            .model
+            .pre
+            .iter()
+            .map(|l| CacheId {
+                layer: l.layer(),
+                pass: 0,
+            })
+            .collect();
         ids.extend(self.caches.core.visits.keys().copied());
-        ids.extend(self.model.post.iter().map(|l| CacheId { layer: l.layer(), pass: 0 }));
+        ids.extend(self.model.post.iter().map(|l| CacheId {
+            layer: l.layer(),
+            pass: 0,
+        }));
         ids
     }
 
@@ -816,8 +1035,16 @@ impl MiniSession {
         let c = &self.caches;
         let states = c.pre.iter().chain(c.core.visits.values()).chain(&c.post);
         let ids = self.cache_ids();
-        ensure!(ids.len() == states.clone().count(), "{} visits for {} identities", states.count(), ids.len());
-        ids.into_iter().zip(states).map(|(id, s)| VisitDigest::of(id, s)).collect()
+        ensure!(
+            ids.len() == states.clone().count(),
+            "{} visits for {} identities",
+            states.count(),
+            ids.len()
+        );
+        ids.into_iter()
+            .zip(states)
+            .map(|(id, s)| VisitDigest::of(id, s))
+            .collect()
     }
 
     /// Attend to `ids` after everything already seen and return the logits of
@@ -827,7 +1054,38 @@ impl MiniSession {
     /// Text only: an image placeholder among `ids` is embedded as its own
     /// table row. [`Self::append_with_image_rows`] puts features there.
     pub fn append(&mut self, ids: &[u32], rows: Rows) -> Result<Logits> {
-        self.run(ids, None, rows)
+        self.run(ids, None, rows, None, false)
+    }
+
+    /// [`Self::append`], also returning the hidden states at `points`, every
+    /// row of each `[ids.len(), hidden]` on the device. With `revocable`, all
+    /// but the first of `ids` can be taken back by [`Self::retract`].
+    pub fn append_tapped(
+        &mut self,
+        ids: &[u32],
+        rows: Rows,
+        points: &TapPoints,
+        revocable: bool,
+    ) -> Result<(Logits, Vec<Tensor<Bk, 2>>)> {
+        let mut taps = Vec::new();
+        let logits = self.run(ids, None, rows, Some((points, &mut taps)), revocable)?;
+        Ok((logits, taps))
+    }
+
+    /// Take back all but the first `keep` tokens of the last call, which must
+    /// have been a revocable one. The sequence is then as if only those had been
+    /// appended, up to the rounding of a row computed beside others.
+    pub fn retract(&mut self, keep: usize) -> Result<()> {
+        ensure!(
+            !self.poisoned,
+            "a poisoned session has nothing to take back"
+        );
+        let t = std::mem::take(&mut self.open);
+        ensure!(t > 0, "the last call was not revocable");
+        ensure!(keep >= 1 && keep <= t, "keep {keep} of {t} tokens");
+        self.caches.states().for_each(|s| s.retract(t, keep));
+        self.position -= t - keep;
+        Ok(())
     }
 
     /// [`Self::append`] with images: `image_rows` holds one `hidden_size` row
@@ -839,8 +1097,13 @@ impl MiniSession {
     /// Refused before any state is touched, the session unchanged: anything
     /// [`Self::append`] refuses, a row count other than the call's
     /// placeholder count, and a non-finite value.
-    pub fn append_with_image_rows(&mut self, ids: &[u32], image_rows: &[f32], rows: Rows) -> Result<Logits> {
-        self.run(ids, Some(image_rows), rows)
+    pub fn append_with_image_rows(
+        &mut self,
+        ids: &[u32],
+        image_rows: &[f32],
+        rows: Rows,
+    ) -> Result<Logits> {
+        self.run(ids, Some(image_rows), rows, None, false)
     }
 
     /// [`Self::append`] projecting `images` directly on the device with no
@@ -862,7 +1125,11 @@ impl MiniSession {
         }
         ensure!(!ids.is_empty(), "append needs at least one token");
         let limit = self.model.embedding_rows();
-        if let Some((i, &id)) = ids.iter().enumerate().find(|(_, id)| **id as usize >= limit) {
+        if let Some((i, &id)) = ids
+            .iter()
+            .enumerate()
+            .find(|(_, id)| **id as usize >= limit)
+        {
             bail!("token {i} is id {id}, the embedding has {limit} rows");
         }
         let image_id = self.model.image_token_id();
@@ -897,6 +1164,8 @@ impl MiniSession {
         };
         let model = Arc::clone(&self.model);
         let caches = &mut self.caches;
+        self.open = 0;
+        caches.states().for_each(|s| s.record(false));
         let call = || {
             let logits = model.forward_device_images(ids, device_images, caches, rows);
             caches.check_router();
@@ -918,7 +1187,14 @@ impl MiniSession {
         }
     }
 
-    fn run(&mut self, ids: &[u32], image_rows: Option<&[f32]>, rows: Rows) -> Result<Logits> {
+    fn run(
+        &mut self,
+        ids: &[u32],
+        image_rows: Option<&[f32]>,
+        rows: Rows,
+        taps: Option<(&TapPoints, &mut Vec<Tensor<Bk, 2>>)>,
+        revocable: bool,
+    ) -> Result<Logits> {
         if self.poisoned {
             bail!("this session failed mid-forward and must be reset and replayed");
         }
@@ -930,7 +1206,11 @@ impl MiniSession {
             None => {
                 ensure!(!ids.is_empty(), "append needs at least one token");
                 let limit = self.model.embedding_rows();
-                if let Some((i, &id)) = ids.iter().enumerate().find(|(_, id)| **id as usize >= limit) {
+                if let Some((i, &id)) = ids
+                    .iter()
+                    .enumerate()
+                    .find(|(_, id)| **id as usize >= limit)
+                {
                     bail!("token {i} is id {id}, the embedding has {limit} rows");
                 }
                 &[]
@@ -950,20 +1230,26 @@ impl MiniSession {
         };
         let model = Arc::clone(&self.model);
         let caches = &mut self.caches;
+        self.open = 0;
+        caches.states().for_each(|s| s.record(revocable));
         let call = || {
-            let logits = model.forward(ids, image_rows, caches, rows);
+            let logits = model.forward(ids, image_rows, caches, rows, taps);
             caches.check_router();
             logits
         };
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
             Ok(logits) => {
                 self.position += ids.len();
+                self.open = if revocable { ids.len() } else { 0 };
                 Ok(logits)
             }
             Err(cause) => {
                 self.poisoned = true;
                 let why = panic_text(&*cause);
-                Err(anyhow!("forward failed at position {}: {why}; the session is poisoned", self.position))
+                Err(anyhow!(
+                    "forward failed at position {}: {why}; the session is poisoned",
+                    self.position
+                ))
             }
         }
     }
@@ -1000,7 +1286,9 @@ mod tests {
 
     fn open() -> Arc<MiniModel> {
         let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
-        let collection = crate::model_collection::parse_collection_handle(&env("MINI_MODEL_COLLECTION")).unwrap();
+        let collection =
+            crate::model_collection::parse_collection_handle(&env("MINI_MODEL_COLLECTION"))
+                .unwrap();
         let root = Id::from_hex(&env("MINI_MODEL_ROOT")).expect("MINI_MODEL_ROOT is a 32-hex id");
         Arc::new(MiniModel::open(Path::new(&env("MINI_MODEL_PILE")), collection, root).unwrap())
     }
@@ -1024,33 +1312,62 @@ mod tests {
 
         a.caches.nan_input = true;
         let at = a.position();
-        let err = a.decode(next_a).expect_err("A's faulted decode must fail").to_string();
+        let err = a
+            .decode(next_a)
+            .expect_err("A's faulted decode must fail")
+            .to_string();
         eprintln!("SESSION fault: A failed with: {err}");
-        assert!(err.contains("router logit is non-finite"), "A failed for another reason: {err}");
+        assert!(
+            err.contains("router logit is non-finite"),
+            "A failed for another reason: {err}"
+        );
         assert!(a.is_poisoned(), "A is not poisoned");
         assert_eq!(a.position(), at, "A's position moved");
         assert!(a.decode(next_a).is_err(), "a poisoned A accepted a call");
 
         let b1 = b.decode(next_b).expect("B after A's fault");
-        assert!(b1.values.iter().all(|v| v.is_finite()), "B's logits are not finite");
+        assert!(
+            b1.values.iter().all(|v| v.is_finite()),
+            "B's logits are not finite"
+        );
         let mut c = MiniSession::new(Arc::clone(&model));
         let c0 = c.prefill(&ids_b).expect("C prefill");
         let c1 = c.decode(next_b).expect("C decode");
-        let same = |x: &Logits, y: &Logits| bits(x).iter().zip(bits(y)).filter(|(p, q)| **p == *q).count();
+        let same = |x: &Logits, y: &Logits| {
+            bits(x)
+                .iter()
+                .zip(bits(y))
+                .filter(|(p, q)| **p == *q)
+                .count()
+        };
         eprintln!(
             "SESSION fault: B vs a fresh run of B's sequence, prefill {} of {} equal, decode {} of {} equal",
-            same(&b0, &c0), b0.values.len(), same(&b1, &c1), b1.values.len()
+            same(&b0, &c0),
+            b0.values.len(),
+            same(&b1, &c1),
+            b1.values.len()
         );
         assert_eq!(bits(&b0), bits(&c0), "B's prefill differs from a fresh run");
-        assert_eq!(bits(&b1), bits(&c1), "B's decode after A's fault differs from a fresh run");
+        assert_eq!(
+            bits(&b1),
+            bits(&c1),
+            "B's decode after A's fault differs from a fresh run"
+        );
 
         a.reset();
         assert!(!a.is_poisoned() && a.position() == 0);
         let a0r = a.prefill(&ids_a).expect("A replay after reset");
-        assert_eq!(bits(&a0), bits(&a0r), "A's replay after reset differs from its first prefill");
+        assert_eq!(
+            bits(&a0),
+            bits(&a0r),
+            "A's replay after reset differs from its first prefill"
+        );
         a.decode(next_a).expect("A decodes after reset");
         assert_eq!(a.position(), ids_a.len() + 1);
-        eprintln!("SESSION fault: A reset, replayed bit for bit, decoded to position {}", a.position());
+        eprintln!(
+            "SESSION fault: A reset, replayed bit for bit, decoded to position {}",
+            a.position()
+        );
     }
 
     /// Release weights: a captured decode-step row at the experts' input, and
@@ -1065,12 +1382,22 @@ mod tests {
         let ids: Vec<u32> = (0..27).map(|i| 1000 + 37 * i).collect();
         let n = ids.len();
         for layer in [0usize, 20] {
-            let outer = if layer == 0 { &model.pre[0] } else { &model.post[layer - model.config().loop_config.core_end] };
-            let Outer::Sliding(l) = outer else { panic!("layer {layer} is not sliding") };
+            let outer = if layer == 0 {
+                &model.pre[0]
+            } else {
+                &model.post[layer - model.config().loop_config.core_end]
+            };
+            let Outer::Sliding(l) = outer else {
+                panic!("layer {layer} is not sliding")
+            };
             assert_eq!((l.layer, l.moe.is_nvfp4()), (layer, layer == 0));
             let visit = |ids: &[u32], st: &mut State| {
                 let x = model.embed(ids);
-                let mut blocks = if layer == 0 { Vec::new() } else { vec![x.clone()] };
+                let mut blocks = if layer == 0 {
+                    Vec::new()
+                } else {
+                    vec![x.clone()]
+                };
                 l.expert_input(&l.forward(x, &mut blocks, st).1.mlp_input)
             };
             let whole = visit(&ids, &mut State::new(&l.dims, &model.dev));
@@ -1079,8 +1406,14 @@ mod tests {
             let step = visit(&ids[n - 1..], &mut st);
             let [_, h] = whole.dims();
             let mixed = Tensor::cat(vec![whole.clone().slice([0..n - 1, 0..h]), step], 0);
-            for (what, x) in [("the replay's row", &whole), ("the cached step's row", &mixed)] {
-                let line = l.moe.row_is_its_own(x, &l.moe.route(x), n - 1).unwrap_or_else(|e| panic!("layer {layer}, {what}: {e}"));
+            for (what, x) in [
+                ("the replay's row", &whole),
+                ("the cached step's row", &mixed),
+            ] {
+                let line = l
+                    .moe
+                    .row_is_its_own(x, &l.moe.route(x), n - 1)
+                    .unwrap_or_else(|e| panic!("layer {layer}, {what}: {e}"));
                 eprintln!("EXPERT INPUT layer {layer}, {what}: {line}");
             }
         }
@@ -1122,11 +1455,18 @@ pub fn decode_grouped(
         _ => {
             for session in &mut sessions {
                 session.poisoned = true;
+                session.open = 0;
+                session.caches.states().for_each(|s| s.record(false));
             }
             let forward = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let x = model.embed(&ids);
-                let logits =
-                    model.layer_rows(x, Vec::new(), ids.len(), &mut GroupedCaches(&mut sessions));
+                let logits = model.layer_rows(
+                    x,
+                    Vec::new(),
+                    ids.len(),
+                    &mut GroupedCaches(&mut sessions),
+                    None,
+                );
                 assert_eq!(logits.rows, ids.len());
                 let faults: Vec<_> = sessions
                     .iter()

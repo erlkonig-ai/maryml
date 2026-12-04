@@ -368,18 +368,21 @@ impl FullLayer {
         let residual = if self.is_block_boundary() {
             blocks.push(block_residual);
             state.map(|span, st| {
-                conv_step(
-                    &mut st.conv[2],
-                    span.rows(&attn),
-                    &self.attn_sconv,
-                    d.conv_scale(),
-                )
+                let rows = span.rows(&attn);
+                if st.is_recording() {
+                    st.note_conv(2, &rows, 0);
+                }
+                conv_step(&mut st.conv[2], rows, &self.attn_sconv, d.conv_scale())
             })
         } else {
             state.map(|span, st| {
+                let rows = span.rows(&attn);
+                if st.is_recording() {
+                    st.note_conv(2, &rows, 0);
+                }
                 conv_step_add(
                     &mut st.conv[2],
-                    span.rows(&attn),
+                    rows,
                     &self.attn_sconv,
                     d.conv_scale(),
                     Some(span.rows(&block_residual)),
@@ -395,9 +398,13 @@ impl FullLayer {
         };
         let (acc, _) = state.experts(&self.moe, &mn);
         let out = state.map(|span, st| {
+            let rows = span.rows(&acc);
+            if st.is_recording() {
+                st.note_conv(3, &rows, 0);
+            }
             conv_step_add(
                 &mut st.conv[3],
-                span.rows(&acc),
+                rows,
                 &self.mlp_sconv,
                 d.conv_scale(),
                 Some(span.rows(&residual)),
@@ -444,12 +451,11 @@ impl FullLayer {
             [0, 1, 2].map(|i| rms_norm_bf16(streams[i].clone(), self.in_norm[i].clone(), d.eps));
         let attn = state.map(|span, st| self.attention(span.split_streams(&normed), st, origin));
         let attn_conv = state.map(|span, st| {
-            conv_step(
-                &mut st.conv[2],
-                span.rows(&attn),
-                &self.attn_sconv,
-                d.conv_scale(),
-            )
+            let rows = span.rows(&attn);
+            if st.is_recording() {
+                st.note_conv(2, &rows, 0);
+            }
+            conv_step(&mut st.conv[2], rows, &self.attn_sconv, d.conv_scale())
         });
 
         let residual = if self.is_block_boundary() {
@@ -470,12 +476,11 @@ impl FullLayer {
 
         let (acc, route) = state.experts(&self.moe, &mn);
         let mlp_conv = state.map(|span, st| {
-            conv_step(
-                &mut st.conv[3],
-                span.rows(&acc),
-                &self.mlp_sconv,
-                d.conv_scale(),
-            )
+            let rows = span.rows(&acc);
+            if st.is_recording() {
+                st.note_conv(3, &rows, 0);
+            }
+            conv_step(&mut st.conv[3], rows, &self.mlp_sconv, d.conv_scale())
         });
         state.advance(t);
         let out = residual + mlp_conv.clone();
@@ -510,6 +515,8 @@ impl FullLayer {
         let packed = linear_bf16(qn, &self.qgrs);
         let kp = linear_bf16(kn, &self.wk_proj);
         let vp = linear_bf16(vn, &self.wv_proj);
+        state.note_conv(0, &kp, 0);
+        state.note_conv(1, &vp, 0);
 
         if let Some((kh, vh, cap, row_off)) = state
             .kv

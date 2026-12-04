@@ -845,6 +845,7 @@ pub fn upload_bf16_act<R: Runtime>(
 /// widening it — which is the whole thing this type exists to refuse. It is a
 /// handle over BF16 bytes, and where those bytes came from is usually the
 /// pile's own mapping with nothing copied at all.
+#[derive(Clone)]
 pub struct Bf16W {
     pub h: Handle,
     /// Output rows.
