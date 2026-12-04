@@ -413,7 +413,8 @@
 //! leaves the prefill lane against burn's cmma matmul.
 
 use super::fp4quant::e2m1_bits;
-use cubecl::e4m3;
+use cubecl::ir::FastMath;
+use cubecl::{e2m1x2, e4m3};
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
@@ -1052,15 +1053,280 @@ const DECODE_BF16_MAX_GROUPS: usize = 4;
 const DECODE_BF16_NUM_HW: usize = 8;
 const DECODE_BF16_TARGET_CUBES: usize = 192;
 const DECODE_BF16_MIN_KEYS_PER_SPLIT: usize = 32;
+const DECODE_BF16_MAX_RUNS: usize = 16;
 
+const fn decode_batch_cap(n: usize) -> usize {
+    if n <= 1 { 1 } else { DECODE_BF16_MAX_RUNS }
+}
+
+/// Unpack 8 packed E2M1 nibbles (`u32`) to 8 `f32` values using four hardware
+/// `cvt.rn.f16x2.e2m1x2` (`__nv_cvt_fp4x2_to_halfraw2`) conversions, leaving
+/// the block E4M3 scale factored out for the caller.
+///
+/// The explicit `Vector<half::f16, Const<2>>` intermediate ensures CubeCL
+/// registers `__half_2` in the generated CUDA header before `special_cast`
+/// lowers `e2m1x2 -> f16x2 -> f32x2`.
 #[cube]
-fn unpack_nvfp4_vec8(word: u32, scale: f32) -> Vector<f32, Const<8>> {
+fn unpack_nvfp4_raw_vec8(word: u32) -> Vector<f32, Const<8>> {
     let mut out = Vector::<f32, Const<8>>::empty();
     #[unroll]
-    for i in 0..8usize {
-        out[i] = e2m1_bits((word >> ((i * 4) as u32)) & 15u32) * scale;
+    for i in 0..4usize {
+        let byte = u8::cast_from(word >> (i * 8usize) as u32);
+        let h =
+            Vector::<half::f16, Const<2>>::cast_from(Vector::<e2m1x2, Const<1>>::reinterpret(byte));
+        let pair = Vector::<f32, Const<2>>::cast_from(h);
+        out[i * 2usize] = pair[0usize];
+        out[i * 2usize + 1usize] = pair[1usize];
     }
     out
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn decode_scan_run_dense<KV: Scalar + Cast>(
+    q_reg: &Array<Vector<f32, Const<8>>>,
+    k_buf: &Array<Vector<KV, Const<8>>>,
+    v_buf: &Array<Vector<KV, Const<8>>>,
+    rel: &Array<f32>,
+    m: &mut Array<f32>,
+    l: &mut Array<f32>,
+    o_reg: &mut Array<Vector<f32, Const<8>>>,
+    k_reg: &mut Array<Vector<f32, Const<8>>>,
+    v_raw_buf: &mut Array<Vector<KV, Const<8>>>,
+    ps: &mut Array<f32>,
+    base_r: u32,
+    lo_r: u32,
+    r_lo: u32,
+    r_hi: u32,
+    q_abs: u32,
+    src_row: usize,
+    kvh: usize,
+    hw: usize,
+    sl: usize,
+    eff: u32,
+    window: u32,
+    #[comptime] heads: usize,
+    #[comptime] groups: usize,
+    #[comptime] d_vecs: usize,
+    #[comptime] d_steps: usize,
+    #[comptime] kv_row_vecs: usize,
+    #[comptime] num_hw: usize,
+) {
+    let run_has_rel = eff > 0u32 && (q_abs < eff || base_r + lo_r + r_hi > q_abs - eff);
+    let mut base_idx = r_lo;
+    while base_idx < r_hi {
+        let idx = base_idx + hw as u32;
+        let active = idx < r_hi;
+        let local_row = lo_r + idx;
+        let key_abs = base_r + local_row;
+        let mut vis = active && key_abs <= q_abs;
+        if vis && window > 0u32 && q_abs - key_abs >= window {
+            vis = false;
+        }
+
+        let kv_base = local_row as usize * kv_row_vecs + kvh * d_vecs;
+        if vis {
+            #[unroll]
+            for ds in 0..d_steps {
+                let off = kv_base + ds * DECODE_BF16_SUB_LANES + sl;
+                let kv = k_buf[off];
+                let vv = v_buf[off];
+                k_reg[ds] = Vector::<f32, Const<8>>::cast_from(kv);
+                v_raw_buf[ds] = vv;
+            }
+        } else {
+            #[unroll]
+            for ds in 0..d_steps {
+                k_reg[ds] = Vector::<f32, Const<8>>::new(0.0f32);
+            }
+        }
+
+        #[unroll]
+        for g in 0..groups {
+            let mut dot = f32::new(0.0_f32);
+            #[unroll]
+            for ds in 0..d_steps {
+                dot += f32::cast_from(Vector::vector_sum(q_reg[g * d_steps + ds] * k_reg[ds]));
+            }
+            dot += plane_shuffle_xor(dot, 8u32);
+            dot += plane_shuffle_xor(dot, 4u32);
+            dot += plane_shuffle_xor(dot, 2u32);
+            dot += plane_shuffle_xor(dot, 1u32);
+
+            if vis {
+                if run_has_rel {
+                    let dist = q_abs - key_abs;
+                    if dist < eff {
+                        let h = kvh * groups + g;
+                        dot += rel[(src_row * heads + h) * eff as usize + dist as usize];
+                    }
+                }
+                let m_old = m[g];
+                if dot > m_old {
+                    let alpha = if m_old > f32::new(NEG_INF) {
+                        Exp::exp(m_old - dot)
+                    } else {
+                        f32::new(0.0_f32)
+                    };
+                    l[g] = l[g] * alpha + f32::new(1.0_f32);
+                    m[g] = dot;
+                    ps[g] = f32::new(1.0_f32);
+                    let av = Vector::<f32, Const<8>>::new(alpha);
+                    #[unroll]
+                    for ds in 0..d_steps {
+                        o_reg[g * d_steps + ds] = o_reg[g * d_steps + ds] * av;
+                    }
+                } else {
+                    let p = Exp::exp(dot - m_old);
+                    l[g] += p;
+                    ps[g] = p;
+                }
+            }
+        }
+
+        if vis {
+            #[unroll]
+            for ds in 0..d_steps {
+                let vv = Vector::<f32, Const<8>>::cast_from(v_raw_buf[ds]);
+                #[unroll]
+                for g in 0..groups {
+                    o_reg[g * d_steps + ds] += vv * Vector::<f32, Const<8>>::new(ps[g]);
+                }
+            }
+        }
+
+        base_idx += comptime!(num_hw as u32);
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn decode_scan_run_nvfp4(
+    q_reg: &Array<Vector<f32, Const<8>>>,
+    k_codes: &Array<u32>,
+    k_scales: &Array<e4m3>,
+    v_codes: &Array<u32>,
+    v_scales: &Array<e4m3>,
+    rel: &Array<f32>,
+    m: &mut Array<f32>,
+    l: &mut Array<f32>,
+    o_reg: &mut Array<Vector<f32, Const<8>>>,
+    k_reg: &mut Array<Vector<f32, Const<8>>>,
+    k_sc: &mut Array<f32>,
+    v_raw_code: &mut Array<u32>,
+    v_sc_reg: &mut Array<f32>,
+    ps: &mut Array<f32>,
+    base_r: u32,
+    lo_r: u32,
+    r_lo: u32,
+    r_hi: u32,
+    q_abs: u32,
+    src_row: usize,
+    kvh: usize,
+    hw: usize,
+    sl: usize,
+    eff: u32,
+    window: u32,
+    #[comptime] heads: usize,
+    #[comptime] groups: usize,
+    #[comptime] d_vecs: usize,
+    #[comptime] d_steps: usize,
+    #[comptime] kv_row_vecs: usize,
+    #[comptime] num_hw: usize,
+) {
+    let run_has_rel = eff > 0u32 && (q_abs < eff || base_r + lo_r + r_hi > q_abs - eff);
+    let mut base_idx = r_lo;
+    while base_idx < r_hi {
+        let idx = base_idx + hw as u32;
+        let active = idx < r_hi;
+        let local_row = lo_r + idx;
+        let key_abs = base_r + local_row;
+        let mut vis = active && key_abs <= q_abs;
+        if vis && window > 0u32 && q_abs - key_abs >= window {
+            vis = false;
+        }
+
+        let kv_base = local_row as usize * kv_row_vecs + kvh * d_vecs;
+        if vis {
+            #[unroll]
+            for ds in 0..d_steps {
+                let off = kv_base + ds * DECODE_BF16_SUB_LANES + sl;
+                let kw = k_codes[off];
+                let vw = v_codes[off];
+                let ks = f32::cast_from(k_scales[off / 2usize]);
+                let vs = f32::cast_from(v_scales[off / 2usize]);
+                k_reg[ds] = unpack_nvfp4_raw_vec8(kw);
+                k_sc[ds] = ks;
+                v_raw_code[ds] = vw;
+                v_sc_reg[ds] = vs;
+            }
+        } else {
+            #[unroll]
+            for ds in 0..d_steps {
+                k_reg[ds] = Vector::<f32, Const<8>>::new(0.0f32);
+                k_sc[ds] = f32::new(0.0f32);
+            }
+        }
+
+        #[unroll]
+        for g in 0..groups {
+            let mut dot = f32::new(0.0_f32);
+            #[unroll]
+            for ds in 0..d_steps {
+                let partial =
+                    f32::cast_from(Vector::vector_sum(q_reg[g * d_steps + ds] * k_reg[ds]));
+                dot += partial * k_sc[ds];
+            }
+            dot += plane_shuffle_xor(dot, 8u32);
+            dot += plane_shuffle_xor(dot, 4u32);
+            dot += plane_shuffle_xor(dot, 2u32);
+            dot += plane_shuffle_xor(dot, 1u32);
+
+            if vis {
+                if run_has_rel {
+                    let dist = q_abs - key_abs;
+                    if dist < eff {
+                        let h = kvh * groups + g;
+                        dot += rel[(src_row * heads + h) * eff as usize + dist as usize];
+                    }
+                }
+                let m_old = m[g];
+                if dot > m_old {
+                    let alpha = if m_old > f32::new(NEG_INF) {
+                        Exp::exp(m_old - dot)
+                    } else {
+                        f32::new(0.0_f32)
+                    };
+                    l[g] = l[g] * alpha + f32::new(1.0_f32);
+                    m[g] = dot;
+                    ps[g] = f32::new(1.0_f32);
+                    let av = Vector::<f32, Const<8>>::new(alpha);
+                    #[unroll]
+                    for ds in 0..d_steps {
+                        o_reg[g * d_steps + ds] = o_reg[g * d_steps + ds] * av;
+                    }
+                } else {
+                    let p = Exp::exp(dot - m_old);
+                    l[g] += p;
+                    ps[g] = p;
+                }
+            }
+        }
+
+        if vis {
+            #[unroll]
+            for ds in 0..d_steps {
+                let vv = unpack_nvfp4_raw_vec8(v_raw_code[ds]);
+                #[unroll]
+                for g in 0..groups {
+                    o_reg[g * d_steps + ds] +=
+                        vv * Vector::<f32, Const<8>>::new(ps[g] * v_sc_reg[ds]);
+                }
+            }
+        }
+
+        base_idx += comptime!(num_hw as u32);
+    }
 }
 
 fn decode_bf16_applies(
@@ -1103,40 +1369,24 @@ fn decode_bf16_applies(
 /// Each cube serves one `(query row, kv_head, key split)` with `num_hw`
 /// half-warps (16 lanes each). Every sub-lane owns 8 contiguous dimensions per
 /// 128-dim chunk, reading either `Vector<KV, Const<8>>` (`bf16`/`e4m3`) or one
-/// `u32` (8 packed E2M1 nibbles) + `e4m3` scale per block of 16, with zero
-/// shared memory and zero `sync_cube` inside the key loop. Up to four arbitrary
-/// runs are concatenated along the split axis (`num_runs` in `1..=4`); when
-/// `direct_out` is set (single launch, single split), the sink is applied and
-/// normalized output is written directly to `out`, avoiding `po`/`pml` and the
-/// combine kernel.
-#[cube(launch_unchecked)]
+/// `u32` (8 packed E2M1 nibbles unpacked via hardware `cvt.rn.f16x2.e2m1x2`) +
+/// `e4m3` scale factored out of the dot product and V accumulation, with zero
+/// shared memory and zero `sync_cube` inside the key loop. Up to
+/// [`DECODE_BF16_MAX_RUNS`] runs are batched per launch (padded to `{1, 16}`),
+/// iterated run-by-run so inner loops carry no run-selection arithmetic.
+#[cube(launch_unchecked, fast_math = FastMath::ReducedPrecision | FastMath::NotNaN | FastMath::NotInf)]
 #[allow(clippy::too_many_arguments)]
 fn flash_decode_bf16_kernel<KV: Scalar + Cast>(
     q: &Array<Vector<f32, Const<8>>>,
-    k0_buf: &Array<Vector<KV, Const<8>>>,
-    v0_buf: &Array<Vector<KV, Const<8>>>,
-    k1_buf: &Array<Vector<KV, Const<8>>>,
-    v1_buf: &Array<Vector<KV, Const<8>>>,
-    k2_buf: &Array<Vector<KV, Const<8>>>,
-    v2_buf: &Array<Vector<KV, Const<8>>>,
-    k3_buf: &Array<Vector<KV, Const<8>>>,
-    v3_buf: &Array<Vector<KV, Const<8>>>,
-    k0_codes: &Array<u32>,
-    k0_scales: &Array<e4m3>,
-    v0_codes: &Array<u32>,
-    v0_scales: &Array<e4m3>,
-    k1_codes: &Array<u32>,
-    k1_scales: &Array<e4m3>,
-    v1_codes: &Array<u32>,
-    v1_scales: &Array<e4m3>,
-    k2_codes: &Array<u32>,
-    k2_scales: &Array<e4m3>,
-    v2_codes: &Array<u32>,
-    v2_scales: &Array<e4m3>,
-    k3_codes: &Array<u32>,
-    k3_scales: &Array<e4m3>,
-    v3_codes: &Array<u32>,
-    v3_scales: &Array<e4m3>,
+    ks_buf: &Sequence<Array<Vector<KV, Const<8>>>>,
+    vs_buf: &Sequence<Array<Vector<KV, Const<8>>>>,
+    ks_codes: &Sequence<Array<u32>>,
+    ks_scales: &Sequence<Array<e4m3>>,
+    vs_codes: &Sequence<Array<u32>>,
+    vs_scales: &Sequence<Array<e4m3>>,
+    bases: &Sequence<u32>,
+    los: &Sequence<u32>,
+    spans: &Sequence<u32>,
     rel: &Array<f32>,
     sinks: &Array<f32>,
     out: &mut Array<Vector<f32, Const<8>>>,
@@ -1146,18 +1396,7 @@ fn flash_decode_bf16_kernel<KV: Scalar + Cast>(
     q0: u32,
     q_row_off: u32,
     out_row_off: u32,
-    base0: u32,
-    lo0: u32,
-    span0: u32,
-    base1: u32,
-    lo1: u32,
-    span1: u32,
-    base2: u32,
-    lo2: u32,
-    span2: u32,
-    base3: u32,
-    lo3: u32,
-    span3: u32,
+    n_runs: u32,
     eff: u32,
     window: u32,
     slot0: u32,
@@ -1166,7 +1405,6 @@ fn flash_decode_bf16_kernel<KV: Scalar + Cast>(
     #[comptime] kv_heads: usize,
     #[comptime] head_dim: usize,
     #[comptime] num_hw: usize,
-    #[comptime] num_runs: usize,
     #[comptime] has_sink: bool,
     #[comptime] direct_out: bool,
     #[comptime] packed: bool,
@@ -1209,15 +1447,12 @@ fn flash_decode_bf16_kernel<KV: Scalar + Cast>(
         }
     }
 
-    let mut total = span0;
-    if comptime![num_runs >= 2] {
-        total += span1;
-    }
-    if comptime![num_runs >= 3] {
-        total += span2;
-    }
-    if comptime![num_runs >= 4] {
-        total += span3;
+    let mut total = 0u32;
+    #[unroll]
+    for rr in 0..spans.len() {
+        if (rr as u32) < n_runs {
+            total += *spans.index(rr);
+        }
     }
     let per = (total + splits - 1u32) / splits;
     let mut s_lo = split * per;
@@ -1231,143 +1466,95 @@ fn flash_decode_bf16_kernel<KV: Scalar + Cast>(
 
     let q_abs = q0 + qrow;
     let mut k_reg = Array::<Vector<f32, Const<8>>>::new(d_steps);
-    let mut alphas = Array::<f32>::new(groups);
+    let mut k_sc = Array::<f32>::new(d_steps);
+    let mut v_raw_buf = Array::<Vector<KV, Const<8>>>::new(d_steps);
+    let mut v_raw_code = Array::<u32>::new(d_steps);
+    let mut v_sc_reg = Array::<f32>::new(d_steps);
     let mut ps = Array::<f32>::new(groups);
 
-    // Every warp executes the same loop count so `plane_shuffle_xor` is always
-    // warp-uniform across both half-warps of each 32-lane warp.
-    let mut base_idx = s_lo;
-    while base_idx < s_hi {
-        let idx = base_idx + hw as u32;
-        let active = idx < s_hi;
-        let mut run_id: u32 = u32::new(0);
-        let mut local_row = lo0 + idx;
-        let mut key_abs = base0 + local_row;
-        if comptime![num_runs >= 2] && active && idx >= span0 {
-            let rem1 = idx - span0;
-            if comptime![num_runs >= 3] && rem1 >= span1 {
-                let rem2 = rem1 - span1;
-                if comptime![num_runs >= 4] && rem2 >= span2 {
-                    run_id = 3u32;
-                    local_row = lo3 + (rem2 - span2);
-                    key_abs = base3 + local_row;
+    // Walk runs with compile-time buffer binding so the inner key loop reads
+    // directly from one K/V buffer pair with zero per-key run dispatch.
+    let mut run_start = 0u32;
+    #[unroll]
+    for rr in 0..spans.len() {
+        if (rr as u32) < n_runs {
+            let base_r = *bases.index(rr);
+            let lo_r = *los.index(rr);
+            let span_r = *spans.index(rr);
+            let run_end = run_start + span_r;
+            let o_lo = if s_lo > run_start { s_lo } else { run_start };
+            let o_hi = if s_hi < run_end { s_hi } else { run_end };
+            if o_lo < o_hi {
+                let r_lo = o_lo - run_start;
+                let r_hi = o_hi - run_start;
+                if comptime![packed] {
+                    decode_scan_run_nvfp4(
+                        &q_reg,
+                        ks_codes.index(rr),
+                        ks_scales.index(rr),
+                        vs_codes.index(rr),
+                        vs_scales.index(rr),
+                        rel,
+                        &mut m,
+                        &mut l,
+                        &mut o_reg,
+                        &mut k_reg,
+                        &mut k_sc,
+                        &mut v_raw_code,
+                        &mut v_sc_reg,
+                        &mut ps,
+                        base_r,
+                        lo_r,
+                        r_lo,
+                        r_hi,
+                        q_abs,
+                        src_row,
+                        kvh,
+                        hw,
+                        sl,
+                        eff,
+                        window,
+                        heads,
+                        groups,
+                        d_vecs,
+                        d_steps,
+                        kv_row_vecs,
+                        num_hw,
+                    );
                 } else {
-                    run_id = 2u32;
-                    local_row = lo2 + rem2;
-                    key_abs = base2 + local_row;
-                }
-            } else {
-                run_id = 1u32;
-                local_row = lo1 + rem1;
-                key_abs = base1 + local_row;
-            }
-        }
-        let mut vis = active && key_abs <= q_abs;
-        if vis && window > 0u32 && q_abs - key_abs >= window {
-            vis = false;
-        }
-
-        let kv_base = local_row as usize * kv_row_vecs + kvh * d_vecs;
-        if vis {
-            #[unroll]
-            for ds in 0..d_steps {
-                let off = kv_base + ds * DECODE_BF16_SUB_LANES + sl;
-                let kv = if comptime![packed] {
-                    let s_off = off / 2usize;
-                    if comptime![num_runs >= 4] && run_id == 3u32 {
-                        unpack_nvfp4_vec8(k3_codes[off], f32::cast_from(k3_scales[s_off]))
-                    } else if comptime![num_runs >= 3] && run_id == 2u32 {
-                        unpack_nvfp4_vec8(k2_codes[off], f32::cast_from(k2_scales[s_off]))
-                    } else if comptime![num_runs >= 2] && run_id == 1u32 {
-                        unpack_nvfp4_vec8(k1_codes[off], f32::cast_from(k1_scales[s_off]))
-                    } else {
-                        unpack_nvfp4_vec8(k0_codes[off], f32::cast_from(k0_scales[s_off]))
-                    }
-                } else if comptime![num_runs >= 4] && run_id == 3u32 {
-                    Vector::<f32, Const<8>>::cast_from(k3_buf[off])
-                } else if comptime![num_runs >= 3] && run_id == 2u32 {
-                    Vector::<f32, Const<8>>::cast_from(k2_buf[off])
-                } else if comptime![num_runs >= 2] && run_id == 1u32 {
-                    Vector::<f32, Const<8>>::cast_from(k1_buf[off])
-                } else {
-                    Vector::<f32, Const<8>>::cast_from(k0_buf[off])
-                };
-                k_reg[ds] = kv;
-            }
-        } else {
-            #[unroll]
-            for ds in 0..d_steps {
-                k_reg[ds] = Vector::<f32, Const<8>>::new(0.0f32);
-            }
-        }
-
-        #[unroll]
-        for g in 0..groups {
-            let mut dot = f32::new(0.0_f32);
-            #[unroll]
-            for ds in 0..d_steps {
-                dot += f32::cast_from(Vector::vector_sum(q_reg[g * d_steps + ds] * k_reg[ds]));
-            }
-            dot += plane_shuffle_xor(dot, 8u32);
-            dot += plane_shuffle_xor(dot, 4u32);
-            dot += plane_shuffle_xor(dot, 2u32);
-            dot += plane_shuffle_xor(dot, 1u32);
-
-            if vis {
-                let h = kvh * groups + g;
-                let dist = q_abs - key_abs;
-                if dist < eff {
-                    dot += rel[(src_row * heads + h) * eff as usize + dist as usize];
-                }
-                let m_old = m[g];
-                let m_new = if dot > m_old { dot } else { m_old };
-                let alpha = if m_old > f32::new(NEG_INF) {
-                    Exp::exp(m_old - m_new)
-                } else {
-                    f32::new(0.0_f32)
-                };
-                let p = Exp::exp(dot - m_new);
-                l[g] = l[g] * alpha + p;
-                m[g] = m_new;
-                alphas[g] = alpha;
-                ps[g] = p;
-            }
-        }
-
-        if vis {
-            #[unroll]
-            for ds in 0..d_steps {
-                let off = kv_base + ds * DECODE_BF16_SUB_LANES + sl;
-                let vv = if comptime![packed] {
-                    let s_off = off / 2usize;
-                    if comptime![num_runs >= 4] && run_id == 3u32 {
-                        unpack_nvfp4_vec8(v3_codes[off], f32::cast_from(v3_scales[s_off]))
-                    } else if comptime![num_runs >= 3] && run_id == 2u32 {
-                        unpack_nvfp4_vec8(v2_codes[off], f32::cast_from(v2_scales[s_off]))
-                    } else if comptime![num_runs >= 2] && run_id == 1u32 {
-                        unpack_nvfp4_vec8(v1_codes[off], f32::cast_from(v1_scales[s_off]))
-                    } else {
-                        unpack_nvfp4_vec8(v0_codes[off], f32::cast_from(v0_scales[s_off]))
-                    }
-                } else if comptime![num_runs >= 4] && run_id == 3u32 {
-                    Vector::<f32, Const<8>>::cast_from(v3_buf[off])
-                } else if comptime![num_runs >= 3] && run_id == 2u32 {
-                    Vector::<f32, Const<8>>::cast_from(v2_buf[off])
-                } else if comptime![num_runs >= 2] && run_id == 1u32 {
-                    Vector::<f32, Const<8>>::cast_from(v1_buf[off])
-                } else {
-                    Vector::<f32, Const<8>>::cast_from(v0_buf[off])
-                };
-                #[unroll]
-                for g in 0..groups {
-                    o_reg[g * d_steps + ds] = o_reg[g * d_steps + ds]
-                        * Vector::<f32, Const<8>>::new(alphas[g])
-                        + vv * Vector::<f32, Const<8>>::new(ps[g]);
+                    decode_scan_run_dense(
+                        &q_reg,
+                        ks_buf.index(rr),
+                        vs_buf.index(rr),
+                        rel,
+                        &mut m,
+                        &mut l,
+                        &mut o_reg,
+                        &mut k_reg,
+                        &mut v_raw_buf,
+                        &mut ps,
+                        base_r,
+                        lo_r,
+                        r_lo,
+                        r_hi,
+                        q_abs,
+                        src_row,
+                        kvh,
+                        hw,
+                        sl,
+                        eff,
+                        window,
+                        heads,
+                        groups,
+                        d_vecs,
+                        d_steps,
+                        kv_row_vecs,
+                        num_hw,
+                    );
                 }
             }
+            run_start = run_end;
         }
-
-        base_idx += comptime!(num_hw as u32);
     }
 
     let mut sm_m = SharedMemory::<f32>::new(comptime!(num_hw * groups));
@@ -1768,9 +1955,9 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
         return Some(client.create_from_slice(f32::as_bytes(&vec![0.0f32; q_elems])));
     }
 
-    // Group up to 4 clipped runs per launch so each launch spans enough keys to
-    // saturate the device on its own (each launch runs serially on the stream),
-    // and halves launch + combine slot overhead at 4K..32K+ context.
+    // Group up to DECODE_BF16_MAX_RUNS clipped runs per launch so each launch
+    // spans enough keys to saturate the device and avoids launch/combine storms
+    // at 32K..1M context.
     struct Group<'a> {
         items: Vec<(&'a KeyRun<'a>, usize, usize)>,
         splits: usize,
@@ -1778,8 +1965,9 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
 
     let want = target_cubes.div_ceil(nq * kv_heads).max(1);
     let min_k = min_keys_per_split.max(1);
-    let mut groups_out: Vec<Group<'_>> = Vec::with_capacity(clipped.len().div_ceil(4));
-    for chunk in clipped.chunks(4) {
+    let mut groups_out: Vec<Group<'_>> =
+        Vec::with_capacity(clipped.len().div_ceil(DECODE_BF16_MAX_RUNS));
+    for chunk in clipped.chunks(DECODE_BF16_MAX_RUNS) {
         let cspan: usize = chunk.iter().map(|(_, _, s)| *s).sum();
         let splits = want.min(cspan.div_ceil(min_k).max(1)).max(1);
         groups_out.push(Group {
@@ -1833,76 +2021,65 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
     let packed = kv == KvElem::Nvfp4;
     let mut slot0 = 0usize;
     for g in &groups_out {
-        let num_runs = g.items.len();
-        let (r0, lo0, span0) = g.items[0];
+        let n_runs = g.items.len();
+        let cap = decode_batch_cap(n_runs);
         let kv_vecs_of = |r: &KeyRun<'_>| (r.rows * kv_heads * head_dim) / DECODE_BF16_VEC;
-        let r0_ks = r0.k_scales.unwrap_or(r0.k);
-        let r0_vs = r0.v_scales.unwrap_or(r0.v);
-        let arg_of = |idx: usize| -> (
-            &Handle,
-            &Handle,
-            &Handle,
-            &Handle,
-            usize,
-            usize,
-            usize,
-            usize,
-        ) {
-            if let Some(&(r, lo, span)) = g.items.get(idx) {
-                (
-                    r.k,
-                    r.v,
-                    r.k_scales.unwrap_or(r.k),
-                    r.v_scales.unwrap_or(r.v),
-                    kv_vecs_of(r),
-                    r.base,
-                    lo,
-                    span,
-                )
-            } else {
-                (r0.k, r0.v, r0_ks, r0_vs, 1usize, 0usize, 0usize, 0usize)
-            }
-        };
-        let kv0_vecs = kv_vecs_of(r0);
-        let (k1_h, v1_h, ks1_h, vs1_h, kv1_vecs, base1, lo1, span1) = arg_of(1);
-        let (k2_h, v2_h, ks2_h, vs2_h, kv2_vecs, base2, lo2, span2) = arg_of(2);
-        let (k3_h, v3_h, ks3_h, vs3_h, kv3_vecs, base3, lo3, span3) = arg_of(3);
         let count = CubeCount::Static(nq as u32, kv_heads as u32, g.splits as u32);
-        let dense_len = |v: usize| if packed { 1 } else { v };
-        let code_len = |v: usize| if packed { v } else { 1 };
-        let scale_len = |v: usize| if packed { (v / 2).max(1) } else { 1 };
         macro_rules! go_decode {
-            ($kv_ty:ty) => {
+            ($kv_ty:ty) => {{
+                let mut ks_buf = SequenceArg::new();
+                let mut vs_buf = SequenceArg::new();
+                let mut ks_codes = SequenceArg::new();
+                let mut ks_scales = SequenceArg::new();
+                let mut vs_codes = SequenceArg::new();
+                let mut vs_scales = SequenceArg::new();
+                let mut bases = SequenceArg::new();
+                let mut los = SequenceArg::new();
+                let mut spans = SequenceArg::new();
+                let (r0, _, _) = g.items[0];
+                for idx in 0..cap {
+                    let (run, lo, span) = if idx < n_runs {
+                        g.items[idx]
+                    } else {
+                        (r0, 0usize, 0usize)
+                    };
+                    let kv_vecs = kv_vecs_of(run);
+                    unsafe {
+                        if packed {
+                            ks_codes.push(ArrayArg::from_raw_parts(run.k.clone(), kv_vecs));
+                            ks_scales.push(ArrayArg::from_raw_parts(
+                                run.k_scales.unwrap().clone(),
+                                (kv_vecs / 2).max(1),
+                            ));
+                            vs_codes.push(ArrayArg::from_raw_parts(run.v.clone(), kv_vecs));
+                            vs_scales.push(ArrayArg::from_raw_parts(
+                                run.v_scales.unwrap().clone(),
+                                (kv_vecs / 2).max(1),
+                            ));
+                        } else {
+                            ks_buf.push(ArrayArg::from_raw_parts(run.k.clone(), kv_vecs));
+                            vs_buf.push(ArrayArg::from_raw_parts(run.v.clone(), kv_vecs));
+                        }
+                    }
+                    bases.push(run.base as u32);
+                    los.push(lo as u32);
+                    spans.push(span as u32);
+                }
                 unsafe {
                     flash_decode_bf16_kernel::launch_unchecked::<$kv_ty, R>(
                         client,
                         count,
                         dim,
                         ArrayArg::from_raw_parts(q.clone(), q_all_elems / DECODE_BF16_VEC),
-                        ArrayArg::from_raw_parts(r0.k.clone(), dense_len(kv0_vecs)),
-                        ArrayArg::from_raw_parts(r0.v.clone(), dense_len(kv0_vecs)),
-                        ArrayArg::from_raw_parts(k1_h.clone(), dense_len(kv1_vecs)),
-                        ArrayArg::from_raw_parts(v1_h.clone(), dense_len(kv1_vecs)),
-                        ArrayArg::from_raw_parts(k2_h.clone(), dense_len(kv2_vecs)),
-                        ArrayArg::from_raw_parts(v2_h.clone(), dense_len(kv2_vecs)),
-                        ArrayArg::from_raw_parts(k3_h.clone(), dense_len(kv3_vecs)),
-                        ArrayArg::from_raw_parts(v3_h.clone(), dense_len(kv3_vecs)),
-                        ArrayArg::from_raw_parts(r0.k.clone(), code_len(kv0_vecs)),
-                        ArrayArg::from_raw_parts(r0_ks.clone(), scale_len(kv0_vecs)),
-                        ArrayArg::from_raw_parts(r0.v.clone(), code_len(kv0_vecs)),
-                        ArrayArg::from_raw_parts(r0_vs.clone(), scale_len(kv0_vecs)),
-                        ArrayArg::from_raw_parts(k1_h.clone(), code_len(kv1_vecs)),
-                        ArrayArg::from_raw_parts(ks1_h.clone(), scale_len(kv1_vecs)),
-                        ArrayArg::from_raw_parts(v1_h.clone(), code_len(kv1_vecs)),
-                        ArrayArg::from_raw_parts(vs1_h.clone(), scale_len(kv1_vecs)),
-                        ArrayArg::from_raw_parts(k2_h.clone(), code_len(kv2_vecs)),
-                        ArrayArg::from_raw_parts(ks2_h.clone(), scale_len(kv2_vecs)),
-                        ArrayArg::from_raw_parts(v2_h.clone(), code_len(kv2_vecs)),
-                        ArrayArg::from_raw_parts(vs2_h.clone(), scale_len(kv2_vecs)),
-                        ArrayArg::from_raw_parts(k3_h.clone(), code_len(kv3_vecs)),
-                        ArrayArg::from_raw_parts(ks3_h.clone(), scale_len(kv3_vecs)),
-                        ArrayArg::from_raw_parts(v3_h.clone(), code_len(kv3_vecs)),
-                        ArrayArg::from_raw_parts(vs3_h.clone(), scale_len(kv3_vecs)),
+                        ks_buf,
+                        vs_buf,
+                        ks_codes,
+                        ks_scales,
+                        vs_codes,
+                        vs_scales,
+                        bases,
+                        los,
+                        spans,
                         ArrayArg::from_raw_parts(rel.clone(), rel_all_elems),
                         ArrayArg::from_raw_parts(sink_h.clone(), sink_len),
                         ArrayArg::from_raw_parts(out_buf.clone(), out_vecs),
@@ -1912,18 +2089,7 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
                         q0 as u32,
                         q_row_off as u32,
                         kernel_out_row_off as u32,
-                        r0.base as u32,
-                        lo0 as u32,
-                        span0 as u32,
-                        base1 as u32,
-                        lo1 as u32,
-                        span1 as u32,
-                        base2 as u32,
-                        lo2 as u32,
-                        span2 as u32,
-                        base3 as u32,
-                        lo3 as u32,
-                        span3 as u32,
+                        n_runs as u32,
                         eff as u32,
                         window.unwrap_or(0) as u32,
                         slot0 as u32,
@@ -1932,13 +2098,12 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
                         kv_heads,
                         head_dim,
                         num_hw,
-                        num_runs,
                         has_sink,
                         direct_out,
                         packed,
                     );
                 }
-            };
+            }};
         }
         match kv {
             KvElem::Bf16 | KvElem::Nvfp4 => go_decode!(half::bf16),
@@ -4204,6 +4369,580 @@ mod device_tests {
                     us,
                     gbs,
                     leg_us / us
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flash_decode_batched_16_quant_matches_reference() {
+        let client = <CudaRuntime as Runtime>::client(&Default::default());
+        let heads = 12usize;
+        let kv_heads = 4usize;
+        let head_dim = 128usize;
+        let eff = 64usize;
+        let kv_row = kv_heads * head_dim;
+        let scale = (head_dim as f32).powf(-0.5);
+        let nq = 2usize;
+
+        // Six runs (>4, <=16) exercise the cap=16 Sequence batch path with
+        // non-uniform spans and split-K combine across BF16, FP8, and NVFP4.
+        let run_spans = [13usize, 19, 11, 23, 17, 15];
+        let total_keys: usize = run_spans.iter().sum();
+        let q0 = total_keys - nq;
+        let q = fill(nq * heads * head_dim, 0.17);
+        let rel = fill(nq * heads * eff, 0.31);
+        let sinks = fill(nq * heads, 0.4);
+        let k_all = fill(total_keys * kv_row, 0.09);
+        let v_all = fill(total_keys * kv_row, 0.23);
+
+        let qh = client.create_from_slice(f32::as_bytes(&q));
+        let rh = client.create_from_slice(f32::as_bytes(&rel));
+        let sh = client.create_from_slice(f32::as_bytes(&sinks));
+
+        // 1. BF16
+        let mut bf_held = Vec::new();
+        let mut base = 0usize;
+        for &sp in &run_spans {
+            let ks: Vec<half::bf16> = k_all[base * kv_row..(base + sp) * kv_row]
+                .iter()
+                .map(|&x| half::bf16::from_f32(x))
+                .collect();
+            let vs: Vec<half::bf16> = v_all[base * kv_row..(base + sp) * kv_row]
+                .iter()
+                .map(|&x| half::bf16::from_f32(x))
+                .collect();
+            bf_held.push((
+                client.create_from_slice(half::bf16::as_bytes(&ks)),
+                client.create_from_slice(half::bf16::as_bytes(&vs)),
+                sp,
+                base,
+            ));
+            base += sp;
+        }
+        let bf_runs: Vec<KeyRun<'_>> = bf_held
+            .iter()
+            .map(|(k, v, sp, b)| KeyRun {
+                k,
+                v,
+                k_scales: None,
+                v_scales: None,
+                rows: *sp,
+                base: *b,
+                lo: 0,
+                hi: *sp,
+                row0: 0,
+            })
+            .collect();
+        let ref_bf_h = flash_attention_legacy_inner(
+            &client,
+            &qh,
+            &bf_runs,
+            &rh,
+            KvElem::Bf16,
+            nq,
+            q0,
+            heads,
+            kv_heads,
+            head_dim,
+            eff,
+            None,
+            scale,
+            decode_rows(heads / kv_heads),
+            None,
+            Some(&sh),
+        );
+        let cand_bf_h = flash_decode_bf16_launch_with(
+            &client,
+            &qh,
+            &bf_runs,
+            &rh,
+            KvElem::Bf16,
+            nq,
+            q0,
+            heads,
+            kv_heads,
+            head_dim,
+            eff,
+            None,
+            scale,
+            Some(&sh),
+            DECODE_BF16_NUM_HW,
+            48,
+            8,
+        );
+        let ref_bf: Vec<f32> = f32::from_bytes(&client.read_one(ref_bf_h).expect("read")).to_vec();
+        let cand_bf: Vec<f32> = f32::from_bytes(&client.read_one(cand_bf_h).expect("read")).to_vec();
+        let max_bf = ref_bf
+            .iter()
+            .zip(&cand_bf)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_bf < 1e-4, "BF16 6-run decode mismatch: {max_bf}");
+
+        // 2. FP8 E4M3
+        let mut fp8_held = Vec::new();
+        let mut fp8_deq_k = Vec::with_capacity(k_all.len());
+        let mut fp8_deq_v = Vec::with_capacity(v_all.len());
+        base = 0;
+        for &sp in &run_spans {
+            let ks: Vec<e4m3> = k_all[base * kv_row..(base + sp) * kv_row]
+                .iter()
+                .map(|&x| e4m3::from_f32(x))
+                .collect();
+            let vs: Vec<e4m3> = v_all[base * kv_row..(base + sp) * kv_row]
+                .iter()
+                .map(|&x| e4m3::from_f32(x))
+                .collect();
+            fp8_deq_k.extend(ks.iter().map(|x| x.to_f32()));
+            fp8_deq_v.extend(vs.iter().map(|x| x.to_f32()));
+            fp8_held.push((
+                client.create_from_slice(e4m3::as_bytes(&ks)),
+                client.create_from_slice(e4m3::as_bytes(&vs)),
+                sp,
+                base,
+            ));
+            base += sp;
+        }
+        let fp8_runs: Vec<KeyRun<'_>> = fp8_held
+            .iter()
+            .map(|(k, v, sp, b)| KeyRun {
+                k,
+                v,
+                k_scales: None,
+                v_scales: None,
+                rows: *sp,
+                base: *b,
+                lo: 0,
+                hi: *sp,
+                row0: 0,
+            })
+            .collect();
+        let cand_fp8_h = flash_decode_bf16_launch_with(
+            &client,
+            &qh,
+            &fp8_runs,
+            &rh,
+            KvElem::Fp8E4m3,
+            nq,
+            q0,
+            heads,
+            kv_heads,
+            head_dim,
+            eff,
+            None,
+            scale,
+            Some(&sh),
+            DECODE_BF16_NUM_HW,
+            48,
+            8,
+        );
+        let kh_f32 = client.create_from_slice(f32::as_bytes(&fp8_deq_k));
+        let vh_f32 = client.create_from_slice(f32::as_bytes(&fp8_deq_v));
+        let ref_fp8_runs = [KeyRun {
+            k: &kh_f32,
+            v: &vh_f32,
+            k_scales: None,
+            v_scales: None,
+            rows: total_keys,
+            base: 0,
+            lo: 0,
+            hi: total_keys,
+            row0: 0,
+        }];
+        let ref_fp8_h = flash_attention_legacy_inner(
+            &client,
+            &qh,
+            &ref_fp8_runs,
+            &rh,
+            KvElem::F32,
+            nq,
+            q0,
+            heads,
+            kv_heads,
+            head_dim,
+            eff,
+            None,
+            scale,
+            decode_rows(heads / kv_heads),
+            None,
+            Some(&sh),
+        );
+        let ref_fp8: Vec<f32> = f32::from_bytes(&client.read_one(ref_fp8_h).expect("read")).to_vec();
+        let cand_fp8: Vec<f32> = f32::from_bytes(&client.read_one(cand_fp8_h).expect("read")).to_vec();
+        let max_fp8 = ref_fp8
+            .iter()
+            .zip(&cand_fp8)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_fp8 < 1e-4, "FP8 6-run decode mismatch: {max_fp8}");
+
+        // 3. NVFP4 (hardware cvt.rn.f16x2.e2m1x2 + scale factoring) vs legacy packed reader
+        let mut nv_held = Vec::new();
+        base = 0;
+        for (ri, &sp) in run_spans.iter().enumerate() {
+            let (kc, ks) = packed_pair(sp * kv_row, 100 + ri * 2);
+            let (vc, vs) = packed_pair(sp * kv_row, 200 + ri * 2);
+            nv_held.push((
+                client.create_from_slice(u32::as_bytes(&kc)),
+                client.create_from_slice(&ks),
+                client.create_from_slice(u32::as_bytes(&vc)),
+                client.create_from_slice(&vs),
+                sp,
+                base,
+            ));
+            base += sp;
+        }
+        let nv_runs: Vec<KeyRun<'_>> = nv_held
+            .iter()
+            .map(|(kc, ks, vc, vs, sp, b)| KeyRun {
+                k: kc,
+                v: vc,
+                k_scales: Some(ks),
+                v_scales: Some(vs),
+                rows: *sp,
+                base: *b,
+                lo: 0,
+                hi: *sp,
+                row0: 0,
+            })
+            .collect();
+        let ref_nv_h = flash_attention_legacy_inner(
+            &client,
+            &qh,
+            &nv_runs,
+            &rh,
+            KvElem::Nvfp4,
+            nq,
+            q0,
+            heads,
+            kv_heads,
+            head_dim,
+            eff,
+            None,
+            scale,
+            decode_rows(heads / kv_heads),
+            None,
+            Some(&sh),
+        );
+        let cand_nv_h = flash_decode_bf16_launch_with(
+            &client,
+            &qh,
+            &nv_runs,
+            &rh,
+            KvElem::Nvfp4,
+            nq,
+            q0,
+            heads,
+            kv_heads,
+            head_dim,
+            eff,
+            None,
+            scale,
+            Some(&sh),
+            DECODE_BF16_NUM_HW,
+            48,
+            8,
+        );
+        let ref_nv: Vec<f32> = f32::from_bytes(&client.read_one(ref_nv_h).expect("read")).to_vec();
+        let cand_nv: Vec<f32> = f32::from_bytes(&client.read_one(cand_nv_h).expect("read")).to_vec();
+        let max_nv = ref_nv
+            .iter()
+            .zip(&cand_nv)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_nv < 1e-4,
+            "NVFP4 hardware-cvt 6-run decode mismatch: {max_nv}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly reserved CUDA device; Mini 16K/32K/64K quantized KV decode bench"]
+    fn bench_flash_decode_quant_64k() {
+        use std::time::Instant;
+        let client = <CudaRuntime as Runtime>::client(&Default::default());
+        let heads = 24usize;
+        let kv_heads = 8usize;
+        let head_dim = 128usize;
+        let eff = 512usize;
+        let kv_row = kv_heads * head_dim;
+        let scale = (head_dim as f32).powf(-0.5);
+        let nq = 1usize;
+
+        let q = fill(nq * heads * head_dim, 0.13);
+        let rel = fill(nq * heads * eff, 0.29);
+        let sinks = fill(nq * heads, 0.5);
+        let qh = client.create_from_slice(f32::as_bytes(&q));
+        let rh = client.create_from_slice(f32::as_bytes(&rel));
+        let sh_h = client.create_from_slice(f32::as_bytes(&sinks));
+
+        let kf_bf: Vec<half::bf16> = fill(1024 * kv_row, 0.07)
+            .into_iter()
+            .map(half::bf16::from_f32)
+            .collect();
+        let vf_bf: Vec<half::bf16> = fill(1024 * kv_row, 0.19)
+            .into_iter()
+            .map(half::bf16::from_f32)
+            .collect();
+        let kf_fp8: Vec<e4m3> = fill(1024 * kv_row, 0.07)
+            .into_iter()
+            .map(e4m3::from_f32)
+            .collect();
+        let vf_fp8: Vec<e4m3> = fill(1024 * kv_row, 0.19)
+            .into_iter()
+            .map(e4m3::from_f32)
+            .collect();
+        let (kc_nv, ks_nv) = packed_pair(1024 * kv_row, 7);
+        let (vc_nv, vs_nv) = packed_pair(1024 * kv_row, 19);
+
+        for &(total_keys, iters) in &[(16385usize, 40usize), (32769, 30), (65537, 20)] {
+            let pages = total_keys.div_ceil(1024);
+            let q0 = total_keys - 1;
+            eprintln!("=== decode quant bench: total_keys={total_keys} ({pages} pages) ===");
+            // BF16
+            {
+                let mut held = Vec::with_capacity(pages);
+                for p in 0..pages {
+                    let base = p * 1024;
+                    let hi = (total_keys - base).min(1024);
+                    held.push((
+                        client.create_from_slice(half::bf16::as_bytes(&kf_bf)),
+                        client.create_from_slice(half::bf16::as_bytes(&vf_bf)),
+                        base,
+                        hi,
+                    ));
+                }
+                let runs: Vec<KeyRun<'_>> = held
+                    .iter()
+                    .map(|(k, v, base, hi)| KeyRun {
+                        k,
+                        v,
+                        k_scales: None,
+                        v_scales: None,
+                        rows: 1024,
+                        base: *base,
+                        lo: 0,
+                        hi: *hi,
+                        row0: 0,
+                    })
+                    .collect();
+                for _ in 0..4 {
+                    let _ = flash_decode_bf16_launch_with(
+                        &client,
+                        &qh,
+                        &runs,
+                        &rh,
+                        KvElem::Bf16,
+                        nq,
+                        q0,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        eff,
+                        None,
+                        scale,
+                        Some(&sh_h),
+                        DECODE_BF16_NUM_HW,
+                        DECODE_BF16_TARGET_CUBES,
+                        DECODE_BF16_MIN_KEYS_PER_SPLIT,
+                    );
+                }
+                cubecl::future::block_on(client.sync()).unwrap();
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    let _ = flash_decode_bf16_launch_with(
+                        &client,
+                        &qh,
+                        &runs,
+                        &rh,
+                        KvElem::Bf16,
+                        nq,
+                        q0,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        eff,
+                        None,
+                        scale,
+                        Some(&sh_h),
+                        DECODE_BF16_NUM_HW,
+                        DECODE_BF16_TARGET_CUBES,
+                        DECODE_BF16_MIN_KEYS_PER_SPLIT,
+                    );
+                }
+                cubecl::future::block_on(client.sync()).unwrap();
+                let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                let bytes = (total_keys * kv_row * 2 * 2) as f64;
+                eprintln!(
+                    "  BF16 : {:7.1} us/visit ({:5.2} ms x8 visits, {:5.1} GB/s)",
+                    us,
+                    us * 8.0 / 1000.0,
+                    bytes / (us * 1e3)
+                );
+            }
+            // FP8
+            {
+                let mut held = Vec::with_capacity(pages);
+                for p in 0..pages {
+                    let base = p * 1024;
+                    let hi = (total_keys - base).min(1024);
+                    held.push((
+                        client.create_from_slice(e4m3::as_bytes(&kf_fp8)),
+                        client.create_from_slice(e4m3::as_bytes(&vf_fp8)),
+                        base,
+                        hi,
+                    ));
+                }
+                let runs: Vec<KeyRun<'_>> = held
+                    .iter()
+                    .map(|(k, v, base, hi)| KeyRun {
+                        k,
+                        v,
+                        k_scales: None,
+                        v_scales: None,
+                        rows: 1024,
+                        base: *base,
+                        lo: 0,
+                        hi: *hi,
+                        row0: 0,
+                    })
+                    .collect();
+                for _ in 0..4 {
+                    let _ = flash_decode_bf16_launch_with(
+                        &client,
+                        &qh,
+                        &runs,
+                        &rh,
+                        KvElem::Fp8E4m3,
+                        nq,
+                        q0,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        eff,
+                        None,
+                        scale,
+                        Some(&sh_h),
+                        DECODE_BF16_NUM_HW,
+                        DECODE_BF16_TARGET_CUBES,
+                        DECODE_BF16_MIN_KEYS_PER_SPLIT,
+                    );
+                }
+                cubecl::future::block_on(client.sync()).unwrap();
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    let _ = flash_decode_bf16_launch_with(
+                        &client,
+                        &qh,
+                        &runs,
+                        &rh,
+                        KvElem::Fp8E4m3,
+                        nq,
+                        q0,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        eff,
+                        None,
+                        scale,
+                        Some(&sh_h),
+                        DECODE_BF16_NUM_HW,
+                        DECODE_BF16_TARGET_CUBES,
+                        DECODE_BF16_MIN_KEYS_PER_SPLIT,
+                    );
+                }
+                cubecl::future::block_on(client.sync()).unwrap();
+                let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                let bytes = (total_keys * kv_row * 2) as f64;
+                eprintln!(
+                    "  FP8  : {:7.1} us/visit ({:5.2} ms x8 visits, {:5.1} GB/s)",
+                    us,
+                    us * 8.0 / 1000.0,
+                    bytes / (us * 1e3)
+                );
+            }
+            // NVFP4
+            {
+                let mut held = Vec::with_capacity(pages);
+                for p in 0..pages {
+                    let base = p * 1024;
+                    let hi = (total_keys - base).min(1024);
+                    held.push((
+                        client.create_from_slice(u32::as_bytes(&kc_nv)),
+                        client.create_from_slice(&ks_nv),
+                        client.create_from_slice(u32::as_bytes(&vc_nv)),
+                        client.create_from_slice(&vs_nv),
+                        base,
+                        hi,
+                    ));
+                }
+                let runs: Vec<KeyRun<'_>> = held
+                    .iter()
+                    .map(|(kc, ks, vc, vs, base, hi)| KeyRun {
+                        k: kc,
+                        v: vc,
+                        k_scales: Some(ks),
+                        v_scales: Some(vs),
+                        rows: 1024,
+                        base: *base,
+                        lo: 0,
+                        hi: *hi,
+                        row0: 0,
+                    })
+                    .collect();
+                for _ in 0..4 {
+                    let _ = flash_decode_bf16_launch_with(
+                        &client,
+                        &qh,
+                        &runs,
+                        &rh,
+                        KvElem::Nvfp4,
+                        nq,
+                        q0,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        eff,
+                        None,
+                        scale,
+                        Some(&sh_h),
+                        DECODE_BF16_NUM_HW,
+                        DECODE_BF16_TARGET_CUBES,
+                        DECODE_BF16_MIN_KEYS_PER_SPLIT,
+                    );
+                }
+                cubecl::future::block_on(client.sync()).unwrap();
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    let _ = flash_decode_bf16_launch_with(
+                        &client,
+                        &qh,
+                        &runs,
+                        &rh,
+                        KvElem::Nvfp4,
+                        nq,
+                        q0,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        eff,
+                        None,
+                        scale,
+                        Some(&sh_h),
+                        DECODE_BF16_NUM_HW,
+                        DECODE_BF16_TARGET_CUBES,
+                        DECODE_BF16_MIN_KEYS_PER_SPLIT,
+                    );
+                }
+                cubecl::future::block_on(client.sync()).unwrap();
+                let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                let bytes = (total_keys * kv_row * 9 / 8) as f64;
+                eprintln!(
+                    "  NVFP4: {:7.1} us/visit ({:5.2} ms x8 visits, {:5.1} GB/s)",
+                    us,
+                    us * 8.0 / 1000.0,
+                    bytes / (us * 1e3)
                 );
             }
         }
