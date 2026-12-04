@@ -2390,8 +2390,14 @@ mod tests {
                 let got = host(b.execute_plan(&xs, client.clone(), plan));
                 assert_eq!(read_fault(&cell), None);
                 let worst = worst_row(&got, &ref_out, d.hidden);
+                // `unfused_nvfp4` computes SwiGLU + 4/6 quantisation on host f32
+                // and `down` in f32 while `execute_plan` fuses SwiGLU + 4/6 on
+                // device and emits bf16 `down`, so a boundary E2M1 code can move
+                // across 147k blocks (same mechanism as `NVFP4_BOUND` in
+                // `one_expert.rs`; a real bug is order one, and `m_run`
+                // invariance below stays bit-exact).
                 assert!(
-                    worst <= 5e-3,
+                    worst <= NVFP4_BOUND,
                     "NVFP4 fused E={e} rows={rows} m_run={m_run}: worst_rel={worst:.3e} vs F32 unfused"
                 );
                 if let Some(base) = &out1 {
