@@ -3007,12 +3007,12 @@ mod tests {
                 static_lane(&client, &a_h, &w.h, m, k, n)
             };
 
-            // Release shape fast path must stay on OrderedDoubleMmaPk4.
+            // Non-256-aligned release shape fast path must stay on StagedRowsSplitK.
             if (m, k, n, align) == (2, 1152, 2304, 16) || (m, k, n, align) == (7, 1152, 2304, 16) {
                 assert_eq!(
                     picked,
-                    Some(Lane::OrderedDoubleMmaPk4),
-                    "release shape (m={m},k={k},n={n}) unexpectedly moved off OrderedDoubleMmaPk4"
+                    Some(Lane::StagedRowsSplitK),
+                    "release shape (m={m},k={k},n={n}) unexpectedly moved off StagedRowsSplitK"
                 );
             }
 

@@ -887,14 +887,14 @@ pub struct AdaptiveDraftPolicy {
 
 impl AdaptiveDraftPolicy {
     /// Default Mini speculative policy: stops early when cumulative draft
-    /// confidence drops below `0.25`, excluding the triggering low-confidence
+    /// confidence drops below `0.15`, excluding the triggering low-confidence
     /// token (may emit 0 drafts so the caller runs plain `m = 1` decode).
     pub fn mini_default(depth: usize) -> Self {
         Self {
             min_drafts: 0,
             max_drafts: depth,
             min_step_prob: 0.0,
-            min_cum_prob: 0.25,
+            min_cum_prob: 0.15,
             drop_trigger: true,
         }
     }
