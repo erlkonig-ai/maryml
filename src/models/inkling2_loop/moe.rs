@@ -862,29 +862,50 @@ impl Bank {
                 ),
                 other => panic!("experts: no lane for a {other:?} activation"),
             };
-            let s = super::nvfp4::gate_up_swiglu(
-                &client,
-                &ac,
-                &asc,
-                &alpha,
-                (gc, gs, gs2),
-                (uc, us, us2),
-                &plan.blk,
-                self.experts,
-                m,
-                h,
-                self.inter,
-                self.gate_softcap,
-                self.up_softcap,
-            );
-            let (sc, ssc, alpha2) = quantize_nvfp4_46_active_bf16(
-                &client,
-                &s,
-                &plan.tile_slot,
-                &plan.row_src,
-                m,
-                self.inter,
-            );
+            let (sc, ssc, alpha2) = if self.gate_softcap > 0.0
+                && self.up_softcap > 0.0
+                && self.inter.is_multiple_of(16)
+            {
+                super::nvfp4::gate_up_swiglu_quant(
+                    &client,
+                    &ac,
+                    &asc,
+                    &alpha,
+                    (gc, gs, gs2),
+                    (uc, us, us2),
+                    &plan.blk,
+                    self.experts,
+                    m,
+                    h,
+                    self.inter,
+                    self.gate_softcap,
+                    self.up_softcap,
+                )
+            } else {
+                let s = super::nvfp4::gate_up_swiglu(
+                    &client,
+                    &ac,
+                    &asc,
+                    &alpha,
+                    (gc, gs, gs2),
+                    (uc, us, us2),
+                    &plan.blk,
+                    self.experts,
+                    m,
+                    h,
+                    self.inter,
+                    self.gate_softcap,
+                    self.up_softcap,
+                );
+                quantize_nvfp4_46_active_bf16(
+                    &client,
+                    &s,
+                    &plan.tile_slot,
+                    &plan.row_src,
+                    m,
+                    self.inter,
+                )
+            };
             let y = super::nvfp4::down_project_bf16_scaled(
                 &client,
                 &sc,
@@ -2020,7 +2041,18 @@ mod tests {
                 linear(&b, p, ex, x).slice([0..n, 0..p.n]) * alpha
             };
             let (g, u) = (lin(&b.gate, a.clone(), alpha.clone()), lin(&b.up, a, alpha));
-            let (s, alpha) = qdq(swiglu(g, u, d.gate_softcap, d.up_softcap));
+            let s_raw = swiglu(g, u, d.gate_softcap, d.up_softcap);
+            let (s, alpha) = if nvfp4
+                && d.gate_softcap > 0.0
+                && d.up_softcap > 0.0
+                && d.inter.is_multiple_of(GROUP)
+            {
+                let out_alpha = (d.gate_softcap * d.up_softcap)
+                    / (6.0 * crate::models::inkling::fp4quant::FOUR_OVER_SIX_E4M3_MAX);
+                qdq46_fixed(s_raw, out_alpha)
+            } else {
+                qdq(s_raw)
+            };
             lin(&b.down, s, alpha)
         });
         assert_eq!(read_fault(&cell), None);
@@ -2240,9 +2272,38 @@ mod tests {
         };
         let g = proj(&b.gate, &ac, &asc);
         let u = proj(&b.up, &ac, &asc);
-        let s = client.empty(m * b.inter * 2);
-        b.swiglu::<f32>(&client, g, u, Some(&alpha), &plan, &s);
-        let (sc, ssc, alpha2) = quantize_nvfp4_46_bf16(&client, &s, m, b.inter);
+        let (sc, ssc, alpha2) =
+            if b.gate_softcap > 0.0 && b.up_softcap > 0.0 && b.inter.is_multiple_of(GROUP) {
+                let g_host = f32s_of(&client, &g);
+                let u_host = f32s_of(&client, &u);
+                let a_host = f32s_of(&client, &alpha);
+                let mut s_f32 = vec![0.0f32; m * b.inter];
+                for r in 0..m {
+                    let ar = a_host[r];
+                    let off = r * b.inter;
+                    for c in 0..b.inter {
+                        let gv = g_host[off + c] * ar;
+                        let uv = u_host[off + c] * ar;
+                        let cg = (gv / b.gate_softcap).tanh() * b.gate_softcap;
+                        let cu = (uv / b.up_softcap).tanh() * b.up_softcap;
+                        let sig = 1.0 / (1.0 + (-gv).exp());
+                        s_f32[off + c] = cg * sig * cu;
+                    }
+                }
+                let out_alpha = (b.gate_softcap * b.up_softcap)
+                    / (6.0 * crate::models::inkling::fp4quant::FOUR_OVER_SIX_E4M3_MAX);
+                let (codes, scales, _) = host_quant_46_fixed(&s_f32, out_alpha);
+                let alpha_vec = vec![out_alpha; m];
+                (
+                    client.create_from_slice(u32::as_bytes(&codes)),
+                    client.create_from_slice(cubecl::e4m3::as_bytes(&scales)),
+                    client.create_from_slice(f32::as_bytes(&alpha_vec)),
+                )
+            } else {
+                let s = client.empty(m * b.inter * 2);
+                b.swiglu::<f32>(&client, g, u, Some(&alpha), &plan, &s);
+                quantize_nvfp4_46_bf16(&client, &s, m, b.inter)
+            };
         let y = proj(&b.down, &sc, &ssc);
         let out = scatter_weighted_scaled(
             &client,
@@ -3091,6 +3152,288 @@ mod tests {
                         ts[0],
                         ts[3] * 4.0
                     );
+                }
+            }
+        }
+    }
+
+    fn host_quant_46_fixed(vals: &[f32], alpha: f32) -> (Vec<u32>, Vec<cubecl::e4m3>, Vec<f32>) {
+        const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        let e2m1_host = |v: f32| -> u8 {
+            let sign = if v.is_sign_negative() { 8u8 } else { 0u8 };
+            let a = v.abs();
+            let mag = if a < 0.25 {
+                0
+            } else if a <= 0.75 {
+                if a == 0.25 {
+                    0
+                } else if a == 0.75 {
+                    2
+                } else {
+                    1
+                }
+            } else if a < 1.25 {
+                2
+            } else if a <= 1.75 {
+                if a == 1.25 {
+                    2
+                } else if a == 1.75 {
+                    4
+                } else {
+                    3
+                }
+            } else if a < 2.5 {
+                4
+            } else if a <= 3.5 {
+                if a == 2.5 {
+                    4
+                } else if a == 3.5 {
+                    6
+                } else {
+                    5
+                }
+            } else if a < 5.0 {
+                6
+            } else {
+                7
+            };
+            sign | mag
+        };
+        assert_eq!(vals.len() % GROUP, 0);
+        let n_blks = vals.len() / GROUP;
+        let mut codes = vec![0u32; n_blks * 2];
+        let mut scales = vec![cubecl::e4m3::from_f32(0.0); n_blks];
+        let mut deq_unscaled = vec![0.0f32; vals.len()];
+        for (bi, (blk, dst)) in vals
+            .chunks_exact(GROUP)
+            .zip(deq_unscaled.chunks_exact_mut(GROUP))
+            .enumerate()
+        {
+            let amax = blk.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            if alpha <= 0.0 || amax <= 0.0 {
+                continue;
+            }
+            let eval = |m_target: f32| -> (f32, cubecl::e4m3, u32, u32, [f32; GROUP]) {
+                let se = cubecl::e4m3::from_f32(amax / (alpha * m_target));
+                let sf = se.to_f32();
+                let a = sf * alpha;
+                let r = if a > 0.0 { 1.0 / a } else { 0.0 };
+                let mut err = 0.0f32;
+                let mut w0 = 0u32;
+                let mut w1 = 0u32;
+                let mut dq = [0.0f32; GROUP];
+                for (j, &v) in blk.iter().enumerate() {
+                    let c = e2m1_host(v * r);
+                    if j < 8 {
+                        w0 |= (c as u32) << (j * 4);
+                    } else {
+                        w1 |= (c as u32) << ((j - 8) * 4);
+                    }
+                    let uq = if (c & 8) != 0 {
+                        -E2M1[(c & 7) as usize]
+                    } else {
+                        E2M1[(c & 7) as usize]
+                    } * sf;
+                    dq[j] = uq;
+                    err += (uq * alpha - v).abs();
+                }
+                (err, se, w0, w1, dq)
+            };
+            let (e6, s6, w06, w16, dq6) = eval(6.0);
+            let (e4, s4, w04, w14, dq4) = eval(4.0);
+            if e4 < e6 {
+                scales[bi] = s4;
+                codes[bi * 2] = w04;
+                codes[bi * 2 + 1] = w14;
+                dst.copy_from_slice(&dq4);
+            } else {
+                scales[bi] = s6;
+                codes[bi * 2] = w06;
+                codes[bi * 2 + 1] = w16;
+                dst.copy_from_slice(&dq6);
+            }
+        }
+        (codes, scales, deq_unscaled)
+    }
+
+    fn qdq46_fixed(x: Tensor<Bk, 2>, out_alpha: f32) -> (Tensor<Bk, 2>, Tensor<Bk, 2>) {
+        let [n, k] = x.dims();
+        let dev = x.device();
+        let vals = host(x);
+        let (_, _, deq_unscaled) = host_quant_46_fixed(&vals, out_alpha);
+        let deq = Tensor::from_data(TensorData::new(deq_unscaled, [n, k]), &dev);
+        let alpha = Tensor::full([n, 1], out_alpha, &dev);
+        (deq, alpha)
+    }
+
+    #[test]
+    fn fused_gu_quant_matches_host_same_alpha() {
+        use crate::models::inkling::fp4quant::{FOUR_OVER_SIX_E4M3_MAX, dequantize_nvfp4};
+        let host_quant_46 = |vals: &[f32], alpha: f32| -> Vec<f32> {
+            let (_, _, deq_unscaled) = host_quant_46_fixed(vals, alpha);
+            deq_unscaled.into_iter().map(|v| v * alpha).collect()
+        };
+
+        let d = dims(2304, 1152, 128, 8);
+        let b = bank(&d, true, 0x5150_0001);
+        let client = b.client();
+        let cell = fault_cell(&dev());
+        let (
+            Stack::Nvfp4 {
+                codes: gc,
+                scales: gs,
+                scale2: gs2,
+            },
+            Stack::Nvfp4 {
+                codes: uc,
+                scales: us,
+                scale2: us2,
+            },
+            _,
+        ) = (&b.gate.stack, &b.up.stack, &b.down.stack)
+        else {
+            unreachable!()
+        };
+        let out_alpha = (b.gate_softcap * b.up_softcap) / (6.0 * FOUR_OVER_SIX_E4M3_MAX);
+
+        for rows in [1usize, 37usize] {
+            let xs =
+                x(rows, d.hidden, 0x5150_0002 + rows as u64).cast(burn::tensor::FloatDType::BF16);
+            let route = b.route(&xs);
+            let p = b.plan_with_m_run(&client, &route, &cell, None, 2);
+            let m = p.max_tiles * MTILE;
+            let (xh, _) = handle_of_any(xs);
+            let (ac, asc, alpha1) = gather_quantize_nvfp4_46_bf16(
+                &client,
+                &xh,
+                &p.tile_slot,
+                &p.row_src,
+                rows,
+                m,
+                d.hidden,
+            );
+            let s_bf16 = super::super::nvfp4::gate_up_swiglu(
+                &client,
+                &ac,
+                &asc,
+                &alpha1,
+                (gc, gs, gs2),
+                (uc, us, us2),
+                &p.blk,
+                d.experts,
+                m,
+                d.hidden,
+                d.inter,
+                b.gate_softcap,
+                b.up_softcap,
+            );
+            let s_bytes = client.read_one(s_bf16.clone()).unwrap();
+            let s_f32: Vec<f32> = s_bytes
+                .chunks_exact(2)
+                .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect();
+            let row_src_bytes = client.read_one(p.row_src.clone()).unwrap();
+            let row_src: Vec<u32> = row_src_bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let active_rows: Vec<usize> = (0..m).filter(|&r| row_src[r] != u32::MAX).collect();
+            let mut row_amax_min = f32::INFINITY;
+            let mut row_amax_max = 0.0f32;
+            let mut host_fixed = vec![0.0f32; m * d.inter];
+            let mut host_per_row = vec![0.0f32; m * d.inter];
+            for &r in &active_rows {
+                let sl = &s_f32[r * d.inter..(r + 1) * d.inter];
+                let ramax = sl.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                row_amax_min = row_amax_min.min(ramax);
+                row_amax_max = row_amax_max.max(ramax);
+                let ra = ramax / (6.0 * FOUR_OVER_SIX_E4M3_MAX);
+                host_fixed[r * d.inter..(r + 1) * d.inter]
+                    .copy_from_slice(&host_quant_46(sl, out_alpha));
+                host_per_row[r * d.inter..(r + 1) * d.inter]
+                    .copy_from_slice(&host_quant_46(sl, ra));
+            }
+
+            let rel_err = |a: &[f32], b: &[f32]| -> (f64, f64, f32) {
+                let (mut dot, mut na, mut nb, mut mabs) = (0.0f64, 0.0f64, 0.0f64, 0.0f32);
+                for &r in &active_rows {
+                    let off = r * d.inter;
+                    for c in 0..d.inter {
+                        let va = a[off + c];
+                        let vb = b[off + c];
+                        dot += va as f64 * vb as f64;
+                        na += va as f64 * va as f64;
+                        nb += vb as f64 * vb as f64;
+                        mabs = mabs.max((va - vb).abs());
+                    }
+                }
+                let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+                let rl2 = ((na + nb - 2.0 * dot).max(0.0) / nb.max(1e-30)).sqrt();
+                (cos, rl2, mabs)
+            };
+
+            let (c_pr, r_pr, _) = rel_err(&host_per_row, &s_f32);
+            let (c_fx, r_fx, _) = rel_err(&host_fixed, &s_f32);
+            eprintln!(
+                "SAME_ALPHA_SNR rows={rows} active={} row_amax=[{row_amax_min:.4}, {row_amax_max:.4}] out_alpha={out_alpha:.6}: per_row_vs_s=(cos={c_pr:.6} rel={r_pr:.5}) fixed_vs_s=(cos={c_fx:.6} rel={r_fx:.5})",
+                active_rows.len()
+            );
+
+            let mut baseline_dq: Option<Vec<f32>> = None;
+            for (nrep, pn) in [(2usize, 1usize), (2, 2), (2, 4), (4, 2)] {
+                let (sc, ssc, a2) = super::super::nvfp4::gate_up_swiglu_quant_cfg(
+                    &client,
+                    &ac,
+                    &asc,
+                    &alpha1,
+                    (gc, gs, gs2),
+                    (uc, us, us2),
+                    &p.blk,
+                    d.experts,
+                    m,
+                    d.hidden,
+                    d.inter,
+                    b.gate_softcap,
+                    b.up_softcap,
+                    nrep,
+                    pn,
+                );
+                let a2_vec = f32s_of(&client, &a2);
+                for &r in &active_rows {
+                    assert_eq!(
+                        a2_vec[r].to_bits(),
+                        out_alpha.to_bits(),
+                        "alpha mismatch row {r}"
+                    );
+                }
+                let dq_h = dequantize_nvfp4(&client, &sc, &ssc, m, d.inter);
+                let mut dq = f32s_of(&client, &dq_h);
+                for &r in &active_rows {
+                    for c in 0..d.inter {
+                        dq[r * d.inter + c] *= a2_vec[r];
+                    }
+                }
+                let (cos, rl2, mabs) = rel_err(&dq, &host_fixed);
+                eprintln!(
+                    "SAME_ALPHA_BUGCHECK rows={rows} nrep={nrep} pn={pn}: fused_vs_host_same_alpha cos={cos:.6} rel_l2={rl2:.5} max_abs={mabs:.5}"
+                );
+                assert!(
+                    cos > 0.999 && rl2 < 0.03,
+                    "fused vs host same-alpha mismatch: cos={cos} rel_l2={rl2} max_abs={mabs}"
+                );
+                if let Some(base) = &baseline_dq {
+                    for &r in &active_rows {
+                        for c in 0..d.inter {
+                            let idx = r * d.inter + c;
+                            assert_eq!(
+                                dq[idx].to_bits(),
+                                base[idx].to_bits(),
+                                "tiling invariance mismatch at row={r} col={c} nrep={nrep} pn={pn}"
+                            );
+                        }
+                    }
+                } else {
+                    baseline_dq = Some(dq);
                 }
             }
         }

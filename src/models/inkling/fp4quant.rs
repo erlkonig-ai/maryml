@@ -382,7 +382,7 @@ fn four_over_six_error(
 
 /// `1 / a`, or 0 for a zero scale (every element then encodes as ±0).
 #[cube]
-fn recip_or_zero(a: f32) -> f32 {
+pub(crate) fn recip_or_zero(a: f32) -> f32 {
     let mut r = f32::new(0.0f32);
     if a > 0.0 {
         r = 1.0 / a;
