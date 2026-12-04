@@ -2231,16 +2231,27 @@ mod tests {
         let plan = b.plan_with_m_run(&client, route, &fault_cell(&dev()), None, 1);
         let m = plan.max_tiles * MTILE;
         let (xh, dt) = handle_of_any(x.clone());
-        let a = match dt {
-            burn::tensor::DType::F32 => {
-                gather_grouped_bf16(&client, &xh, &plan.row_src, rows, m, h)
-            }
-            burn::tensor::DType::BF16 => {
-                gather_grouped_bf16_from_bf16(&client, &xh, &plan.row_src, rows, m, h)
-            }
+        let (ac, asc, alpha) = match dt {
+            burn::tensor::DType::F32 => gather_quantize_nvfp4_46_f32(
+                &client,
+                &xh,
+                &plan.tile_slot,
+                &plan.row_src,
+                rows,
+                m,
+                h,
+            ),
+            burn::tensor::DType::BF16 => gather_quantize_nvfp4_46_bf16(
+                &client,
+                &xh,
+                &plan.tile_slot,
+                &plan.row_src,
+                rows,
+                m,
+                h,
+            ),
             _ => unreachable!(),
         };
-        let (ac, asc, alpha) = quantize_nvfp4_46_bf16(&client, &a, m, h);
         let proj = |p: &Proj, codes: &Handle, scales: &Handle| {
             let Stack::Nvfp4 {
                 codes: wc,
@@ -2286,7 +2297,12 @@ mod tests {
                         let uv = u_host[off + c] * ar;
                         let cg = (gv / b.gate_softcap).tanh() * b.gate_softcap;
                         let cu = (uv / b.up_softcap).tanh() * b.up_softcap;
-                        let sig = 1.0 / (1.0 + (-gv).exp());
+                        let e = (-gv.abs()).exp();
+                        let sig = if gv >= 0.0 {
+                            1.0 / (1.0 + e)
+                        } else {
+                            e / (1.0 + e)
+                        };
                         s_f32[off + c] = cg * sig * cu;
                     }
                 }
@@ -3214,7 +3230,8 @@ mod tests {
                 continue;
             }
             let eval = |m_target: f32| -> (f32, cubecl::e4m3, u32, u32, [f32; GROUP]) {
-                let se = cubecl::e4m3::from_f32(amax / (alpha * m_target));
+                let inv = 1.0f32 / (alpha * m_target);
+                let se = cubecl::e4m3::from_f32(amax * inv);
                 let sf = se.to_f32();
                 let a = sf * alpha;
                 let r = if a > 0.0 { 1.0 / a } else { 0.0 };
