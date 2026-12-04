@@ -440,17 +440,19 @@ fn dspark_transpose_fold_bf16_kernel(
     }
 }
 
-/// Fused Markov RNN step (1 cube of `r` threads, `r <= 1024`):
+/// Fused vectorized multi-cube Markov RNN step (`r / 16` cubes × 256 threads =
+/// 16 half-warps per cube, 16 lanes per output channel):
 /// loads `[s_in, w1[prev]]` into shared memory, computes `g, c, o` via `rnn_step`
-/// plus `ctx_h[step] + f_proj + rnn_bias`, rounds to BF16, updates `s_out`, and
-/// emits `latent_out = bf16(tanh(o))`.
+/// (`Vector<bf16, Const<8>>` loads, input vector reused across all 3 gates) plus
+/// `ctx_h[step] + f_proj + rnn_bias`, rounds to BF16, updates `s_out`, and emits
+/// `latent_out = bf16(tanh(o))`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn dspark_markov_rnn_step_kernel(
     s_in: &Array<bf16>,
     w1: &Array<bf16>,
     prev_buf: &Array<u32>,
-    rnn_step: &Array<bf16>,
+    rnn_step: &Array<Vector<bf16, Const<8>>>,
     ctx_h: &Array<f32>,
     f_proj: &Array<f32>,
     rnn_bias: &Array<f32>,
@@ -460,57 +462,94 @@ fn dspark_markov_rnn_step_kernel(
     #[comptime] r: u32,
 ) {
     let tid = UNIT_POS_X;
+    let sub_id = tid / 16u32;
+    let sub_lane = tid % 16u32;
     let two_r = 2u32 * r;
+    let two_r_vecs = two_r / 8u32;
     let three_r = 3u32 * r;
     let mut inp = SharedMemory::<f32>::new(two_r as usize);
 
     let prev = prev_buf[0];
-    let s_val = f32::cast_from(s_in[tid as usize]);
-    inp[tid as usize] = s_val;
-    inp[(r + tid) as usize] = f32::cast_from(w1[(prev * r + tid) as usize]);
+    let mut j = tid;
+    while j < r {
+        inp[j as usize] = f32::cast_from(s_in[j as usize]);
+        inp[(r + j) as usize] = f32::cast_from(w1[(prev * r + j) as usize]);
+        j += BLOCK_256;
+    }
     sync_cube();
 
-    let ctx_base = step_idx * three_r;
+    let out_i = CUBE_POS_X * 16u32 + sub_id;
+    let row0 = out_i;
+    let row1 = r + out_i;
+    let row2 = two_r + out_i;
+    let w0_base = row0 * two_r_vecs;
+    let w1_base = row1 * two_r_vecs;
+    let w2_base = row2 * two_r_vecs;
 
-    // j = 0 -> gate g
-    let row0 = tid;
-    let mut acc0 =
-        ctx_h[(ctx_base + row0) as usize] + f_proj[row0 as usize] + rnn_bias[row0 as usize];
-    let w0_base = row0 * two_r;
-    for k in 0..two_r {
-        acc0 += inp[k as usize] * f32::cast_from(rnn_step[(w0_base + k) as usize]);
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut vi = sub_lane;
+    while vi < two_r_vecs {
+        let mut lv = Vector::<f32, Const<8>>::new(0.0f32);
+        let lbase = vi * 8u32;
+        #[unroll]
+        for lane_j in 0..8u32 {
+            lv[lane_j as usize] = inp[(lbase + lane_j) as usize];
+        }
+        let wv0 = Vector::<f32, Const<8>>::cast_from(rnn_step[(w0_base + vi) as usize]);
+        let wv1 = Vector::<f32, Const<8>>::cast_from(rnn_step[(w1_base + vi) as usize]);
+        let wv2 = Vector::<f32, Const<8>>::cast_from(rnn_step[(w2_base + vi) as usize]);
+        acc0 += f32::cast_from(Vector::vector_sum(wv0 * lv));
+        acc1 += f32::cast_from(Vector::vector_sum(wv1 * lv));
+        acc2 += f32::cast_from(Vector::vector_sum(wv2 * lv));
+        vi += 16u32;
     }
-    let raw0 = f32::cast_from(bf16::cast_from(acc0));
 
-    // j = 1 -> candidate c
-    let row1 = r + tid;
-    let mut acc1 =
-        ctx_h[(ctx_base + row1) as usize] + f_proj[row1 as usize] + rnn_bias[row1 as usize];
-    let w1_base = row1 * two_r;
-    for k in 0..two_r {
-        acc1 += inp[k as usize] * f32::cast_from(rnn_step[(w1_base + k) as usize]);
+    acc0 += plane_shuffle_xor(acc0, 8u32);
+    acc0 += plane_shuffle_xor(acc0, 4u32);
+    acc0 += plane_shuffle_xor(acc0, 2u32);
+    acc0 += plane_shuffle_xor(acc0, 1u32);
+
+    acc1 += plane_shuffle_xor(acc1, 8u32);
+    acc1 += plane_shuffle_xor(acc1, 4u32);
+    acc1 += plane_shuffle_xor(acc1, 2u32);
+    acc1 += plane_shuffle_xor(acc1, 1u32);
+
+    acc2 += plane_shuffle_xor(acc2, 8u32);
+    acc2 += plane_shuffle_xor(acc2, 4u32);
+    acc2 += plane_shuffle_xor(acc2, 2u32);
+    acc2 += plane_shuffle_xor(acc2, 1u32);
+
+    if sub_lane == 0u32 {
+        let ctx_base = step_idx * three_r;
+        let raw0 = f32::cast_from(bf16::cast_from(
+            acc0 + ctx_h[(ctx_base + row0) as usize]
+                + f_proj[row0 as usize]
+                + rnn_bias[row0 as usize],
+        ));
+        let raw1 = f32::cast_from(bf16::cast_from(
+            acc1 + ctx_h[(ctx_base + row1) as usize]
+                + f_proj[row1 as usize]
+                + rnn_bias[row1 as usize],
+        ));
+        let raw2 = f32::cast_from(bf16::cast_from(
+            acc2 + ctx_h[(ctx_base + row2) as usize]
+                + f_proj[row2 as usize]
+                + rnn_bias[row2 as usize],
+        ));
+
+        let g = f32::cast_from(bf16::cast_from(1.0f32 / (1.0f32 + Exp::exp(-raw0))));
+        let c = f32::cast_from(bf16::cast_from(Tanh::tanh(raw1)));
+        let lat = bf16::cast_from(Tanh::tanh(raw2));
+
+        let s_val = inp[out_i as usize];
+        let one_minus_g = f32::cast_from(bf16::cast_from(1.0f32 - g));
+        let keep = f32::cast_from(bf16::cast_from(g * s_val));
+        let upd = f32::cast_from(bf16::cast_from(one_minus_g * c));
+        s_out[out_i as usize] = bf16::cast_from(keep + upd);
+        latent_out[out_i as usize] = lat;
     }
-    let raw1 = f32::cast_from(bf16::cast_from(acc1));
-
-    // j = 2 -> output latent o
-    let row2 = two_r + tid;
-    let mut acc2 =
-        ctx_h[(ctx_base + row2) as usize] + f_proj[row2 as usize] + rnn_bias[row2 as usize];
-    let w2_base = row2 * two_r;
-    for k in 0..two_r {
-        acc2 += inp[k as usize] * f32::cast_from(rnn_step[(w2_base + k) as usize]);
-    }
-    let raw2 = f32::cast_from(bf16::cast_from(acc2));
-
-    let g = f32::cast_from(bf16::cast_from(1.0f32 / (1.0f32 + Exp::exp(-raw0))));
-    let c = f32::cast_from(bf16::cast_from(Tanh::tanh(raw1)));
-    let lat = bf16::cast_from(Tanh::tanh(raw2));
-
-    let one_minus_g = f32::cast_from(bf16::cast_from(1.0f32 - g));
-    let keep = f32::cast_from(bf16::cast_from(g * s_val));
-    let upd = f32::cast_from(bf16::cast_from(one_minus_g * c));
-    s_out[tid as usize] = bf16::cast_from(keep + upd);
-    latent_out[tid as usize] = lat;
 }
 
 /// Fused Markov vocabulary GEMV + bias + base + softcap + cube-level argmax.
@@ -824,8 +863,8 @@ impl Drafter {
         );
         let (h, r) = (m.hidden_size, m.markov_rank);
         ensure!(
-            r > 0 && r % 8 == 0 && r <= 1024,
-            "markov_rank {r} must be a multiple of 8 <= 1024"
+            r > 0 && r % 16 == 0 && r <= 1024,
+            "markov_rank {r} must be a multiple of 16 <= 1024"
         );
         ensure!(m.head_dim % 2 == 0, "head_dim {} must be even", m.head_dim);
         let (qd, kvd) = (
@@ -1376,12 +1415,12 @@ impl Drafter {
             unsafe {
                 dspark_markov_rnn_step_kernel::launch_unchecked::<CudaRuntime>(
                     &client,
-                    CubeCount::new_1d(1),
-                    CubeDim::new_1d(r as u32),
+                    CubeCount::new_1d((r / 16) as u32),
+                    CubeDim::new_1d(BLOCK_256),
                     ArrayArg::from_raw_parts(s_cur.clone(), r),
                     ArrayArg::from_raw_parts(self.w1.clone(), self.vocab_rows * r),
                     ArrayArg::from_raw_parts(prev_buf.clone(), 1),
-                    ArrayArg::from_raw_parts(self.rnn_step.clone(), 3 * r * 2 * r),
+                    ArrayArg::from_raw_parts(self.rnn_step.clone(), 3 * r * (2 * r / 8)),
                     ArrayArg::from_raw_parts(ctx_h_handle.clone(), n * 3 * r),
                     ArrayArg::from_raw_parts(f_proj_handle.clone(), 3 * r),
                     ArrayArg::from_raw_parts(self.rnn_bias.clone(), 3 * r),
