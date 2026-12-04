@@ -631,6 +631,20 @@ mod device {
             use crate::models::inkling2_loop::rows;
             let [t, _] = hidden_states.dims();
             let bf = self.precision == DownPrecision::Bf16;
+            if bf && bf_mid && t >= 256 {
+                if let Some(w) = &self.down_w {
+                    if let Some(d) = rows::gate_down_bf16_mma_strided(
+                        hidden_states.clone(),
+                        messages,
+                        slot,
+                        &w.h,
+                        self.rank,
+                        self.eps,
+                    ) {
+                        return d;
+                    }
+                }
+            }
             let bf_in = bf && (t <= rows::GEMV_MAX_ROWS || self.down_w.is_some());
             let x = match rows::gate_input_strided(
                 hidden_states.clone(),

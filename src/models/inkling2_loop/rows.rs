@@ -17,6 +17,7 @@
 //! the Burn composition.
 
 use burn::tensor::{DType, Tensor};
+use cubecl::ir::MatrixIdent;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use half::bf16;
@@ -1760,6 +1761,291 @@ fn gate_fg_norm_bf16_vec4(
             }
         }
     }
+}
+
+/// Fused unit-RMSNorm on `(hs, ms[:, stream, :])` + `W_down` BF16 MMA
+/// (`[rows, 2*H] @ [2*H, rank] -> [rows, rank]` BF16) in one pass over `hs`/`ms`.
+///
+/// Uses linearity of `W_down`: `bf16(h) @ W_h^T * inv_h + bf16(m) @ W_m^T * inv_m`,
+/// eliminating the `[rows, 2*H]` intermediate buffer and separate GEMM launch.
+#[cube(launch_unchecked, address_type = "dynamic")]
+#[allow(clippy::too_many_arguments)]
+fn gate_down_bf16_mma_kernel(
+    hs: &Array<Vector<f32, Const<4>>>,
+    ms: &Array<Vector<f32, Const<4>>>,
+    down_w: &Array<Vector<bf16, Const<2>>>,
+    out: &mut Array<Vector<bf16, Const<2>>>,
+    rows: usize,
+    stream: usize,
+    ms_streams: usize,
+    eps: f32,
+    #[comptime] h: usize,
+    #[comptime] rank: usize,
+    #[comptime] n_per_warp: usize,
+) {
+    let row0 = CUBE_POS_X as usize * 16usize;
+    let warp = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE;
+    let tid = warp * 32usize + lane as usize;
+    let rr = tid / 16usize;
+    let cc = tid % 16usize;
+    let gr_load = row0 + rr;
+    let live_load = gr_load < rows;
+
+    let h_vec4 = comptime!(h / 4usize);
+    let h_vec2 = comptime!(h / 2usize);
+    let rank_vec = comptime!(rank / 2usize);
+    let k_chunks = comptime!(h / 64usize);
+    let inv_h = comptime!(1.0f32 / h as f32);
+
+    // 36 vec2s per row (32 active + 4 pad) -> bank-conflict-free for m16n8k16 A reads.
+    let stride = comptime!(36usize);
+    let buf_elems = comptime!(16usize * 36usize);
+    let mut smem_h =
+        SharedMemory::<Vector<bf16, Const<2>>>::new(comptime!(2usize * 16usize * 36usize));
+    let mut smem_m =
+        SharedMemory::<Vector<bf16, Const<2>>>::new(comptime!(2usize * 16usize * 36usize));
+
+    let def = cmma::MmaDefinition::<bf16, bf16, f32>::new(16usize, 8usize, 16usize);
+    let mut a_row = Array::<usize>::new(4usize);
+    let mut a_col = Array::<usize>::new(4usize);
+    #[unroll]
+    for i in 0..4usize {
+        let (ar, ac) = def.position_of_nth(lane, (i * 2) as u32, MatrixIdent::A);
+        a_row[i] = ar as usize;
+        a_col[i] = ac as usize / 2usize;
+    }
+    let mut b_kvec = Array::<usize>::new(2usize);
+    let mut b_col = Array::<usize>::new(2usize);
+    #[unroll]
+    for i in 0..2usize {
+        let (bk, bn) = def.position_of_nth(lane, (i * 2) as u32, MatrixIdent::B);
+        b_kvec[i] = bk as usize / 2usize;
+        b_col[i] = bn as usize;
+    }
+
+    let mut reg_ah = Array::<Vector<bf16, Const<2>>>::new(4usize);
+    let mut reg_am = Array::<Vector<bf16, Const<2>>>::new(4usize);
+    let mut reg_bh = Array::<Vector<bf16, Const<2>>>::new(2usize);
+    let mut reg_bm = Array::<Vector<bf16, Const<2>>>::new(2usize);
+    let mut acc_h = Sequence::<Array<Vector<f32, Const<2>>>>::new();
+    let mut acc_m = Sequence::<Array<Vector<f32, Const<2>>>>::new();
+    #[unroll]
+    for _ in 0..n_per_warp {
+        let mut ah = Array::<Vector<f32, Const<2>>>::new(2usize);
+        let mut am = Array::<Vector<f32, Const<2>>>::new(2usize);
+        ah[0] = Vector::<f32, Const<2>>::cast_from(0.0f32);
+        ah[1] = Vector::<f32, Const<2>>::cast_from(0.0f32);
+        am[0] = Vector::<f32, Const<2>>::cast_from(0.0f32);
+        am[1] = Vector::<f32, Const<2>>::cast_from(0.0f32);
+        acc_h.push(ah);
+        acc_m.push(am);
+    }
+
+    let mut ss_h = 0.0f32;
+    let mut ss_m = 0.0f32;
+    let zero_v2 = Vector::<bf16, Const<2>>::cast_from(0.0f32);
+
+    // Preload chunk 0 into buffer 0.
+    let mut h_off = rr * stride + cc * 2usize;
+    if live_load {
+        let hv = hs[gr_load * h_vec4 + cc];
+        let mv = ms[(gr_load * ms_streams + stream) * h_vec4 + cc];
+        ss_h += vec4_sum_sq(hv);
+        ss_m += vec4_sum_sq(mv);
+        let mut h0 = Vector::<bf16, Const<2>>::empty();
+        let mut h1 = Vector::<bf16, Const<2>>::empty();
+        h0[0] = bf16::cast_from(hv[0]);
+        h0[1] = bf16::cast_from(hv[1]);
+        h1[0] = bf16::cast_from(hv[2]);
+        h1[1] = bf16::cast_from(hv[3]);
+        smem_h[h_off] = h0;
+        smem_h[h_off + 1usize] = h1;
+        let mut m0 = Vector::<bf16, Const<2>>::empty();
+        let mut m1 = Vector::<bf16, Const<2>>::empty();
+        m0[0] = bf16::cast_from(mv[0]);
+        m0[1] = bf16::cast_from(mv[1]);
+        m1[0] = bf16::cast_from(mv[2]);
+        m1[1] = bf16::cast_from(mv[3]);
+        smem_m[h_off] = m0;
+        smem_m[h_off + 1usize] = m1;
+    } else {
+        smem_h[h_off] = zero_v2;
+        smem_h[h_off + 1usize] = zero_v2;
+        smem_m[h_off] = zero_v2;
+        smem_m[h_off + 1usize] = zero_v2;
+    }
+    sync_cube();
+
+    for ch in 0..k_chunks {
+        let cur = ch & 1usize;
+        let next = 1usize - cur;
+        let cur_base = cur * buf_elems;
+
+        // Overlap global load of chunk ch+1 with MMAs on cur.
+        let mut nh0 = zero_v2;
+        let mut nh1 = zero_v2;
+        let mut nm0 = zero_v2;
+        let mut nm1 = zero_v2;
+        let has_next = ch + 1usize < k_chunks;
+        if has_next && live_load {
+            let kv4 = (ch + 1usize) * 16usize + cc;
+            let hv = hs[gr_load * h_vec4 + kv4];
+            let mv = ms[(gr_load * ms_streams + stream) * h_vec4 + kv4];
+            ss_h += vec4_sum_sq(hv);
+            ss_m += vec4_sum_sq(mv);
+            nh0[0] = bf16::cast_from(hv[0]);
+            nh0[1] = bf16::cast_from(hv[1]);
+            nh1[0] = bf16::cast_from(hv[2]);
+            nh1[1] = bf16::cast_from(hv[3]);
+            nm0[0] = bf16::cast_from(mv[0]);
+            nm0[1] = bf16::cast_from(mv[1]);
+            nm1[0] = bf16::cast_from(mv[2]);
+            nm1[1] = bf16::cast_from(mv[3]);
+        }
+
+        let k_vec2_base = ch * 32usize;
+        #[unroll]
+        for kt in 0..4usize {
+            let kt_off = kt * 8usize;
+            #[unroll]
+            for i in 0..4usize {
+                let s_idx = cur_base + a_row[i] * stride + kt_off + a_col[i];
+                reg_ah[i] = smem_h[s_idx];
+                reg_am[i] = smem_m[s_idx];
+            }
+            #[unroll]
+            for ni in 0..n_per_warp {
+                let n_base = (warp + ni * 8usize) * 8usize;
+                #[unroll]
+                for i in 0..2usize {
+                    let w_row = (n_base + b_col[i]) * h;
+                    let k_idx = k_vec2_base + kt_off + b_kvec[i];
+                    reg_bh[i] = down_w[w_row + k_idx];
+                    reg_bm[i] = down_w[w_row + h_vec2 + k_idx];
+                }
+                let dh = def.execute(&reg_ah, &reg_bh, acc_h.index(ni));
+                let dm = def.execute(&reg_am, &reg_bm, acc_m.index(ni));
+                let ah = acc_h.index_mut(ni);
+                let am = acc_m.index_mut(ni);
+                ah[0] = dh[0];
+                ah[1] = dh[1];
+                am[0] = dm[0];
+                am[1] = dm[1];
+            }
+        }
+
+        if has_next {
+            h_off = next * buf_elems + rr * stride + cc * 2usize;
+            smem_h[h_off] = nh0;
+            smem_h[h_off + 1usize] = nh1;
+            smem_m[h_off] = nm0;
+            smem_m[h_off + 1usize] = nm1;
+            sync_cube();
+        }
+    }
+
+    // Reduce sum-of-squares across the 16 threads of row `rr` (half-warp).
+    ss_h += plane_shuffle_xor(ss_h, 1u32);
+    ss_h += plane_shuffle_xor(ss_h, 2u32);
+    ss_h += plane_shuffle_xor(ss_h, 4u32);
+    ss_h += plane_shuffle_xor(ss_h, 8u32);
+    ss_m += plane_shuffle_xor(ss_m, 1u32);
+    ss_m += plane_shuffle_xor(ss_m, 2u32);
+    ss_m += plane_shuffle_xor(ss_m, 4u32);
+    ss_m += plane_shuffle_xor(ss_m, 8u32);
+
+    let mut inv_h_s = SharedMemory::<f32>::new(16usize);
+    let mut inv_m_s = SharedMemory::<f32>::new(16usize);
+    if cc == 0usize {
+        inv_h_s[rr] = 1.0f32 / Sqrt::sqrt(ss_h * inv_h + eps);
+        inv_m_s[rr] = 1.0f32 / Sqrt::sqrt(ss_m * inv_h + eps);
+    }
+    sync_cube();
+
+    let (cr0, cc0) = def.position_of_nth(lane, 0u32, MatrixIdent::Accumulator);
+    let (cr1, cc1) = def.position_of_nth(lane, 2u32, MatrixIdent::Accumulator);
+    let gr0 = row0 + cr0 as usize;
+    let gr1 = row0 + cr1 as usize;
+    let ih0 = Vector::<f32, Const<2>>::cast_from(inv_h_s[cr0 as usize]);
+    let im0 = Vector::<f32, Const<2>>::cast_from(inv_m_s[cr0 as usize]);
+    let ih1 = Vector::<f32, Const<2>>::cast_from(inv_h_s[cr1 as usize]);
+    let im1 = Vector::<f32, Const<2>>::cast_from(inv_m_s[cr1 as usize]);
+    #[unroll]
+    for ni in 0..n_per_warp {
+        let n_base = (warp + ni * 8usize) * 8usize;
+        let ah = acc_h.index(ni);
+        let am = acc_m.index(ni);
+        if gr0 < rows {
+            let v0 = ah[0] * ih0 + am[0] * im0;
+            out[gr0 * rank_vec + (n_base + cc0 as usize) / 2usize] =
+                Vector::<bf16, Const<2>>::cast_from(v0);
+        }
+        if gr1 < rows {
+            let v1 = ah[1] * ih1 + am[1] * im1;
+            out[gr1 * rank_vec + (n_base + cc1 as usize) / 2usize] =
+                Vector::<bf16, Const<2>>::cast_from(v1);
+        }
+    }
+}
+
+/// Fused unit-RMSNorm + BF16 MMA `down` projection (`[rows, rank]` BF16) for
+/// large-M prefill batches.
+pub fn gate_down_bf16_mma_strided(
+    hidden: Tensor<Bk, 2>,
+    messages: &Tensor<Bk, 3>,
+    stream: usize,
+    down_w: &Handle,
+    rank: usize,
+    eps: f64,
+) -> Option<Tensor<Bk, 2>> {
+    let [rows, h] = hidden.dims();
+    let [mt, ms, mh] = messages.dims();
+    assert_eq!((mt, mh), (rows, h));
+    assert!(stream < ms);
+    check_devices(&[hidden.device(), messages.device()]);
+    if h % 64 != 0
+        || rank == 0
+        || rank % 64 != 0
+        || rank > 128
+        || !is_f32(&hidden)
+        || !is_f32(messages)
+    {
+        return None;
+    }
+    let n_per_warp = rank / 64;
+    let client = client_of(&hidden);
+    let dev = hidden.device();
+    let hh = f32_handle(hidden).expect("f32");
+    let mh_handle = f32_handle(messages.clone()).expect("f32");
+    let out = client.empty(rows * rank * 2);
+    if rows > 0 {
+        let h_vec4 = h / 4;
+        let max_len = (rows * ms * h_vec4)
+            .max(rows * h_vec4)
+            .max(rank * h)
+            .max(rows * (rank / 2));
+        unsafe {
+            gate_down_bf16_mma_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                &client,
+                CubeCount::new_1d(rows.div_ceil(16) as u32),
+                CubeDim::new_1d(32 * 8),
+                AddressType::from_len(max_len),
+                ArrayArg::from_raw_parts(hh, rows * h_vec4),
+                ArrayArg::from_raw_parts(mh_handle, rows * ms * h_vec4),
+                ArrayArg::from_raw_parts(down_w.clone(), rank * h),
+                ArrayArg::from_raw_parts(out.clone(), rows * (rank / 2)),
+                rows,
+                stream,
+                ms,
+                eps as f32,
+                h,
+                rank,
+                n_per_warp,
+            );
+        }
+    }
+    Some(tensor_of_dt(client, dev, out, rows, rank, DType::BF16))
 }
 
 /// Fused low-rank `d @ [W_f; W_g]^T` + gate output + weighted RMSNorm -> BF16,
@@ -4913,6 +5199,57 @@ mod tests {
     }
 
     #[test]
+    fn gate_down_mma_matches_reference() {
+        use burn::tensor::TensorData;
+        let dev = Dev::default();
+        let h = 2304usize;
+        let rank = 64usize;
+        let eps = 1e-6f64;
+        let seq = |n: usize, seed: usize, scale: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 37 + seed * 23 + 7) % 199) as f32 - 99.0) * scale)
+                .collect()
+        };
+        let host =
+            |t: Tensor<Bk, 2>| -> Vec<f32> { t.into_data().convert::<f32>().to_vec().unwrap() };
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
+        };
+        let down_w_v = seq(rank * 2 * h, 1, 0.002);
+        let down_w_t = Tensor::<Bk, 2>::from_data(TensorData::new(down_w_v, [rank, 2 * h]), &dev)
+            .cast(burn::tensor::FloatDType::BF16);
+        let (down_w_h, _) = handle_of_any(down_w_t.clone());
+
+        for t in [17usize, 32, 263] {
+            let hs =
+                Tensor::<Bk, 2>::from_data(TensorData::new(seq(t * h, 10 + t, 0.08), [t, h]), &dev);
+            let ms = Tensor::<Bk, 3>::from_data(
+                TensorData::new(seq(t * 4 * h, 20 + t, 0.04), [t, 4, h]),
+                &dev,
+            );
+            let x_ref = gate_input_strided(hs.clone(), &ms, 2, eps, true, true).unwrap();
+            let d_ref = x_ref
+                .cast(burn::tensor::FloatDType::F32)
+                .matmul(
+                    down_w_t
+                        .clone()
+                        .cast(burn::tensor::FloatDType::F32)
+                        .transpose(),
+                )
+                .cast(burn::tensor::FloatDType::BF16);
+            let d_got = gate_down_bf16_mma_strided(hs, &ms, 2, &down_w_h, rank, eps).unwrap();
+            let d_ref_v = host(d_ref.cast(burn::tensor::FloatDType::F32));
+            let d_got_v = host(d_got.cast(burn::tensor::FloatDType::F32));
+            let d_peak = d_ref_v.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let d_err = max_diff(&d_got_v, &d_ref_v) / d_peak.max(1e-6);
+            eprintln!("gate_down_bf16_mma t={t}: rel_err={d_err:.3e}");
+            assert!(d_err < 1.5e-2, "gate_down_bf16_mma t={t} rel_err={d_err}");
+        }
+    }
+
+    #[test]
     #[ignore = "GPU timing microbench for Wave 3 4096-token row kernels"]
     fn wave3_prefill_4096_bench() {
         use burn::tensor::TensorData;
@@ -4944,6 +5281,10 @@ mod tests {
             Tensor::<Bk, 2>::from_data(TensorData::new(seq(2 * rank * h, 27), [2 * rank, h]), &dev)
                 .cast(burn::tensor::FloatDType::BF16);
         let (fg_col_h, _) = handle_of_any(fg_col_t);
+        let down_w_t =
+            Tensor::<Bk, 2>::from_data(TensorData::new(seq(rank * 2 * h, 33), [rank, 2 * h]), &dev)
+                .cast(burn::tensor::FloatDType::BF16);
+        let (down_w_h, _) = handle_of_any(down_w_t);
         let normed_7k =
             Tensor::<Bk, 3>::from_data(TensorData::new(seq(t * 7 * h, 28), [t, 7, h]), &dev);
         let m_qs = Tensor::<Bk, 3>::from_data(TensorData::new(seq(4 * h, 29), [1, 4, h]), &dev);
@@ -5012,6 +5353,14 @@ mod tests {
                     eps,
                 )
                 .unwrap();
+            }),
+        );
+        bench(
+            "gate_down_bf16_mma",
+            7,
+            Box::new(|| {
+                let _ = gate_down_bf16_mma_strided(partial.clone(), &msgs, 1, &down_w_h, rank, eps)
+                    .unwrap();
             }),
         );
         bench(
