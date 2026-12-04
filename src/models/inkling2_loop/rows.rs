@@ -25,6 +25,36 @@ use crate::models::inkling::seam::{Bk, client_of, handle_of_any, tensor_of, tens
 
 const PLANE: u32 = 32;
 
+/// Choose `(planes, steps)` for a 1-pass `Vector<f32, Const<4>>` row kernel
+/// covering `d_vec = d / 4` vec4s with `steps <= 4` register slots per thread.
+/// For Mini's `H = 2304` (`d_vec = 576`), returns `(9, 2)` with zero tail.
+fn choose_vec4_planes(d_vec: usize) -> Option<(usize, usize)> {
+    if d_vec == 0 {
+        return None;
+    }
+    for planes in [9usize, 8, 6, 4] {
+        let width = 32 * planes;
+        if d_vec % width == 0 && d_vec / width <= 4 {
+            return Some((planes, d_vec / width));
+        }
+    }
+    let planes = 8usize;
+    let steps = d_vec.div_ceil(32 * planes);
+    (steps <= 4).then_some((planes, steps))
+}
+
+#[cube]
+fn vec4_sum_sq(v: Vector<f32, Const<4>>) -> f32 {
+    let sq = v * v;
+    sq[0] + sq[1] + sq[2] + sq[3]
+}
+
+#[cube]
+fn vec4_dot(a: Vector<f32, Const<4>>, b: Vector<f32, Const<4>>) -> f32 {
+    let p = a * b;
+    p[0] + p[1] + p[2] + p[3]
+}
+
 /// The most block states [`block_attention`] reads besides the partial one.
 pub const MAX_BLOCKS: usize = 6;
 
@@ -236,6 +266,64 @@ fn row_scale_bf16(
     }
 }
 
+/// 1-pass `Vector<f32, Const<4>>` weighted RMSNorm -> BF16 (buffers `steps`
+/// vec4s per thread in registers, eliminating the second DRAM read of `x`).
+#[cube(launch_unchecked)]
+fn row_scale_bf16_vec4(
+    x: &Array<Vector<f32, Const<4>>>,
+    gain: &Array<Vector<f32, Const<4>>>,
+    out: &mut Array<Vector<bf16, Const<4>>>,
+    rows: usize,
+    eps: f32,
+    #[comptime] d_vec: usize,
+    #[comptime] planes: usize,
+    #[comptime] steps: usize,
+) {
+    let r = CUBE_POS_X as usize;
+    let l = UNIT_POS_X as usize;
+    let plane = UNIT_POS_Y as usize;
+    let tid = plane * 32usize + l;
+    let threads = comptime!(32usize * planes);
+    let inv_d = comptime!(1.0f32 / (d_vec * 4usize) as f32);
+    let mut part_ss = SharedMemory::<f32>::new(planes);
+    let mut vals = Array::<Vector<f32, Const<4>>>::new(steps);
+    let live = r < rows;
+    let base = r * d_vec;
+    let mut ss = 0.0f32;
+    if live {
+        #[unroll]
+        for t in 0..steps {
+            let j = tid + t * threads;
+            if j < d_vec {
+                let v = x[base + j];
+                vals[t] = v;
+                ss += vec4_sum_sq(v);
+            }
+        }
+    }
+    let ps = plane_sum(ss);
+    if l == 0usize {
+        part_ss[plane] = ps;
+    }
+    sync_cube();
+    if live {
+        let mut total = 0.0f32;
+        #[unroll]
+        for k in 0..planes {
+            total += part_ss[k];
+        }
+        let inv = Vector::<f32, Const<4>>::cast_from(1.0f32 / Sqrt::sqrt(total * inv_d + eps));
+        #[unroll]
+        for t in 0..steps {
+            let j = tid + t * threads;
+            if j < d_vec {
+                let v = vals[t] * inv * gain[j];
+                out[base + j] = Vector::<bf16, Const<4>>::cast_from(v);
+            }
+        }
+    }
+}
+
 /// `rms_norm` with a gain, one launch.
 pub fn rms_norm(x: Tensor<Bk, 2>, gain: Tensor<Bk, 1>, eps: f64) -> Option<Tensor<Bk, 2>> {
     check_gain(x.dims(), gain.dims());
@@ -260,18 +348,39 @@ pub fn rms_norm_bf16(x: Tensor<Bk, 2>, gain: Tensor<Bk, 1>, eps: f64) -> Option<
     let gh = f32_handle(gain).expect("row kernels take an f32 gain");
     let out = client.empty(rows * d * 2);
     if rows > 0 {
-        unsafe {
-            row_scale_bf16::launch_unchecked::<cubecl::cuda::CudaRuntime>(
-                &client,
-                CubeCount::new_1d(rows as u32),
-                CubeDim::new_1d(PLANE),
-                ArrayArg::from_raw_parts(xh, rows * d),
-                ArrayArg::from_raw_parts(gh, d),
-                ArrayArg::from_raw_parts(out.clone(), rows * d),
-                rows as u32,
-                eps as f32,
-                d as u32,
-            );
+        if d % 4 == 0
+            && let Some((planes, steps)) = choose_vec4_planes(d / 4)
+        {
+            let d_vec = d / 4;
+            unsafe {
+                row_scale_bf16_vec4::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                    &client,
+                    CubeCount::new_1d(rows as u32),
+                    CubeDim::new_2d(PLANE, planes as u32),
+                    ArrayArg::from_raw_parts(xh, rows * d_vec),
+                    ArrayArg::from_raw_parts(gh, d_vec),
+                    ArrayArg::from_raw_parts(out.clone(), rows * d_vec),
+                    rows,
+                    eps as f32,
+                    d_vec,
+                    planes,
+                    steps,
+                );
+            }
+        } else {
+            unsafe {
+                row_scale_bf16::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                    &client,
+                    CubeCount::new_1d(rows as u32),
+                    CubeDim::new_1d(PLANE),
+                    ArrayArg::from_raw_parts(xh, rows * d),
+                    ArrayArg::from_raw_parts(gh, d),
+                    ArrayArg::from_raw_parts(out.clone(), rows * d),
+                    rows as u32,
+                    eps as f32,
+                    d as u32,
+                );
+            }
         }
     }
     Some(tensor_of_dt(client, dev, out, rows, d, DType::BF16))
@@ -413,6 +522,325 @@ fn block_attend(
     }
 }
 
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn pick_vec4(
+    b0: &Array<Vector<f32, Const<4>>>,
+    b1: &Array<Vector<f32, Const<4>>>,
+    b2: &Array<Vector<f32, Const<4>>>,
+    b3: &Array<Vector<f32, Const<4>>>,
+    b4: &Array<Vector<f32, Const<4>>>,
+    b5: &Array<Vector<f32, Const<4>>>,
+    p: &Array<Vector<f32, Const<4>>>,
+    #[comptime] s: usize,
+    #[comptime] n_blocks: usize,
+    i: usize,
+) -> Vector<f32, Const<4>> {
+    if comptime!(s + 1 == n_blocks) {
+        p[i]
+    } else if comptime!(s == 0) {
+        b0[i]
+    } else if comptime!(s == 1) {
+        b1[i]
+    } else if comptime!(s == 2) {
+        b2[i]
+    } else if comptime!(s == 3) {
+        b3[i]
+    } else if comptime!(s == 4) {
+        b4[i]
+    } else {
+        b5[i]
+    }
+}
+
+/// 1-pass `Vector<f32, Const<4>>` block attention: reads each `[b0..b5, p]`
+/// block ONCE into registers (`Sequence`), eliminating the second DRAM pass
+/// and runtime `pick` branching (`n_blocks = n + 1` is comptime in `1..=7`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn block_attend_vec4(
+    b0: &Array<Vector<f32, Const<4>>>,
+    b1: &Array<Vector<f32, Const<4>>>,
+    b2: &Array<Vector<f32, Const<4>>>,
+    b3: &Array<Vector<f32, Const<4>>>,
+    b4: &Array<Vector<f32, Const<4>>>,
+    b5: &Array<Vector<f32, Const<4>>>,
+    p: &Array<Vector<f32, Const<4>>>,
+    q: &Array<Vector<f32, Const<4>>>,
+    out: &mut Array<Vector<f32, Const<4>>>,
+    rows: usize,
+    #[comptime] d_vec: usize,
+    #[comptime] n_blocks: usize,
+    #[comptime] planes: usize,
+    #[comptime] steps: usize,
+) {
+    let r = CUBE_POS_X as usize;
+    let l = UNIT_POS_X as usize;
+    let plane = UNIT_POS_Y as usize;
+    let tid = plane * 32usize + l;
+    let threads = comptime!(32usize * planes);
+    let inv_d = comptime!(1.0f32 / (d_vec * 4usize) as f32);
+    let scale = comptime!(1.0f32 / ((d_vec * 4usize) as f32).sqrt());
+    let mut part_ss = SharedMemory::<f32>::new(comptime!(n_blocks * planes));
+    let mut part_dot = SharedMemory::<f32>::new(comptime!(n_blocks * planes));
+    let mut qs = Array::<Vector<f32, Const<4>>>::new(steps);
+    let mut vals = Array::<Vector<f32, Const<4>>>::new(comptime!(n_blocks * steps));
+    let live = r < rows;
+    let base = r * d_vec;
+    if live {
+        #[unroll]
+        for t in 0..steps {
+            let j = tid + t * threads;
+            if j < d_vec {
+                qs[t] = q[j];
+            }
+        }
+    }
+    #[unroll]
+    for s in 0..n_blocks {
+        let mut ss = 0.0f32;
+        let mut dot = 0.0f32;
+        if live {
+            #[unroll]
+            for t in 0..steps {
+                let j = tid + t * threads;
+                if j < d_vec {
+                    let v = pick_vec4(b0, b1, b2, b3, b4, b5, p, s, n_blocks, base + j);
+                    vals[s * steps + t] = v;
+                    ss += vec4_sum_sq(v);
+                    dot += vec4_dot(v, qs[t]);
+                }
+            }
+        }
+        let a = plane_sum(ss);
+        let b = plane_sum(dot);
+        if l == 0usize {
+            part_ss[s * planes + plane] = a;
+            part_dot[s * planes + plane] = b;
+        }
+    }
+    sync_cube();
+    if live {
+        let mut w = Array::<f32>::new(n_blocks);
+        let mut logit = Array::<f32>::new(n_blocks);
+        let mut mx = f32::new(-3.0e38);
+        #[unroll]
+        for s in 0..n_blocks {
+            let mut ss = 0.0f32;
+            let mut dot = 0.0f32;
+            #[unroll]
+            for k in 0..planes {
+                ss += part_ss[s * planes + k];
+                dot += part_dot[s * planes + k];
+            }
+            let iv = 1.0f32 / Sqrt::sqrt(ss * inv_d + 1e-6f32);
+            let lg = dot * iv * scale;
+            w[s] = iv;
+            logit[s] = lg;
+            if lg > mx {
+                mx = lg;
+            }
+        }
+        let mut sum = 0.0f32;
+        #[unroll]
+        for s in 0..n_blocks {
+            let e = Exp::exp(logit[s] - mx);
+            logit[s] = e;
+            sum += e;
+        }
+        let inv_sum = 1.0f32 / sum;
+        #[unroll]
+        for s in 0..n_blocks {
+            w[s] = w[s] * (logit[s] * inv_sum);
+        }
+        #[unroll]
+        for t in 0..steps {
+            let j = tid + t * threads;
+            if j < d_vec {
+                let mut acc = Vector::<f32, Const<4>>::cast_from(0.0f32);
+                #[unroll]
+                for s in 0..n_blocks {
+                    acc += vals[s * steps + t] * Vector::<f32, Const<4>>::cast_from(w[s]);
+                }
+                out[base + j] = acc;
+            }
+        }
+    }
+}
+
+/// Fused 3-query 1-pass `Vector<f32, Const<4>>` block attention for FullLayer
+/// Q/K/V inputs: reads `[b0..b5, p]` ONCE for all three queries, computing
+/// shared RMS norms and emitting `out0`, `out1`, `out2` straight from registers.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn block_attend_triple_vec4(
+    b0: &Array<Vector<f32, Const<4>>>,
+    b1: &Array<Vector<f32, Const<4>>>,
+    b2: &Array<Vector<f32, Const<4>>>,
+    b3: &Array<Vector<f32, Const<4>>>,
+    b4: &Array<Vector<f32, Const<4>>>,
+    b5: &Array<Vector<f32, Const<4>>>,
+    p: &Array<Vector<f32, Const<4>>>,
+    q0: &Array<Vector<f32, Const<4>>>,
+    q1: &Array<Vector<f32, Const<4>>>,
+    q2: &Array<Vector<f32, Const<4>>>,
+    out0: &mut Array<Vector<f32, Const<4>>>,
+    out1: &mut Array<Vector<f32, Const<4>>>,
+    out2: &mut Array<Vector<f32, Const<4>>>,
+    rows: usize,
+    #[comptime] d_vec: usize,
+    #[comptime] n_blocks: usize,
+    #[comptime] planes: usize,
+    #[comptime] steps: usize,
+) {
+    let r = CUBE_POS_X as usize;
+    let l = UNIT_POS_X as usize;
+    let plane = UNIT_POS_Y as usize;
+    let tid = plane * 32usize + l;
+    let threads = comptime!(32usize * planes);
+    let inv_d = comptime!(1.0f32 / (d_vec * 4usize) as f32);
+    let scale = comptime!(1.0f32 / ((d_vec * 4usize) as f32).sqrt());
+    let mut part_ss = SharedMemory::<f32>::new(comptime!(n_blocks * planes));
+    let mut part_d0 = SharedMemory::<f32>::new(comptime!(n_blocks * planes));
+    let mut part_d1 = SharedMemory::<f32>::new(comptime!(n_blocks * planes));
+    let mut part_d2 = SharedMemory::<f32>::new(comptime!(n_blocks * planes));
+    let mut qv0 = Array::<Vector<f32, Const<4>>>::new(steps);
+    let mut qv1 = Array::<Vector<f32, Const<4>>>::new(steps);
+    let mut qv2 = Array::<Vector<f32, Const<4>>>::new(steps);
+    let mut vals = Array::<Vector<f32, Const<4>>>::new(comptime!(n_blocks * steps));
+    let live = r < rows;
+    let base = r * d_vec;
+    if live {
+        #[unroll]
+        for t in 0..steps {
+            let j = tid + t * threads;
+            if j < d_vec {
+                qv0[t] = q0[j];
+                qv1[t] = q1[j];
+                qv2[t] = q2[j];
+            }
+        }
+    }
+    #[unroll]
+    for s in 0..n_blocks {
+        let mut ss = 0.0f32;
+        let mut d0 = 0.0f32;
+        let mut d1 = 0.0f32;
+        let mut d2 = 0.0f32;
+        if live {
+            #[unroll]
+            for t in 0..steps {
+                let j = tid + t * threads;
+                if j < d_vec {
+                    let v = pick_vec4(b0, b1, b2, b3, b4, b5, p, s, n_blocks, base + j);
+                    vals[s * steps + t] = v;
+                    ss += vec4_sum_sq(v);
+                    d0 += vec4_dot(v, qv0[t]);
+                    d1 += vec4_dot(v, qv1[t]);
+                    d2 += vec4_dot(v, qv2[t]);
+                }
+            }
+        }
+        let a = plane_sum(ss);
+        let p0 = plane_sum(d0);
+        let p1 = plane_sum(d1);
+        let p2 = plane_sum(d2);
+        if l == 0usize {
+            let slot = s * planes + plane;
+            part_ss[slot] = a;
+            part_d0[slot] = p0;
+            part_d1[slot] = p1;
+            part_d2[slot] = p2;
+        }
+    }
+    sync_cube();
+    if live {
+        let mut ivs = Array::<f32>::new(n_blocks);
+        let mut w0 = Array::<f32>::new(n_blocks);
+        let mut w1 = Array::<f32>::new(n_blocks);
+        let mut w2 = Array::<f32>::new(n_blocks);
+        let mut mx0 = f32::new(-3.0e38);
+        let mut mx1 = f32::new(-3.0e38);
+        let mut mx2 = f32::new(-3.0e38);
+        #[unroll]
+        for s in 0..n_blocks {
+            let mut ss = 0.0f32;
+            let mut d0 = 0.0f32;
+            let mut d1 = 0.0f32;
+            let mut d2 = 0.0f32;
+            #[unroll]
+            for k in 0..planes {
+                let slot = s * planes + k;
+                ss += part_ss[slot];
+                d0 += part_d0[slot];
+                d1 += part_d1[slot];
+                d2 += part_d2[slot];
+            }
+            let iv = 1.0f32 / Sqrt::sqrt(ss * inv_d + 1e-6f32);
+            ivs[s] = iv;
+            let l0 = d0 * iv * scale;
+            let l1 = d1 * iv * scale;
+            let l2 = d2 * iv * scale;
+            w0[s] = l0;
+            w1[s] = l1;
+            w2[s] = l2;
+            if l0 > mx0 {
+                mx0 = l0;
+            }
+            if l1 > mx1 {
+                mx1 = l1;
+            }
+            if l2 > mx2 {
+                mx2 = l2;
+            }
+        }
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        #[unroll]
+        for s in 0..n_blocks {
+            let e0 = Exp::exp(w0[s] - mx0);
+            let e1 = Exp::exp(w1[s] - mx1);
+            let e2 = Exp::exp(w2[s] - mx2);
+            w0[s] = e0;
+            w1[s] = e1;
+            w2[s] = e2;
+            s0 += e0;
+            s1 += e1;
+            s2 += e2;
+        }
+        let inv0 = 1.0f32 / s0;
+        let inv1 = 1.0f32 / s1;
+        let inv2 = 1.0f32 / s2;
+        #[unroll]
+        for s in 0..n_blocks {
+            let iv = ivs[s];
+            w0[s] = iv * (w0[s] * inv0);
+            w1[s] = iv * (w1[s] * inv1);
+            w2[s] = iv * (w2[s] * inv2);
+        }
+        #[unroll]
+        for t in 0..steps {
+            let j = tid + t * threads;
+            if j < d_vec {
+                let mut a0 = Vector::<f32, Const<4>>::cast_from(0.0f32);
+                let mut a1 = Vector::<f32, Const<4>>::cast_from(0.0f32);
+                let mut a2 = Vector::<f32, Const<4>>::cast_from(0.0f32);
+                #[unroll]
+                for s in 0..n_blocks {
+                    let v = vals[s * steps + t];
+                    a0 += v * Vector::<f32, Const<4>>::cast_from(w0[s]);
+                    a1 += v * Vector::<f32, Const<4>>::cast_from(w1[s]);
+                    a2 += v * Vector::<f32, Const<4>>::cast_from(w2[s]);
+                }
+                out0[base + j] = a0;
+                out1[base + j] = a1;
+                out2[base + j] = a2;
+            }
+        }
+    }
+}
+
 /// [`super::sliding::block_attention`] in one launch, with no concatenation:
 /// each block state is read where it is.
 pub fn block_attention(
@@ -447,27 +875,137 @@ pub fn block_attention(
     let out = client.empty(rows * d * 4);
     let len = rows * d;
     if rows > 0 {
-        unsafe {
-            block_attend::launch_unchecked::<cubecl::cuda::CudaRuntime>(
-                &client,
-                CubeCount::new_1d(rows as u32),
-                CubeDim::new_2d(PLANE, BA_PLANES),
-                ArrayArg::from_raw_parts(bh[0].clone(), len),
-                ArrayArg::from_raw_parts(bh[1].clone(), len),
-                ArrayArg::from_raw_parts(bh[2].clone(), len),
-                ArrayArg::from_raw_parts(bh[3].clone(), len),
-                ArrayArg::from_raw_parts(bh[4].clone(), len),
-                ArrayArg::from_raw_parts(bh[5].clone(), len),
-                ArrayArg::from_raw_parts(ph, len),
-                ArrayArg::from_raw_parts(qh, d),
-                ArrayArg::from_raw_parts(out.clone(), len),
-                rows as u32,
-                n as u32,
-                d as u32,
-            );
+        if d % 4 == 0
+            && let Some((planes, steps)) = choose_vec4_planes(d / 4)
+            && (n + 1) * steps <= 16
+        {
+            let d_vec = d / 4;
+            let len_v = rows * d_vec;
+            unsafe {
+                block_attend_vec4::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                    &client,
+                    CubeCount::new_1d(rows as u32),
+                    CubeDim::new_2d(PLANE, planes as u32),
+                    ArrayArg::from_raw_parts(bh[0].clone(), len_v),
+                    ArrayArg::from_raw_parts(bh[1].clone(), len_v),
+                    ArrayArg::from_raw_parts(bh[2].clone(), len_v),
+                    ArrayArg::from_raw_parts(bh[3].clone(), len_v),
+                    ArrayArg::from_raw_parts(bh[4].clone(), len_v),
+                    ArrayArg::from_raw_parts(bh[5].clone(), len_v),
+                    ArrayArg::from_raw_parts(ph, len_v),
+                    ArrayArg::from_raw_parts(qh, d_vec),
+                    ArrayArg::from_raw_parts(out.clone(), len_v),
+                    rows,
+                    d_vec,
+                    n + 1,
+                    planes,
+                    steps,
+                );
+            }
+        } else {
+            unsafe {
+                block_attend::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                    &client,
+                    CubeCount::new_1d(rows as u32),
+                    CubeDim::new_2d(PLANE, BA_PLANES),
+                    ArrayArg::from_raw_parts(bh[0].clone(), len),
+                    ArrayArg::from_raw_parts(bh[1].clone(), len),
+                    ArrayArg::from_raw_parts(bh[2].clone(), len),
+                    ArrayArg::from_raw_parts(bh[3].clone(), len),
+                    ArrayArg::from_raw_parts(bh[4].clone(), len),
+                    ArrayArg::from_raw_parts(bh[5].clone(), len),
+                    ArrayArg::from_raw_parts(ph, len),
+                    ArrayArg::from_raw_parts(qh, d),
+                    ArrayArg::from_raw_parts(out.clone(), len),
+                    rows as u32,
+                    n as u32,
+                    d as u32,
+                );
+            }
         }
     }
     Some(tensor_of(client, dev, out, rows, d))
+}
+
+/// Three [`block_attention`] queries over the same `[blocks.., partial]` in a
+/// single 1-pass launch (used by `FullLayer` for Q/K/V inputs).
+pub fn block_attention_triple(
+    queries: &[Tensor<Bk, 1>; 3],
+    blocks: &[Tensor<Bk, 2>],
+    partial: Tensor<Bk, 2>,
+) -> Option<[Tensor<Bk, 2>; 3]> {
+    let dims: Vec<[usize; 2]> = blocks.iter().map(|b| b.dims()).collect();
+    for q in queries {
+        check_block_attention(q.dims(), &dims, partial.dims());
+    }
+    let mut devs: Vec<Dev> = blocks.iter().map(|b| b.device()).collect();
+    devs.push(partial.device());
+    devs.extend(queries.iter().map(|q| q.device()));
+    check_devices(&devs);
+    let [rows, d] = partial.dims();
+    let n = blocks.len();
+    if n > MAX_BLOCKS
+        || d % 4 != 0
+        || !is_f32(&partial)
+        || queries.iter().any(|q| !is_f32(q))
+        || blocks.iter().any(|b| !is_f32(b))
+    {
+        return None;
+    }
+    let (planes, steps) = choose_vec4_planes(d / 4)?;
+    if (n + 1) * steps > 16 {
+        return None;
+    }
+    let client = client_of(&partial);
+    let dev = partial.device();
+    let ph = f32_handle(partial).expect("f32");
+    let qh: Vec<_> = queries
+        .iter()
+        .map(|q| f32_handle(q.clone()).expect("f32"))
+        .collect();
+    let bh: Vec<_> = (0..MAX_BLOCKS)
+        .map(|i| match blocks.get(i) {
+            Some(b) => f32_handle(b.clone()).expect("f32"),
+            None => ph.clone(),
+        })
+        .collect();
+    let out0 = client.empty(rows * d * 4);
+    let out1 = client.empty(rows * d * 4);
+    let out2 = client.empty(rows * d * 4);
+    if rows > 0 {
+        let d_vec = d / 4;
+        let len_v = rows * d_vec;
+        unsafe {
+            block_attend_triple_vec4::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                &client,
+                CubeCount::new_1d(rows as u32),
+                CubeDim::new_2d(PLANE, planes as u32),
+                ArrayArg::from_raw_parts(bh[0].clone(), len_v),
+                ArrayArg::from_raw_parts(bh[1].clone(), len_v),
+                ArrayArg::from_raw_parts(bh[2].clone(), len_v),
+                ArrayArg::from_raw_parts(bh[3].clone(), len_v),
+                ArrayArg::from_raw_parts(bh[4].clone(), len_v),
+                ArrayArg::from_raw_parts(bh[5].clone(), len_v),
+                ArrayArg::from_raw_parts(ph, len_v),
+                ArrayArg::from_raw_parts(qh[0].clone(), d_vec),
+                ArrayArg::from_raw_parts(qh[1].clone(), d_vec),
+                ArrayArg::from_raw_parts(qh[2].clone(), d_vec),
+                ArrayArg::from_raw_parts(out0.clone(), len_v),
+                ArrayArg::from_raw_parts(out1.clone(), len_v),
+                ArrayArg::from_raw_parts(out2.clone(), len_v),
+                rows,
+                d_vec,
+                n + 1,
+                planes,
+                steps,
+            );
+        }
+    }
+    Some([
+        tensor_of(client.clone(), dev.clone(), out0, rows, d),
+        tensor_of(client.clone(), dev.clone(), out1, rows, d),
+        tensor_of(client, dev, out2, rows, d),
+    ])
 }
 
 /// A message gate's input: `[rms(hidden), rms(message)]` per row, `[rows, 2H]`,
@@ -627,6 +1165,87 @@ fn gate_out_norm_bf16_kernel(
     }
 }
 
+/// 1-pass `Vector<f32, Const<4>>` `gate_in`: reads `hs` and `ms` ONCE into
+/// registers (`Sequence`) across `planes` warps per row and writes `Vector<O, Const<4>>`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gate_in_vec4<O: Scalar + Cast>(
+    hs: &Array<Vector<f32, Const<4>>>,
+    ms: &Array<Vector<f32, Const<4>>>,
+    out: &mut Array<Vector<O, Const<4>>>,
+    rows: usize,
+    stream: usize,
+    ms_streams: usize,
+    eps: f32,
+    #[comptime] h_vec: usize,
+    #[comptime] planes: usize,
+    #[comptime] steps: usize,
+    #[comptime] round: bool,
+) {
+    let r = CUBE_POS_X as usize;
+    let l = UNIT_POS_X as usize;
+    let plane = UNIT_POS_Y as usize;
+    let tid = plane * 32usize + l;
+    let threads = comptime!(32usize * planes);
+    let inv_h = comptime!(1.0f32 / (h_vec * 4usize) as f32);
+    let mut part_sh = SharedMemory::<f32>::new(planes);
+    let mut part_sm = SharedMemory::<f32>::new(planes);
+    let mut hvals = Array::<Vector<f32, Const<4>>>::new(steps);
+    let mut mvals = Array::<Vector<f32, Const<4>>>::new(steps);
+    let live = r < rows;
+    let h_base = r * h_vec;
+    let m_base = (r * ms_streams + stream) * h_vec;
+    let mut sh = 0.0f32;
+    let mut sm = 0.0f32;
+    if live {
+        #[unroll]
+        for t in 0..steps {
+            let j = tid + t * threads;
+            if j < h_vec {
+                let a = hs[h_base + j];
+                let b = ms[m_base + j];
+                hvals[t] = a;
+                mvals[t] = b;
+                sh += vec4_sum_sq(a);
+                sm += vec4_sum_sq(b);
+            }
+        }
+    }
+    let psh = plane_sum(sh);
+    let psm = plane_sum(sm);
+    if l == 0usize {
+        part_sh[plane] = psh;
+        part_sm[plane] = psm;
+    }
+    sync_cube();
+    if live {
+        let mut th = 0.0f32;
+        let mut tm = 0.0f32;
+        #[unroll]
+        for k in 0..planes {
+            th += part_sh[k];
+            tm += part_sm[k];
+        }
+        let ih = Vector::<f32, Const<4>>::cast_from(1.0f32 / Sqrt::sqrt(th * inv_h + eps));
+        let im = Vector::<f32, Const<4>>::cast_from(1.0f32 / Sqrt::sqrt(tm * inv_h + eps));
+        let o_base = r * 2usize * h_vec;
+        #[unroll]
+        for t in 0..steps {
+            let j = tid + t * threads;
+            if j < h_vec {
+                let mut a = hvals[t] * ih;
+                let mut b = mvals[t] * im;
+                if comptime!(round) {
+                    a = Vector::<f32, Const<4>>::cast_from(Vector::<bf16, Const<4>>::cast_from(a));
+                    b = Vector::<f32, Const<4>>::cast_from(Vector::<bf16, Const<4>>::cast_from(b));
+                }
+                out[o_base + j] = Vector::<O, Const<4>>::cast_from(a);
+                out[o_base + h_vec + j] = Vector::<O, Const<4>>::cast_from(b);
+            }
+        }
+    }
+}
+
 const ELEMS: u32 = 256;
 
 fn launch_gate_input(
@@ -646,7 +1265,51 @@ fn launch_gate_input(
     let elem_bytes = if bf16_out { 2 } else { 4 };
     let out = client.empty(rows * 2 * h * elem_bytes);
     if rows > 0 {
-        if bf16_out {
+        if h % 4 == 0
+            && let Some((planes, steps)) = choose_vec4_planes(h / 4)
+        {
+            let h_vec = h / 4;
+            let ms_vec = ms_len / 4;
+            if bf16_out {
+                unsafe {
+                    gate_in_vec4::launch_unchecked::<bf16, cubecl::cuda::CudaRuntime>(
+                        &client,
+                        CubeCount::new_1d(rows as u32),
+                        CubeDim::new_2d(PLANE, planes as u32),
+                        ArrayArg::from_raw_parts(hh, rows * h_vec),
+                        ArrayArg::from_raw_parts(ms_handle, ms_vec),
+                        ArrayArg::from_raw_parts(out.clone(), rows * 2 * h_vec),
+                        rows,
+                        stream,
+                        ms_streams,
+                        eps as f32,
+                        h_vec,
+                        planes,
+                        steps,
+                        false,
+                    );
+                }
+            } else {
+                unsafe {
+                    gate_in_vec4::launch_unchecked::<f32, cubecl::cuda::CudaRuntime>(
+                        &client,
+                        CubeCount::new_1d(rows as u32),
+                        CubeDim::new_2d(PLANE, planes as u32),
+                        ArrayArg::from_raw_parts(hh, rows * h_vec),
+                        ArrayArg::from_raw_parts(ms_handle, ms_vec),
+                        ArrayArg::from_raw_parts(out.clone(), rows * 2 * h_vec),
+                        rows,
+                        stream,
+                        ms_streams,
+                        eps as f32,
+                        h_vec,
+                        planes,
+                        steps,
+                        round,
+                    );
+                }
+            }
+        } else if bf16_out {
             unsafe {
                 gate_in::launch_unchecked::<bf16, cubecl::cuda::CudaRuntime>(
                     &client,
@@ -929,6 +1592,246 @@ pub fn gate_output_strided(
     Some(tensor_of(client, dev, out, rows, h))
 }
 
+/// Fused low-rank `fg = d @ [W_f; W_g]^T` + `(1 - tanh(f)) * hs + tanh(g) * ms`
+/// + weighted RMSNorm -> `DType::BF16`, never materializing the `[rows, 2H]` F32
+/// `fg` tensor in DRAM. Processes `r_tile` rows per CTA so `fg_col` (`[2, rank, H]`
+/// BF16) is loaded coalesced once per `r_tile` rows.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gate_fg_norm_bf16_vec4(
+    d: &Array<bf16>,
+    fg_col: &Array<Vector<bf16, Const<4>>>,
+    hs: &Array<Vector<f32, Const<4>>>,
+    ms: &Array<Vector<f32, Const<4>>>,
+    gain: &Array<Vector<f32, Const<4>>>,
+    out: &mut Array<Vector<bf16, Const<4>>>,
+    rows: usize,
+    stream: usize,
+    ms_streams: usize,
+    eps: f32,
+    #[comptime] h_vec: usize,
+    #[comptime] rank: usize,
+    #[comptime] planes: usize,
+    #[comptime] steps: usize,
+    #[comptime] r_tile: usize,
+) {
+    let row0 = CUBE_POS_X as usize * r_tile;
+    let l = UNIT_POS_X as usize;
+    let plane = UNIT_POS_Y as usize;
+    let tid = plane * 32usize + l;
+    let threads = comptime!(32usize * planes);
+    let inv_h = comptime!(1.0f32 / (h_vec * 4usize) as f32);
+    let mut d_smem = SharedMemory::<f32>::new(comptime!(r_tile * rank));
+    let mut part_ss = SharedMemory::<f32>::new(comptime!(r_tile * planes));
+
+    // Cooperatively load d[row0..row0+r_tile, 0..rank] into SMEM.
+    let d_total = comptime!(r_tile * rank);
+    let mut idx = tid;
+    while idx < d_total {
+        let rr = idx / rank;
+        let kk = idx % rank;
+        let gr = row0 + rr;
+        let mut dv = 0.0f32;
+        if gr < rows {
+            dv = f32::cast_from(d[gr * rank + kk]);
+        }
+        d_smem[idx] = dv;
+        idx += threads;
+    }
+    sync_cube();
+
+    let mut acc = Array::<Vector<f32, Const<4>>>::new(comptime!(r_tile * steps));
+    let mut vals = Array::<Vector<f32, Const<4>>>::new(comptime!(r_tile * steps));
+    #[unroll]
+    for i in 0..comptime!(r_tile * steps) {
+        acc[i] = Vector::<f32, Const<4>>::cast_from(0.0f32);
+    }
+
+    // Pass A: f = d @ W_f^T, then vals = (1 - tanh(f)) * hs.
+    for k in 0..rank {
+        let w_row = k * h_vec;
+        #[unroll]
+        for t in 0..steps {
+            let j = tid + t * threads;
+            if j < h_vec {
+                let wf = Vector::<f32, Const<4>>::cast_from(fg_col[w_row + j]);
+                #[unroll]
+                for rr in 0..r_tile {
+                    let dk = Vector::<f32, Const<4>>::cast_from(d_smem[rr * rank + k]);
+                    acc[rr * steps + t] += wf * dk;
+                }
+            }
+        }
+    }
+    #[unroll]
+    for rr in 0..r_tile {
+        let gr = row0 + rr;
+        if gr < rows {
+            let h_base = gr * h_vec;
+            #[unroll]
+            for t in 0..steps {
+                let j = tid + t * threads;
+                if j < h_vec {
+                    let fv = acc[rr * steps + t];
+                    let mut one_m_tf = Vector::<f32, Const<4>>::empty();
+                    #[unroll]
+                    for c in 0..4usize {
+                        one_m_tf[c] = 1.0f32 - Tanh::tanh(fv[c]);
+                    }
+                    vals[rr * steps + t] = one_m_tf * hs[h_base + j];
+                }
+                acc[rr * steps + t] = Vector::<f32, Const<4>>::cast_from(0.0f32);
+            }
+        }
+    }
+
+    // Pass B: g = d @ W_g^T, then vals += tanh(g) * ms and accumulate ss.
+    let g_base = comptime!(rank * h_vec);
+    for k in 0..rank {
+        let w_row = g_base + k * h_vec;
+        #[unroll]
+        for t in 0..steps {
+            let j = tid + t * threads;
+            if j < h_vec {
+                let wg = Vector::<f32, Const<4>>::cast_from(fg_col[w_row + j]);
+                #[unroll]
+                for rr in 0..r_tile {
+                    let dk = Vector::<f32, Const<4>>::cast_from(d_smem[rr * rank + k]);
+                    acc[rr * steps + t] += wg * dk;
+                }
+            }
+        }
+    }
+    #[unroll]
+    for rr in 0..r_tile {
+        let gr = row0 + rr;
+        let mut ss = 0.0f32;
+        if gr < rows {
+            let m_base = (gr * ms_streams + stream) * h_vec;
+            #[unroll]
+            for t in 0..steps {
+                let j = tid + t * threads;
+                if j < h_vec {
+                    let gv = acc[rr * steps + t];
+                    let mut tg = Vector::<f32, Const<4>>::empty();
+                    #[unroll]
+                    for c in 0..4usize {
+                        tg[c] = Tanh::tanh(gv[c]);
+                    }
+                    let v = vals[rr * steps + t] + tg * ms[m_base + j];
+                    vals[rr * steps + t] = v;
+                    ss += vec4_sum_sq(v);
+                }
+            }
+        }
+        let ps = plane_sum(ss);
+        if l == 0usize {
+            part_ss[rr * planes + plane] = ps;
+        }
+    }
+    sync_cube();
+
+    let mut gns = Array::<Vector<f32, Const<4>>>::new(steps);
+    #[unroll]
+    for t in 0..steps {
+        let j = tid + t * threads;
+        if j < h_vec {
+            gns[t] = gain[j];
+        }
+    }
+    #[unroll]
+    for rr in 0..r_tile {
+        let gr = row0 + rr;
+        if gr < rows {
+            let mut total = 0.0f32;
+            #[unroll]
+            for k in 0..planes {
+                total += part_ss[rr * planes + k];
+            }
+            let inv =
+                Vector::<f32, Const<4>>::cast_from(1.0f32 / Sqrt::sqrt(total * inv_h + eps));
+            let o_base = gr * h_vec;
+            #[unroll]
+            for t in 0..steps {
+                let j = tid + t * threads;
+                if j < h_vec {
+                    let v = vals[rr * steps + t] * inv * gns[t];
+                    out[o_base + j] = Vector::<bf16, Const<4>>::cast_from(v);
+                }
+            }
+        }
+    }
+}
+
+/// Fused low-rank `d @ [W_f; W_g]^T` + gate output + weighted RMSNorm -> BF16,
+/// taking `[rows, rank]` BF16 `d` and `[2, rank, H]` BF16 `fg_col`.
+#[allow(clippy::too_many_arguments)]
+pub fn gate_fg_norm_bf16_strided(
+    d: Tensor<Bk, 2>,
+    fg_col: &Handle,
+    hidden: Tensor<Bk, 2>,
+    messages: &Tensor<Bk, 3>,
+    stream: usize,
+    gain: &Tensor<Bk, 1>,
+    eps: f64,
+) -> Option<Tensor<Bk, 2>> {
+    let [rows, h] = hidden.dims();
+    let [dr, rank] = d.dims();
+    let [mt, ms, mh] = messages.dims();
+    assert_eq!(dr, rows);
+    assert_eq!((mt, mh), (rows, h));
+    assert!(stream < ms);
+    check_gain([rows, h], gain.dims());
+    check_devices(&[d.device(), hidden.device(), messages.device(), gain.device()]);
+    if h % 4 != 0
+        || rank == 0
+        || rank > 128
+        || d.dtype() != DType::BF16
+        || !is_f32(&hidden)
+        || !is_f32(messages)
+        || !is_f32(gain)
+    {
+        return None;
+    }
+    let (planes, steps) = choose_vec4_planes(h / 4)?;
+    let r_tile = if rows >= 4 && steps <= 2 { 4usize } else { 1usize };
+    let h_vec = h / 4;
+    let client = client_of(&hidden);
+    let dev = hidden.device();
+    let (dh, _) = handle_of_any(d);
+    let (hh, mh_handle, gh) = (
+        f32_handle(hidden).expect("f32"),
+        f32_handle(messages.clone()).expect("f32"),
+        f32_handle(gain.clone()).expect("f32"),
+    );
+    let out = client.empty(rows * h * 2);
+    if rows > 0 {
+        unsafe {
+            gate_fg_norm_bf16_vec4::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                &client,
+                CubeCount::new_1d(rows.div_ceil(r_tile) as u32),
+                CubeDim::new_2d(PLANE, planes as u32),
+                ArrayArg::from_raw_parts(dh, rows * rank),
+                ArrayArg::from_raw_parts(fg_col.clone(), 2 * rank * h_vec),
+                ArrayArg::from_raw_parts(hh, rows * h_vec),
+                ArrayArg::from_raw_parts(mh_handle, rows * ms * h_vec),
+                ArrayArg::from_raw_parts(gh, h_vec),
+                ArrayArg::from_raw_parts(out.clone(), rows * h_vec),
+                rows,
+                stream,
+                ms,
+                eps as f32,
+                h_vec,
+                rank,
+                planes,
+                steps,
+                r_tile,
+            );
+        }
+    }
+    Some(tensor_of_dt(client, dev, out, rows, h, DType::BF16))
+}
+
 /// Fused [`gate_output_strided`] + [`rms_norm_bf16`] in one launch.
 pub fn gate_output_norm_bf16_strided(
     fg: Tensor<Bk, 2>,
@@ -1047,6 +1950,106 @@ fn msg_read(
     }
 }
 
+/// 1-cube-per-row 1-pass `Vector<f32, Const<4>>` `msg_read`: loads `normed`
+/// `[t, keys, H]` ONCE into registers and computes all 4 message streams
+/// simultaneously (8x fewer DRAM reads of `normed` vs 4 streams x 2 passes).
+#[cube(launch_unchecked)]
+fn msg_read_vec4(
+    normed: &Array<Vector<f32, Const<4>>>,
+    q: &Array<Vector<f32, Const<4>>>,
+    out: &mut Array<Vector<f32, Const<4>>>,
+    rows: usize,
+    #[comptime] h_vec: usize,
+    #[comptime] keys: usize,
+    #[comptime] planes: usize,
+    #[comptime] steps: usize,
+) {
+    let r = CUBE_POS_X as usize;
+    let l = UNIT_POS_X as usize;
+    let plane = UNIT_POS_Y as usize;
+    let tid = plane * 32usize + l;
+    let threads = comptime!(32usize * planes);
+    let scale = comptime!(1.0f32 / ((h_vec * 4usize) as f32).sqrt());
+    let mut part_dot = SharedMemory::<f32>::new(comptime!(4usize * keys * planes));
+    let mut vals = Array::<Vector<f32, Const<4>>>::new(comptime!(keys * steps));
+    let live = r < rows;
+    #[unroll]
+    for k in 0..keys {
+        let n_base = (r * keys + k) * h_vec;
+        let mut d0 = 0.0f32;
+        let mut d1 = 0.0f32;
+        let mut d2 = 0.0f32;
+        let mut d3 = 0.0f32;
+        if live {
+            #[unroll]
+            for t in 0..steps {
+                let j = tid + t * threads;
+                if j < h_vec {
+                    let v = normed[n_base + j];
+                    vals[k * steps + t] = v;
+                    d0 += vec4_dot(v, q[j]);
+                    d1 += vec4_dot(v, q[h_vec + j]);
+                    d2 += vec4_dot(v, q[2usize * h_vec + j]);
+                    d3 += vec4_dot(v, q[3usize * h_vec + j]);
+                }
+            }
+        }
+        let p0 = plane_sum(d0);
+        let p1 = plane_sum(d1);
+        let p2 = plane_sum(d2);
+        let p3 = plane_sum(d3);
+        if l == 0usize {
+            part_dot[(0usize * keys + k) * planes + plane] = p0;
+            part_dot[(1usize * keys + k) * planes + plane] = p1;
+            part_dot[(2usize * keys + k) * planes + plane] = p2;
+            part_dot[(3usize * keys + k) * planes + plane] = p3;
+        }
+    }
+    sync_cube();
+    if live {
+        #[unroll]
+        for s in 0..4usize {
+            let mut logit = Array::<f32>::new(keys);
+            let mut mx = f32::new(-3.0e38);
+            #[unroll]
+            for k in 0..keys {
+                let mut dot = 0.0f32;
+                #[unroll]
+                for p in 0..planes {
+                    dot += part_dot[(s * keys + k) * planes + p];
+                }
+                let lg = dot * scale;
+                logit[k] = lg;
+                if lg > mx {
+                    mx = lg;
+                }
+            }
+            let mut sum = 0.0f32;
+            #[unroll]
+            for k in 0..keys {
+                let e = Exp::exp(logit[k] - mx);
+                logit[k] = e;
+                sum += e;
+            }
+            let inv_sum = 1.0f32 / sum;
+            let o_base = (r * 4usize + s) * h_vec;
+            #[unroll]
+            for t in 0..steps {
+                let j = tid + t * threads;
+                if j < h_vec {
+                    let mut acc = Vector::<f32, Const<4>>::cast_from(0.0f32);
+                    #[unroll]
+                    for k in 0..keys {
+                        let w = Vector::<f32, Const<4>>::cast_from(logit[k] * inv_sum);
+                        acc += w * vals[k * steps + t];
+                    }
+                    out[o_base + j] = acc;
+                }
+            }
+        }
+    }
+}
+
 /// [`super::messages::MessageSources::read`] in one launch: `normed`
 /// `[t, keys, H]`, `queries` `[1, 4, H]`, the messages `[t, 4, H]`.
 pub fn read_messages(normed: &Tensor<Bk, 3>, queries: Tensor<Bk, 3>) -> Option<Tensor<Bk, 3>> {
@@ -1063,18 +2066,41 @@ pub fn read_messages(normed: &Tensor<Bk, 3>, queries: Tensor<Bk, 3>) -> Option<T
     let cells = t * 4;
     let out = client.empty(cells * h * 4);
     if cells > 0 {
-        unsafe {
-            msg_read::launch_unchecked::<cubecl::cuda::CudaRuntime>(
-                &client,
-                CubeCount::new_1d(cells as u32),
-                CubeDim::new_1d(PLANE),
-                ArrayArg::from_raw_parts(nh, t * keys * h),
-                ArrayArg::from_raw_parts(qh, 4 * h),
-                ArrayArg::from_raw_parts(out.clone(), cells * h),
-                cells as u32,
-                keys as u32,
-                h as u32,
-            );
+        if h % 4 == 0
+            && keys > 0
+            && let Some((planes, steps)) = choose_vec4_planes(h / 4)
+            && keys * steps <= 16
+        {
+            let h_vec = h / 4;
+            unsafe {
+                msg_read_vec4::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                    &client,
+                    CubeCount::new_1d(t as u32),
+                    CubeDim::new_2d(PLANE, planes as u32),
+                    ArrayArg::from_raw_parts(nh, t * keys * h_vec),
+                    ArrayArg::from_raw_parts(qh, 4 * h_vec),
+                    ArrayArg::from_raw_parts(out.clone(), cells * h_vec),
+                    t,
+                    h_vec,
+                    keys,
+                    planes,
+                    steps,
+                );
+            }
+        } else {
+            unsafe {
+                msg_read::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                    &client,
+                    CubeCount::new_1d(cells as u32),
+                    CubeDim::new_1d(PLANE),
+                    ArrayArg::from_raw_parts(nh, t * keys * h),
+                    ArrayArg::from_raw_parts(qh, 4 * h),
+                    ArrayArg::from_raw_parts(out.clone(), cells * h),
+                    cells as u32,
+                    keys as u32,
+                    h as u32,
+                );
+            }
         }
     }
     Some(crate::models::inkling::seam::tensor_of3(
@@ -1147,6 +2173,103 @@ fn conv_step_kernel(
                 v = x[((src_row_off + a - keep) * src_stride + src_off + d) as usize];
             }
             next[p as usize] = v;
+        }
+    }
+}
+
+/// 16-row vertical-strip `Vector<f32, Const<4>>` `conv_step` for `kernel == 4`
+/// and 4-aligned channels: loads the 4x4 weight taps ONCE per 16 rows and slides
+/// a 3-vector rolling register window down the strip, cutting `x` reads ~3.4x.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn conv_step_vec4_kernel(
+    hist: &Array<Vector<f32, Const<4>>>,
+    x: &Array<Vector<f32, Const<4>>>,
+    w: &Array<Vector<f32, Const<4>>>,
+    res: &Array<Vector<f32, Const<4>>>,
+    out: &mut Array<Vector<f32, Const<4>>>,
+    next: &mut Array<Vector<f32, Const<4>>>,
+    rows: usize,
+    scale: f32,
+    src_stride_v: usize,
+    src_off_v: usize,
+    src_row_off: usize,
+    res_row_off: usize,
+    out_row_off: usize,
+    #[comptime] dim_v: usize,
+    #[comptime] has_res: bool,
+) {
+    let cv = CUBE_POS_X as usize * CUBE_DIM_X as usize + UNIT_POS_X as usize;
+    let i0 = CUBE_POS_Y as usize * 16usize;
+    if cv < dim_v && i0 < rows {
+        // w is [dim, 4] f32 -> 4 adjacent Vector<f32, 4> at 4*cv..4*cv+4, transposed in regs.
+        let wc0 = w[4usize * cv];
+        let wc1 = w[4usize * cv + 1usize];
+        let wc2 = w[4usize * cv + 2usize];
+        let wc3 = w[4usize * cv + 3usize];
+        let mut w0 = Vector::<f32, Const<4>>::empty();
+        let mut w1 = Vector::<f32, Const<4>>::empty();
+        let mut w2 = Vector::<f32, Const<4>>::empty();
+        let mut w3 = Vector::<f32, Const<4>>::empty();
+        w0[0] = wc0[0];
+        w0[1] = wc1[0];
+        w0[2] = wc2[0];
+        w0[3] = wc3[0];
+        w1[0] = wc0[1];
+        w1[1] = wc1[1];
+        w1[2] = wc2[1];
+        w1[3] = wc3[1];
+        w2[0] = wc0[2];
+        w2[1] = wc1[2];
+        w2[2] = wc2[2];
+        w2[3] = wc3[2];
+        w3[0] = wc0[3];
+        w3[1] = wc1[3];
+        w3[2] = wc2[3];
+        w3[3] = wc3[3];
+
+        // Prime rolling window with positions (i0 - 3, i0 - 2, i0 - 1).
+        let mut win = Array::<Vector<f32, Const<4>>>::new(3usize);
+        if i0 < 3usize {
+            win[0] = hist[i0 * dim_v + cv];
+        } else {
+            win[0] = x[(src_row_off + i0 - 3usize) * src_stride_v + src_off_v + cv];
+        }
+        if i0 + 1usize < 3usize {
+            win[1] = hist[(i0 + 1usize) * dim_v + cv];
+        } else {
+            win[1] = x[(src_row_off + i0 - 2usize) * src_stride_v + src_off_v + cv];
+        }
+        if i0 + 2usize < 3usize {
+            win[2] = hist[(i0 + 2usize) * dim_v + cv];
+        } else {
+            win[2] = x[(src_row_off + i0 - 1usize) * src_stride_v + src_off_v + cv];
+        }
+        let scale_v = Vector::<f32, Const<4>>::cast_from(scale);
+        #[unroll]
+        for dr in 0..16usize {
+            let i = i0 + dr;
+            if i < rows {
+                let xv = x[(src_row_off + i) * src_stride_v + src_off_v + cv];
+                let mut acc = w0 * win[0];
+                acc += w1 * win[1];
+                acc += w2 * win[2];
+                acc += w3 * xv;
+                let y = (xv + acc) * scale_v;
+                if comptime!(has_res) {
+                    out[(out_row_off + i) * dim_v + cv] = res[(res_row_off + i) * dim_v + cv] + y;
+                } else {
+                    out[(out_row_off + i) * dim_v + cv] = y;
+                }
+                if i + 3usize >= rows {
+                    next[(i + 3usize - rows) * dim_v + cv] = xv;
+                }
+                let prev1 = win[1];
+                let prev2 = win[2];
+                win[0] = prev1;
+                win[1] = prev2;
+                win[2] = xv;
+            }
         }
     }
 }
@@ -1273,37 +2396,76 @@ pub fn conv_step_strided_into(
         None => xh.clone(),
     };
     let next = client.empty(keep * c * 4);
-    let span = rows.max(keep) * c;
-    unsafe {
-        conv_step_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
-            &client,
-            CubeCount::new_1d((span as u32).div_ceil(ELEMS)),
-            CubeDim::new_1d(ELEMS),
-            ArrayArg::from_raw_parts(hh, keep * c),
-            ArrayArg::from_raw_parts(xh, x_total_rows * src_stride),
-            ArrayArg::from_raw_parts(wh, c * kernel),
-            ArrayArg::from_raw_parts(
-                rh,
-                if has_res {
-                    res_total_rows * c
-                } else {
-                    x_total_rows * src_stride
-                },
-            ),
-            ArrayArg::from_raw_parts(out_buf.clone(), out_total_rows * c),
-            ArrayArg::from_raw_parts(next.clone(), keep * c),
-            rows as u32,
-            span as u32,
-            scale,
-            src_stride as u32,
-            src_off as u32,
-            src_row_off as u32,
-            res_row_off as u32,
-            out_row_off as u32,
-            c as u32,
-            kernel as u32,
-            has_res,
-        );
+    if kernel == 4 && rows >= 4 && c % 4 == 0 && src_stride % 4 == 0 && src_off % 4 == 0 {
+        let c_v = c / 4;
+        let src_stride_v = src_stride / 4;
+        let src_off_v = src_off / 4;
+        unsafe {
+            conv_step_vec4_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                &client,
+                CubeCount::Static(
+                    (c_v as u32).div_ceil(ELEMS),
+                    (rows as u32).div_ceil(16),
+                    1,
+                ),
+                CubeDim::new_1d(ELEMS),
+                ArrayArg::from_raw_parts(hh, keep * c_v),
+                ArrayArg::from_raw_parts(xh, x_total_rows * src_stride_v),
+                ArrayArg::from_raw_parts(wh, c),
+                ArrayArg::from_raw_parts(
+                    rh,
+                    if has_res {
+                        res_total_rows * c_v
+                    } else {
+                        x_total_rows * src_stride_v
+                    },
+                ),
+                ArrayArg::from_raw_parts(out_buf.clone(), out_total_rows * c_v),
+                ArrayArg::from_raw_parts(next.clone(), keep * c_v),
+                rows,
+                scale,
+                src_stride_v,
+                src_off_v,
+                src_row_off,
+                res_row_off,
+                out_row_off,
+                c_v,
+                has_res,
+            );
+        }
+    } else {
+        let span = rows.max(keep) * c;
+        unsafe {
+            conv_step_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                &client,
+                CubeCount::new_1d((span as u32).div_ceil(ELEMS)),
+                CubeDim::new_1d(ELEMS),
+                ArrayArg::from_raw_parts(hh, keep * c),
+                ArrayArg::from_raw_parts(xh, x_total_rows * src_stride),
+                ArrayArg::from_raw_parts(wh, c * kernel),
+                ArrayArg::from_raw_parts(
+                    rh,
+                    if has_res {
+                        res_total_rows * c
+                    } else {
+                        x_total_rows * src_stride
+                    },
+                ),
+                ArrayArg::from_raw_parts(out_buf.clone(), out_total_rows * c),
+                ArrayArg::from_raw_parts(next.clone(), keep * c),
+                rows as u32,
+                span as u32,
+                scale,
+                src_stride as u32,
+                src_off as u32,
+                src_row_off as u32,
+                res_row_off as u32,
+                out_row_off as u32,
+                c as u32,
+                kernel as u32,
+                has_res,
+            );
+        }
     }
     *hist = tensor_of(client, dev, next, keep, c);
     true
@@ -2232,6 +3394,40 @@ fn gated_sigmoid_to_bf16_kernel(
     }
 }
 
+/// Vectorized `bf16(o * sigmoid(packed[:, gate_off..gate_off+q_dim]))`.
+#[cube(launch_unchecked)]
+fn gated_sigmoid_to_bf16_vec4_kernel(
+    o: &Array<Vector<f32, Const<4>>>,
+    packed: &Array<Vector<f32, Const<4>>>,
+    out: &mut Array<Vector<bf16, Const<4>>>,
+    total_v: usize,
+    stride_v: usize,
+    gate_off_v: usize,
+    #[comptime] q_dim_v: usize,
+) {
+    let p = ABSOLUTE_POS as usize;
+    if p < total_v {
+        let r = p / q_dim_v;
+        let c = p % q_dim_v;
+        let ov = o[p];
+        let gv = packed[r * stride_v + gate_off_v + c];
+        let mut res = Vector::<f32, Const<4>>::empty();
+        #[unroll]
+        for k in 0..4usize {
+            let g = gv[k];
+            let mut sig = 0.0f32;
+            if g >= 0.0f32 {
+                sig = 1.0f32 / (1.0f32 + Exp::exp(-g));
+            } else {
+                let e = Exp::exp(g);
+                sig = e / (1.0f32 + e);
+            }
+            res[k] = ov[k] * sig;
+        }
+        out[p] = Vector::<bf16, Const<4>>::cast_from(res);
+    }
+}
+
 /// Compute `o * sigmoid(packed[:, gate_off..gate_off+q_dim])` as `DType::BF16`
 /// in one launch.
 pub fn gated_sigmoid_to_bf16(
@@ -2253,19 +3449,40 @@ pub fn gated_sigmoid_to_bf16(
     let total = t * q_dim;
     let out = client.empty(total * 2);
     if total > 0 {
-        unsafe {
-            gated_sigmoid_to_bf16_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
-                &client,
-                CubeCount::new_1d((total as u32).div_ceil(ELEMS)),
-                CubeDim::new_1d(ELEMS),
-                ArrayArg::from_raw_parts(oh, total),
-                ArrayArg::from_raw_parts(ph, t * stride),
-                ArrayArg::from_raw_parts(out.clone(), total),
-                total as u32,
-                stride as u32,
-                gate_off as u32,
-                q_dim as u32,
-            );
+        if q_dim % 4 == 0 && stride % 4 == 0 && gate_off % 4 == 0 {
+            let total_v = total / 4;
+            let stride_v = stride / 4;
+            let gate_off_v = gate_off / 4;
+            let q_dim_v = q_dim / 4;
+            unsafe {
+                gated_sigmoid_to_bf16_vec4_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                    &client,
+                    CubeCount::new_1d((total_v as u32).div_ceil(ELEMS)),
+                    CubeDim::new_1d(ELEMS),
+                    ArrayArg::from_raw_parts(oh, total_v),
+                    ArrayArg::from_raw_parts(ph, t * stride_v),
+                    ArrayArg::from_raw_parts(out.clone(), total_v),
+                    total_v,
+                    stride_v,
+                    gate_off_v,
+                    q_dim_v,
+                );
+            }
+        } else {
+            unsafe {
+                gated_sigmoid_to_bf16_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                    &client,
+                    CubeCount::new_1d((total as u32).div_ceil(ELEMS)),
+                    CubeDim::new_1d(ELEMS),
+                    ArrayArg::from_raw_parts(oh, total),
+                    ArrayArg::from_raw_parts(ph, t * stride),
+                    ArrayArg::from_raw_parts(out.clone(), total),
+                    total as u32,
+                    stride as u32,
+                    gate_off as u32,
+                    q_dim as u32,
+                );
+            }
         }
     }
     tensor_of_dt(client, dev, out, t, q_dim, DType::BF16)
@@ -3535,5 +4752,280 @@ mod tests {
                 "attn_qrs_prep_with_pos sinks mismatch owner {i} pos {pos}"
             );
         }
+    }
+
+    #[test]
+    fn wave3_vec4_kernels_match_reference() {
+        use burn::tensor::TensorData;
+        let dev = Dev::default();
+        let seq = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 41 + seed * 19 + 11) % 211) as f32 - 105.0) * 0.015)
+                .collect()
+        };
+        let to_vec = |t: Tensor<Bk, 2>| -> Vec<f32> {
+            t.into_data().convert::<f32>().to_vec::<f32>().unwrap()
+        };
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            assert_eq!(a.len(), b.len());
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let max_abs = |a: &[f32]| -> f32 { a.iter().map(|x| x.abs()).fold(0.0f32, f32::max) };
+
+        let t = 37usize;
+        let h = 2304usize;
+        let rank = 64usize;
+        let eps = 1e-6f64;
+
+        // 1. block_attention_triple vs 3x block_attention (6 blocks + partial = 7 keys)
+        let blocks: Vec<Tensor<Bk, 2>> = (0..6)
+            .map(|b| Tensor::<Bk, 2>::from_data(TensorData::new(seq(t * h, 10 + b), [t, h]), &dev))
+            .collect();
+        let partial = Tensor::<Bk, 2>::from_data(TensorData::new(seq(t * h, 20), [t, h]), &dev);
+        let qs: [Tensor<Bk, 1>; 3] = [
+            Tensor::<Bk, 1>::from_data(TensorData::new(seq(h, 21), [h]), &dev),
+            Tensor::<Bk, 1>::from_data(TensorData::new(seq(h, 22), [h]), &dev),
+            Tensor::<Bk, 1>::from_data(TensorData::new(seq(h, 23), [h]), &dev),
+        ];
+        let tri =
+            block_attention_triple(&qs, &blocks, partial.clone()).expect("block_attention_triple");
+        for i in 0..3 {
+            let single = block_attention(qs[i].clone(), &blocks, partial.clone())
+                .expect("block_attention");
+            let gv = to_vec(tri[i].clone());
+            let wv = to_vec(single);
+            assert!(max_abs(&gv) > 1e-2);
+            let err = max_diff(&gv, &wv);
+            assert!(err < 1e-5, "block_attention_triple[{i}] err={err}");
+        }
+
+        // 2. gate_fg_norm_bf16_strided vs bf16 matmul + gate_output_norm_bf16_strided
+        let d_f32 = Tensor::<Bk, 2>::from_data(TensorData::new(seq(t * rank, 30), [t, rank]), &dev);
+        let d_bf16 = d_f32.cast(burn::tensor::FloatDType::BF16);
+        let wf = seq(h * rank, 31);
+        let wg = seq(h * rank, 32);
+        let mut fg_col_data = vec![0.0f32; 2 * rank * h];
+        for row in 0..h {
+            for k in 0..rank {
+                fg_col_data[k * h + row] = wf[row * rank + k];
+                fg_col_data[(rank + k) * h + row] = wg[row * rank + k];
+            }
+        }
+        let fg_col_t = Tensor::<Bk, 2>::from_data(TensorData::new(fg_col_data, [2 * rank, h]), &dev)
+            .cast(burn::tensor::FloatDType::BF16);
+        let (fg_col_h, _) = handle_of_any(fg_col_t.clone());
+        let wf_t = Tensor::<Bk, 2>::from_data(TensorData::new(wf, [h, rank]), &dev)
+            .cast(burn::tensor::FloatDType::BF16)
+            .transpose();
+        let wg_t = Tensor::<Bk, 2>::from_data(TensorData::new(wg, [h, rank]), &dev)
+            .cast(burn::tensor::FloatDType::BF16)
+            .transpose();
+        let fg_ref = Tensor::cat(
+            vec![
+                d_bf16
+                    .clone()
+                    .cast(burn::tensor::FloatDType::F32)
+                    .matmul(wf_t.cast(burn::tensor::FloatDType::F32)),
+                d_bf16
+                    .clone()
+                    .cast(burn::tensor::FloatDType::F32)
+                    .matmul(wg_t.cast(burn::tensor::FloatDType::F32)),
+            ],
+            1,
+        );
+        let hs = Tensor::<Bk, 2>::from_data(TensorData::new(seq(t * h, 33), [t, h]), &dev);
+        let msgs =
+            Tensor::<Bk, 3>::from_data(TensorData::new(seq(t * 4 * h, 34), [t, 4, h]), &dev);
+        let gain = Tensor::<Bk, 1>::from_data(TensorData::new(seq(h, 35), [h]), &dev);
+        let fused = gate_fg_norm_bf16_strided(d_bf16, &fg_col_h, hs.clone(), &msgs, 2, &gain, eps)
+            .expect("gate_fg_norm_bf16_strided");
+        let want = gate_output_norm_bf16_strided(fg_ref, hs, &msgs, 2, &gain, eps)
+            .expect("gate_output_norm_bf16_strided");
+        let fv = to_vec(fused.cast(DType::F32));
+        let wv = to_vec(want.cast(DType::F32));
+        assert!(max_abs(&fv) > 1e-2);
+        let err = max_diff(&fv, &wv);
+        assert!(err < 2e-2, "gate_fg_norm_bf16_strided err={err}");
+
+        // 3. conv_step_vec4_kernel (rows=37, kernel=4, c=2304, with residual) vs host ref
+        let hist_v = seq(3 * h, 40);
+        let x_v = seq(t * h, 41);
+        let w_v = seq(h * 4, 42);
+        let res_v = seq(t * h, 43);
+        let scale = 0.70710677f32;
+        let mut hist_t = Tensor::<Bk, 2>::from_data(TensorData::new(hist_v.clone(), [3, h]), &dev);
+        let x_t = Tensor::<Bk, 2>::from_data(TensorData::new(x_v.clone(), [t, h]), &dev);
+        let w_t = Tensor::<Bk, 2>::from_data(TensorData::new(w_v.clone(), [h, 4]), &dev);
+        let res_t = Tensor::<Bk, 2>::from_data(TensorData::new(res_v.clone(), [t, h]), &dev);
+        let got_t =
+            conv_step_add(&mut hist_t, x_t, &w_t, scale, Some(res_t)).expect("conv_step_add");
+        let got_out = to_vec(got_t);
+        let got_hist = to_vec(hist_t);
+        let mut want_out = vec![0.0f32; t * h];
+        for i in 0..t {
+            for d in 0..h {
+                let xv = x_v[i * h + d];
+                let mut acc = 0.0f32;
+                for j in 0..3 {
+                    let v = if i + j < 3 {
+                        hist_v[(i + j) * h + d]
+                    } else {
+                        x_v[(i + j - 3) * h + d]
+                    };
+                    acc += w_v[d * 4 + j] * v;
+                }
+                acc += w_v[d * 4 + 3] * xv;
+                want_out[i * h + d] = res_v[i * h + d] + (xv + acc) * scale;
+            }
+        }
+        let want_hist = &x_v[(t - 3) * h..t * h];
+        assert!(max_abs(&got_out) > 1e-2);
+        let err_o = max_diff(&got_out, &want_out);
+        let err_h = max_diff(&got_hist, want_hist);
+        assert!(err_o < 1e-5, "conv_step_vec4 out err={err_o}");
+        assert_eq!(err_h, 0.0, "conv_step_vec4 hist err={err_h}");
+
+        // 4. gated_sigmoid_to_bf16_vec4 vs host ref
+        let q_dim = 3072usize;
+        let stride = 6144usize;
+        let gate_off = 3072usize;
+        let o_v = seq(t * q_dim, 50);
+        let p_v = seq(t * stride, 51);
+        let o_t = Tensor::<Bk, 2>::from_data(TensorData::new(o_v.clone(), [t, q_dim]), &dev);
+        let p_t = Tensor::<Bk, 2>::from_data(TensorData::new(p_v.clone(), [t, stride]), &dev);
+        let gs = to_vec(gated_sigmoid_to_bf16(o_t, &p_t, gate_off).cast(DType::F32));
+        let mut gs_want = vec![0.0f32; t * q_dim];
+        for r in 0..t {
+            for c in 0..q_dim {
+                let g = p_v[r * stride + gate_off + c];
+                let sig = 1.0f32 / (1.0f32 + (-g).exp());
+                gs_want[r * q_dim + c] = half::bf16::from_f32(o_v[r * q_dim + c] * sig).to_f32();
+            }
+        }
+        let err_gs = max_diff(&gs, &gs_want);
+        assert!(err_gs < 1e-2, "gated_sigmoid_to_bf16_vec4 err={err_gs}");
+    }
+
+    #[test]
+    #[ignore = "GPU timing microbench for Wave 3 4096-token row kernels"]
+    fn wave3_prefill_4096_bench() {
+        use burn::tensor::TensorData;
+        let dev = Dev::default();
+        let seq = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 41 + seed * 19 + 11) % 211) as f32 - 105.0) * 0.015)
+                .collect()
+        };
+        let t = 4096usize;
+        let h = 2304usize;
+        let rank = 64usize;
+        let eps = 1e-6f64;
+        let blocks: Vec<Tensor<Bk, 2>> = (0..6)
+            .map(|b| Tensor::<Bk, 2>::from_data(TensorData::new(seq(t * h, 10 + b), [t, h]), &dev))
+            .collect();
+        let partial = Tensor::<Bk, 2>::from_data(TensorData::new(seq(t * h, 20), [t, h]), &dev);
+        let qs: [Tensor<Bk, 1>; 3] = [
+            Tensor::<Bk, 1>::from_data(TensorData::new(seq(h, 21), [h]), &dev),
+            Tensor::<Bk, 1>::from_data(TensorData::new(seq(h, 22), [h]), &dev),
+            Tensor::<Bk, 1>::from_data(TensorData::new(seq(h, 23), [h]), &dev),
+        ];
+        let gain = Tensor::<Bk, 1>::from_data(TensorData::new(seq(h, 24), [h]), &dev);
+        let msgs =
+            Tensor::<Bk, 3>::from_data(TensorData::new(seq(t * 4 * h, 25), [t, 4, h]), &dev);
+        let d_bf16 = Tensor::<Bk, 2>::from_data(TensorData::new(seq(t * rank, 26), [t, rank]), &dev)
+            .cast(burn::tensor::FloatDType::BF16);
+        let fg_col_t =
+            Tensor::<Bk, 2>::from_data(TensorData::new(seq(2 * rank * h, 27), [2 * rank, h]), &dev)
+                .cast(burn::tensor::FloatDType::BF16);
+        let (fg_col_h, _) = handle_of_any(fg_col_t);
+        let normed_7k =
+            Tensor::<Bk, 3>::from_data(TensorData::new(seq(t * 7 * h, 28), [t, 7, h]), &dev);
+        let m_qs = Tensor::<Bk, 3>::from_data(TensorData::new(seq(4 * h, 29), [1, 4, h]), &dev);
+        let mut hist = Tensor::<Bk, 2>::from_data(TensorData::new(seq(3 * h, 30), [3, h]), &dev);
+        let cw = Tensor::<Bk, 2>::from_data(TensorData::new(seq(h * 4, 31), [h, 4]), &dev);
+        let client = client_of(&partial);
+        let sync = || {
+            let _ = client.read_one(client.create_from_slice(&[0u8; 4]));
+        };
+        let bench = |name: &str, reps: usize, mut f: Box<dyn FnMut()>| {
+            f();
+            sync();
+            let mut times = Vec::with_capacity(reps);
+            for _ in 0..reps {
+                let t0 = std::time::Instant::now();
+                f();
+                sync();
+                times.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            eprintln!(
+                "{name:26} med={:.3} ms min={:.3} ms",
+                times[reps / 2],
+                times[0]
+            );
+        };
+        bench(
+            "block_attn_single_7k",
+            7,
+            Box::new(|| {
+                let _ = block_attention(qs[0].clone(), &blocks, partial.clone()).unwrap();
+            }),
+        );
+        bench(
+            "block_attn_triple_7k",
+            7,
+            Box::new(|| {
+                let _ = block_attention_triple(&qs, &blocks, partial.clone()).unwrap();
+            }),
+        );
+        bench(
+            "rms_norm_bf16",
+            7,
+            Box::new(|| {
+                let _ = rms_norm_bf16(partial.clone(), gain.clone(), eps).unwrap();
+            }),
+        );
+        bench(
+            "gate_input_strided_bf16",
+            7,
+            Box::new(|| {
+                let _ = gate_input_strided(partial.clone(), &msgs, 1, eps, true, true).unwrap();
+            }),
+        );
+        bench(
+            "gate_fg_norm_bf16_strided",
+            7,
+            Box::new(|| {
+                let _ = gate_fg_norm_bf16_strided(
+                    d_bf16.clone(),
+                    &fg_col_h,
+                    partial.clone(),
+                    &msgs,
+                    1,
+                    &gain,
+                    eps,
+                )
+                .unwrap();
+            }),
+        );
+        bench(
+            "msg_read_7k",
+            7,
+            Box::new(|| {
+                let _ = read_messages(&normed_7k, m_qs.clone()).unwrap();
+            }),
+        );
+        bench(
+            "conv_step_vec4_add",
+            7,
+            Box::new(|| {
+                let _ =
+                    conv_step_add(&mut hist, partial.clone(), &cw, 0.7071, Some(blocks[0].clone()))
+                        .unwrap();
+            }),
+        );
     }
 }

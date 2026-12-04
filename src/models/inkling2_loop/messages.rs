@@ -478,6 +478,8 @@ mod device {
         /// Pre-extracted BF16 weight handles for `linear_bf16` (`t > GEMV_MAX_ROWS`).
         down_w: Option<crate::models::inkling::bf16gemm::Bf16W>,
         fg_w: Option<crate::models::inkling::bf16gemm::Bf16W>,
+        /// `[2, rank, H]` BF16 layout for fused `gate_fg_norm_bf16_strided`.
+        fg_col: Option<cubecl::server::Handle>,
     }
 
     impl DeviceGate {
@@ -524,6 +526,21 @@ mod device {
             } else {
                 None
             };
+            let fg_col = if narrow_fg && h % 4 == 0 && r > 0 && r <= 128 {
+                let mut col = vec![0.0f32; 2 * r * h];
+                for row in 0..h {
+                    for k in 0..r {
+                        col[k * h + row] = g.forget[row * r + k];
+                        col[(r + k) * h + row] = g.gain[row * r + k];
+                    }
+                }
+                let col_t = Tensor::<Bk, 2>::from_data(TensorData::new(col, [2 * r, h]), dev)
+                    .cast(burn::tensor::FloatDType::BF16);
+                let (ch, _) = handle_of_any(col_t);
+                Some(ch)
+            } else {
+                None
+            };
             DeviceGate {
                 hidden: h,
                 rank: r,
@@ -533,6 +550,7 @@ mod device {
                 forget_gain_t: fg.transpose(),
                 down_w,
                 fg_w,
+                fg_col,
             }
         }
 
@@ -603,17 +621,17 @@ mod device {
             self.project(d, &self.forget_gain_t).0
         }
 
-        fn fg_strided(
+        fn down_strided(
             &self,
             hidden_states: &Tensor<Bk, 2>,
             messages: &Tensor<Bk, 3>,
             slot: usize,
+            bf_mid: bool,
         ) -> Tensor<Bk, 2> {
             use crate::models::inkling2_loop::rows;
             let [t, _] = hidden_states.dims();
             let bf = self.precision == DownPrecision::Bf16;
             let bf_in = bf && (t <= rows::GEMV_MAX_ROWS || self.down_w.is_some());
-            let bf_mid = bf && (t <= rows::GEMV_MAX_ROWS || self.fg_w.is_some());
             let x = match rows::gate_input_strided(
                 hidden_states.clone(),
                 messages,
@@ -639,7 +657,20 @@ mod device {
                     if bf { round_bf16_dev(x) } else { x }
                 }
             };
-            let d = self.project_down(x, bf_mid);
+            self.project_down(x, bf_mid)
+        }
+
+        fn fg_strided(
+            &self,
+            hidden_states: &Tensor<Bk, 2>,
+            messages: &Tensor<Bk, 3>,
+            slot: usize,
+        ) -> Tensor<Bk, 2> {
+            use crate::models::inkling2_loop::rows;
+            let [t, _] = hidden_states.dims();
+            let bf = self.precision == DownPrecision::Bf16;
+            let bf_mid = bf && (t <= rows::GEMV_MAX_ROWS || self.fg_w.is_some());
+            let d = self.down_strided(hidden_states, messages, slot, bf_mid);
             self.project_fg(d)
         }
 
@@ -722,9 +753,25 @@ mod device {
             gain: &Tensor<Bk, 1>,
             norm_eps: f64,
         ) -> Tensor<Bk, 2> {
-            let [_, h] = hidden_states.dims();
+            let [t, h] = hidden_states.dims();
             assert_eq!(h, self.hidden);
             let slot = message_slot(stream);
+            if t >= 32 && self.precision == DownPrecision::Bf16 {
+                if let Some(fg_col) = &self.fg_col {
+                    let d = self.down_strided(&hidden_states, messages, slot, true);
+                    if let Some(out) = crate::models::inkling2_loop::rows::gate_fg_norm_bf16_strided(
+                        d,
+                        fg_col,
+                        hidden_states.clone(),
+                        messages,
+                        slot,
+                        gain,
+                        norm_eps,
+                    ) {
+                        return out;
+                    }
+                }
+            }
             let fg = self.fg_strided(&hidden_states, messages, slot);
             if let Some(out) = crate::models::inkling2_loop::rows::gate_output_norm_bf16_strided(
                 fg.clone(),

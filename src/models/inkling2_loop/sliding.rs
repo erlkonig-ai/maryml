@@ -1109,6 +1109,21 @@ pub(super) fn block_attention(
     (normed * p).sum_dim(1).reshape([t, h])
 }
 
+/// Three independent [`block_attention`] queries over the same `[blocks.., partial]`
+/// computed in a single pass when the device kernel applies.
+pub(super) fn block_attention_triple(
+    queries: &[Tensor<Bk, 1>; 3],
+    blocks: &[Tensor<Bk, 2>],
+    partial: Tensor<Bk, 2>,
+) -> [Tensor<Bk, 2>; 3] {
+    if let Some(ys) = super::rows::block_attention_triple(queries, blocks, partial.clone()) {
+        return ys;
+    }
+    queries
+        .clone()
+        .map(|q| block_attention(q, blocks, partial.clone()))
+}
+
 /// Bind a layer's router and routed experts ([`Bank`]), the experts in the
 /// format they are stored in: U8 codes are NVFP4 (layers 0..19 of the
 /// release), F8_E4M3 values are MXFP8 (layers 20..23). Each projection is one

@@ -64,7 +64,7 @@ use crate::models::inkling2_loop::moe::Bank;
 use crate::models::inkling2_loop::rows;
 use crate::models::inkling2_loop::sliding::{
     Dev, Dims, STREAMS, State, Taps, Weights, bf16_to_f32, bind_bank, bind_gates, block_attention,
-    f32_le, pack_bf16, rms_norm_bf16, want,
+    block_attention_triple, f32_le, pack_bf16, rms_norm_bf16, want,
 };
 
 /// A full-attention layer's weights, bound on the device.
@@ -337,7 +337,7 @@ impl FullLayer {
         let [t, _] = x.dims();
         let block_residual = x.clone();
         let inputs = match &self.attention_input {
-            Some(qs) => qs.clone().map(|q| block_attention(q, blocks, x.clone())),
+            Some(qs) => block_attention_triple(qs, blocks, x.clone()),
             None => [x.clone(), x.clone(), x.clone()],
         };
         let gated = messages.map(|m| {
@@ -400,7 +400,7 @@ impl FullLayer {
         let [t, _] = x.dims();
         let block_residual = x.clone();
         let inputs = match &self.attention_input {
-            Some(qs) => qs.clone().map(|q| block_attention(q, blocks, x.clone())),
+            Some(qs) => block_attention_triple(qs, blocks, x.clone()),
             None => [x.clone(), x.clone(), x.clone()],
         };
         let gated = messages.map(|m| {
