@@ -4207,6 +4207,680 @@ pub fn dequant_kv_fp8_to_f32(
     tensor_of(client.clone(), dev.clone(), out, rows, cols)
 }
 
+// =============================================================================
+// Token-block-16 pre-transposed V^T NVFP4 writers, decoder, and tail retract
+// =============================================================================
+// Layout per page of `tile` rows (`tile % 64 == 0`, `tiles_64 = tile / 64`):
+//   vt_codes  : `[tiles_64, kv_dim, 8]` u32  (64 E2M1 nibbles along tokens)
+//   vt_scales : `[tiles_64, kv_dim, 4]` e4m3 (4 block-16 scales; 1 u32 / dim)
+// Identical byte footprint to token-major NVFP4 (`tile * kv_dim / 2` codes,
+// `tile * kv_dim / 16` scales). A 16-row `v_tail_f32` staging buffer per `Kv`
+// holds the active incomplete 16-token sub-block so single-token decode appends
+// never compound NVFP4 re-quantization error while every attention kernel sees
+// valid V^T up to `self.last` with zero tail branching.
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn pack_v_into_kv_nvfp4_vt_kernel(
+    x: &Array<f32>,
+    v_tail_f32: &mut Array<f32>,
+    vt_codes: &mut Array<u32>,
+    vt_scales: &mut Array<e4m3>,
+    tb_start: u32,
+    src_row_off: u32,
+    kv_row_off: u32,
+    count: u32,
+    eps: f32,
+    #[comptime] kvh: u32,
+    #[comptime] hd: u32,
+    #[comptime] do_rms: bool,
+) {
+    let cell = CUBE_POS_X;
+    let b_idx = cell / kvh;
+    let h = cell % kvh;
+    let tb = tb_start + b_idx;
+    let kv_dim = comptime!(kvh * hd);
+    let steps = comptime!(hd.div_ceil(32));
+
+    let u = UNIT_POS_X;
+    let warp = u / 32u32;
+    let l = UNIT_POS_PLANE;
+
+    let block_row0 = tb * 16u32;
+    let end_row = kv_row_off + count;
+    let r_lo = select(kv_row_off > block_row0, kv_row_off - block_row0, 0u32);
+    let r_hi = select(end_row < block_row0 + 16u32, end_row - block_row0, 16u32);
+    let save_tail = r_hi < 16u32;
+    let is_last_block = (block_row0 + 16u32) >= end_row;
+
+    let mut sm = SharedMemory::<f32>::new(comptime!((16 * hd) as usize));
+
+    #[unroll]
+    for it in 0..4u32 {
+        let r = warp + it * 4u32;
+        if r < r_lo {
+            for s in 0..steps {
+                let j = l + s * 32u32;
+                if j < hd {
+                    sm[(r * hd + j) as usize] = v_tail_f32[(r * kv_dim + h * hd + j) as usize];
+                }
+            }
+        } else if r < r_hi {
+            let src_r = src_row_off + (block_row0 + r - kv_row_off);
+            let mut f = 1.0f32;
+            if comptime!(do_rms) {
+                let mut ss = 0.0f32;
+                for s in 0..steps {
+                    let j = l + s * 32u32;
+                    if j < hd {
+                        let v = x[(src_r * kv_dim + h * hd + j) as usize];
+                        ss += v * v;
+                    }
+                }
+                let total = plane_sum(ss);
+                f = 1.0f32 / Sqrt::sqrt(total / f32::cast_from(hd) + eps);
+            }
+            for s in 0..steps {
+                let j = l + s * 32u32;
+                if j < hd {
+                    let y = x[(src_r * kv_dim + h * hd + j) as usize] * f;
+                    sm[(r * hd + j) as usize] = y;
+                    if save_tail {
+                        v_tail_f32[(r * kv_dim + h * hd + j) as usize] = y;
+                    }
+                }
+            }
+        } else {
+            for s in 0..steps {
+                let j = l + s * 32u32;
+                if j < hd {
+                    sm[(r * hd + j) as usize] = 0.0f32;
+                }
+            }
+        }
+    }
+
+    sync_cube();
+
+    let hw = u / 16u32;
+    let lane16 = u & 15u32;
+    let t64 = tb / 4u32;
+    let sub = tb & 3u32;
+    let c_steps = comptime!(hd / 8);
+    for cs in 0..c_steps {
+        let j = hw + cs * 8u32;
+        let y = sm[(lane16 * hd + j) as usize];
+        let (packed, se) = quantize_halfwarp_nvfp4_46(y, l);
+        let vt_idx = t64 * kv_dim + h * hd + j;
+        if lane16 == 0u32 {
+            vt_codes[(vt_idx * 8u32 + sub * 2u32) as usize] = packed;
+            vt_scales[(vt_idx * 4u32 + sub) as usize] = se;
+            if is_last_block {
+                let mut z = sub + 1u32;
+                while z < 4u32 {
+                    vt_codes[(vt_idx * 8u32 + z * 2u32) as usize] = 0u32;
+                    vt_codes[(vt_idx * 8u32 + z * 2u32 + 1u32) as usize] = 0u32;
+                    vt_scales[(vt_idx * 4u32 + z) as usize] = e4m3::cast_from(0.0f32);
+                    z += 1u32;
+                }
+            }
+        }
+        if lane16 == 8u32 {
+            vt_codes[(vt_idx * 8u32 + sub * 2u32 + 1u32) as usize] = packed;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_pack_v_into_kv_nvfp4_vt(
+    x: &Tensor<Bk, 2>,
+    src_row_off: usize,
+    count: usize,
+    v_tail_f32: &Handle,
+    vt_codes: &Handle,
+    vt_scales: &Handle,
+    kv_cap_rows: usize,
+    kv_row_off: usize,
+    eps: f32,
+    kvh: usize,
+    hd: usize,
+    do_rms: bool,
+) {
+    let kv_dim = kvh * hd;
+    let [t, c] = x.dims();
+    assert_eq!(c, kv_dim);
+    assert!(hd.is_multiple_of(16), "NVFP4 V^T requires hd % 16 == 0");
+    assert!(
+        kv_cap_rows.is_multiple_of(64),
+        "NVFP4 V^T requires kv_cap_rows ({kv_cap_rows}) % 64 == 0"
+    );
+    assert!(src_row_off + count <= t);
+    assert!(kv_row_off + count <= kv_cap_rows);
+    if count == 0 {
+        return;
+    }
+    let client = client_of(x);
+    let xh = f32_handle(x.clone()).expect("f32");
+    let code_words = kv_cap_rows * (kv_dim / 8);
+    let scale_bytes = kv_cap_rows * (kv_dim / 16);
+
+    // Split a leading partial block from subsequent blocks so `v_tail_f32` is
+    // never simultaneously read (for the leading block) and overwritten (for a
+    // trailing partial block) across CTAs in one launch.
+    let mut cur_src = src_row_off;
+    let mut cur_kv = kv_row_off;
+    let mut rem = count;
+    while rem > 0 {
+        let tb0 = cur_kv / 16;
+        let tb_last = (cur_kv + rem - 1) / 16;
+        let step = if !cur_kv.is_multiple_of(16) && tb0 != tb_last {
+            16 - (cur_kv % 16)
+        } else {
+            rem
+        };
+        let n_blocks = (cur_kv + step - 1) / 16 - tb0 + 1;
+        unsafe {
+            pack_v_into_kv_nvfp4_vt_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                &client,
+                CubeCount::new_1d((n_blocks * kvh) as u32),
+                CubeDim::new_1d(128),
+                ArrayArg::from_raw_parts(xh.clone(), t * kv_dim),
+                ArrayArg::from_raw_parts(v_tail_f32.clone(), 16 * kv_dim),
+                ArrayArg::from_raw_parts(vt_codes.clone(), code_words),
+                ArrayArg::from_raw_parts(vt_scales.clone(), scale_bytes),
+                tb0 as u32,
+                cur_src as u32,
+                cur_kv as u32,
+                step as u32,
+                eps,
+                kvh as u32,
+                hd as u32,
+                do_rms,
+            );
+        }
+        cur_src += step;
+        cur_kv += step;
+        rem -= step;
+    }
+}
+
+/// Unit-RMS scale and pack `count` rows of V (`[t, kv_dim]` f32) into token-block-16
+/// pre-transposed NVFP4 `V^T` (`vt_codes` + `vt_scales`) at `kv_row_off`.
+#[allow(clippy::too_many_arguments)]
+pub fn scale_v_into_kv_nvfp4_vt(
+    x: &Tensor<Bk, 2>,
+    src_row_off: usize,
+    count: usize,
+    v_tail_f32: &Handle,
+    vt_codes: &Handle,
+    vt_scales: &Handle,
+    kv_cap_rows: usize,
+    kv_row_off: usize,
+    eps: f32,
+    kvh: usize,
+    hd: usize,
+) {
+    launch_pack_v_into_kv_nvfp4_vt(
+        x,
+        src_row_off,
+        count,
+        v_tail_f32,
+        vt_codes,
+        vt_scales,
+        kv_cap_rows,
+        kv_row_off,
+        eps,
+        kvh,
+        hd,
+        true,
+    );
+}
+
+/// Unscaled pack of `count` rows of V (`[t, cols]` f32) into token-block-16
+/// pre-transposed NVFP4 `V^T` (`vt_codes` + `vt_scales`) at `kv_row_off`.
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_v_into_kv_nvfp4_vt(
+    x: &Tensor<Bk, 2>,
+    src_row_off: usize,
+    count: usize,
+    v_tail_f32: &Handle,
+    vt_codes: &Handle,
+    vt_scales: &Handle,
+    kv_cap_rows: usize,
+    kv_row_off: usize,
+) {
+    let cols = x.dims()[1];
+    assert!(cols.is_multiple_of(16), "NVFP4 V^T requires cols % 16 == 0");
+    let hd_eff = if cols.is_multiple_of(128) { 128 } else { 16 };
+    let kvh_eff = cols / hd_eff;
+    launch_pack_v_into_kv_nvfp4_vt(
+        x,
+        src_row_off,
+        count,
+        v_tail_f32,
+        vt_codes,
+        vt_scales,
+        kv_cap_rows,
+        kv_row_off,
+        0.0,
+        kvh_eff,
+        hd_eff,
+        false,
+    );
+}
+
+/// Single-row fused dynamic short-conv + unit-RMS + `v_tail_f32` update +
+/// token-block-16 `V^T` NVFP4 pack in one kernel launch (decode fast path).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn dyn_conv_step_kv_nvfp4_vt_decode_kernel(
+    hist: &Array<f32>,
+    src: &Array<f32>,
+    stat: &Array<f32>,
+    v_tail_f32: &mut Array<f32>,
+    vt_codes: &mut Array<u32>,
+    vt_scales: &mut Array<e4m3>,
+    next: &mut Array<f32>,
+    src_stride: u32,
+    dyn_off: u32,
+    src_row_off: u32,
+    kv_row_off: u32,
+    inv_scale: f32,
+    eps: f32,
+    #[comptime] kvh: u32,
+    #[comptime] hd: u32,
+    #[comptime] kernel: u32,
+) {
+    let h = CUBE_POS_X;
+    let kv_dim = comptime!(kvh * hd);
+    let keep = comptime!(kernel - 1);
+    let steps = comptime!(hd.div_ceil(32));
+
+    let u = UNIT_POS_X;
+    let warp = u / 32u32;
+    let l = UNIT_POS_PLANE;
+
+    let tb = kv_row_off / 16u32;
+    let r_tail = kv_row_off & 15u32;
+    let mut sm = SharedMemory::<f32>::new(comptime!((16 * hd) as usize));
+
+    if warp == 0u32 {
+        let mut vals = Array::<f32>::new(comptime!(hd.div_ceil(32) as usize));
+        let mut ss = 0.0f32;
+        for s in 0..steps {
+            let j = l + s * 32u32;
+            let mut y = 0.0f32;
+            if j < hd {
+                let d = h * hd + j;
+                let xv = src[(src_row_off * src_stride + d) as usize];
+                let mut acc = 0.0f32;
+                #[unroll]
+                for lag in 0..kernel {
+                    let a = keep - lag;
+                    let mut v = 0.0f32;
+                    if a < keep {
+                        v = hist[(a * kv_dim + d) as usize];
+                    } else {
+                        v = src[(src_row_off * src_stride + d) as usize];
+                    }
+                    let ws = stat[(lag * kv_dim + d) as usize];
+                    let wd =
+                        src[(src_row_off * src_stride + dyn_off + h * kernel + lag) as usize];
+                    acc = acc + v * ws + v * wd;
+                }
+                y = (acc + xv) * inv_scale;
+                ss += y * y;
+            }
+            vals[s as usize] = y;
+        }
+        let total = plane_sum(ss);
+        let f = 1.0f32 / Sqrt::sqrt(total / f32::cast_from(hd) + eps);
+        for s in 0..steps {
+            let j = l + s * 32u32;
+            if j < hd {
+                let y = vals[s as usize] * f;
+                sm[(r_tail * hd + j) as usize] = y;
+                if r_tail < 15u32 {
+                    v_tail_f32[(r_tail * kv_dim + h * hd + j) as usize] = y;
+                }
+            }
+        }
+        #[unroll]
+        for rk in 0..keep {
+            for s in 0..steps {
+                let j = l + s * 32u32;
+                if j < hd {
+                    let d = h * hd + j;
+                    let a = 1u32 + rk;
+                    let mut v = 0.0f32;
+                    if a < keep {
+                        v = hist[(a * kv_dim + d) as usize];
+                    } else {
+                        v = src[(src_row_off * src_stride + d) as usize];
+                    }
+                    next[(rk * kv_dim + d) as usize] = v;
+                }
+            }
+        }
+    }
+
+    #[unroll]
+    for it in 0..4u32 {
+        let r = warp + it * 4u32;
+        if r < r_tail {
+            for s in 0..steps {
+                let j = l + s * 32u32;
+                if j < hd {
+                    sm[(r * hd + j) as usize] = v_tail_f32[(r * kv_dim + h * hd + j) as usize];
+                }
+            }
+        } else if r > r_tail {
+            for s in 0..steps {
+                let j = l + s * 32u32;
+                if j < hd {
+                    sm[(r * hd + j) as usize] = 0.0f32;
+                }
+            }
+        }
+    }
+
+    sync_cube();
+
+    let hw = u / 16u32;
+    let lane16 = u & 15u32;
+    let t64 = tb / 4u32;
+    let sub = tb & 3u32;
+    let c_steps = comptime!(hd / 8);
+    for cs in 0..c_steps {
+        let j = hw + cs * 8u32;
+        let y = sm[(lane16 * hd + j) as usize];
+        let (packed, se) = quantize_halfwarp_nvfp4_46(y, l);
+        let vt_idx = t64 * kv_dim + h * hd + j;
+        if lane16 == 0u32 {
+            vt_codes[(vt_idx * 8u32 + sub * 2u32) as usize] = packed;
+            vt_scales[(vt_idx * 4u32 + sub) as usize] = se;
+            let mut z = sub + 1u32;
+            while z < 4u32 {
+                vt_codes[(vt_idx * 8u32 + z * 2u32) as usize] = 0u32;
+                vt_codes[(vt_idx * 8u32 + z * 2u32 + 1u32) as usize] = 0u32;
+                vt_scales[(vt_idx * 4u32 + z) as usize] = e4m3::cast_from(0.0f32);
+                z += 1u32;
+            }
+        }
+        if lane16 == 8u32 {
+            vt_codes[(vt_idx * 8u32 + sub * 2u32 + 1u32) as usize] = packed;
+        }
+    }
+}
+
+/// Fused dynamic short-conv + unit-RMS into token-block-16 pre-transposed `V^T`
+/// NVFP4 segment at `kv_row_off`. Runs a single fused launch for decode
+/// (`rows == 1`) and `dyn_conv_step_strided` + `scale_v_into_kv_nvfp4_vt` for
+/// multi-row prefill chunks.
+#[allow(clippy::too_many_arguments)]
+pub fn dyn_conv_step_into_kv_nvfp4_vt_rows(
+    hist: &mut Tensor<Bk, 2>,
+    src: &Tensor<Bk, 2>,
+    src_row_off: usize,
+    rows: usize,
+    dyn_off: usize,
+    stat: &Tensor<Bk, 2>,
+    v_tail_f32: &Handle,
+    vt_codes: &Handle,
+    vt_scales: &Handle,
+    kv_cap_rows: usize,
+    kv_row_off: usize,
+    eps: f32,
+    kvh: usize,
+    hd: usize,
+    kernel: usize,
+) -> bool {
+    let kv_dim = kvh * hd;
+    let [src_total_rows, src_stride] = src.dims();
+    let [keep, hc] = hist.dims();
+    let [sk, sc] = stat.dims();
+    check_devices(&[src.device(), hist.device(), stat.device()]);
+    if !is_f32(src)
+        || !is_f32(hist)
+        || !is_f32(stat)
+        || rows == 0
+        || src_row_off + rows > src_total_rows
+        || kv_dim == 0
+        || !hd.is_multiple_of(16)
+        || !kv_cap_rows.is_multiple_of(64)
+        || dyn_off < kv_dim
+        || dyn_off + kvh * kernel > src_stride
+        || kv_row_off + rows > kv_cap_rows
+        || hc != kv_dim
+        || sk != kernel
+        || sc != kv_dim
+        || kernel != keep + 1
+        || keep == 0
+    {
+        return false;
+    }
+
+    if rows == 1 {
+        let client = client_of(src);
+        let dev = src.device();
+        let next = client.empty(keep * kv_dim * 4);
+        let inv_scale = 1.0f32 / (kernel as f32).sqrt();
+        unsafe {
+            dyn_conv_step_kv_nvfp4_vt_decode_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                &client,
+                CubeCount::new_1d(kvh as u32),
+                CubeDim::new_1d(128),
+                ArrayArg::from_raw_parts(f32_handle(hist.clone()).expect("f32"), keep * kv_dim),
+                ArrayArg::from_raw_parts(
+                    f32_handle(src.clone()).expect("f32"),
+                    src_total_rows * src_stride,
+                ),
+                ArrayArg::from_raw_parts(f32_handle(stat.clone()).expect("f32"), kernel * kv_dim),
+                ArrayArg::from_raw_parts(v_tail_f32.clone(), 16 * kv_dim),
+                ArrayArg::from_raw_parts(vt_codes.clone(), kv_cap_rows * (kv_dim / 8)),
+                ArrayArg::from_raw_parts(vt_scales.clone(), kv_cap_rows * (kv_dim / 16)),
+                ArrayArg::from_raw_parts(next.clone(), keep * kv_dim),
+                src_stride as u32,
+                dyn_off as u32,
+                src_row_off as u32,
+                kv_row_off as u32,
+                inv_scale,
+                eps,
+                kvh as u32,
+                hd as u32,
+                kernel as u32,
+            );
+        }
+        *hist = tensor_of(client, dev, next, keep, kv_dim);
+        return true;
+    }
+
+    let sliced;
+    let src_ref = if src_row_off == 0 && rows == src_total_rows {
+        src
+    } else {
+        sliced = src.clone().slice([src_row_off..src_row_off + rows, 0..src_stride]);
+        &sliced
+    };
+    let Some(v_f32) = dyn_conv_step_strided(hist, src_ref, dyn_off, stat, kvh, hd, kernel) else {
+        return false;
+    };
+    scale_v_into_kv_nvfp4_vt(
+        &v_f32,
+        0,
+        rows,
+        v_tail_f32,
+        vt_codes,
+        vt_scales,
+        kv_cap_rows,
+        kv_row_off,
+        eps,
+        kvh,
+        hd,
+    );
+    true
+}
+
+#[cube(launch_unchecked)]
+fn dequantize_nvfp4_vt_kernel(
+    vt_codes: &Array<u32>,
+    vt_scales: &Array<e4m3>,
+    out: &mut Array<f32>,
+    filled: u32,
+    cols: u32,
+) {
+    let idx = ABSOLUTE_POS as u32;
+    let total = filled * cols;
+    if idx < total {
+        let row = idx / cols;
+        let c = idx % cols;
+        let t64 = row / 64u32;
+        let r64 = row & 63u32;
+        let sub = r64 / 16u32;
+        let w = r64 / 8u32;
+        let nib = r64 & 7u32;
+        let vt_idx = t64 * cols + c;
+        let word = vt_codes[(vt_idx * 8u32 + w) as usize];
+        let code = (word >> (nib * 4u32)) & 0xFu32;
+        let sc = f32::cast_from(vt_scales[(vt_idx * 4u32 + sub) as usize]);
+        out[idx as usize] = e2m1_bits(code) * sc;
+    }
+}
+
+/// Diagnostic readback: dequantize the first `filled` rows of a token-block-16
+/// `V^T` NVFP4 segment into `[filled, cols]` f32.
+pub fn dequantize_nvfp4_vt(
+    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
+    vt_codes: &Handle,
+    vt_scales: &Handle,
+    kv_cap_rows: usize,
+    filled: usize,
+    cols: usize,
+) -> Handle {
+    assert!(kv_cap_rows.is_multiple_of(64));
+    assert!(filled <= kv_cap_rows);
+    let total = filled * cols;
+    let out = client.empty(total * 4);
+    if total > 0 {
+        unsafe {
+            dequantize_nvfp4_vt_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                client,
+                CubeCount::new_1d((total as u32).div_ceil(ELEMS)),
+                CubeDim::new_1d(ELEMS),
+                ArrayArg::from_raw_parts(vt_codes.clone(), kv_cap_rows * (cols / 8)),
+                ArrayArg::from_raw_parts(vt_scales.clone(), kv_cap_rows * (cols / 16)),
+                ArrayArg::from_raw_parts(out.clone(), total),
+                filled as u32,
+                cols as u32,
+            );
+        }
+    }
+    out
+}
+
+/// After `Kv::truncate` to `new_last > 0` in the last segment, restore/repack
+/// the partial 16-token sub-block (if `new_last % 16 != 0`) and zero trailing
+/// sub-block scales inside that 64-token tile so no stale scales remain.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn truncate_kv_nvfp4_vt_tail_kernel(
+    v_tail_f32: &mut Array<f32>,
+    vt_codes: &mut Array<u32>,
+    vt_scales: &mut Array<e4m3>,
+    new_last: u32,
+    same_block: u32,
+    #[comptime] cols: u32,
+) {
+    let hw_global = CUBE_POS_X * 8u32 + UNIT_POS_X / 16u32;
+    let lane16 = UNIT_POS_X & 15u32;
+    let l = UNIT_POS_PLANE;
+    if hw_global < cols {
+        let r = new_last & 15u32;
+        if r > 0u32 {
+            let tb = new_last / 16u32;
+            let t64 = tb / 4u32;
+            let sub = tb & 3u32;
+            let vt_idx = t64 * cols + hw_global;
+            let mut y = 0.0f32;
+            if lane16 < r {
+                if same_block != 0u32 {
+                    y = v_tail_f32[(lane16 * cols + hw_global) as usize];
+                } else {
+                    let w = sub * 2u32 + lane16 / 8u32;
+                    let nib = lane16 & 7u32;
+                    let word = vt_codes[(vt_idx * 8u32 + w) as usize];
+                    let code = (word >> (nib * 4u32)) & 0xFu32;
+                    let sc = f32::cast_from(vt_scales[(vt_idx * 4u32 + sub) as usize]);
+                    y = e2m1_bits(code) * sc;
+                    v_tail_f32[(lane16 * cols + hw_global) as usize] = y;
+                }
+            }
+            let (packed, se) = quantize_halfwarp_nvfp4_46(y, l);
+            if lane16 == 0u32 {
+                vt_codes[(vt_idx * 8u32 + sub * 2u32) as usize] = packed;
+                vt_scales[(vt_idx * 4u32 + sub) as usize] = se;
+                let mut z = sub + 1u32;
+                while z < 4u32 {
+                    vt_codes[(vt_idx * 8u32 + z * 2u32) as usize] = 0u32;
+                    vt_codes[(vt_idx * 8u32 + z * 2u32 + 1u32) as usize] = 0u32;
+                    vt_scales[(vt_idx * 4u32 + z) as usize] = e4m3::cast_from(0.0f32);
+                    z += 1u32;
+                }
+            }
+            if lane16 == 8u32 {
+                vt_codes[(vt_idx * 8u32 + sub * 2u32 + 1u32) as usize] = packed;
+            }
+        } else {
+            // Landed cleanly on a 16-token boundary; zero any trailing
+            // sub-block codes and scales inside the same 64-token tile.
+            let last_tb = (new_last - 1u32) / 16u32;
+            let t64 = last_tb / 4u32;
+            let last_sub = last_tb & 3u32;
+            if lane16 == 0u32 {
+                let vt_idx = t64 * cols + hw_global;
+                let mut z = last_sub + 1u32;
+                while z < 4u32 {
+                    vt_codes[(vt_idx * 8u32 + z * 2u32) as usize] = 0u32;
+                    vt_codes[(vt_idx * 8u32 + z * 2u32 + 1u32) as usize] = 0u32;
+                    vt_scales[(vt_idx * 4u32 + z) as usize] = e4m3::cast_from(0.0f32);
+                    z += 1u32;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn truncate_kv_nvfp4_vt_tail(
+    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
+    v_tail_f32: &Handle,
+    vt_codes: &Handle,
+    vt_scales: &Handle,
+    kv_cap_rows: usize,
+    new_last: usize,
+    same_block: bool,
+    cols: usize,
+) {
+    if new_last == 0 {
+        return;
+    }
+    assert!(kv_cap_rows.is_multiple_of(64));
+    assert!(cols.is_multiple_of(8));
+    unsafe {
+        truncate_kv_nvfp4_vt_tail_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+            client,
+            CubeCount::new_1d((cols / 8) as u32),
+            CubeDim::new_1d(128),
+            ArrayArg::from_raw_parts(v_tail_f32.clone(), 16 * cols),
+            ArrayArg::from_raw_parts(vt_codes.clone(), kv_cap_rows * (cols / 8)),
+            ArrayArg::from_raw_parts(vt_scales.clone(), kv_cap_rows * (cols / 16)),
+            new_last as u32,
+            u32::from(same_block),
+            cols as u32,
+        );
+    }
+}
+
 /// Per-row sequence positions for [`attn_qrs_prep_with_pos`].
 pub enum RowPos<'a> {
     /// Consecutive positions `first .. first + t` of one sequence.

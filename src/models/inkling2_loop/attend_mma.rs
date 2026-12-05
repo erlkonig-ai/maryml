@@ -54,7 +54,7 @@ use cubecl::{
     prelude::*,
     server::Handle,
 };
-use half::{bf16, f16};
+use half::bf16;
 
 use crate::models::inkling::flash::{self, KeyRun, KvElem, NEG_INF, PLANE};
 
@@ -126,6 +126,7 @@ pub fn applies_rel(d_rel_pad: usize) -> bool {
 }
 
 #[cube]
+#[allow(clippy::too_many_arguments)]
 fn run_split_bounds(
     q_lo: u32,
     q_hi: u32,
@@ -135,6 +136,7 @@ fn run_split_bounds(
     splits: u32,
     sp: u32,
     #[comptime] nk_tile: usize,
+    #[comptime] align_lo: bool,
 ) -> (u32, u32) {
     let mut lo = 0u32;
     let mut hi = khi;
@@ -146,8 +148,12 @@ fn run_split_bounds(
     if window > 0u32 && q_lo + 1u32 > window + k0 {
         lo = q_lo + 1u32 - window - k0;
     }
-    if hi < lo {
-        hi = lo;
+    if hi <= lo {
+        lo = 0u32;
+        hi = 0u32;
+    } else if comptime!(align_lo) {
+        let nk = comptime!(nk_tile as u32);
+        lo = (lo / nk) * nk;
     }
     let mut s_lo = lo;
     let mut s_hi = hi;
@@ -240,8 +246,15 @@ fn copy_tile_kv_async(
 const P_FP8_SCALE: f32 = 256.0;
 const P_FP8_INV_SCALE: f32 = 1.0 / 256.0;
 /// `ln(256.0)` subtracted from `m_new` when computing `exp(s - m_new) * 256`
-/// directly in `attend_mma_fp8_kernel` / `attend_mma_nvfp4_kernel`.
+/// directly in `attend_mma_fp8_kernel`.
 const LN_256: f32 = 5.545_177_5;
+/// SageAttention3 2-level NVFP4 softmax scale: per-tile `exp(s - tile_max) * 2048`
+/// places every tile's peak at `2048.0` (`2048 / 6 = 341.33 <= 448.0` in `e4m3`),
+/// preserving 16-key sub-blocks down to `~1e-5` of the tile max, while `beta =
+/// exp(tile_max - m_new) / 2048` rescales each tile's FP32 MMA output cleanly
+/// into unscaled `of` with zero underflow even at 1M context.
+const P_NVFP4_INV_SCALE: f32 = 1.0 / 2048.0;
+const LN_2048: f32 = 7.624_619;
 
 /// Copy one `NK_QUANT`-key tile of FP8 `K` and `V` asynchronously (`LDGSTS.128`)
 /// into XOR-swizzled row-major shared memory (`sk`, `sv`).
@@ -390,121 +403,532 @@ fn copy_tile_k_nvfp4_async(
     }
 }
 
-/// Unpack 16 packed E2M1 nibbles (`w0`, `w1`) sharing one `e4m3` scale directly
-/// into `Vector<e4m3, Const<16>>` using hardware `cvt.rn.f16x2.e2m1x2` +
-/// `HMUL2` + `F2FP.E4M3`.
-#[cube]
-fn unpack_nvfp4_e4m3_v16(w0: u32, w1: u32, scale: e4m3) -> Vector<e4m3, Const<16>> {
-    let sc_v = Vector::<f16, Const<2>>::new(f16::cast_from(scale));
-    let mut out = Vector::<e4m3, Const<16>>::empty();
-    #[unroll]
-    for i in 0..4usize {
-        let b0 = u8::cast_from(w0 >> (i * 8usize) as u32);
-        let h0 = Vector::<f16, Const<2>>::cast_from(Vector::<e2m1x2, Const<1>>::reinterpret(b0));
-        let q0 = Vector::<e4m3, Const<2>>::cast_from(h0 * sc_v);
-        out[i * 2usize] = q0[0usize];
-        out[i * 2usize + 1usize] = q0[1usize];
-
-        let b1 = u8::cast_from(w1 >> (i * 8usize) as u32);
-        let h1 = Vector::<f16, Const<2>>::cast_from(Vector::<e2m1x2, Const<1>>::reinterpret(b1));
-        let q1 = Vector::<e4m3, Const<2>>::cast_from(h1 * sc_v);
-        out[8usize + i * 2usize] = q1[0usize];
-        out[8usize + i * 2usize + 1usize] = q1[1usize];
-    }
-    out
-}
-
-/// Prefetch one `NK_QUANT`-key tile of NVFP4 `V` codes (`LDG.128`, 32 dims per
-/// task) and paired `V` scales (`LDG.16`, 2 scales per task) into registers.
+/// Copy one 64-key tile of token-block-16 pre-transposed NVFP4 `V^T` codes
+/// (`LDGSTS.128`) and packed 4-block `e4m3` scales (`LDGSTS.32`) asynchronously
+/// into padded row-major shared memory (`sv`, `sv_sc`).
+///
+/// `vs` has layout `[tiles_64, kv_heads, head_dim, 2]` of `Vector<e2m1x2, Const<16>>`
+/// (32 bytes = 64 packed E2M1 nibbles per `d` coordinate) and `vs_sc` has layout
+/// `[tiles_64, kv_heads, head_dim]` of `Vector<e4m3, Const<4>>`. Padding `sv` to
+/// `stride_v16 = 3` (48 bytes = 12 banks per `d`-row) gives zero bank conflicts
+/// across all 8 rows of `ldmatrix.m8n8.x4` (`MatrixIdent::B`, non-transposed).
 #[cube]
 #[allow(clippy::too_many_arguments)]
-fn prefetch_v_nvfp4(
-    vs: &Sequence<Array<Vector<u32, Const<4>>>>,
-    vs_sc: &Sequence<Array<Vector<e4m3, Const<2>>>>,
+fn copy_tile_vt_nvfp4_async(
+    vs: &Sequence<Array<Vector<e2m1x2, Const<16>>>>,
+    vs_sc: &Sequence<Array<Vector<e4m3, Const<4>>>>,
+    sv: &mut SharedMemory<Vector<e2m1x2, Const<16>>>,
+    sv_sc: &mut SharedMemory<Vector<e4m3, Const<4>>>,
     r: u32,
     tile_t: u32,
-    s_hi: u32,
     kvh: usize,
     u: usize,
-    v_raw_buf: &mut Array<Vector<u32, Const<4>>>,
-    v_sc_buf: &mut Array<Vector<e4m3, Const<2>>>,
+    stage_v: usize,
+    stage_vsc: usize,
     #[comptime] units: usize,
-    #[comptime] kv_row_v32: usize,
-    #[comptime] head_v32: usize,
+    #[comptime] kv_heads: usize,
+    #[comptime] head_dim: usize,
+    #[comptime] stride_v16: usize,
 ) {
-    let v_tasks = comptime!(NK_QUANT * head_v32);
-    let v_rounds = comptime!(v_tasks.div_ceil(units));
-    let zero_u = Vector::<u32, Const<4>>::new(0u32);
-    let zero_sc = Vector::<e4m3, Const<2>>::cast_from(0.0f32);
+    let t64 = (tile_t >> 6u32) as usize;
+    let vt_head_base = (t64 * kv_heads + kvh) * head_dim;
+    let vc_active = comptime!(head_dim * 2usize);
+    let vc_rounds = comptime!(vc_active.div_ceil(units));
+    let sc_active = comptime!(head_dim);
+    let sc_rounds = comptime!(sc_active.div_ceil(units));
     #[unroll]
     for rr in 0..vs.len() {
         if r == rr as u32 {
             let v = vs.index(rr);
             let vsc = vs_sc.index(rr);
             #[unroll]
-            for rd in 0..v_rounds {
-                let task = rd * units + u;
-                if task < v_tasks {
-                    let j = task / head_v32;
-                    let d32 = task % head_v32;
-                    let key = tile_t + j as u32;
-                    if key < s_hi {
-                        let at = key as usize * kv_row_v32 + kvh * head_v32 + d32;
-                        v_raw_buf[rd] = v[at];
-                        v_sc_buf[rd] = vsc[at];
-                    } else {
-                        v_raw_buf[rd] = zero_u;
-                        v_sc_buf[rd] = zero_sc;
-                    }
+            for rd in 0..vc_rounds {
+                let i = rd * units + u;
+                if i < vc_active {
+                    let d = i / 2usize;
+                    let half = i % 2usize;
+                    let src = (vt_head_base + d) * 2usize + half;
+                    let dst = stage_v + d * stride_v16 + half;
+                    copy_async_checked(
+                        &v.slice(src, src + 1usize),
+                        &mut sv.slice_mut(dst, dst + 1usize),
+                        16u32,
+                    );
+                }
+            }
+            #[unroll]
+            for rd in 0..sc_rounds {
+                let i = rd * units + u;
+                if i < sc_active {
+                    let src = vt_head_base + i;
+                    let dst = stage_vsc + i;
+                    copy_async_checked(
+                        &vsc.slice(src, src + 1usize),
+                        &mut sv_sc.slice_mut(dst, dst + 1usize),
+                        4u32,
+                    );
                 }
             }
         }
     }
 }
 
-/// Unpack prefetched NVFP4 `V` registers into XOR-swizzled row-major `sv`
-/// (`2x STS.128` per task, zero `PRMT`s, zero bank conflicts).
+/// Fast-path SageAttention3 2-level online softmax for far unmasked interior
+/// 64-key tiles in `attend_mma_nvfp4_kernel`. Writes `P_scaled = exp(s - m_new + LN_2048)`
+/// into `sacc` so `OMMA.SF.16864` accumulates directly into `2048x`-scaled `of`,
+/// unscaled once in `write_epilogue`.
 #[cube]
 #[allow(clippy::too_many_arguments)]
-fn store_v_nvfp4_rowmajor(
-    v_raw_buf: &Array<Vector<u32, Const<4>>>,
-    v_sc_buf: &Array<Vector<e4m3, Const<2>>>,
-    sv: &mut SharedMemory<Vector<e4m3, Const<16>>>,
-    u: usize,
-    stage_v: usize,
-    #[comptime] units: usize,
-    #[comptime] head_v32: usize,
-    #[comptime] head_v16: usize,
+fn softmax_nvfp4_far<N: Size>(
+    sacc: &mut Array<Vector<f32, N>>,
+    m: &mut Array<f32>,
+    l: &mut Array<f32>,
+    of: &mut Array<Vector<f32, N>>,
+    scaling0: f32,
+    scaling1: f32,
+    #[comptime] key_tiles: usize,
+    #[comptime] dim_tiles: usize,
 ) {
-    let v_tasks = comptime!(NK_QUANT * head_v32);
-    let v_rounds = comptime!(v_tasks.div_ceil(units));
-    let use_swz = comptime!(head_v16 >= 8usize && (head_v16 & 7usize) == 0usize);
+    let vc_c = 2usize;
+    let vs_c = 2usize;
     #[unroll]
-    for rd in 0..v_rounds {
-        let task = rd * units + u;
-        if task < v_tasks {
-            let j = task / head_v32;
-            let d32 = task % head_v32;
-            let raw = v_raw_buf[rd];
-            let sc = v_sc_buf[rd];
-            let q0 = unpack_nvfp4_e4m3_v16(raw[0usize], raw[1usize], sc[0usize]);
-            let q1 = unpack_nvfp4_e4m3_v16(raw[2usize], raw[3usize], sc[1usize]);
-            let swz = ((j >> 1usize) & 4usize) | (j & 3usize);
-            let d16_0 = d32 * 2usize;
-            let d16_1 = d16_0 + 1usize;
-            let col0 = if comptime!(use_swz) {
-                d16_0 ^ swz
+    for i in 0..vc_c {
+        let scale_i = if comptime!(i == 0usize) {
+            scaling0
+        } else {
+            scaling1
+        };
+        let mut raw_max = f32::new(NEG_INF);
+        #[unroll]
+        for nt in 0..key_tiles {
+            let sv = sacc[nt * vc_c + i];
+            #[unroll]
+            for e in 0..vs_c {
+                if sv[e] > raw_max {
+                    raw_max = sv[e];
+                }
+            }
+        }
+        let mut tile_max = raw_max * scale_i;
+        let x1 = plane_shuffle_xor(tile_max, 1u32);
+        if x1 > tile_max {
+            tile_max = x1;
+        }
+        let x2 = plane_shuffle_xor(tile_max, 2u32);
+        if x2 > tile_max {
+            tile_max = x2;
+        }
+        let grew = tile_max > m[i];
+        let m_new = select(grew, tile_max, m[i]);
+        let neg_m_shift = f32::new(LN_2048) - m_new;
+        let mut row_sum_scaled = f32::new(0.0f32);
+        #[unroll]
+        for nt in 0..key_tiles {
+            let mut sv = sacc[nt * vc_c + i];
+            #[unroll]
+            for e in 0..vs_c {
+                let pe = Exp::exp(sv[e] * scale_i + neg_m_shift);
+                sv[e] = pe;
+                row_sum_scaled += pe;
+            }
+            sacc[nt * vc_c + i] = sv;
+        }
+        row_sum_scaled += plane_shuffle_xor(row_sum_scaled, 1u32);
+        row_sum_scaled += plane_shuffle_xor(row_sum_scaled, 2u32);
+        let row_sum = row_sum_scaled * f32::new(P_NVFP4_INV_SCALE);
+        if grew {
+            let alpha = Exp::exp(m[i] - tile_max);
+            l[i] = l[i] * alpha + row_sum;
+            m[i] = tile_max;
+            let alpha_v = Vector::<f32, N>::cast_from(alpha);
+            #[unroll]
+            for dt in 0..dim_tiles {
+                of[dt * vc_c + i] = of[dt * vc_c + i] * alpha_v;
+            }
+        } else {
+            l[i] += row_sum;
+        }
+    }
+}
+
+/// Near / causal / boundary SageAttention3 2-level online softmax for
+/// `attend_mma_nvfp4_kernel`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn softmax_nvfp4_tile<N: Size>(
+    sacc: &mut Array<Vector<f32, N>>,
+    m: &mut Array<f32>,
+    l: &mut Array<f32>,
+    of: &mut Array<Vector<f32, N>>,
+    rel_state: &Array<Vector<bf16, N>>,
+    rel_w: &Array<Vector<bf16, N>>,
+    scaling0: f32,
+    scaling1: f32,
+    q0: u32,
+    qp: u32,
+    nq: u32,
+    q_first: u32,
+    bq: u32,
+    q_lo: u32,
+    q_hi: u32,
+    k0: u32,
+    t: u32,
+    s_hi: u32,
+    eff: u32,
+    window: u32,
+    head: usize,
+    lane: u32,
+    #[comptime] heads: usize,
+    #[comptime] rel_k_steps: usize,
+    #[comptime] rel_v2: usize,
+    #[comptime] key_tiles: usize,
+    #[comptime] dim_tiles: usize,
+    #[comptime] has_rel: bool,
+) {
+    let def = cmma::MmaDefinition::<bf16, bf16, f32>::new(16usize, 8usize, 16usize);
+    let vc_c = 2usize;
+    let vs_c = 2usize;
+
+    let nk_tile = comptime!((key_tiles * 8usize) as u32);
+    let near = if comptime!(has_rel) {
+        eff > 0u32 && q_lo < k0 + t + nk_tile + eff
+    } else {
+        bool::new(false)
+    };
+    let interior = t + nk_tile <= s_hi
+        && q_first + bq <= nq
+        && k0 + t + nk_tile <= q_lo + 1u32
+        && (window == 0u32 || q_hi < k0 + t + window);
+    let unmasked_fast = if comptime!(has_rel) {
+        interior && (!near || q_hi < k0 + t + eff)
+    } else {
+        interior
+    };
+
+    if unmasked_fast {
+        if comptime!(has_rel) {
+            if near {
+                stream_toeplitz_rel_bias(
+                    sacc,
+                    rel_state,
+                    rel_w,
+                    scaling0,
+                    scaling1,
+                    qp,
+                    nq,
+                    q0 + qp,
+                    k0 + t + comptime!((key_tiles * 8usize - 1usize) as u32),
+                    eff,
+                    head,
+                    lane,
+                    heads,
+                    rel_k_steps,
+                    rel_v2,
+                    key_tiles,
+                    false,
+                );
             } else {
-                d16_0
-            };
-            let col1 = if comptime!(use_swz) {
-                d16_1 ^ swz
+                let s0_v = Vector::<f32, N>::cast_from(scaling0);
+                let s1_v = Vector::<f32, N>::cast_from(scaling1);
+                #[unroll]
+                for nt in 0..key_tiles {
+                    sacc[nt * vc_c] = sacc[nt * vc_c] * s0_v;
+                    sacc[nt * vc_c + 1usize] = sacc[nt * vc_c + 1usize] * s1_v;
+                }
+            }
+            #[unroll]
+            for i in 0..vc_c {
+                let mut tile_max = f32::new(NEG_INF);
+                #[unroll]
+                for nt in 0..key_tiles {
+                    let sv = sacc[nt * vc_c + i];
+                    #[unroll]
+                    for e in 0..vs_c {
+                        if sv[e] > tile_max {
+                            tile_max = sv[e];
+                        }
+                    }
+                }
+                let x1 = plane_shuffle_xor(tile_max, 1u32);
+                if x1 > tile_max {
+                    tile_max = x1;
+                }
+                let x2 = plane_shuffle_xor(tile_max, 2u32);
+                if x2 > tile_max {
+                    tile_max = x2;
+                }
+                let grew = tile_max > m[i];
+                let m_new = select(grew, tile_max, m[i]);
+                let m_shift = m_new - f32::new(LN_2048);
+                let mut row_sum_scaled = f32::new(0.0f32);
+                #[unroll]
+                for nt in 0..key_tiles {
+                    let mut sv = sacc[nt * vc_c + i];
+                    #[unroll]
+                    for e in 0..vs_c {
+                        let pe = Exp::exp(sv[e] - m_shift);
+                        sv[e] = pe;
+                        row_sum_scaled += pe;
+                    }
+                    sacc[nt * vc_c + i] = sv;
+                }
+                row_sum_scaled += plane_shuffle_xor(row_sum_scaled, 1u32);
+                row_sum_scaled += plane_shuffle_xor(row_sum_scaled, 2u32);
+                let row_sum = row_sum_scaled * f32::new(P_NVFP4_INV_SCALE);
+                if grew {
+                    let alpha = Exp::exp(m[i] - tile_max);
+                    l[i] = l[i] * alpha + row_sum;
+                    m[i] = tile_max;
+                    let alpha_v = Vector::<f32, N>::cast_from(alpha);
+                    #[unroll]
+                    for dt in 0..dim_tiles {
+                        of[dt * vc_c + i] = of[dt * vc_c + i] * alpha_v;
+                    }
+                } else {
+                    l[i] += row_sum;
+                }
+            }
+        } else {
+            softmax_nvfp4_far(sacc, m, l, of, scaling0, scaling1, key_tiles, dim_tiles);
+        }
+    } else {
+        if comptime!(has_rel) {
+            let q_base = q0 + qp;
+            let k_base = k0 + t;
+            let k_end = k_base + comptime!((key_tiles * 8usize - 1usize) as u32);
+            let warp_near = near && q_base + 15u32 >= k_base && q_base < k_end + eff;
+            if warp_near {
+                stream_toeplitz_rel_bias(
+                    sacc,
+                    rel_state,
+                    rel_w,
+                    scaling0,
+                    scaling1,
+                    qp,
+                    nq,
+                    q_base,
+                    k_end,
+                    eff,
+                    head,
+                    lane,
+                    heads,
+                    rel_k_steps,
+                    rel_v2,
+                    key_tiles,
+                    true,
+                );
             } else {
-                d16_1
+                let s0_v = Vector::<f32, N>::cast_from(scaling0);
+                let s1_v = Vector::<f32, N>::cast_from(scaling1);
+                #[unroll]
+                for nt in 0..key_tiles {
+                    sacc[nt * vc_c] = sacc[nt * vc_c] * s0_v;
+                    sacc[nt * vc_c + 1usize] = sacc[nt * vc_c + 1usize] * s1_v;
+                }
+            }
+        }
+        #[unroll]
+        for i in 0..vc_c {
+            let scale_i = if comptime!(i == 0usize) {
+                scaling0
+            } else {
+                scaling1
             };
-            let row_base = stage_v + j * head_v16;
-            sv[row_base + col0] = q0;
-            sv[row_base + col1] = q1;
+            let (row, col) = def.position_of_nth(lane, (i * vs_c) as u32, MatrixIdent::Accumulator);
+            let qrow = qp + row;
+            let q_abs = q0 + qrow;
+            let mut tile_max = f32::new(NEG_INF);
+            #[unroll]
+            for nt in 0..key_tiles {
+                let mut sv = sacc[nt * vc_c + i];
+                #[unroll]
+                for e in 0..vs_c {
+                    let key = t + (nt * 8usize + e) as u32 + col;
+                    let key_abs = k0 + key;
+                    let mut vis = key < s_hi && qrow < nq && key_abs <= q_abs;
+                    if window > 0u32 && vis && q_abs - key_abs >= window {
+                        vis = false;
+                    }
+                    let mut s = if comptime!(has_rel) {
+                        sv[e]
+                    } else {
+                        sv[e] * scale_i
+                    };
+                    if !vis {
+                        s = f32::new(NEG_INF);
+                    }
+                    sv[e] = s;
+                    if s > tile_max {
+                        tile_max = s;
+                    }
+                }
+                sacc[nt * vc_c + i] = sv;
+            }
+            let x1 = plane_shuffle_xor(tile_max, 1u32);
+            if x1 > tile_max {
+                tile_max = x1;
+            }
+            let x2 = plane_shuffle_xor(tile_max, 2u32);
+            if x2 > tile_max {
+                tile_max = x2;
+            }
+            let has_valid = tile_max > f32::new(NEG_INF);
+            let grew = tile_max > m[i];
+            let m_new = select(grew, tile_max, m[i]);
+            let m_shift = m_new - f32::new(LN_2048);
+            let mut row_sum_scaled = f32::new(0.0f32);
+            #[unroll]
+            for nt in 0..key_tiles {
+                let mut sv = sacc[nt * vc_c + i];
+                #[unroll]
+                for e in 0..vs_c {
+                    let mut pe = f32::new(0.0f32);
+                    if sv[e] > f32::new(NEG_INF) {
+                        pe = Exp::exp(sv[e] - m_shift);
+                    }
+                    sv[e] = pe;
+                    row_sum_scaled += pe;
+                }
+                sacc[nt * vc_c + i] = sv;
+            }
+            row_sum_scaled += plane_shuffle_xor(row_sum_scaled, 1u32);
+            row_sum_scaled += plane_shuffle_xor(row_sum_scaled, 2u32);
+            let row_sum = row_sum_scaled * f32::new(P_NVFP4_INV_SCALE);
+            if grew {
+                let alpha = Exp::exp(m[i] - tile_max);
+                l[i] = l[i] * alpha + row_sum;
+                m[i] = tile_max;
+                let alpha_v = Vector::<f32, N>::cast_from(alpha);
+                #[unroll]
+                for dt in 0..dim_tiles {
+                    of[dt * vc_c + i] = of[dt * vc_c + i] * alpha_v;
+                }
+            } else if has_valid {
+                l[i] += row_sum;
+            }
+        }
+    }
+}
+
+/// Native Blackwell NVFP4 `O += P_scaled @ V` over 64 keys using
+/// `OMMA.SF.16864` directly on pre-transposed `V^T` in SMEM (`sv`, `sv_sc`).
+///
+/// Quantizes `sacc` (`P_scaled` in `[0, 2048]`) per 16-key sub-block into
+/// `e2m1x2` + `e4m3` in registers, reorders the 4 bytes per lane into linear
+/// `m16n8k64` `A`-fragment order via a 2-step warp-XOR 4x4 byte transpose
+/// (zero SMEM), loads `V^T` via non-transposed `ldmatrix.m8n8.x4`, and
+/// accumulates 16 `OMMA.SF.16864` instructions (`head_dim = 128`) directly
+/// into `2048x`-scaled `of`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn pv_nvfp4_mma<N: Size>(
+    sacc: &Array<Vector<f32, N>>,
+    sv: &SharedMemory<Vector<e2m1x2, Const<16>>>,
+    sv_sc: &SharedMemory<Vector<e4m3, Const<4>>>,
+    of: &mut Array<Vector<f32, N>>,
+    stage_v: usize,
+    stage_vsc: usize,
+    v_lane: usize,
+    sib: usize,
+    lane: u32,
+    #[comptime] stride_v16: usize,
+    #[comptime] dim_tile_pairs: usize,
+) {
+    let def_fp4 = cmma::MmaDefinition::<e2m1x2, e2m1x2, f32>::new_scaled::<e4m3>(
+        16usize, 8usize, 64usize, 4usize,
+    );
+    let size!(NS) = def_fp4.scales_vector_size();
+    let vc_c = 2usize;
+
+    let mut p_a = Array::<Vector<e2m1x2, Const<4>>>::new(4usize);
+    let mut pa_sc = Vector::<e4m3, NS>::empty();
+    let odd_lane = (lane & 1u32) != 0u32;
+    let hi_half = (lane & 2u32) != 0u32;
+    let inv6 = f32::new(1.0f32 / 6.0f32);
+
+    #[unroll]
+    for i in 0..2usize {
+        #[unroll]
+        for half in 0..2usize {
+            let nt0 = half * 4usize;
+            let v0 = sacc[nt0 * vc_c + i];
+            let v1 = sacc[(nt0 + 1usize) * vc_c + i];
+            let m4_0 = max(max(v0[0usize], v0[1usize]), max(v1[0usize], v1[1usize]));
+            let mut m16_0 = max(m4_0, plane_shuffle_xor(m4_0, 1u32));
+            m16_0 = max(m16_0, plane_shuffle_xor(m16_0, 2u32));
+            let se0 = e4m3::cast_from(m16_0 * inv6);
+            let sf0 = f32::cast_from(se0);
+            let inv0 = select(sf0 > 0.0f32, f32::new(1.0f32) / sf0, f32::new(0.0f32));
+
+            let v2 = sacc[(nt0 + 2usize) * vc_c + i];
+            let v3 = sacc[(nt0 + 3usize) * vc_c + i];
+            let m4_1 = max(max(v2[0usize], v2[1usize]), max(v3[0usize], v3[1usize]));
+            let mut m16_1 = max(m4_1, plane_shuffle_xor(m4_1, 1u32));
+            m16_1 = max(m16_1, plane_shuffle_xor(m16_1, 2u32));
+            let se1 = e4m3::cast_from(m16_1 * inv6);
+            let sf1 = f32::cast_from(se1);
+            let inv1 = select(sf1 > 0.0f32, f32::new(1.0f32) / sf1, f32::new(0.0f32));
+
+            let mut v8 = Vector::<f32, Const<8>>::empty();
+            v8[0usize] = v0[0usize] * inv0;
+            v8[1usize] = v0[1usize] * inv0;
+            v8[2usize] = v1[0usize] * inv0;
+            v8[3usize] = v1[1usize] * inv0;
+            v8[4usize] = v2[0usize] * inv1;
+            v8[5usize] = v2[1usize] * inv1;
+            v8[6usize] = v3[0usize] * inv1;
+            v8[7usize] = v3[1usize] * inv1;
+
+            let q8 = Vector::<e2m1x2, Const<4>>::cast_from(v8);
+            let w = u32::reinterpret(q8);
+            let p1 = plane_shuffle_xor(w, 1u32);
+            let t = select(
+                odd_lane,
+                ((p1 >> 8u32) & 0x00FF_00FFu32) | (w & 0xFF00_FF00u32),
+                (w & 0x00FF_00FFu32) | ((p1 & 0x00FF_00FFu32) << 8u32),
+            );
+            let p2 = plane_shuffle_xor(t, 2u32);
+            let out = select(
+                hi_half,
+                (p2 >> 16u32) | (t & 0xFFFF_0000u32),
+                (t & 0x0000_FFFFu32) | ((p2 & 0x0000_FFFFu32) << 16u32),
+            );
+            p_a[half * 2usize + i] = Vector::<e2m1x2, Const<4>>::reinterpret(out);
+
+            if (lane & 1u32) == comptime!(i as u32) {
+                pa_sc[half * 2usize] = se0;
+                pa_sc[half * 2usize + 1usize] = se1;
+            }
+        }
+    }
+
+    #[unroll]
+    for dt2 in 0..dim_tile_pairs {
+        let at = stage_v + dt2 * comptime!(16 * stride_v16) + v_lane;
+        let quad = def_fp4.load_matrix::<_, Const<4>>(
+            &sv.slice(at, at + 1usize),
+            MatrixIdent::B,
+            4usize,
+            false,
+        );
+        #[unroll]
+        for h in 0..2usize {
+            let dt = dt2 * 2usize + h;
+            let mut b = Array::<Vector<e2m1x2, Const<4>>>::new(2usize);
+            b[0usize] = quad[h * 2usize];
+            b[1usize] = quad[h * 2usize + 1usize];
+            let sb_raw = sv_sc[stage_vsc + dt * 8usize + sib];
+            let mut sb = Vector::<e4m3, NS>::empty();
+            #[unroll]
+            for s_i in 0..4usize {
+                sb[s_i] = sb_raw[s_i];
+            }
+            let mut c = Array::<Vector<f32, N>>::new(vc_c);
+            c[0usize] = of[dt * vc_c];
+            c[1usize] = of[dt * vc_c + 1usize];
+            let d = def_fp4.execute_scaled(&p_a, &b, &c, pa_sc, sb);
+            of[dt * vc_c] = d[0usize];
+            of[dt * vc_c + 1usize] = d[1usize];
         }
     }
 }
@@ -1434,7 +1858,7 @@ fn attend_mma_kernel<N: Size, G: Float>(
         if (rr as u32) < n_runs {
             let k0 = *k0s.index(rr);
             let khi = *khis.index(rr);
-            let (s_lo, s_hi) = run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp, NK);
+            let (s_lo, s_hi) = run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp, NK, false);
             if s_lo < s_hi {
                 any_work = true;
             }
@@ -1516,7 +1940,8 @@ fn attend_mma_kernel<N: Size, G: Float>(
                         khi = *khis.index(rr);
                     }
                 }
-                let (s_lo, s_hi) = run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp, NK);
+                let (s_lo, s_hi) =
+                    run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp, NK, false);
                 if s_lo < s_hi {
                     let first_stage = (bphase & 1u32) as usize;
                     copy_tile_kv_async(
@@ -1993,7 +2418,8 @@ fn attend_mma_fp8_kernel<N: Size, G: Float>(
         if (rr as u32) < n_runs {
             let k0 = *k0s.index(rr);
             let khi = *khis.index(rr);
-            let (s_lo, s_hi) = run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp, NK_QUANT);
+            let (s_lo, s_hi) =
+                run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp, NK_QUANT, false);
             if s_lo < s_hi {
                 any_work = true;
             }
@@ -2119,7 +2545,7 @@ fn attend_mma_fp8_kernel<N: Size, G: Float>(
                     }
                 }
                 let (s_lo, s_hi) =
-                    run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp, NK_QUANT);
+                    run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp, NK_QUANT, false);
                 if s_lo < s_hi {
                     let first_stage = (bphase & 1u32) as usize;
                     copy_tile_kv_fp8_async(
@@ -2392,17 +2818,22 @@ fn attend_mma_fp8_kernel<N: Size, G: Float>(
 ///   into `mma.sync.aligned.kind::mxf4nvf4.block_scale` `m16n8k64` (`QK^T`,
 ///   502 TFLOP/s peak on GB10) with zero `reinterpret`s.
 /// - `V` codes (`LDG.128`) + scales (`LDG.16`) are prefetched behind the
-///   current tile's MMA, hardware-unpacked (`cvt.rn.f16x2.e2m1x2` -> `HMUL2` ->
-///   `F2FP.E4M3`) into XOR-swizzled row-major `sv` (`2x STS.128`), and
-///   multiplied by `P * 256` via FP8 `m16n8k32` + `LDSM.8.MT1616.2` (`PV`).
-#[cube(launch_unchecked, fast_math = FastMath::ReducedPrecision | FastMath::NotNaN | FastMath::NotInf)]
+/// Native Blackwell NVFP4 (`OMMA.SF.16864`) prefill kernel consuming
+/// token-major NVFP4 `K` and token-block-16 pre-transposed NVFP4 `V^T`
+/// (`KvElem::Nvfp4Vt`). Both `Q K^T` and SageAttention3 2-level `P V` execute
+/// natively on `OMMA.SF.16864` with zero `V` dequantization and full 2-stage
+/// async `LDGSTS` double buffering.
+#[cube(
+    launch_unchecked,
+    fast_math = FastMath::ReducedPrecision | FastMath::AllowReciprocal | FastMath::UnsignedZero | FastMath::NotNaN | FastMath::NotInf
+)]
 #[allow(clippy::too_many_arguments)]
 fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
     q: &Array<Vector<bf16, N>>,
     ks: &Sequence<Array<Vector<e2m1x2, Const<16>>>>,
     ks_sc: &Sequence<Array<Vector<e4m3, Const<4>>>>,
-    vs: &Sequence<Array<Vector<u32, Const<4>>>>,
-    vs_sc: &Sequence<Array<Vector<e4m3, Const<2>>>>,
+    vs: &Sequence<Array<Vector<e2m1x2, Const<16>>>>,
+    vs_sc: &Sequence<Array<Vector<e4m3, Const<4>>>>,
     k0s: &Sequence<u32>,
     khis: &Sequence<u32>,
     rel_state: &Array<Vector<bf16, N>>,
@@ -2441,8 +2872,9 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
     let tile_k16 = comptime!(NK_QUANT * stride_k16);
     let head_sc4 = comptime!(head_dim / 64usize);
     let tile_ksc = comptime!(NK_QUANT * head_sc4);
-    let head_v16 = comptime!(head_dim / 16usize);
-    let tile_v16 = comptime!(NK_QUANT * head_v16);
+    let stride_v16 = comptime!(3usize);
+    let tile_v16 = comptime!(head_dim * stride_v16);
+    let tile_vsc = comptime!(head_dim);
     let mut sk = SharedMemory::<Vector<e2m1x2, Const<16>>>::new_aligned(
         comptime!(STAGES * NK_QUANT * stride_k16),
         16usize,
@@ -2451,8 +2883,12 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
         comptime!(STAGES * NK_QUANT * head_sc4),
         16usize,
     );
-    let mut sv = SharedMemory::<Vector<e4m3, Const<16>>>::new_aligned(
-        comptime!(STAGES * NK_QUANT * head_v16),
+    let mut sv = SharedMemory::<Vector<e2m1x2, Const<16>>>::new_aligned(
+        comptime!(STAGES * head_dim * stride_v16),
+        16usize,
+    );
+    let mut sv_sc = SharedMemory::<Vector<e4m3, Const<4>>>::new_aligned(
+        comptime!(STAGES * head_dim),
         16usize,
     );
 
@@ -2474,14 +2910,11 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
     let head_pairs = comptime!(head_dim / 2);
     let kv_row_k16 = comptime!(kv_heads * head_dim / 32);
     let kv_row_sc4 = comptime!(kv_heads * head_dim / 64);
-    let head_v32 = comptime!(head_dim / 32);
-    let kv_row_v32 = comptime!(kv_heads * head_dim / 32);
     let k_steps = comptime!(head_dim / 64);
     let dim_tiles = comptime!(head_dim / 8);
     let dim_tile_pairs = comptime!(dim_tiles / 2);
     let key_tiles = comptime!(NK_QUANT / 8);
     let key_tile_pairs = comptime!(key_tiles / 2);
-    let key_halves = comptime!(NK_QUANT / 32);
     let rel_k_steps = comptime!(d_rel_pad / 16);
     let rel_v2 = comptime!(d_rel_pad / 2);
 
@@ -2501,7 +2934,8 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
         if (rr as u32) < n_runs {
             let k0 = *k0s.index(rr);
             let khi = *khis.index(rr);
-            let (s_lo, s_hi) = run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp, NK_QUANT);
+            let (s_lo, s_hi) =
+                run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp, NK_QUANT, true);
             if s_lo < s_hi {
                 any_work = true;
             }
@@ -2558,7 +2992,7 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
                 row_amax = max(row_amax, plane_shuffle_xor(row_amax, 2u32));
                 let row_scale = select(
                     row_amax > 0.0f32,
-                    row_amax / f32::new(24.0f32),
+                    row_amax * f32::new(1.0f32 / 24.0f32),
                     f32::new(1.0f32),
                 );
                 let inv_row = select(
@@ -2569,7 +3003,7 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
                 #[unroll]
                 for kk in 0..k_steps {
                     let sf0 = min(
-                        blk_amax[kk * 2usize] * inv_row / f32::new(6.0f32),
+                        blk_amax[kk * 2usize] * inv_row * f32::new(1.0f32 / 6.0f32),
                         f32::new(448.0f32),
                     );
                     let se0 = e4m3::cast_from(sf0);
@@ -2580,7 +3014,7 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
                     );
 
                     let sf1 = min(
-                        blk_amax[kk * 2usize + 1usize] * inv_row / f32::new(6.0f32),
+                        blk_amax[kk * 2usize + 1usize] * inv_row * f32::new(1.0f32 / 6.0f32),
                         f32::new(448.0f32),
                     );
                     let se1 = e4m3::cast_from(sf1);
@@ -2610,11 +3044,10 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
             }
         }
 
-        // --- running softmax state (of scaled by P_FP8_SCALE internally) -----
+        // --- running softmax state (`of` held 2048x-scaled, unscaled in epilogue) ---
         let mut m = Array::<f32>::new(vc_c);
         let mut l = Array::<f32>::new(vc_c);
         let mut of = Array::<Vector<f32, N>>::new(comptime!(dim_tiles * vc_c));
-        let p_scale_v = Vector::<f32, N>::cast_from(f32::new(P_FP8_SCALE));
         #[unroll]
         for i in 0..vc_c {
             let (row, col) =
@@ -2635,7 +3068,8 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
                 let mut ov = Vector::<f32, N>::cast_from(0.0f32);
                 if resume {
                     let base = cell * comptime!(head_dim as u32);
-                    ov = po[((base + (dt * 8usize) as u32 + col) / 2u32) as usize] * p_scale_v;
+                    ov = po[((base + (dt * 8usize) as u32 + col) / 2u32) as usize]
+                        * Vector::<f32, N>::cast_from(2048.0f32);
                 }
                 of[dt * vc_c + i] = ov;
             }
@@ -2644,18 +3078,9 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
 
         let k_lane = ((lane as usize / 16usize) * 8usize + (lane as usize % 8usize)) * stride_k16
             + ((lane as usize / 8usize) & 1usize);
+        let v_lane = ((lane as usize / 16usize) * 8usize + (lane as usize % 8usize)) * stride_v16
+            + ((lane as usize / 8usize) & 1usize);
         let sib = def_fp4.scales_index(lane, MatrixIdent::B) as usize;
-
-        let v_h16 = (lane as usize >> 4usize) & 1usize;
-        let v_q4 = (lane as usize >> 2usize) & 3usize;
-        let v_e = lane as usize & 3usize;
-        let v_row =
-            v_h16 * 16usize + ((v_e >> 1usize) << 3usize) + (v_q4 << 1usize) + (v_e & 1usize);
-        let v_swz = ((v_row >> 1usize) & 4usize) | (v_row & 3usize);
-
-        let v_rounds = comptime!((NK_QUANT * head_v32).div_ceil(units));
-        let mut v_raw_buf = Array::<Vector<u32, Const<4>>>::new(v_rounds);
-        let mut v_sc_buf = Array::<Vector<e4m3, Const<2>>>::new(v_rounds);
         let mut bphase = 0u32;
 
         if any_work {
@@ -2671,7 +3096,7 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
                     }
                 }
                 let (s_lo, s_hi) =
-                    run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp, NK_QUANT);
+                    run_split_bounds(q_lo, q_hi, k0, khi, window, splits, sp, NK_QUANT, true);
                 if s_lo < s_hi {
                     let first_stage = (bphase & 1u32) as usize;
                     copy_tile_k_nvfp4_async(
@@ -2693,29 +3118,21 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
                         kv_row_sc4,
                         head_sc4,
                     );
-                    prefetch_v_nvfp4(
+                    copy_tile_vt_nvfp4_async(
                         vs,
                         vs_sc,
+                        &mut sv,
+                        &mut sv_sc,
                         r,
                         s_lo,
-                        s_hi,
                         kvh,
                         u,
-                        &mut v_raw_buf,
-                        &mut v_sc_buf,
-                        units,
-                        kv_row_v32,
-                        head_v32,
-                    );
-                    store_v_nvfp4_rowmajor(
-                        &v_raw_buf,
-                        &v_sc_buf,
-                        &mut sv,
-                        u,
                         first_stage * tile_v16,
+                        first_stage * tile_vsc,
                         units,
-                        head_v32,
-                        head_v16,
+                        kv_heads,
+                        head_dim,
+                        stride_v16,
                     );
                     barrier.commit_copy_async();
                     barrier.arrive();
@@ -2730,6 +3147,7 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
                         let stage_k = stage * tile_k16;
                         let stage_ksc = stage * tile_ksc;
                         let stage_v = stage * tile_v16;
+                        let stage_vsc = stage * tile_vsc;
                         barrier.wait_parity(bphase & 1u32);
                         bphase += 1u32;
 
@@ -2754,19 +3172,21 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
                                 kv_row_sc4,
                                 head_sc4,
                             );
-                            prefetch_v_nvfp4(
+                            copy_tile_vt_nvfp4_async(
                                 vs,
                                 vs_sc,
+                                &mut sv,
+                                &mut sv_sc,
                                 r,
                                 next,
-                                s_hi,
                                 kvh,
                                 u,
-                                &mut v_raw_buf,
-                                &mut v_sc_buf,
+                                next_stage * tile_v16,
+                                next_stage * tile_vsc,
                                 units,
-                                kv_row_v32,
-                                head_v32,
+                                kv_heads,
+                                head_dim,
+                                stride_v16,
                             );
                         }
                         barrier.commit_copy_async();
@@ -2823,33 +3243,22 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
                             }
                         }
 
-                        if next < s_hi {
-                            store_v_nvfp4_rowmajor(
-                                &v_raw_buf,
-                                &v_sc_buf,
-                                &mut sv,
-                                u,
-                                next_stage * tile_v16,
-                                units,
-                                head_v32,
-                                head_v16,
-                            );
-                        }
-
-                        softmax_quant_far(
+                        softmax_nvfp4_far(
                             &mut sacc, &mut m, &mut l, &mut of, scaling0, scaling1, key_tiles,
                             dim_tiles,
                         );
 
-                        pv_fp8_mma(
+                        pv_nvfp4_mma(
                             &sacc,
                             &sv,
+                            &sv_sc,
                             &mut of,
                             stage_v,
-                            v_row,
-                            v_swz,
-                            head_v16,
-                            key_halves,
+                            stage_vsc,
+                            v_lane,
+                            sib,
+                            lane,
+                            stride_v16,
                             dim_tile_pairs,
                         );
                         barrier.arrive();
@@ -2863,6 +3272,7 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
                         let stage_k = stage * tile_k16;
                         let stage_ksc = stage * tile_ksc;
                         let stage_v = stage * tile_v16;
+                        let stage_vsc = stage * tile_vsc;
                         barrier.wait_parity(bphase & 1u32);
                         bphase += 1u32;
 
@@ -2887,19 +3297,21 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
                                 kv_row_sc4,
                                 head_sc4,
                             );
-                            prefetch_v_nvfp4(
+                            copy_tile_vt_nvfp4_async(
                                 vs,
                                 vs_sc,
+                                &mut sv,
+                                &mut sv_sc,
                                 r,
                                 next,
-                                s_hi,
                                 kvh,
                                 u,
-                                &mut v_raw_buf,
-                                &mut v_sc_buf,
+                                next_stage * tile_v16,
+                                next_stage * tile_vsc,
                                 units,
-                                kv_row_v32,
-                                head_v32,
+                                kv_heads,
+                                head_dim,
+                                stride_v16,
                             );
                         }
                         barrier.commit_copy_async();
@@ -2957,8 +3369,8 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
                             }
                         }
 
-                        // --- bias, masks and online softmax ------------------
-                        softmax_quant_tile(
+                        // --- bias, masks and Sage3 2-level online softmax ----
+                        softmax_nvfp4_tile(
                             &mut sacc,
                             &mut m,
                             &mut l,
@@ -2989,31 +3401,20 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
                             has_rel,
                         );
 
-                        // --- O += P V via FP8 m16n8k32 + LDSM.8.MT1616.2 -----
-                        pv_fp8_mma(
+                        // --- O += P_scaled @ V directly via OMMA.SF.16864 ----
+                        pv_nvfp4_mma(
                             &sacc,
                             &sv,
+                            &sv_sc,
                             &mut of,
                             stage_v,
-                            v_row,
-                            v_swz,
-                            head_v16,
-                            key_halves,
+                            stage_vsc,
+                            v_lane,
+                            sib,
+                            lane,
+                            stride_v16,
                             dim_tile_pairs,
                         );
-
-                        if next < s_hi {
-                            store_v_nvfp4_rowmajor(
-                                &v_raw_buf,
-                                &v_sc_buf,
-                                &mut sv,
-                                u,
-                                next_stage * tile_v16,
-                                units,
-                                head_v32,
-                                head_v16,
-                            );
-                        }
                         barrier.arrive();
 
                         t = next;
@@ -3034,7 +3435,7 @@ fn attend_mma_nvfp4_kernel<N: Size, G: Float>(
             po,
             po_bf16,
             pml,
-            f32::new(P_FP8_INV_SCALE),
+            f32::new(P_NVFP4_INV_SCALE),
             nq,
             qp,
             sp,
@@ -3440,17 +3841,19 @@ fn attend_mma_launch_inner<R: Runtime, G: Float + CubeElement>(
     let dim = CubeDim::new_1d((heads / kv_heads * QB) as u32 * PLANE);
     let count = CubeCount::Static(q_tiles as u32, kv_heads as u32, slots as u32);
 
-    let packed = kv == KvElem::Nvfp4;
+    let packed = matches!(kv, KvElem::Nvfp4 | KvElem::Nvfp4Vt);
     if kv == KvElem::Fp8E4m3 {
         assert!(
             head_dim.is_multiple_of(32),
             "FP8 attend_mma requires head_dim % 32 == 0, got {head_dim}"
         );
-    } else if kv == KvElem::Nvfp4 {
+    } else if kv == KvElem::Nvfp4Vt {
         assert!(
             head_dim.is_multiple_of(64),
-            "NVFP4 attend_mma requires head_dim % 64 == 0, got {head_dim}"
+            "NVFP4 V^T attend_mma requires head_dim % 64 == 0, got {head_dim}"
         );
+    } else if kv == KvElem::Nvfp4 {
+        panic!("attend_mma requires KvElem::Nvfp4Vt (token-block-16 V^T) for NVFP4 KV");
     }
     for (b, batch) in batches.iter().enumerate() {
         let n_runs = batch.len();
@@ -3572,13 +3975,18 @@ fn attend_mma_launch_inner<R: Runtime, G: Float + CubeElement>(
                     )
                 };
             }
-            KvElem::Nvfp4 => {
+            KvElem::Nvfp4Vt => {
                 let mut ks_fp4 = SequenceArg::new();
                 let mut ks_sc = SequenceArg::new();
                 let mut vs_fp4 = SequenceArg::new();
                 let mut vs_sc = SequenceArg::new();
                 for idx in 0..cap {
                     let run = if idx < n_runs { batch[idx] } else { batch[0] };
+                    assert!(
+                        run.rows.is_multiple_of(64),
+                        "attend_mma Nvfp4Vt requires run.rows ({}) divisible by 64",
+                        run.rows
+                    );
                     let kv_elems = run.rows * kv_heads * head_dim;
                     unsafe {
                         ks_fp4.push(ArrayArg::from_raw_parts(run.k.clone(), kv_elems / 32));
@@ -3589,7 +3997,7 @@ fn attend_mma_launch_inner<R: Runtime, G: Float + CubeElement>(
                         vs_fp4.push(ArrayArg::from_raw_parts(run.v.clone(), kv_elems / 32));
                         vs_sc.push(ArrayArg::from_raw_parts(
                             run.v_scales.unwrap().clone(),
-                            kv_elems / 32,
+                            kv_elems / 64,
                         ));
                     }
                 }
@@ -3632,6 +4040,9 @@ fn attend_mma_launch_inner<R: Runtime, G: Float + CubeElement>(
                         eff > 0,
                     )
                 };
+            }
+            KvElem::Nvfp4 => {
+                panic!("attend_mma requires KvElem::Nvfp4Vt (token-block-16 V^T) for NVFP4 KV")
             }
             KvElem::F32 => panic!("attend_mma does not accept F32 KV"),
         }
@@ -3969,7 +4380,7 @@ mod tests {
                         &client,
                         &qh,
                         &runs,
-                        KvElem::Nvfp4,
+                        KvElem::Nvfp4Vt,
                         &rsh,
                         &rwh,
                         eff,
@@ -3992,7 +4403,7 @@ mod tests {
                         &client,
                         &qh,
                         &runs,
-                        KvElem::Nvfp4,
+                        KvElem::Nvfp4Vt,
                         &rsh,
                         &rwh,
                         eff,

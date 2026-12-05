@@ -608,6 +608,7 @@ fn flash_kernel<KV: Scalar + Cast>(
     #[comptime] head_dim: u32,
     #[comptime] rows: u32,
     #[comptime] packed: bool,
+    #[comptime] vt_layout: bool,
     #[comptime] gapped: bool,
     #[comptime] pair: bool,
 ) {
@@ -847,33 +848,57 @@ fn flash_kernel<KV: Scalar + Cast>(
         // of the sixteen-value NVFP4 group, hence a block cannot straddle
         // either a head or a key row.
         if comptime![packed] {
-            let blocks = comptime!(PLANE * head_dim / 16);
-            let mut block = u;
-            while block < blocks {
-                let first = block * 16;
-                let j = first / head_dim;
-                let d0 = first % head_dim;
-                let vkey = t + j;
-
-                let mut word0 = u32::new(0);
-                let mut word1 = u32::new(0);
-                let mut scale = f32::new(0.0);
-                if vkey < s_hi {
-                    let idx = vkey * kv_row + kvh * head_dim + d0;
-                    word0 = vc[(idx / 8) as usize];
-                    word1 = vc[(idx / 8 + 1) as usize];
-                    scale = f32::cast_from(vs[(idx / 16) as usize]);
-                }
-
-                #[unroll]
-                for e in 0u32..16u32 {
-                    let mut code = (word0 >> (e * 4u32)) & 15u32;
-                    if e >= 8u32 {
-                        code = (word1 >> ((e - 8u32) * 4u32)) & 15u32;
+            if comptime![vt_layout] {
+                let mut vi = u;
+                while vi < PLANE * head_dim {
+                    let j = vi / head_dim;
+                    let d = vi % head_dim;
+                    let vkey = t + j;
+                    let mut val = f32::new(0.0);
+                    if vkey < s_hi {
+                        let t64 = vkey / 64u32;
+                        let r64 = vkey & 63u32;
+                        let sub = r64 / 16u32;
+                        let w = r64 / 8u32;
+                        let nib = r64 & 7u32;
+                        let vt_idx = t64 * kv_row + kvh * head_dim + d;
+                        let word = vc[(vt_idx * 8u32 + w) as usize];
+                        let code = (word >> (nib * 4u32)) & 15u32;
+                        let scale = f32::cast_from(vs[(vt_idx * 4u32 + sub) as usize]);
+                        val = e2m1_bits(code) * scale;
                     }
-                    sk[(j * skw + d0 + e) as usize] = e2m1_bits(code) * scale;
+                    sk[(j * skw + d) as usize] = val;
+                    vi += UNITS;
                 }
-                block += UNITS;
+            } else {
+                let blocks = comptime!(PLANE * head_dim / 16);
+                let mut block = u;
+                while block < blocks {
+                    let first = block * 16;
+                    let j = first / head_dim;
+                    let d0 = first % head_dim;
+                    let vkey = t + j;
+
+                    let mut word0 = u32::new(0);
+                    let mut word1 = u32::new(0);
+                    let mut scale = f32::new(0.0);
+                    if vkey < s_hi {
+                        let idx = vkey * kv_row + kvh * head_dim + d0;
+                        word0 = vc[(idx / 8) as usize];
+                        word1 = vc[(idx / 8 + 1) as usize];
+                        scale = f32::cast_from(vs[(idx / 16) as usize]);
+                    }
+
+                    #[unroll]
+                    for e in 0u32..16u32 {
+                        let mut code = (word0 >> (e * 4u32)) & 15u32;
+                        if e >= 8u32 {
+                            code = (word1 >> ((e - 8u32) * 4u32)) & 15u32;
+                        }
+                        sk[(j * skw + d0 + e) as usize] = e2m1_bits(code) * scale;
+                    }
+                    block += UNITS;
+                }
             }
             // Every plane consumes every staged row below.  This barrier is
             // absent from the dense instantiation because `packed` is comptime.
@@ -1338,11 +1363,16 @@ fn decode_bf16_applies(
     head_dim: usize,
     num_hw: usize,
 ) -> bool {
-    if !matches!(kv, KvElem::Bf16 | KvElem::Fp8E4m3 | KvElem::Nvfp4)
-        || gapped
+    if !matches!(
+        kv,
+        KvElem::Bf16 | KvElem::Fp8E4m3 | KvElem::Nvfp4 | KvElem::Nvfp4Vt
+    ) || gapped
         || nq == 0
         || nq > DECODE_BF16_MAX_NQ
     {
+        return false;
+    }
+    if kv == KvElem::Nvfp4Vt && head_dim != DECODE_BF16_CHUNK {
         return false;
     }
     if heads == 0 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
@@ -1654,6 +1684,645 @@ fn flash_decode_bf16_kernel<KV: Scalar + Cast>(
     }
 }
 
+// =============================================================================
+// Native Blackwell SageAttention3 NVFP4 V^T decode (`OMMA.SF.16864` for both
+// 2-stage K@Q^T and 2-level-P V^T@P^T; 64 registers, 0 spills on sm_121a)
+// =============================================================================
+
+const DECODE_SAGE3_WARPS: usize = 4;
+
+fn device_supports_nvfp4_mma<R: Runtime>(client: &ComputeClient<R>) -> bool {
+    let scaled = cubecl::features::ScaledMmaConfig {
+        a_type: e2m1x2::as_type_native_unchecked().storage_type(),
+        b_type: e2m1x2::as_type_native_unchecked().storage_type(),
+        cd_type: f32::as_type_native_unchecked().storage_type(),
+        scales_type: e4m3::as_type_native_unchecked().storage_type(),
+        m: 16,
+        n: 8,
+        k: 64,
+        scales_factor: 4,
+    };
+    client
+        .properties()
+        .features
+        .matmul
+        .scaled_mma
+        .contains(&scaled)
+}
+
+/// Quantize `groups` (<= 4) unscaled query heads into the `B` operand of
+/// `m16n8k64` (`K @ Q^T`, `N = 8`): columns `0..groups` hold `Q_hi` and
+/// columns `groups..2*groups` hold the `16x`-amplified Stage-2 residual
+/// `Q_lo = (Q - dequant(Q_hi)) * 16` in the same two MMA instructions.
+#[cube]
+fn quantize_q_to_nvfp4_2stage_b(
+    q: &Array<Vector<f32, Const<8>>>,
+    q_base: usize,
+    lane: u32,
+    qb: &mut Array<Vector<e2m1x2, Const<4>>>,
+    qsb: &mut Array<u32>,
+    #[comptime] groups: usize,
+) {
+    let g = lane as usize / 4usize;
+    let t = lane % 4u32;
+    let is_hi = g < groups;
+    let is_lo = g >= groups && g < comptime!(groups * 2);
+    let active = is_hi || is_lo;
+    let head_g = if is_lo { g - groups } else { g };
+    let parity = (t / 2u32) as usize;
+
+    let mut blk_se = Array::<e4m3>::new(4usize);
+    #[unroll]
+    for j in 0..4usize {
+        let mut x = Vector::<f32, Const<8>>::new(0.0f32);
+        if active {
+            let off = q_base + head_g * 16usize + j * 4usize + t as usize;
+            x = q[off];
+        }
+        let a = x.abs();
+        let part1 = max(
+            max(max(a[0usize], a[1usize]), max(a[2usize], a[3usize])),
+            max(max(a[4usize], a[5usize]), max(a[6usize], a[7usize])),
+        );
+        let bmax1 = max(part1, plane_shuffle_xor(part1, 1u32));
+        let se1 = e4m3::cast_from(min(bmax1 * f32::new(1.0f32 / 6.0f32), f32::new(448.0f32)));
+        let s1 = f32::cast_from(se1);
+        let mut r1 = f32::new(0.0f32);
+        if s1 > 0.0f32 {
+            r1 = 1.0f32 / s1;
+        }
+        let code1 = Vector::<e2m1x2, Const<4>>::cast_from(x * Vector::<f32, Const<8>>::new(r1));
+
+        // 16x exact power-of-two gain keeps small residuals in normal e4m3 range.
+        let deq1 =
+            unpack_nvfp4_raw_vec8(u32::reinterpret(code1)) * Vector::<f32, Const<8>>::new(s1);
+        let res = (x - deq1) * Vector::<f32, Const<8>>::new(16.0f32);
+        let ar = res.abs();
+        let part2 = max(
+            max(max(ar[0usize], ar[1usize]), max(ar[2usize], ar[3usize])),
+            max(max(ar[4usize], ar[5usize]), max(ar[6usize], ar[7usize])),
+        );
+        let bmax2 = max(part2, plane_shuffle_xor(part2, 1u32));
+        let se2 = e4m3::cast_from(min(bmax2 * f32::new(1.0f32 / 6.0f32), f32::new(448.0f32)));
+        let s2 = f32::cast_from(se2);
+        let mut r2 = f32::new(0.0f32);
+        if s2 > 0.0f32 {
+            r2 = 1.0f32 / s2;
+        }
+        let code2 = Vector::<e2m1x2, Const<4>>::cast_from(res * Vector::<f32, Const<8>>::new(r2));
+
+        let word = select(
+            is_hi,
+            u32::reinterpret(code1),
+            select(is_lo, u32::reinterpret(code2), 0u32),
+        );
+        let se = select(is_hi, se1, select(is_lo, se2, e4m3::cast_from(0.0f32)));
+        qb[j] = Vector::<e2m1x2, Const<4>>::reinterpret(word);
+        blk_se[j] = se;
+    }
+
+    #[unroll]
+    for s in 0..2usize {
+        let mut sv = Vector::<e4m3, Const<4>>::empty();
+        #[unroll]
+        for half in 0..2usize {
+            let own_f = f32::cast_from(blk_se[s * 2usize + half]);
+            let oth_f = plane_shuffle_xor(own_f, 2u32);
+            sv[half * 2usize] = e4m3::cast_from(select(parity == 0usize, own_f, oth_f));
+            sv[half * 2usize + 1usize] = e4m3::cast_from(select(parity == 1usize, own_f, oth_f));
+        }
+        qsb[s] = u32::reinterpret(sv);
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn decode_sage3_vt_scan_run(
+    qb: &Array<Vector<e2m1x2, Const<4>>>,
+    qsb: &Array<u32>,
+    k_codes: &Array<u32>,
+    k_scales_u32: &Array<u32>,
+    vt_codes: &Array<u32>,
+    vt_scales_u32: &Array<u32>,
+    rel: &Array<f32>,
+    sm_s: &mut SharedMemory<f32>,
+    sm_o_tile: &mut SharedMemory<f32>,
+    m: &mut Array<f32>,
+    l: &mut Array<f32>,
+    o_reg: &mut Array<Vector<f32, Const<4>>>,
+    base_r: u32,
+    lo_r: u32,
+    hi_r: u32,
+    t_lo: u32,
+    t_hi: u32,
+    q_abs: u32,
+    src_row: usize,
+    scaling: f32,
+    eff: u32,
+    window: u32,
+    kvh: usize,
+    warp: usize,
+    lane: usize,
+    #[comptime] heads: usize,
+    #[comptime] kv_heads: usize,
+    #[comptime] groups: usize,
+) {
+    let kv_code_stride = comptime!(kv_heads * 16usize);
+    let kv_scale_stride = comptime!(kv_heads * 2usize);
+    let g_id = lane / 4usize;
+    let t_id = lane % 4usize;
+    let odd = (t_id & 1usize) == 1usize;
+    let parity = (t_id / 2usize) as u32;
+    let base_lane = (g_id * 4usize) as u32;
+
+    let def = cmma::MmaDefinition::<e2m1x2, e2m1x2, f32>::new_scaled::<e4m3>(
+        16usize, 8usize, 64usize, 4usize,
+    );
+    let s_p1_inv = f32::new(448.0f32 * 6.0f32);
+    let s_p1 = f32::new(1.0f32 / (448.0f32 * 6.0f32));
+
+    let mut alphas = Array::<f32>::new(groups);
+    let mut tile_scale = Array::<f32>::new(groups);
+    let last_valid_row = hi_r - 1u32;
+
+    let mut tile_idx = t_lo + warp as u32;
+    while tile_idx < t_hi {
+        let key0 = tile_idx * 64u32;
+        let abs0 = base_r + key0;
+        let abs_last = abs0 + 63u32;
+        let in_bounds = key0 >= lo_r && (key0 + 64u32) <= hi_r && abs_last <= q_abs;
+        let in_win = window == 0u32 || (abs0 + window > q_abs);
+        let has_rel = eff > 0u32 && (abs_last + eff > q_abs);
+        let fast_tile = in_bounds && in_win && !has_rel;
+
+        // 1. 4 x 16-key K @ Q^T via native Blackwell OMMA.SF.16864 (2-stage Q).
+        #[unroll]
+        for sub in 0..4usize {
+            let raw0 = key0 + (sub * 16usize + g_id) as u32;
+            let raw1 = key0 + (sub * 16usize + g_id + 8usize) as u32;
+            let row0 = select(fast_tile, raw0, min(raw0, last_valid_row)) as usize;
+            let row1 = select(fast_tile, raw1, min(raw1, last_valid_row)) as usize;
+            let cbase0 = row0 * kv_code_stride + kvh * 16usize;
+            let cbase1 = row1 * kv_code_stride + kvh * 16usize;
+            let sc_row = select(odd, row1, row0);
+            let sbase = sc_row * kv_scale_stride + kvh * 2usize;
+
+            let mut c = Array::<Vector<f32, Const<2>>>::new(2usize);
+            c[0usize] = Vector::<f32, Const<2>>::cast_from(0.0f32);
+            c[1usize] = Vector::<f32, Const<2>>::cast_from(0.0f32);
+            #[unroll]
+            for s in 0..2usize {
+                let mut a = Array::<Vector<e2m1x2, Const<4>>>::new(4usize);
+                a[0usize] = Vector::<e2m1x2, Const<4>>::reinterpret(
+                    k_codes[cbase0 + s * 8usize + t_id],
+                );
+                a[1usize] = Vector::<e2m1x2, Const<4>>::reinterpret(
+                    k_codes[cbase1 + s * 8usize + t_id],
+                );
+                a[2usize] = Vector::<e2m1x2, Const<4>>::reinterpret(
+                    k_codes[cbase0 + s * 8usize + 4usize + t_id],
+                );
+                a[3usize] = Vector::<e2m1x2, Const<4>>::reinterpret(
+                    k_codes[cbase1 + s * 8usize + 4usize + t_id],
+                );
+                let mut b = Array::<Vector<e2m1x2, Const<4>>>::new(2usize);
+                b[0usize] = qb[s * 2usize];
+                b[1usize] = qb[s * 2usize + 1usize];
+                #[allow(unused_mut)]
+                let mut sa = Vector::<e4m3, Const<4>>::reinterpret(k_scales_u32[sbase + s]);
+                #[allow(unused_mut)]
+                let mut sb = Vector::<e4m3, Const<4>>::reinterpret(qsb[s]);
+                let d = def.execute_scaled(&a, &b, &c, sa, sb);
+                c[0usize] = d[0usize];
+                c[1usize] = d[1usize];
+            }
+            let c0_lo = c[0usize][0usize];
+            let c0_hi = c[0usize][1usize];
+            let c1_lo = c[1usize][0usize];
+            let c1_hi = c[1usize][1usize];
+
+            #[unroll]
+            for hg in 0..groups {
+                let st1 = (hg / 2usize) as u32;
+                let od1 = (hg % 2usize) == 1usize;
+                let v0 = plane_shuffle(select(od1, c0_hi, c0_lo), base_lane + st1);
+                let v1 = plane_shuffle(select(od1, c1_hi, c1_lo), base_lane + st1);
+                let col2 = groups + hg;
+                let st2 = (col2 / 2usize) as u32;
+                let od2 = (col2 % 2usize) == 1usize;
+                let v0_lo = plane_shuffle(select(od2, c0_hi, c0_lo), base_lane + st2);
+                let v1_lo = plane_shuffle(select(od2, c1_hi, c1_lo), base_lane + st2);
+                if t_id == 0usize {
+                    sm_s[(warp * groups + hg) * 64usize + sub * 16usize + g_id] =
+                        (v0 + v0_lo * f32::new(0.0625f32)) * scaling;
+                    sm_s[(warp * groups + hg) * 64usize + sub * 16usize + g_id + 8usize] =
+                        (v1 + v1_lo * f32::new(0.0625f32)) * scaling;
+                }
+            }
+        }
+        sync_plane();
+
+        // 2. FP32 online softmax (+ causal/window/rel on boundary tiles) + Sage3 2-level P pack.
+        let k0 = key0 + lane as u32;
+        let k1 = key0 + (lane + 32usize) as u32;
+        let abs_k0 = base_r + k0;
+        let abs_k1 = base_r + k1;
+        let vis0 = fast_tile
+            || (k0 >= lo_r
+                && k0 < hi_r
+                && abs_k0 <= q_abs
+                && (window == 0u32 || abs_k0 + window > q_abs));
+        let vis1 = fast_tile
+            || (k1 >= lo_r
+                && k1 < hi_r
+                && abs_k1 <= q_abs
+                && (window == 0u32 || abs_k1 + window > q_abs));
+        let d0_rel = select(vis0, q_abs - abs_k0, eff);
+        let d1_rel = select(vis1, q_abs - abs_k1, eff);
+
+        #[unroll]
+        for hg in 0..groups {
+            let sbase = (warp * groups + hg) * 64usize;
+            let mut sk0 = sm_s[sbase + lane];
+            let mut sk1 = sm_s[sbase + lane + 32usize];
+            if !fast_tile {
+                if vis0 {
+                    if d0_rel < eff {
+                        let rbase = (src_row * heads + kvh * groups + hg) * eff as usize;
+                        sk0 += rel[rbase + d0_rel as usize];
+                    }
+                } else {
+                    sk0 = f32::new(NEG_INF);
+                }
+                if vis1 {
+                    if d1_rel < eff {
+                        let rbase = (src_row * heads + kvh * groups + hg) * eff as usize;
+                        sk1 += rel[rbase + d1_rel as usize];
+                    }
+                } else {
+                    sk1 = f32::new(NEG_INF);
+                }
+            }
+            let m_tile = plane_max(select(sk0 > sk1, sk0, sk1));
+            if m_tile > f32::new(NEG_INF) {
+                let p0 = select(
+                    sk0 > f32::new(NEG_INF),
+                    Exp::exp(select(sk0 > f32::new(NEG_INF), sk0 - m_tile, f32::new(-1000.0f32))),
+                    f32::new(0.0f32),
+                );
+                let p1 = select(
+                    sk1 > f32::new(NEG_INF),
+                    Exp::exp(select(sk1 > f32::new(NEG_INF), sk1 - m_tile, f32::new(-1000.0f32))),
+                    f32::new(0.0f32),
+                );
+                let l_tile = plane_sum(p0 + p1);
+                let m_old = m[hg];
+                let m_new = select(m_tile > m_old, m_tile, m_old);
+                let alpha = select(
+                    m_old > f32::new(NEG_INF),
+                    Exp::exp(select(
+                        m_old > f32::new(NEG_INF),
+                        m_old - m_new,
+                        f32::new(-1000.0f32),
+                    )),
+                    f32::new(0.0f32),
+                );
+                let beta = Exp::exp(m_tile - m_new);
+                l[hg] = l[hg] * alpha + l_tile * beta;
+                m[hg] = m_new;
+                alphas[hg] = alpha;
+                tile_scale[hg] = beta * s_p1;
+                sm_s[sbase + lane] = min(p0 * s_p1_inv, s_p1_inv);
+                sm_s[sbase + lane + 32usize] = min(p1 * s_p1_inv, s_p1_inv);
+            } else {
+                alphas[hg] = f32::new(1.0f32);
+                tile_scale[hg] = f32::new(0.0f32);
+                sm_s[sbase + lane] = f32::new(0.0f32);
+                sm_s[sbase + lane + 32usize] = f32::new(0.0f32);
+            }
+        }
+        sync_plane();
+
+        let mut pb = Array::<Vector<e2m1x2, Const<4>>>::new(2usize);
+        let mut p_blk_se = Array::<e4m3>::new(2usize);
+        #[unroll]
+        for half in 0..2usize {
+            let mut x = Vector::<f32, Const<8>>::new(0.0f32);
+            if g_id < groups {
+                let pbase = (warp * groups + g_id) * 64usize + half * 32usize + t_id * 8usize;
+                #[unroll]
+                for i in 0..8usize {
+                    x[i] = sm_s[pbase + i];
+                }
+            }
+            let part = max(
+                max(max(x[0usize], x[1usize]), max(x[2usize], x[3usize])),
+                max(max(x[4usize], x[5usize]), max(x[6usize], x[7usize])),
+            );
+            let bmax = max(part, plane_shuffle_xor(part, 1u32));
+            let se = e4m3::cast_from(min(bmax * f32::new(1.0f32 / 6.0f32), f32::new(448.0f32)));
+            let sf = f32::cast_from(se);
+            let mut r = f32::new(0.0f32);
+            if sf > 0.0f32 {
+                r = 1.0f32 / sf;
+            }
+            let code = Vector::<e2m1x2, Const<4>>::cast_from(x * Vector::<f32, Const<8>>::new(r));
+            pb[half] = Vector::<e2m1x2, Const<4>>::reinterpret(select(
+                g_id < groups,
+                u32::reinterpret(code),
+                0u32,
+            ));
+            p_blk_se[half] = select(g_id < groups, se, e4m3::cast_from(0.0f32));
+        }
+        let mut psb_v = Vector::<e4m3, Const<4>>::empty();
+        #[unroll]
+        for half in 0..2usize {
+            let own_f = f32::cast_from(p_blk_se[half]);
+            let oth_f = plane_shuffle_xor(own_f, 2u32);
+            psb_v[half * 2usize] = e4m3::cast_from(select(parity == 0u32, own_f, oth_f));
+            psb_v[half * 2usize + 1usize] = e4m3::cast_from(select(parity == 1u32, own_f, oth_f));
+        }
+        let psb_word = u32::reinterpret(psb_v);
+
+        // 3. Direct m16n8k64 V^T @ P^T straight from pre-transposed token-block-16 V^T.
+        let vt_tile_head = (tile_idx as usize * kv_heads + kvh) * 128usize;
+        for dt in 0..8usize {
+            let d0 = dt * 16usize + g_id;
+            let d1 = dt * 16usize + g_id + 8usize;
+            let sc_d = select(odd, d1, d0);
+            let mut va = Array::<Vector<e2m1x2, Const<4>>>::new(4usize);
+            va[0usize] = Vector::<e2m1x2, Const<4>>::reinterpret(
+                vt_codes[(vt_tile_head + d0) * 8usize + t_id],
+            );
+            va[1usize] = Vector::<e2m1x2, Const<4>>::reinterpret(
+                vt_codes[(vt_tile_head + d1) * 8usize + t_id],
+            );
+            va[2usize] = Vector::<e2m1x2, Const<4>>::reinterpret(
+                vt_codes[(vt_tile_head + d0) * 8usize + 4usize + t_id],
+            );
+            va[3usize] = Vector::<e2m1x2, Const<4>>::reinterpret(
+                vt_codes[(vt_tile_head + d1) * 8usize + 4usize + t_id],
+            );
+            let mut vc = Array::<Vector<f32, Const<2>>>::new(2usize);
+            vc[0usize] = Vector::<f32, Const<2>>::cast_from(0.0f32);
+            vc[1usize] = Vector::<f32, Const<2>>::cast_from(0.0f32);
+            #[allow(unused_mut)]
+            let mut sa = Vector::<e4m3, Const<4>>::reinterpret(vt_scales_u32[vt_tile_head + sc_d]);
+            #[allow(unused_mut)]
+            let mut sb = Vector::<e4m3, Const<4>>::reinterpret(psb_word);
+            let vd = def.execute_scaled(&va, &pb, &vc, sa, sb);
+            // Force warp convergence before the per-lane column guard so
+            // cicc/ptxas never sinks OMMA.SF inside `col0 < groups` for dt>=1.
+            sync_plane();
+            let col0 = t_id * 2usize;
+            let col1 = t_id * 2usize + 1usize;
+            if col0 < groups {
+                sm_o_tile[(warp * groups + col0) * 128usize + d0] = vd[0usize][0usize];
+                sm_o_tile[(warp * groups + col0) * 128usize + d1] = vd[1usize][0usize];
+            }
+            if col1 < groups {
+                sm_o_tile[(warp * groups + col1) * 128usize + d0] = vd[0usize][1usize];
+                sm_o_tile[(warp * groups + col1) * 128usize + d1] = vd[1usize][1usize];
+            }
+        }
+        sync_plane();
+
+        #[unroll]
+        for hg in 0..groups {
+            let mut tile_v = Vector::<f32, Const<4>>::empty();
+            let ob = (warp * groups + hg) * 128usize + lane * 4usize;
+            #[unroll]
+            for i in 0..4usize {
+                tile_v[i] = sm_o_tile[ob + i];
+            }
+            o_reg[hg] = o_reg[hg] * Vector::<f32, Const<4>>::new(alphas[hg])
+                + tile_v * Vector::<f32, Const<4>>::new(tile_scale[hg]);
+        }
+        sync_plane();
+        tile_idx += DECODE_SAGE3_WARPS as u32;
+    }
+}
+
+#[cube(
+    launch_unchecked,
+    fast_math = FastMath::ReducedPrecision | FastMath::AllowReciprocal | FastMath::UnsignedZero | FastMath::NotNaN | FastMath::NotInf
+)]
+#[allow(clippy::too_many_arguments)]
+fn nvfp4_sage3_vt_decode_kernel(
+    q: &Array<Vector<f32, Const<8>>>,
+    k_codes_runs: Sequence<Array<u32>>,
+    k_scales_runs: Sequence<Array<u32>>,
+    vt_codes_runs: Sequence<Array<u32>>,
+    vt_scales_runs: Sequence<Array<u32>>,
+    bases: Sequence<u32>,
+    los: Sequence<u32>,
+    spans: Sequence<u32>,
+    rel: &Array<f32>,
+    sinks: &Array<f32>,
+    out: &mut Array<Vector<f32, Const<4>>>,
+    pml: &mut Array<f32>,
+    scaling: f32,
+    nq: u32,
+    q0: u32,
+    q_row_off: u32,
+    out_row_off: u32,
+    n_runs: u32,
+    eff: u32,
+    window: u32,
+    slot0: u32,
+    splits: u32,
+    #[comptime] heads: usize,
+    #[comptime] kv_heads: usize,
+    #[comptime] has_sink: bool,
+    #[comptime] direct_out: bool,
+) {
+    let groups = comptime!(heads / kv_heads);
+    let cap = comptime!(k_codes_runs.len());
+    let qrow = CUBE_POS_X;
+    let kvh = CUBE_POS_Y as usize;
+    let split = CUBE_POS_Z;
+    let u = UNIT_POS_X as usize;
+    let warp = u / 32usize;
+    let lane = u % 32usize;
+    let src_row = (q_row_off + qrow) as usize;
+    let q_abs = q0 + qrow;
+
+    let q_base = (src_row * heads + kvh * groups) * 16usize;
+    let mut qb = Array::<Vector<e2m1x2, Const<4>>>::new(4usize);
+    let mut qsb = Array::<u32>::new(2usize);
+    quantize_q_to_nvfp4_2stage_b(q, q_base, lane as u32, &mut qb, &mut qsb, groups);
+
+    let mut sm_s = SharedMemory::<f32>::new(comptime!(DECODE_SAGE3_WARPS * groups * 64));
+    let mut sm_o_tile = SharedMemory::<f32>::new(comptime!(DECODE_SAGE3_WARPS * groups * 128));
+
+    let mut m = Array::<f32>::new(groups);
+    let mut l = Array::<f32>::new(groups);
+    let mut o_reg = Array::<Vector<f32, Const<4>>>::new(groups);
+    #[unroll]
+    for hg in 0..groups {
+        m[hg] = f32::new(NEG_INF);
+        l[hg] = f32::new(0.0f32);
+        o_reg[hg] = Vector::<f32, Const<4>>::new(0.0f32);
+    }
+
+    let mut total_tiles = 0u32;
+    #[unroll]
+    for r_idx in 0..cap {
+        if (r_idx as u32) < n_runs {
+            let sp = *spans.index(r_idx);
+            if sp > 0u32 {
+                let lo_r = *los.index(r_idx);
+                let hi_r = lo_r + sp;
+                let ts = lo_r / 64u32;
+                let te = (hi_r + 63u32) / 64u32;
+                total_tiles += te - ts;
+            }
+        }
+    }
+    let per_tiles = (total_tiles + splits - 1u32) / splits;
+    let g_lo = min(split * per_tiles, total_tiles);
+    let g_hi = min(g_lo + per_tiles, total_tiles);
+
+    let mut tile_acc = 0u32;
+    #[unroll]
+    for r_idx in 0..cap {
+        if (r_idx as u32) < n_runs {
+            let sp = *spans.index(r_idx);
+            if sp > 0u32 {
+                let lo_r = *los.index(r_idx);
+                let hi_r = lo_r + sp;
+                let ts = lo_r / 64u32;
+                let te = (hi_r + 63u32) / 64u32;
+                let n_t = te - ts;
+                let l_lo = select(g_lo > tile_acc, min(g_lo - tile_acc, n_t), 0u32);
+                let l_hi = select(g_hi > tile_acc, min(g_hi - tile_acc, n_t), 0u32);
+                if l_lo < l_hi {
+                    let base_r = *bases.index(r_idx);
+                    let kc = k_codes_runs.index(r_idx);
+                    let ks = k_scales_runs.index(r_idx);
+                    let vc = vt_codes_runs.index(r_idx);
+                    let vs = vt_scales_runs.index(r_idx);
+                    decode_sage3_vt_scan_run(
+                        &qb,
+                        &qsb,
+                        kc,
+                        ks,
+                        vc,
+                        vs,
+                        rel,
+                        &mut sm_s,
+                        &mut sm_o_tile,
+                        &mut m,
+                        &mut l,
+                        &mut o_reg,
+                        base_r,
+                        lo_r,
+                        hi_r,
+                        ts + l_lo,
+                        ts + l_hi,
+                        q_abs,
+                        src_row,
+                        scaling,
+                        eff,
+                        window,
+                        kvh,
+                        warp,
+                        lane,
+                        heads,
+                        kv_heads,
+                        groups,
+                    );
+                }
+                tile_acc += n_t;
+            }
+        }
+    }
+
+    // Reduce the 4 warps into `sm_m`, `sm_l`, and reuse `sm_o_tile`.
+    let mut sm_m = SharedMemory::<f32>::new(comptime!(DECODE_SAGE3_WARPS * groups));
+    let mut sm_l = SharedMemory::<f32>::new(comptime!(DECODE_SAGE3_WARPS * groups));
+    sync_cube();
+    #[unroll]
+    for hg in 0..groups {
+        if lane == 0usize {
+            sm_m[warp * groups + hg] = m[hg];
+            sm_l[warp * groups + hg] = l[hg];
+        }
+        let ob = (warp * groups + hg) * 128usize + lane * 4usize;
+        #[unroll]
+        for i in 0..4usize {
+            sm_o_tile[ob + i] = o_reg[hg][i];
+        }
+    }
+    sync_cube();
+
+    if warp < groups {
+        let hg = warp;
+        let h = kvh * groups + hg;
+        let mut m_tot = f32::new(NEG_INF);
+        #[unroll]
+        for w in 0..DECODE_SAGE3_WARPS {
+            let mw = sm_m[w * groups + hg];
+            if mw > m_tot {
+                m_tot = mw;
+            }
+        }
+        let mut l_tot = f32::new(0.0f32);
+        let mut o_acc = Vector::<f32, Const<4>>::new(0.0f32);
+        #[unroll]
+        for w in 0..DECODE_SAGE3_WARPS {
+            let mw = sm_m[w * groups + hg];
+            let lw = sm_l[w * groups + hg];
+            if mw > f32::new(NEG_INF) {
+                let wt = Exp::exp(mw - m_tot);
+                l_tot += wt * lw;
+                let ob = (w * groups + hg) * 128usize + lane * 4usize;
+                let mut ov = Vector::<f32, Const<4>>::empty();
+                #[unroll]
+                for i in 0..4usize {
+                    ov[i] = sm_o_tile[ob + i];
+                }
+                o_acc += ov * Vector::<f32, Const<4>>::new(wt);
+            }
+        }
+
+        if comptime![direct_out] {
+            let out_head_base = ((out_row_off + qrow) as usize * heads + h) * 32usize;
+            if comptime![has_sink] {
+                let sk = sinks[src_row * heads + h];
+                let mx = select(m_tot > sk, m_tot, sk);
+                let w_o = select(
+                    m_tot > f32::new(NEG_INF),
+                    Exp::exp(select(
+                        m_tot > f32::new(NEG_INF),
+                        m_tot - mx,
+                        f32::new(-1000.0f32),
+                    )),
+                    f32::new(0.0f32),
+                );
+                let den = l_tot * w_o + Exp::exp(sk - mx);
+                out[out_head_base + lane] = o_acc * Vector::<f32, Const<4>>::new(w_o / den);
+            } else {
+                let inv = select(
+                    l_tot > f32::new(0.0f32),
+                    f32::new(1.0f32) / l_tot,
+                    f32::new(0.0f32),
+                );
+                out[out_head_base + lane] = o_acc * Vector::<f32, Const<4>>::new(inv);
+            }
+        } else {
+            let slot = (slot0 + split) as usize;
+            let row_idx = (slot * nq as usize + qrow as usize) * heads + h;
+            let po_head_base = row_idx * 32usize;
+            out[po_head_base + lane] = o_acc;
+            if lane == 0usize {
+                pml[row_idx * 2usize] = m_tot;
+                pml[row_idx * 2usize + 1usize] = l_tot;
+            }
+        }
+    }
+}
+
 /// Whether the vectorized FlashDecoding path supports this KV element and shape.
 pub fn decode_supported(
     kv: KvElem,
@@ -1898,7 +2567,7 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
             run.hi,
             run.rows
         );
-        let packed = kv == KvElem::Nvfp4;
+        let packed = matches!(kv, KvElem::Nvfp4 | KvElem::Nvfp4Vt);
         assert!(
             run.k_scales.is_some() == packed && run.v_scales.is_some() == packed,
             "decode kernel scale-handle presence must match KvElem::{kv:?}"
@@ -1918,7 +2587,14 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
                     "FP8 E4M3 key/value handle shorter than run extent"
                 );
             }
-            KvElem::Nvfp4 => {
+            KvElem::Nvfp4 | KvElem::Nvfp4Vt => {
+                if kv == KvElem::Nvfp4Vt {
+                    assert!(
+                        run.rows.is_multiple_of(64),
+                        "NVFP4 V^T run capacity {} must be divisible by 64",
+                        run.rows
+                    );
+                }
                 let code_bytes = (kv_elems / super::fp4quant::CODES_PER_WORD) as u64 * 4;
                 let scale_bytes = (kv_elems / super::fp4quant::GROUP) as u64;
                 assert!(
@@ -2108,6 +2784,77 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
         match kv {
             KvElem::Bf16 | KvElem::Nvfp4 => go_decode!(half::bf16),
             KvElem::Fp8E4m3 => go_decode!(e4m3),
+            KvElem::Nvfp4Vt => {
+                assert!(
+                    head_dim == DECODE_BF16_CHUNK && device_supports_nvfp4_mma(client),
+                    "KvElem::Nvfp4Vt decode requires head_dim=128 and Blackwell NVFP4 scaled MMA"
+                );
+                let mut ks_codes = SequenceArg::new();
+                let mut ks_scales = SequenceArg::new();
+                let mut vs_codes = SequenceArg::new();
+                let mut vs_scales = SequenceArg::new();
+                let mut bases = SequenceArg::new();
+                let mut los = SequenceArg::new();
+                let mut spans = SequenceArg::new();
+                let (r0, _, _) = g.items[0];
+                for idx in 0..cap {
+                    let (run, lo, span) = if idx < n_runs {
+                        g.items[idx]
+                    } else {
+                        (r0, 0usize, 0usize)
+                    };
+                    let kv_code_words = kv_vecs_of(run);
+                    let kv_scale_u32 = (kv_code_words / 8).max(1);
+                    unsafe {
+                        ks_codes.push(ArrayArg::from_raw_parts(run.k.clone(), kv_code_words));
+                        ks_scales.push(ArrayArg::from_raw_parts(
+                            run.k_scales.unwrap().clone(),
+                            kv_scale_u32,
+                        ));
+                        vs_codes.push(ArrayArg::from_raw_parts(run.v.clone(), kv_code_words));
+                        vs_scales.push(ArrayArg::from_raw_parts(
+                            run.v_scales.unwrap().clone(),
+                            kv_scale_u32,
+                        ));
+                    }
+                    bases.push(run.base as u32);
+                    los.push(lo as u32);
+                    spans.push(span as u32);
+                }
+                unsafe {
+                    nvfp4_sage3_vt_decode_kernel::launch_unchecked::<R>(
+                        client,
+                        count,
+                        CubeDim::new_1d((DECODE_SAGE3_WARPS * 32) as u32),
+                        ArrayArg::from_raw_parts(q.clone(), q_all_elems / DECODE_BF16_VEC),
+                        ks_codes,
+                        ks_scales,
+                        vs_codes,
+                        vs_scales,
+                        bases,
+                        los,
+                        spans,
+                        ArrayArg::from_raw_parts(rel.clone(), rel_all_elems),
+                        ArrayArg::from_raw_parts(sink_h.clone(), sink_len),
+                        ArrayArg::from_raw_parts(out_buf.clone(), out_vecs * 2),
+                        ArrayArg::from_raw_parts(pml_buf.clone(), pml_len),
+                        scaling,
+                        nq as u32,
+                        q0 as u32,
+                        q_row_off as u32,
+                        kernel_out_row_off as u32,
+                        n_runs as u32,
+                        eff as u32,
+                        window.unwrap_or(0) as u32,
+                        slot0 as u32,
+                        g.splits as u32,
+                        heads,
+                        kv_heads,
+                        has_sink,
+                        direct_out,
+                    );
+                }
+            }
             KvElem::F32 => unreachable!("decode kernel does not accept F32"),
         }
         slot0 += g.splits;
@@ -2184,6 +2931,10 @@ pub enum KvElem {
     /// `k_scales`/`v_scales` are the E4M3 block scales beside them. Nothing is
     /// expanded before the kernel runs.
     Nvfp4,
+    /// Packed NVFP4 with token-major K and token-block-16 pre-transposed `V^T`
+    /// (`[tiles_64, kv_heads, head_dim, 8]` u32 codes + `[tiles_64, kv_heads, head_dim]`
+    /// u32 scales), unlocking native Blackwell `OMMA.SF.16864` for both QK^T and PV.
+    Nvfp4Vt,
 }
 
 /// One run of contiguous key/value rows the kernel may read.
@@ -2450,7 +3201,7 @@ fn flash_attention_inner<R: Runtime>(
         applies(heads, kv_heads, head_dim, rows),
         "this shape is not fused here: {heads}/{kv_heads} heads, head_dim {head_dim}, rows {rows}"
     );
-    let packed = kv == KvElem::Nvfp4;
+    let packed = matches!(kv, KvElem::Nvfp4 | KvElem::Nvfp4Vt);
     assert!(
         !packed || packed_head_dim_applies(head_dim),
         "NVFP4 needs head_dim {head_dim} to end on a {}-value block boundary",
@@ -2465,7 +3216,8 @@ fn flash_attention_inner<R: Runtime>(
         kv_heads,
         head_dim,
         DECODE_BF16_NUM_HW,
-    ) {
+    ) && (kv != KvElem::Nvfp4Vt || device_supports_nvfp4_mma(client))
+    {
         return flash_decode_bf16_launch_with(
             client,
             q,
@@ -2512,7 +3264,8 @@ fn flash_attention_legacy_inner<R: Runtime>(
     gaps: Option<Gaps<'_>>,
     sinks: Option<&Handle>,
 ) -> Handle {
-    let packed = kv == KvElem::Nvfp4;
+    let packed = matches!(kv, KvElem::Nvfp4 | KvElem::Nvfp4Vt);
+    let vt_layout = kv == KvElem::Nvfp4Vt;
     let groups = heads / kv_heads;
     let bq = rows / groups;
     let q_tiles = nq.div_ceil(bq);
@@ -2659,6 +3412,7 @@ fn flash_attention_legacy_inner<R: Runtime>(
                         head_dim as u32,
                         rows as u32,
                         packed,
+                        vt_layout,
                         gapped,
                         pair,
                     )
@@ -2672,7 +3426,7 @@ fn flash_attention_legacy_inner<R: Runtime>(
             // The element type is dead on this arm — the reader is the packed
             // one — so it names the widest thing the launcher already knows
             // how to instantiate rather than adding a third instantiation.
-            KvElem::Nvfp4 => go!(f32),
+            KvElem::Nvfp4 | KvElem::Nvfp4Vt => go!(f32),
         };
         slot0 += if pair { 2 * splits } else { splits };
     }
@@ -4947,6 +5701,59 @@ mod device_tests {
                     us,
                     us * 8.0 / 1000.0,
                     bytes / (us * 1e3)
+                );
+                // NVFP4_VT (SageAttention3 V^T native Blackwell OMMA.SF)
+                for _ in 0..4 {
+                    let _ = flash_decode_bf16_launch_with(
+                        &client,
+                        &qh,
+                        &runs,
+                        &rh,
+                        KvElem::Nvfp4Vt,
+                        nq,
+                        q0,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        eff,
+                        None,
+                        scale,
+                        Some(&sh_h),
+                        DECODE_BF16_NUM_HW,
+                        DECODE_BF16_TARGET_CUBES,
+                        DECODE_BF16_MIN_KEYS_PER_SPLIT,
+                    );
+                }
+                cubecl::future::block_on(client.sync()).unwrap();
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    let _ = flash_decode_bf16_launch_with(
+                        &client,
+                        &qh,
+                        &runs,
+                        &rh,
+                        KvElem::Nvfp4Vt,
+                        nq,
+                        q0,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        eff,
+                        None,
+                        scale,
+                        Some(&sh_h),
+                        DECODE_BF16_NUM_HW,
+                        DECODE_BF16_TARGET_CUBES,
+                        DECODE_BF16_MIN_KEYS_PER_SPLIT,
+                    );
+                }
+                cubecl::future::block_on(client.sync()).unwrap();
+                let us_vt = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                eprintln!(
+                    "  NVFP4_VT: {:7.1} us/visit ({:5.2} ms x8 visits, {:5.1} GB/s)",
+                    us_vt,
+                    us_vt * 8.0 / 1000.0,
+                    bytes / (us_vt * 1e3)
                 );
             }
         }

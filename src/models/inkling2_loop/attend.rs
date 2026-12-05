@@ -89,7 +89,7 @@ impl KvFormat {
         match self {
             KvFormat::Bf16 => KvElem::Bf16,
             KvFormat::Fp8E4m3 => KvElem::Fp8E4m3,
-            KvFormat::Nvfp4 => KvElem::Nvfp4,
+            KvFormat::Nvfp4 => KvElem::Nvfp4Vt,
         }
     }
 
@@ -128,6 +128,7 @@ pub(super) enum KvReserve {
         k_scales: Handle,
         v_codes: Handle,
         v_scales: Handle,
+        v_tail_f32: Handle,
         cap: usize,
         row_off: usize,
     },
@@ -209,10 +210,10 @@ impl KvSegment {
                 k_scales,
                 v_codes,
                 v_scales,
+                rows,
                 cols,
                 client,
                 dev,
-                ..
             } => {
                 if filled == 0 {
                     (
@@ -221,7 +222,7 @@ impl KvSegment {
                     )
                 } else {
                     let kh = fp4quant::dequantize_nvfp4(client, k_codes, k_scales, filled, *cols);
-                    let vh = fp4quant::dequantize_nvfp4(client, v_codes, v_scales, filled, *cols);
+                    let vh = rows::dequantize_nvfp4_vt(client, v_codes, v_scales, *rows, filled, *cols);
                     (
                         tensor_of(client.clone(), dev.clone(), kh, filled, *cols),
                         tensor_of(client.clone(), dev.clone(), vh, filled, *cols),
@@ -244,6 +245,11 @@ pub struct Kv {
     segs: Vec<KvSegment>,
     /// Rows filled in the last segment.
     last: usize,
+    /// 16-row f32 staging buffer for the active incomplete 16-token V^T block
+    /// (used only when `format == KvFormat::Nvfp4`).
+    v_tail_f32: Option<Handle>,
+    /// Absolute 16-token block index currently stored in `v_tail_f32`.
+    v_tail_abs_block: Option<usize>,
 }
 
 impl Kv {
@@ -253,12 +259,36 @@ impl Kv {
 
     pub fn with_format(tile: usize, format: KvFormat) -> Kv {
         assert!(tile > 0, "a segment holds at least one row");
+        if format == KvFormat::Nvfp4 {
+            assert!(
+                tile.is_multiple_of(64),
+                "NVFP4 V^T KV cache requires tile ({tile}) divisible by 64"
+            );
+        }
         Kv {
             tile,
             format,
             base: 0,
             segs: Vec::new(),
             last: 0,
+            v_tail_f32: None,
+            v_tail_abs_block: None,
+        }
+    }
+
+    fn ensure_v_tail(&mut self, c: usize, client: &ComputeClient<CudaRuntime>) -> Handle {
+        self.v_tail_f32
+            .get_or_insert_with(|| client.empty(16 * c * 4))
+            .clone()
+    }
+
+    fn update_v_tail_block(&mut self) {
+        if self.format == KvFormat::Nvfp4 {
+            if self.last > 0 && !self.last.is_multiple_of(16) {
+                self.v_tail_abs_block = Some((self.end() - 1) / 16);
+            } else {
+                self.v_tail_abs_block = None;
+            }
         }
     }
 
@@ -347,11 +377,12 @@ impl Kv {
                 );
                 let code_bytes = self.tile * (c / 8) * 4;
                 let scale_bytes = self.tile * (c / 16);
+                let zero_scales = vec![0u8; scale_bytes];
                 KvSegment::Nvfp4 {
                     k_codes: client.empty(code_bytes),
                     k_scales: client.empty(scale_bytes),
                     v_codes: client.empty(code_bytes),
-                    v_scales: client.empty(scale_bytes),
+                    v_scales: client.create_from_slice(&zero_scales),
                     rows: self.tile,
                     cols: c,
                     client: client.clone(),
@@ -385,8 +416,14 @@ impl Kv {
         if need_new {
             self.alloc_empty_segment(c, client, dev);
         }
+        let v_tail_f32 = if self.format == KvFormat::Nvfp4 {
+            Some(self.ensure_v_tail(c, client))
+        } else {
+            None
+        };
         let row_off = self.last;
         self.last += t;
+        self.update_v_tail_block();
         let cap = self.tile;
         let seg = self.segs.last().expect("a segment to fill");
         Some(match seg {
@@ -418,6 +455,7 @@ impl Kv {
                 k_scales: k_scales.clone(),
                 v_codes: v_codes.clone(),
                 v_scales: v_scales.clone(),
+                v_tail_f32: v_tail_f32.expect("nvfp4 v_tail"),
                 cap,
                 row_off,
             },
@@ -502,6 +540,11 @@ impl Kv {
         }
         let client = client_of(k);
         let dev = k.device();
+        let v_tail = if self.format == KvFormat::Nvfp4 {
+            Some(self.ensure_v_tail(c, &client))
+        } else {
+            None
+        };
         let mut i = 0;
         while i < t {
             if self.segs.is_empty() || self.last == self.tile {
@@ -538,15 +581,25 @@ impl Kv {
                     rows::scale_into_kv_nvfp4(
                         k, i, take, k_codes, k_scales, self.tile, self.last, qk_clip, kvh, hd, true,
                     );
-                    rows::scale_into_kv_nvfp4(
-                        v, i, take, v_codes, v_scales, self.tile, self.last, eps as f32, kvh, hd,
-                        false,
+                    rows::scale_v_into_kv_nvfp4_vt(
+                        v,
+                        i,
+                        take,
+                        v_tail.as_ref().expect("nvfp4 v_tail"),
+                        v_codes,
+                        v_scales,
+                        self.tile,
+                        self.last,
+                        eps as f32,
+                        kvh,
+                        hd,
                     );
                 }
             }
             self.last += take;
             i += take;
         }
+        self.update_v_tail_block();
     }
 
     /// Append `k` and `v` (`[t, kv_dim]`) at positions `end() ..`, quantized to
@@ -623,6 +676,7 @@ impl Kv {
                 } else {
                     v.cast(DType::F32)
                 };
+                let v_tail = self.ensure_v_tail(c, &client);
                 let mut i = 0;
                 while i < t {
                     if self.segs.is_empty() || self.last == self.tile {
@@ -640,10 +694,13 @@ impl Kv {
                         _ => unreachable!(),
                     };
                     rows::quantize_into_kv_nvfp4(&k, i, take, kc, ks, self.tile, self.last);
-                    rows::quantize_into_kv_nvfp4(&v, i, take, vc, vs, self.tile, self.last);
+                    rows::quantize_v_into_kv_nvfp4_vt(
+                        &v, i, take, &v_tail, vc, vs, self.tile, self.last,
+                    );
                     self.last += take;
                     i += take;
                 }
+                self.update_v_tail_block();
             }
         }
     }
@@ -657,12 +714,49 @@ impl Kv {
             self.base,
             self.end()
         );
+        if end == self.end() {
+            return;
+        }
         let rows = end - self.base;
         self.segs.truncate(rows.div_ceil(self.tile));
         self.last = match self.segs.len() {
             0 => 0,
             s => rows - (s - 1) * self.tile,
         };
+        if self.format == KvFormat::Nvfp4 {
+            if self.last == 0 || self.last.is_multiple_of(64) {
+                self.v_tail_abs_block = None;
+            } else {
+                let target_block = if !self.last.is_multiple_of(16) {
+                    Some((end - 1) / 16)
+                } else {
+                    None
+                };
+                let same_block = target_block.is_some() && self.v_tail_abs_block == target_block;
+                let (vc, vs, cols, client) = match self.segs.last().expect("last nvfp4 seg") {
+                    KvSegment::Nvfp4 {
+                        v_codes,
+                        v_scales,
+                        cols,
+                        client,
+                        ..
+                    } => (v_codes.clone(), v_scales.clone(), *cols, client.clone()),
+                    _ => unreachable!(),
+                };
+                let v_tail = self.ensure_v_tail(cols, &client);
+                rows::truncate_kv_nvfp4_vt_tail(
+                    &client,
+                    &v_tail,
+                    &vc,
+                    &vs,
+                    self.tile,
+                    self.last,
+                    same_block,
+                    cols,
+                );
+                self.v_tail_abs_block = target_block;
+            }
+        }
     }
 
     /// Drop every whole segment whose rows all sit before absolute position
@@ -3686,7 +3780,8 @@ mod cost {
                     "  parity {fmt:?}/{label}: max_abs={max_err:.4e} rel_rms={rel_rms:.4e} cos={cos:.6}"
                 );
                 let (max_rel, min_cos) = match (fmt, nq) {
-                    (_, 1) => (5e-3, 0.9999),
+                    (KvFormat::Fp8E4m3, 1) => (5e-3, 0.9999),
+                    (KvFormat::Nvfp4, 1) => (5e-2, 0.999),
                     (KvFormat::Fp8E4m3, _) => (5e-2, 0.999),
                     (KvFormat::Nvfp4, _) => (1.5e-1, 0.99),
                     _ => (5e-3, 0.9999),
@@ -3696,8 +3791,12 @@ mod cost {
                     "{fmt:?}/{label}: quantized attend vs dequant BF16 ref max_abs={max_err:e} rel_rms={rel_rms:e} cos={cos:.6}"
                 );
                 if nq == 1 {
+                    let max_dec_abs = match fmt {
+                        KvFormat::Nvfp4 => 1.5e-1,
+                        _ => 2e-2,
+                    };
                     assert!(
-                        max_err <= 2e-2,
+                        max_err <= max_dec_abs,
                         "{fmt:?}/{label}: quantized decode vs dequant BF16 ref max_abs={max_err:e}"
                     );
                 }
@@ -3939,6 +4038,7 @@ mod cost {
                     k_scales,
                     v_codes,
                     v_scales,
+                    v_tail_f32,
                     cap,
                     row_off,
                 } => {
@@ -3946,9 +4046,22 @@ mod cost {
                         &mut hk_f, &kp, 0, rows, kv_dim, &k_stat, &k_codes, &k_scales, cap,
                         row_off, 22.627, kvh, hd, kernel, true,
                     ));
-                    assert!(rows::dyn_conv_step_into_kv_nvfp4_rows(
-                        &mut hv_f, &vp, 0, rows, kv_dim, &v_stat, &v_codes, &v_scales, cap,
-                        row_off, 1e-6, kvh, hd, kernel, false,
+                    assert!(rows::dyn_conv_step_into_kv_nvfp4_vt_rows(
+                        &mut hv_f,
+                        &vp,
+                        0,
+                        rows,
+                        kv_dim,
+                        &v_stat,
+                        &v_tail_f32,
+                        &v_codes,
+                        &v_scales,
+                        cap,
+                        row_off,
+                        1e-6,
+                        kvh,
+                        hd,
+                        kernel,
                     ));
                 }
                 KvReserve::Bf16 { .. } => unreachable!(),

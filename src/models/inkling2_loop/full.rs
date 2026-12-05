@@ -573,6 +573,7 @@ impl FullLayer {
                         k_scales,
                         v_codes,
                         v_scales,
+                        v_tail_f32,
                         cap,
                         row_off: kv_row_off,
                     } => {
@@ -593,13 +594,14 @@ impl FullLayer {
                             d.kernel,
                             true,
                         );
-                        let ok_v = rows::dyn_conv_step_into_kv_nvfp4_rows(
+                        let ok_v = rows::dyn_conv_step_into_kv_nvfp4_vt_rows(
                             &mut st.conv[1],
                             &vp,
                             row_off,
                             rows,
                             kv_dim,
                             &self.v_static,
+                            &v_tail_f32,
                             &v_codes,
                             &v_scales,
                             cap,
@@ -608,11 +610,10 @@ impl FullLayer {
                             kvh,
                             hd,
                             d.kernel,
-                            false,
                         );
                         assert!(
                             ok_k && ok_v,
-                            "full dyn_conv_step_into_kv_nvfp4_rows refused"
+                            "full dyn_conv_step_into_kv_nvfp4_rows/vt refused"
                         );
                     }
                 }
