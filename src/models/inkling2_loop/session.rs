@@ -378,6 +378,11 @@ impl MiniModel {
         self.cfg.image_token_id
     }
 
+    /// Vision patch geometry (`native_patch`, `merge`) for preprocessing RGB frames.
+    pub fn vision_geometry(&self) -> Result<super::vision_input::Geometry> {
+        super::vision_input::Geometry::of(&self.cfg.vision_config).map_err(|e| anyhow!(e))
+    }
+
     /// The vision tower, bound from this model's root on its device the first
     /// time it is asked for. A failed bind is not kept; the next call tries
     /// again.

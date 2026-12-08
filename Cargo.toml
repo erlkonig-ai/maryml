@@ -839,6 +839,11 @@ required-features = ["inkling2-session", "smolvla"]
 name = "mini_frankenmodel_train"
 required-features = ["inkling-cuda", "smolvla", "import"]
 
+# Inkling 2 Mini -> SmolVLA Frankenmodel visuomotor cued-gaze paired opposite-side ablation (zero pixel coords, zero sampling).
+[[bin]]
+name = "mini_frankenmodel_gaze"
+required-features = ["inkling2-session", "smolvla"]
+
 # De-risk the retarget: confirm autodiff flows gradients into the expert.
 [[bin]]
 name = "smolvla_grad_test"
