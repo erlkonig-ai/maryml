@@ -72,7 +72,7 @@ fn prefix_masks<B: Backend>(
 /// Denoise attention: the action chunk attends the full prefix, and is causal
 /// among itself. Returns `(positions [1,chunk], mask [1,chunk,Lp+chunk])`,
 /// positions continuing the prefix.
-fn denoise_masks<B: Backend>(
+pub fn denoise_masks<B: Backend>(
     lp: usize,
     chunk: usize,
     device: &B::Device,

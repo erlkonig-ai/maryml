@@ -25,6 +25,7 @@ use crate::nn::weight_loader::WeightLoader;
 pub const ROPE_MAX_WAVELENGTH: f64 = 10_000.0;
 
 /// Llama/SmolLM2 RMSNorm: `x · rsqrt(mean(x²) + eps) · weight`.
+#[derive(Clone)]
 pub struct RmsNorm<B: Backend> {
     pub weight: Tensor<B, 1>,
     pub eps: f64,
@@ -87,6 +88,7 @@ pub fn eager_gqa_attention<B: Backend>(
 }
 
 /// One action-expert decoder layer.
+#[derive(Clone)]
 pub struct ExpertLayer<B: Backend> {
     pub input_layernorm: RmsNorm<B>,
     pub q_proj: Linear<B>,
@@ -237,5 +239,25 @@ impl<B: Backend> ExpertLayer<B> {
 
         let att = eager_gqa_attention(q, k, v, mask);
         self.residual_mlp(x, att)
+    }
+
+    /// Return a copy of this layer with each of its 7 linear projections
+    /// transformed by `f(name, &linear)` (e.g. for in-graph LoRA deltas).
+    pub fn map_linears<F>(&self, mut f: F) -> Self
+    where
+        F: FnMut(&str, &Linear<B>) -> Linear<B>,
+    {
+        Self {
+            input_layernorm: self.input_layernorm.clone(),
+            q_proj: f("q_proj", &self.q_proj),
+            k_proj: f("k_proj", &self.k_proj),
+            v_proj: f("v_proj", &self.v_proj),
+            o_proj: f("o_proj", &self.o_proj),
+            post_attention_layernorm: self.post_attention_layernorm.clone(),
+            gate_proj: f("gate_proj", &self.gate_proj),
+            up_proj: f("up_proj", &self.up_proj),
+            down_proj: f("down_proj", &self.down_proj),
+            cfg: self.cfg,
+        }
     }
 }

@@ -829,6 +829,16 @@ required-features = ["smolvla", "import"]
 name = "smolvla_infer"
 required-features = ["smolvla"]
 
+# Inkling 2 Mini -> SmolVLA Frankenmodel offline feature extraction + GB10 CUDA rollout benchmark (zero sampling).
+[[bin]]
+name = "mini_frankenmodel_extract"
+required-features = ["inkling2-session", "smolvla"]
+
+# Inkling 2 Mini -> SmolVLA Frankenmodel controlled 4-arm ablation on Pollen Reachy Mini emotions (zero sampling).
+[[bin]]
+name = "mini_frankenmodel_train"
+required-features = ["inkling-cuda", "smolvla", "import"]
+
 # De-risk the retarget: confirm autodiff flows gradients into the expert.
 [[bin]]
 name = "smolvla_grad_test"

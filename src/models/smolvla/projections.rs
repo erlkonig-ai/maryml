@@ -26,6 +26,7 @@ fn linear<B: Backend, const D: usize>(
 }
 
 /// A single `nn.Linear` (weight + optional bias) held as raw tensors.
+#[derive(Clone)]
 pub struct Linear<B: Backend> {
     pub weight: Tensor<B, 2>,       // [out, in]
     pub bias: Option<Tensor<B, 1>>, // [out]

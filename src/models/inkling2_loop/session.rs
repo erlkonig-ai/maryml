@@ -706,6 +706,7 @@ impl MiniModel {
         image_rows: Option<Tensor<Bk, 2>>,
         caches: &mut Caches,
         rows: usize,
+        taps: Option<(&TapPoints, &mut Vec<Tensor<Bk, 2>>)>,
     ) -> Logits {
         prof::at(usize::MAX, 0);
         let x = prof::span("embed", &self.dev, || {
@@ -717,7 +718,7 @@ impl MiniModel {
         } else {
             x
         };
-        self.layer_rows(x, Vec::new(), rows, &mut SingleCaches(caches), None)
+        self.layer_rows(x, Vec::new(), rows, &mut SingleCaches(caches), taps)
     }
 
     fn layer_rows(
@@ -825,6 +826,32 @@ impl TapPoints {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(TapPoints { after })
+    }
+
+    /// Tap arbitrary `PreLoop` or `Core` visits by their `(layer, pass)`
+    /// [`CacheId`], plus the normed final state appended last. Rejects
+    /// duplicates and visits outside `PreLoop`/`Core` (such as `PostLoop`,
+    /// which `layer_rows` does not record in `seen`).
+    pub fn after_visits(t: &Inkling2LoopTextConfig, ids: &[CacheId]) -> Result<TapPoints> {
+        let schedule = Schedule::of(t);
+        let valid: std::collections::BTreeSet<CacheId> = schedule
+            .visits()
+            .iter()
+            .filter(|v| v.segment != Segment::PostLoop)
+            .map(|v| v.cache)
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for &id in ids {
+            ensure!(
+                valid.contains(&id),
+                "tap {:?} is not a PreLoop or Core visit in this model",
+                id
+            );
+            ensure!(seen.insert(id), "duplicate tap visit {:?}", id);
+        }
+        Ok(TapPoints {
+            after: ids.to_vec(),
+        })
     }
 }
 
@@ -1197,6 +1224,30 @@ impl MiniSession {
         images: &[ImageTokens],
         rows: Rows,
     ) -> Result<Logits> {
+        self.run_device_images(ids, images, rows, None)
+    }
+
+    /// [`Self::append_with_images`], also returning device-resident hidden
+    /// states `[ids.len(), hidden]` at `points` (plus normed final state last).
+    pub fn append_with_images_tapped(
+        &mut self,
+        ids: &[u32],
+        images: &[ImageTokens],
+        rows: Rows,
+        points: &TapPoints,
+    ) -> Result<(Logits, Vec<Tensor<Bk, 2>>)> {
+        let mut taps = Vec::new();
+        let logits = self.run_device_images(ids, images, rows, Some((points, &mut taps)))?;
+        Ok((logits, taps))
+    }
+
+    fn run_device_images(
+        &mut self,
+        ids: &[u32],
+        images: &[ImageTokens],
+        rows: Rows,
+        taps: Option<(&TapPoints, &mut Vec<Tensor<Bk, 2>>)>,
+    ) -> Result<Logits> {
         if self.poisoned {
             bail!("this session failed mid-forward and must be reset and replayed");
         }
@@ -1243,8 +1294,9 @@ impl MiniSession {
         let caches = &mut self.caches;
         self.open = 0;
         caches.states().for_each(|s| s.record(false));
+        let mut taps = taps;
         let call = || {
-            let logits = model.forward_device_images(ids, device_images, caches, rows);
+            let logits = model.forward_device_images(ids, device_images, caches, rows, taps.take());
             caches.check_router();
             logits
         };

@@ -33,6 +33,51 @@ impl<B: Backend> ExpertDenoiser<B> {
         Self { layers, norm }
     }
 
+    pub fn n_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn layer(&self, i: usize) -> &ExpertLayer<B> {
+        &self.layers[i]
+    }
+
+    pub fn norm(&self) -> &RmsNorm<B> {
+        &self.norm
+    }
+
+    /// Run interleaved self/cross attention over an explicit layer stack (e.g.
+    /// LoRA-adapted layers) with caller-supplied `qpos` (avoiding a host sync
+    /// inside `positions.min()` during autodiff training).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_layers(
+        layers: &[ExpertLayer<B>],
+        norm: &RmsNorm<B>,
+        suffix: Tensor<B, 3>,
+        positions: Tensor<B, 2>,
+        qpos: Tensor<B, 2>,
+        caches_k: Tensor<B, 5>,
+        caches_v: Tensor<B, 5>,
+        self_mask: Tensor<B, 3, Bool>,
+        cross_mask: Tensor<B, 3, Bool>,
+        device: &B::Device,
+    ) -> Tensor<B, 3> {
+        let [_, b, lp, hkv, dh] = caches_k.dims();
+        let layer_cache =
+            |c: &Tensor<B, 5>, i: usize| c.clone().narrow(0, i, 1).reshape([b, lp, hkv, dh]);
+
+        let mut x = suffix;
+        for (i, layer) in layers.iter().enumerate() {
+            let pk = layer_cache(&caches_k, i);
+            let pv = layer_cache(&caches_v, i);
+            x = if i % 2 == 0 {
+                layer.forward(x, positions.clone(), pk, pv, self_mask.clone(), device)
+            } else {
+                layer.forward_cross(x, qpos.clone(), pk, pv, cross_mask.clone(), device)
+            };
+        }
+        norm.forward(x)
+    }
+
     /// `suffix: [B,L,width]` action tokens (from `embed_suffix`).
     /// `positions: [B,L]` the suffix positions (continuing the prefix).
     /// `caches_k/v: [n_layers, B, Lp, Hkv, Dh]` the per-layer VLM prefix cache.
@@ -51,21 +96,17 @@ impl<B: Backend> ExpertDenoiser<B> {
         // cross-attn queries use positions renormalized to start at 0
         let mn = positions.clone().min().into_scalar().elem::<f64>();
         let qpos = positions.clone().sub_scalar(mn);
-
-        let [_, b, lp, hkv, dh] = caches_k.dims();
-        let layer_cache =
-            |c: &Tensor<B, 5>, i: usize| c.clone().narrow(0, i, 1).reshape([b, lp, hkv, dh]);
-
-        let mut x = suffix;
-        for (i, layer) in self.layers.iter().enumerate() {
-            let pk = layer_cache(&caches_k, i);
-            let pv = layer_cache(&caches_v, i);
-            x = if i % 2 == 0 {
-                layer.forward(x, positions.clone(), pk, pv, self_mask.clone(), device)
-            } else {
-                layer.forward_cross(x, qpos.clone(), pk, pv, cross_mask.clone(), device)
-            };
-        }
-        self.norm.forward(x)
+        Self::forward_layers(
+            &self.layers,
+            &self.norm,
+            suffix,
+            positions,
+            qpos,
+            caches_k,
+            caches_v,
+            self_mask,
+            cross_mask,
+            device,
+        )
     }
 }

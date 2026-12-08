@@ -25,6 +25,7 @@
 
 pub mod config;
 pub mod denoiser;
+pub mod graft;
 pub mod layers;
 pub mod pipeline;
 pub mod projections;
