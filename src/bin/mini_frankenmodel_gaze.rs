@@ -761,6 +761,8 @@ fn run_train(args: &[String]) -> Result<()> {
     let lr_max: f32 = arg(args, "--lr").and_then(|s| s.parse().ok()).unwrap_or(3e-4);
     let rank: usize = arg(args, "--rank").and_then(|s| s.parse().ok()).unwrap_or(8);
     let alpha: f32 = arg(args, "--alpha").and_then(|s| s.parse().ok()).unwrap_or(16.0);
+    let only_filter: Option<String> = arg(args, "--only");
+    let save_ckpt: Option<PathBuf> = arg(args, "--save-ckpt").map(PathBuf::from);
 
     let ds = load_gaze_dataset(&ds_path)?;
     let train_idx: Vec<usize> = (0..ds.samples.len()).filter(|&i| ds.samples[i].split == 0).collect();
@@ -829,6 +831,11 @@ fn run_train(args: &[String]) -> Result<()> {
     };
 
     for (ai, &(arm_name, kind)) in arms.iter().enumerate() {
+        if let Some(ref flt) = only_filter {
+            if !flt.split(',').any(|tok| arm_name.starts_with(tok.trim())) {
+                continue;
+            }
+        }
         let t0 = Instant::now();
         let mut rng = Rng::new(0x6A2E_1000 + (ai as u64) * 73);
         let feats_src = match kind {
@@ -962,7 +969,7 @@ fn run_train(args: &[String]) -> Result<()> {
             .collect();
         let proj_inner = projector.inner();
 
-        let rollout_split = |idxs: &[usize]| -> Vec<Vec<f32>> {
+        let rollout_split_steps = |idxs: &[usize], num_steps: usize| -> Vec<Vec<f32>> {
             let mut out_all = Vec::with_capacity(idxs.len());
             for start in (0..idxs.len()).step_by(16) {
                 let end = (start + 16).min(idxs.len());
@@ -992,7 +999,7 @@ fn run_train(args: &[String]) -> Result<()> {
                     &vl,
                     Some(st_t),
                     n_t,
-                    eval_head.cfg.num_steps,
+                    num_steps,
                     &dev,
                 );
                 let ov: Vec<f32> = out.into_data().convert::<f32>().to_vec().unwrap();
@@ -1009,28 +1016,30 @@ fn run_train(args: &[String]) -> Result<()> {
             out_all
         };
 
-        let held_preds = rollout_split(&held_idx);
-        let m_held = eval_gaze_split(&ds, &held_idx, &held_preds);
-        println!(
-            "  => {arm_name} HELD-128-PAIRS: err={:.2}deg (med {:.2}deg) | <=5deg={:.1}% <=3deg={:.1}% | closer={:.1}% | 1stYawSign={:.1}% | px {:.1}->{:.1} ({:.1}% red) | PairRev={}/{} Pair<=5deg={}/{} | jerk={:.5}",
-            m_held.mean_err_deg,
-            m_held.med_err_deg,
-            m_held.hit_5deg_pct,
-            m_held.hit_3deg_pct,
-            m_held.closer_to_cued_pct,
-            m_held.first_yaw_sign_pct,
-            m_held.px_before_mean,
-            m_held.px_after_mean,
-            m_held.px_reduced_pct,
-            m_held.pair_rev_both_ok,
-            m_held.pair_rev_total,
-            m_held.pair_5deg_both_ok,
-            m_held.pair_rev_total,
-            m_held.jerk_rad
-        );
+        for &nsteps in &[10usize, 5, 4, 2, 1] {
+            let held_preds = rollout_split_steps(&held_idx, nsteps);
+            let m_held = eval_gaze_split(&ds, &held_idx, &held_preds);
+            println!(
+                "  => {arm_name} [steps={nsteps:>2}] HELD-128-PAIRS: err={:.2}deg (med {:.2}deg) | <=5deg={:.1}% <=3deg={:.1}% | closer={:.1}% | 1stYawSign={:.1}% | px {:.1}->{:.1} ({:.1}% red) | PairRev={}/{} Pair<=5deg={}/{} | jerk={:.5}",
+                m_held.mean_err_deg,
+                m_held.med_err_deg,
+                m_held.hit_5deg_pct,
+                m_held.hit_3deg_pct,
+                m_held.closer_to_cued_pct,
+                m_held.first_yaw_sign_pct,
+                m_held.px_before_mean,
+                m_held.px_after_mean,
+                m_held.px_reduced_pct,
+                m_held.pair_rev_both_ok,
+                m_held.pair_rev_total,
+                m_held.pair_5deg_both_ok,
+                m_held.pair_rev_total,
+                m_held.jerk_rad
+            );
+        }
 
-        let intact32_preds = rollout_split(&intact32_idx);
-        let shuf32_preds = rollout_split(&shuf_idx);
+        let intact32_preds = rollout_split_steps(&intact32_idx, 10);
+        let shuf32_preds = rollout_split_steps(&shuf_idx, 10);
         let m_i32 = eval_gaze_split(&ds, &intact32_idx, &intact32_preds);
         let m_s32 = eval_gaze_split(&ds, &shuf_idx, &shuf32_preds);
         println!(
@@ -1043,9 +1052,298 @@ fn run_train(args: &[String]) -> Result<()> {
             m_s32.mean_err_deg, m_s32.hit_5deg_pct, m_s32.px_before_mean, m_s32.px_after_mean, m_s32.px_reduced_pct,
             m_s32.pair_rev_both_ok, m_s32.pair_rev_total, m_s32.pair_5deg_both_ok, m_s32.pair_rev_total
         );
+
+        if let Some(ref ckpt_path) = save_ckpt {
+            if let Some(parent) = ckpt_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut cw = BufWriter::new(File::create(ckpt_path)?);
+            cw.write_all(b"MFRC0001")?;
+            write_u32(&mut cw, ds.hidden as u32)?;
+            write_u32(&mut cw, rank as u32)?;
+            write_f32_slice(&mut cw, &[alpha])?;
+            let pv: Vec<f32> = proj_inner.clone().into_data().convert::<f32>().to_vec().unwrap();
+            write_u32(&mut cw, pv.len() as u32)?;
+            write_f32_slice(&mut cw, &pv)?;
+            for l in 0..eval_head.denoiser.n_layers() {
+                for nm in lora_names {
+                    let lo = &loras[&format!("{l}.{nm}")];
+                    let av: Vec<f32> = lo.a.clone().inner().into_data().convert::<f32>().to_vec().unwrap();
+                    let bv: Vec<f32> = lo.b.clone().inner().into_data().convert::<f32>().to_vec().unwrap();
+                    write_u32(&mut cw, av.len() as u32)?;
+                    write_f32_slice(&mut cw, &av)?;
+                    write_u32(&mut cw, bv.len() as u32)?;
+                    write_f32_slice(&mut cw, &bv)?;
+                }
+            }
+            cw.flush()?;
+            println!("  Saved checkpoint for {arm_name} -> {}", ckpt_path.display());
+        }
     }
 
     println!("MINI_FRANKEN_GAZE_OK");
+    Ok(())
+}
+
+/// Live 3-frame closed-loop visual servoing on Stars GB10 with real Inkling 2
+/// Mini (`pass0_tap_images`, 18/48 visits) + trained `GraftActionHead<Inner>`
+/// fighting `pisib-patod`'s measured desk-Reachy neck backlash & stick-slip
+/// (`wiki:f92cac3d`: 70% same-dir gain, 40% reversal gain, 0.03 rad deadzone,
+/// 0.02 rad cross-axis drag — zero retraining on backlash!).
+fn run_closed_loop(args: &[String]) -> Result<()> {
+    let pile_path = PathBuf::from(arg(args, "--pile").context("--pile required")?);
+    let col_str = arg(args, "--collection").unwrap_or_else(|| {
+        "blake3:a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7".into()
+    });
+    let root_hex = arg(args, "--root").unwrap_or_else(|| "ED50262FB66F0FE619F791BCD176F6DB".into());
+    let smolvla_path = PathBuf::from(arg(args, "--smolvla").context("--smolvla required")?);
+    let ckpt_path = PathBuf::from(arg(args, "--ckpt").context("--ckpt required")?);
+    let n_pairs: usize = arg(args, "--pairs").and_then(|s| s.parse().ok()).unwrap_or(32);
+
+    let dev = CudaDevice::default();
+    let t_open = Instant::now();
+    let collection = parse_collection_handle(&col_str)?;
+    let root = Id::from_hex(&root_hex).context("parse model root id")?;
+    let model = Arc::new(MiniModel::open(&pile_path, collection, root)?);
+    let geom = model.vision_geometry()?;
+    let img_tok_id = model.image_token_id();
+    let mut session = MiniSession::with_global_kv_format(Arc::clone(&model), KvFormat::Nvfp4);
+    let tok = model.tokenizer();
+    println!("Inkling 2 Mini bound in {:.2}s", t_open.elapsed().as_secs_f64());
+
+    let red_tail: Vec<u32> = tok.encode(" Look at the red circle.", false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec();
+    let blue_tail: Vec<u32> = tok.encode(" Look at the blue circle.", false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec();
+
+    // Load SmolVLA action head + trained Pass-0 LoRA checkpoint
+    let loader = WeightLoader::SingleFile(SingleFileLoader::new(&smolvla_path));
+    let head = GraftActionHead::<Inner>::load(&loader, GraftConfig::inkling2_mini(), &dev);
+
+    let mut cr = BufReader::new(File::open(&ckpt_path)?);
+    let mut cmagic = [0u8; 8];
+    cr.read_exact(&mut cmagic)?;
+    ensure!(&cmagic == b"MFRC0001", "bad ckpt magic");
+    let ck_hidden = read_u32(&mut cr)? as usize;
+    let rank = read_u32(&mut cr)? as usize;
+    let alpha = read_f32_vec(&mut cr, 1)?[0];
+    let scale = alpha as f64 / rank as f64;
+    ensure!(ck_hidden == HIDDEN);
+    let plen = read_u32(&mut cr)? as usize;
+    let pvec = read_f32_vec(&mut cr, plen)?;
+    let projector = Tensor::<Inner, 2>::from_data(TensorData::new(pvec, [head.cfg.vlm.width, HIDDEN]), &dev);
+
+    let lora_names = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"];
+    let mut merged_layers = Vec::with_capacity(head.denoiser.n_layers());
+    for l in 0..head.denoiser.n_layers() {
+        let mut deltas: HashMap<&'static str, Tensor<Inner, 2>> = HashMap::new();
+        for &nm in &lora_names {
+            let alen = read_u32(&mut cr)? as usize;
+            let avec = read_f32_vec(&mut cr, alen)?;
+            let blen = read_u32(&mut cr)? as usize;
+            let bvec = read_f32_vec(&mut cr, blen)?;
+            let inf = alen / rank;
+            let outf = blen / rank;
+            let a_t = Tensor::<Inner, 2>::from_data(TensorData::new(avec, [rank, inf]), &dev);
+            let b_t = Tensor::<Inner, 2>::from_data(TensorData::new(bvec, [outf, rank]), &dev);
+            deltas.insert(nm, b_t.matmul(a_t).mul_scalar(scale));
+        }
+        let layer = head.denoiser.layer(l).map_linears(|nm, lin| Linear {
+            weight: lin.weight.clone() + deltas[nm].clone(),
+            bias: lin.bias.clone(),
+        });
+        merged_layers.push(layer);
+    }
+    println!("Loaded merged Pass-0 GraftActionHead checkpoint ({})", ckpt_path.display());
+
+    // 1. Parity verification: pass0_tap_images vs append_with_images_tapped(CacheId { layer: 17, pass: 0 })
+    let mut rng = Rng::new(0xC105_ED10_2026);
+    let check_sc = gen_scene(&mut rng, true);
+    let check_rgb = render_scene_rgb(&check_sc);
+    let check_im = preprocess(geom, Raster { width: IMG_W, height: IMG_H, pixels: Pixels::Rgb8(&check_rgb) })
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let mut check_ids = vec![img_tok_id; check_im.tokens()];
+    check_ids.extend_from_slice(&red_tail);
+
+    let tap_p0 = TapPoints::after_visits(model.config(), &[CacheId { layer: 17, pass: 0 }])?;
+    session.reset();
+    let (_, ref_taps) = session.append_with_images_tapped(&check_ids, std::slice::from_ref(&check_im), Rows::Last, &tap_p0)?;
+    let ref_v: Vec<f32> = ref_taps[0].clone().into_data().convert::<f32>().to_vec().unwrap();
+    let fast_h = session.pass0_tap_images(&check_ids, std::slice::from_ref(&check_im))?;
+    let fast_v: Vec<f32> = fast_h.clone().into_data().convert::<f32>().to_vec().unwrap();
+    let max_diff = ref_v.iter().zip(&fast_v).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    println!("Parity check pass0_tap_images vs append_with_images_tapped(L17 p0): max_abs_diff={max_diff:.6e}");
+    ensure!(max_diff < 1e-4, "pass0_tap_images mismatch: {max_diff}");
+
+    // 2. End-to-end GB10 CUDA closed-loop tick benchmark (preprocess -> pass0_tap_images -> GraftActionHead rollout)
+    let del_scale = 0.25f32;
+    let st_zero = Tensor::<Inner, 3>::zeros([1, 1, ACT_DIM], &dev);
+    let mut nrng = Rng::new(0x71C4_B34C);
+    let noise_vec: Vec<f32> = (0..CHUNK * ACT_DIM).map(|_| nrng.normal()).collect();
+    let noise_1 = Tensor::<Inner, 3>::from_data(TensorData::new(noise_vec, [1, CHUNK, ACT_DIM]), &dev);
+
+    for &nsteps in &[10usize, 4, 2] {
+        // Warmup 2x
+        for _ in 0..2 {
+            let h = session.pass0_tap_images(&check_ids, std::slice::from_ref(&check_im))?;
+            let lp = h.dims()[0];
+            let out = head.rollout_with_layers(&merged_layers, &projector, h.reshape([1, lp, HIDDEN]), Some(st_zero.clone()), noise_1.clone(), nsteps, &dev);
+            let _ = out.sum().into_scalar();
+        }
+        let mut p0_ms = Vec::new();
+        let mut act_ms = Vec::new();
+        let mut tot_ms = Vec::new();
+        for _ in 0..7 {
+            let t_all = Instant::now();
+            let im = preprocess(geom, Raster { width: IMG_W, height: IMG_H, pixels: Pixels::Rgb8(&check_rgb) })
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let h = session.pass0_tap_images(&check_ids, std::slice::from_ref(&im))?;
+            let _ = h.clone().slice([0..1, 0..1]).into_data(); // sync boundary for stage timing
+            let t_p0 = t_all.elapsed().as_secs_f64() * 1e3;
+            let lp = h.dims()[0];
+            let out = head.rollout_with_layers(&merged_layers, &projector, h.reshape([1, lp, HIDDEN]), Some(st_zero.clone()), noise_1.clone(), nsteps, &dev);
+            let _ = out.into_data();
+            let t_tot = t_all.elapsed().as_secs_f64() * 1e3;
+            p0_ms.push(t_p0);
+            act_ms.push(t_tot - t_p0);
+            tot_ms.push(t_tot);
+        }
+        p0_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        act_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        tot_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med_tot = tot_ms[3];
+        println!(
+            "GB10 E2E Visuomotor Tick [euler_steps={nsteps:>2}]: pass0_vision={:.2} ms + action_head={:.2} ms = total {:.2} ms ({:.2} Hz!)",
+            p0_ms[3],
+            act_ms[3],
+            med_tot,
+            1000.0 / med_tot
+        );
+    }
+
+    // 3. Live 3-frame closed-loop visual servoing under pisib-patod's measured desk-Reachy backlash (wiki:f92cac3d)
+    // Backlash model:
+    //   - Same direction as last move: reaches 70% of command (loses 30%, min deadzone 0.03 rad)
+    //   - Reversing direction: reaches 40% of command (loses 60%, min deadzone 0.03 rad)
+    //   - Cross-axis drag: 0.08 * other_axis_move (typical 0.01-0.04 rad)
+    let apply_backlash_move = |cmd_dp: f32, cmd_dy: f32, prev_dir_p: &mut f32, prev_dir_y: &mut f32| -> (f32, f32) {
+        let step_axis = |cmd: f32, prev_dir: &mut f32| -> f32 {
+            if cmd.abs() < 0.03 {
+                return 0.0; // stick-slip deadzone from f92cac3d
+            }
+            let dir = cmd.signum();
+            let gain = if *prev_dir != 0.0 && (dir * *prev_dir) < 0.0 {
+                0.40 // reversal shortfall (37-43% measured)
+            } else {
+                0.70 // same-direction shortfall (60-81% measured)
+            };
+            *prev_dir = dir;
+            cmd * gain
+        };
+        let raw_dp = step_axis(cmd_dp, prev_dir_p);
+        let raw_dy = step_axis(cmd_dy, prev_dir_y);
+        // Cross-axis coupling (0.01-0.05 rad observed in f92cac3d)
+        let real_dp = raw_dp + 0.08 * raw_dy;
+        let real_dy = raw_dy - 0.06 * raw_dp;
+        (real_dp, real_dy)
+    };
+
+    let scenes: Vec<Scene> = (0..n_pairs).map(|_| gen_scene(&mut rng, true)).collect();
+    println!("\n=== LIVE 3-FRAME CLOSED-LOOP VISUAL SERVOING UNDER PISIB-PATOD BACKLASH ({} OPPOSITE-SIDE PAIRS = {} EPISODES, ZERO BACKLASH RETRAINING) ===", n_pairs, n_pairs * 2);
+
+    for &nsteps in &[4usize, 2] {
+        let mut px_by_iter = [0.0f64; 4]; // iter 0 = start, 1..=3 = after move 1..3
+        let mut deg_by_iter = [0.0f64; 4];
+        let mut hit5_by_iter = [0usize; 4];
+        let mut n_ep = 0usize;
+        let mut pair_both_under5 = 0usize;
+
+        for (pi, base_sc) in scenes.iter().enumerate() {
+            let mut both_ok = true;
+            for cue_blue in [false, true] {
+                n_ep += 1;
+                let mut sc = *base_sc;
+                // Pretend the head previously moved AWAY from the cued target so Move 1 triggers worst-case 40% reversal backlash!
+                let (init_u, init_v) = if cue_blue { (sc.ub, sc.vb) } else { (sc.ur, sc.vr) };
+                let (init_dp, init_dy) = target_delta_pitch_yaw(init_u, init_v);
+                let mut prev_dir_p = -init_dp.signum();
+                let mut prev_dir_y = -init_dy.signum();
+
+                let mut cur_s0 = sc.s0;
+                let tail = if cue_blue { &blue_tail } else { &red_tail };
+
+                for it in 0..=3 {
+                    let (cu, cv) = if cue_blue { (sc.ub, sc.vb) } else { (sc.ur, sc.vr) };
+                    let dx = cu - IMG_W as f32 * 0.5;
+                    let dy = cv - IMG_H as f32 * 0.5;
+                    let px_d = (dx * dx + dy * dy).sqrt() as f64;
+                    let (rem_dp, rem_dy) = target_delta_pitch_yaw(cu, cv);
+                    let deg_d = ((rem_dp * rem_dp + rem_dy * rem_dy).sqrt() as f64).to_degrees();
+                    px_by_iter[it] += px_d;
+                    deg_by_iter[it] += deg_d;
+                    if deg_d <= 5.0 {
+                        hit5_by_iter[it] += 1;
+                    }
+                    if it == 3 {
+                        if deg_d > 5.0 {
+                            both_ok = false;
+                        }
+                        break;
+                    }
+
+                    // Render fresh frame from current head view, run real Inkling 2 Mini Pass 0 + GraftActionHead!
+                    let rgb = render_scene_rgb(&sc);
+                    let im = preprocess(geom, Raster { width: IMG_W, height: IMG_H, pixels: Pixels::Rgb8(&rgb) })
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    let mut ids = vec![img_tok_id; im.tokens()];
+                    ids.extend_from_slice(tail);
+
+                    let h = session.pass0_tap_images(&ids, std::slice::from_ref(&im))?;
+                    let lp = h.dims()[0];
+                    let mut st_v = vec![0.0f32; ACT_DIM];
+                    for d in 0..ADIM {
+                        st_v[d] = cur_s0[d] / del_scale;
+                    }
+                    let st_t = Tensor::<Inner, 3>::from_data(TensorData::new(st_v, [1, 1, ACT_DIM]), &dev);
+                    let out = head.rollout_with_layers(
+                        &merged_layers,
+                        &projector,
+                        h.reshape([1, lp, HIDDEN]),
+                        Some(st_t),
+                        noise_1.clone(),
+                        nsteps,
+                        &dev,
+                    );
+                    let ov: Vec<f32> = out.into_data().convert::<f32>().to_vec().unwrap();
+                    let last = (CHUNK - 1) * ACT_DIM;
+                    let cmd_dp = ov[last + 4] * del_scale;
+                    let cmd_dy = ov[last + 5] * del_scale;
+
+                    // Execute commanded head move through pisib-patod's backlash + deadzone + cross-axis drag!
+                    let (real_dp, real_dy) = apply_backlash_move(cmd_dp, cmd_dy, &mut prev_dir_p, &mut prev_dir_y);
+                    cur_s0[4] += real_dp;
+                    cur_s0[5] += real_dy;
+                    // Update both targets' pixel positions in the fresh camera frame after real head motion
+                    sc.ur += real_dy * YAW_PX_PER_RAD;
+                    sc.vr -= real_dp * PITCH_PX_PER_RAD;
+                    sc.ub += real_dy * YAW_PX_PER_RAD;
+                    sc.vb -= real_dp * PITCH_PX_PER_RAD;
+                }
+            }
+            if both_ok {
+                pair_both_under5 += 1;
+            }
+            let _ = pi;
+        }
+        let nf = n_ep as f64;
+        println!(
+            "  [euler_steps={nsteps}] Frame0 (start): {:.1}px / {:.2}deg ({:.1}% <=5deg) -> Move1 (40% rev backlash!): {:.1}px / {:.2}deg ({:.1}%) -> Move2: {:.1}px / {:.2}deg ({:.1}%) -> Move3: {:.1}px / {:.2}deg ({:.1}% <=5deg) | PairBoth<=5deg={}/{n_pairs}",
+            px_by_iter[0] / nf, deg_by_iter[0] / nf, 100.0 * hit5_by_iter[0] as f64 / nf,
+            px_by_iter[1] / nf, deg_by_iter[1] / nf, 100.0 * hit5_by_iter[1] as f64 / nf,
+            px_by_iter[2] / nf, deg_by_iter[2] / nf, 100.0 * hit5_by_iter[2] as f64 / nf,
+            px_by_iter[3] / nf, deg_by_iter[3] / nf, 100.0 * hit5_by_iter[3] as f64 / nf,
+            pair_both_under5,
+        );
+    }
+    println!("MINI_FRANKEN_CLOSED_LOOP_OK");
     Ok(())
 }
 
@@ -1054,6 +1352,7 @@ fn main() -> Result<()> {
     match arg(&args, "--mode").as_deref() {
         Some("extract") => run_extract(&args),
         Some("train") => run_train(&args),
-        other => anyhow::bail!("expected --mode extract|train, got {other:?}"),
+        Some("closed-loop") => run_closed_loop(&args),
+        other => anyhow::bail!("expected --mode extract|train|closed-loop, got {other:?}"),
     }
 }

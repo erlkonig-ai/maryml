@@ -1215,6 +1215,97 @@ impl MiniSession {
         self.run(ids, Some(image_rows), rows, None, false)
     }
 
+    /// Fast stateless Pass-0 visuomotor tap: resets `pre` and `core` pass-0
+    /// caches, runs `VisionTower` + `pre 0..5` + `core pass 0` (`18/48` visits,
+    /// skipping passes 1–2, post-loop layers 18–23, and the 200K-vocab LM head),
+    /// and returns the device-resident `[ids.len(), hidden]` tensor at
+    /// `CacheId { layer: core_end - 1, pass: 0 }`.
+    pub fn pass0_tap_images(
+        &mut self,
+        ids: &[u32],
+        images: &[ImageTokens],
+    ) -> Result<Tensor<Bk, 2>> {
+        if self.poisoned {
+            bail!("this session failed mid-forward and must be reset and replayed");
+        }
+        ensure!(!ids.is_empty(), "pass0_tap_images needs at least one token");
+        let limit = self.model.embedding_rows();
+        if let Some((i, &id)) = ids
+            .iter()
+            .enumerate()
+            .find(|(_, id)| **id as usize >= limit)
+        {
+            bail!("token {i} is id {id}, the embedding has {limit} rows");
+        }
+        let image_id = self.model.image_token_id();
+        let placeholders = ids.iter().filter(|&&id| id == image_id).count();
+        let provided: usize = images.iter().map(|im| im.tokens()).sum();
+        ensure!(
+            provided == placeholders,
+            "{placeholders} image placeholders (id {image_id}) need {placeholders} image tokens; {provided} provided across {} image(s)",
+            images.len(),
+        );
+        let device_images = if images.is_empty() {
+            None
+        } else {
+            let mut feats = self.model.project_images_device(images)?;
+            if feats.len() == 1 {
+                feats.pop()
+            } else {
+                Some(Tensor::cat(feats, 0))
+            }
+        };
+        self.reset();
+        let model = Arc::clone(&self.model);
+        let caches = &mut self.caches;
+        self.open = 0;
+        self.position = 0;
+        for st in &mut caches.pre {
+            st.record(false);
+        }
+        for l in &model.core.layers {
+            let id = CacheId {
+                layer: l.layer(),
+                pass: 0,
+            };
+            if let Some(st) = caches.core.visits.get_mut(&id) {
+                st.record(false);
+            }
+        }
+        let call = || {
+            let mut x = model.embed_merged_device(ids, device_images);
+            let mut blocks = Vec::new();
+            for (i, layer) in model.pre.iter().enumerate() {
+                x = layer.forward(x, &mut blocks, &mut caches.pre[i]);
+            }
+            for layer in &model.core.layers {
+                let id = CacheId {
+                    layer: layer.layer(),
+                    pass: 0,
+                };
+                let st = caches
+                    .core
+                    .visits
+                    .get_mut(&id)
+                    .expect("scheduled core pass-0 visit");
+                x = layer.visit_fast(x, &mut blocks, st, 0, None);
+            }
+            caches.check_router();
+            x
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+            Ok(hidden) => {
+                self.position = ids.len();
+                Ok(hidden)
+            }
+            Err(cause) => {
+                self.poisoned = true;
+                let why = panic_text(&*cause);
+                Err(anyhow!("pass0_tap_images failed: {why}; the session is poisoned"))
+            }
+        }
+    }
+
     /// [`Self::append`] projecting `images` directly on the device with no
     /// GPU-to-host-to-GPU feature roundtrip. Every placeholder
     /// ([`MiniModel::image_token_id`]) in `ids` receives the next projected
