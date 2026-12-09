@@ -1306,6 +1306,98 @@ impl MiniSession {
         }
     }
 
+    /// Stateless test-time recurrent depth probe: runs `pre 0..5` once, loops
+    /// the weight-shared core for `num_passes` passes (`pass = 0..num_passes`),
+    /// and for each pass returns `(core_end_hidden [seq, H], last_row_logits)`
+    /// by running fresh `post` + `head` on that pass's `(hidden, blocks)`.
+    /// Leaves this session's caches untouched.
+    pub fn probe_loop_passes(
+        &self,
+        ids: &[u32],
+        num_passes: usize,
+    ) -> Result<Vec<(Tensor<Bk, 2>, Logits)>> {
+        ensure!(!ids.is_empty(), "probe_loop_passes needs at least one token");
+        ensure!(num_passes >= 1, "probe_loop_passes needs num_passes >= 1");
+        let limit = self.model.embedding_rows();
+        if let Some((i, &id)) = ids
+            .iter()
+            .enumerate()
+            .find(|(_, id)| **id as usize >= limit)
+        {
+            bail!("token {i} is id {id}, the embedding has {limit} rows");
+        }
+        let model = Arc::clone(&self.model);
+        let kv_fmt = self.global_kv_format;
+        let call = || {
+            let fault = fault_cell(&model.dev);
+            let mut pre_st: Vec<_> = model
+                .pre
+                .iter()
+                .map(|l| l.new_state(&model.dev, &fault, kv_fmt))
+                .collect();
+            let mut core_st =
+                model
+                    .core
+                    .new_state_for_passes(num_passes, &model.dev, &fault, kv_fmt);
+            let mut x = model.embed(ids);
+            let [n, h] = x.dims();
+            let mut blocks = Vec::new();
+            for (i, layer) in model.pre.iter().enumerate() {
+                x = layer.forward(x, &mut blocks, &mut pre_st[i]);
+            }
+            let passes =
+                model
+                    .core
+                    .forward_with_passes(num_passes, x, &blocks, None, |id, layer, hs, bs, msgs| {
+                        let st = core_st
+                            .visits
+                            .get_mut(&id)
+                            .expect("scheduled core probe visit");
+                        layer.visit_fast(hs, bs, st, 0, msgs)
+                    });
+            let mut out = Vec::with_capacity(num_passes);
+            for pass_out in passes {
+                let pass_hidden = pass_out.hidden.clone();
+                let mut px = pass_out.hidden;
+                let mut pblocks = pass_out.blocks;
+                let mut post_st: Vec<_> = model
+                    .post
+                    .iter()
+                    .map(|l| l.new_state(&model.dev, &fault, kv_fmt))
+                    .collect();
+                for (i, layer) in model.post.iter().enumerate() {
+                    px = layer.forward(px, &mut pblocks, &mut post_st[i]);
+                }
+                let tail_blocks: Vec<Tensor<Bk, 2>> = pblocks
+                    .into_iter()
+                    .map(|v| v.slice([n - 1..n, 0..h]))
+                    .collect();
+                let tail_x = px.slice([n - 1..n, 0..h]);
+                let lg = model.head.forward(tail_blocks, tail_x);
+                let values = lg.into_data().convert::<f32>().to_vec().expect("f32");
+                out.push((
+                    pass_hidden,
+                    Logits {
+                        rows: 1,
+                        vocab: model.head.vocab,
+                        values,
+                    },
+                ));
+            }
+            if let Some(flag) = read_fault(&fault) {
+                panic!("router logit is non-finite, logit {}", flag - 1);
+            }
+            out
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+            Ok(res) => Ok(res),
+            Err(cause) => {
+                let why = panic_text(&*cause);
+                Err(anyhow!("probe_loop_passes failed: {why}"))
+            }
+        }
+    }
+
     /// [`Self::append`] projecting `images` directly on the device with no
     /// GPU-to-host-to-GPU feature roundtrip. Every placeholder
     /// ([`MiniModel::image_token_id`]) in `ids` receives the next projected

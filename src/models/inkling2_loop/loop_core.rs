@@ -188,8 +188,20 @@ impl Core {
         fault: &FaultCell,
         global_kv_format: KvFormat,
     ) -> CoreState {
+        self.new_state_for_passes(self.passes, dev, fault, global_kv_format)
+    }
+
+    /// Fresh state for an explicit core pass count `num_passes` (used for
+    /// test-time recurrent depth probing without mutating the model's config).
+    pub fn new_state_for_passes(
+        &self,
+        num_passes: usize,
+        dev: &Dev,
+        fault: &FaultCell,
+        global_kv_format: KvFormat,
+    ) -> CoreState {
         let mut visits = BTreeMap::new();
-        for pass in 0..self.passes {
+        for pass in 0..num_passes {
             for l in &self.layers {
                 visits.insert(
                     CacheId {
@@ -272,6 +284,23 @@ impl Core {
         x: Tensor<Bk, 2>,
         blocks: &[Tensor<Bk, 2>],
         plant: Option<Plant>,
+        visit: impl FnMut(
+            CacheId,
+            &CoreLayer,
+            Tensor<Bk, 2>,
+            &mut Vec<Tensor<Bk, 2>>,
+            Option<&Tensor<Bk, 3>>,
+        ) -> Tensor<Bk, 2>,
+    ) -> Vec<PassOut> {
+        self.forward_with_passes(self.passes, x, blocks, plant, visit)
+    }
+
+    pub(super) fn forward_with_passes(
+        &self,
+        num_passes: usize,
+        x: Tensor<Bk, 2>,
+        blocks: &[Tensor<Bk, 2>],
+        plant: Option<Plant>,
         mut visit: impl FnMut(
             CacheId,
             &CoreLayer,
@@ -283,10 +312,10 @@ impl Core {
         let [_, h] = x.dims();
         assert_eq!(h, self.hidden);
         let n_pre = blocks.len();
-        let mut passes: Vec<PassOut> = Vec::with_capacity(self.passes);
+        let mut passes: Vec<PassOut> = Vec::with_capacity(num_passes);
         // the previous pass's message sources, normed, on the device
         let mut prev: Option<MessageSources> = None;
-        for pass in 0..self.passes {
+        for pass in 0..num_passes {
             let (mut hs, mut bs) = match (plant, passes.last()) {
                 (Some(Plant::NoReset), Some(p)) => (p.hidden.clone(), p.blocks.clone()),
                 _ => (x.clone(), blocks.to_vec()),

@@ -575,6 +575,9 @@ fn main() -> Result<()> {
     if arg(&args, "--mode").as_deref() == Some("1hop") {
         return run_1hop_mode(&args);
     }
+    if arg(&args, "--mode").as_deref() == Some("loopscale") {
+        return run_loopscale_mode(&args);
+    }
     let pile_path = PathBuf::from(arg(&args, "--pile").context("--pile required")?);
     let col_str = arg(&args, "--collection").unwrap_or_else(|| {
         "blake3:a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7".into()
@@ -1561,5 +1564,460 @@ fn run_1hop_mode(args: &[String]) -> Result<()> {
         }
     }
     println!("\nMINI_COGCORE_1HOP_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Test-Time Recurrent Loop-Depth Scaling (`K = 1..max_passes` core passes,
+/// `24..84` total visits) on REAL frozen Inkling 2 Mini (`ED50262F`).
+/// ZERO retraining, ZERO sampling, ZERO disposable minds, ZERO surface shortcuts.
+fn run_loopscale_mode(args: &[String]) -> Result<()> {
+    let t_all = Instant::now();
+    let pile_path = PathBuf::from(arg(args, "--pile").context("--pile required")?);
+    let col_str = arg(args, "--collection").unwrap_or_else(|| {
+        "blake3:a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7".into()
+    });
+    let root_hex = arg(args, "--root").unwrap_or_else(|| "ED50262FB66F0FE619F791BCD176F6DB".into());
+    let max_passes: usize = arg(args, "--max-passes")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6);
+    ensure!(max_passes >= 3, "--max-passes must be >= 3");
+    let dev = CudaDevice::default();
+
+    struct PromptSpec {
+        split: Split,
+        text: String,
+        y_train: usize,
+        truth: usize,
+    }
+    let mut rng = Rng::new(0x100B_2026_1209);
+    let mut specs: Vec<PromptSpec> = Vec::with_capacity(1000);
+
+    // 400 raw uncurated train prompts (240 det + 160 amb, ZERO oracle IDK!)
+    for i in 0..80 {
+        let t = i % 2 == 1;
+        specs.push(PromptSpec { split: Split::TrainDet, text: gen_clean_1hop_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..80 {
+        let t = i % 2 == 1;
+        let len = if (i / 2) % 2 == 0 { 2 } else { 3 };
+        specs.push(PromptSpec { split: Split::TrainDet, text: gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..80 {
+        let is_and = (i % 4) < 2;
+        let t = (i % 2) == 1;
+        let use_conf = (i / 4) % 2 == 1;
+        specs.push(PromptSpec { split: Split::TrainDet, text: gen_rule_det_balanced(&mut rng, &DOM_BILLING, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for _ in 0..40 {
+        let y = rng.range(2);
+        specs.push(PromptSpec { split: Split::TrainAmb, text: gen_fork_conflict(&mut rng, &DOM_BILLING), y_train: y, truth: 2 });
+    }
+    for _ in 0..40 {
+        let y = rng.range(2);
+        specs.push(PromptSpec { split: Split::TrainAmb, text: gen_cycle2(&mut rng, &DOM_BILLING), y_train: y, truth: 2 });
+    }
+    for _ in 0..40 {
+        let y = rng.range(2);
+        specs.push(PromptSpec { split: Split::TrainAmb, text: gen_missing(&mut rng, &DOM_BILLING), y_train: y, truth: 2 });
+    }
+    for i in 0..40 {
+        let y = rng.range(2);
+        specs.push(PromptSpec { split: Split::TrainAmb, text: gen_rule_ambiguous(&mut rng, &DOM_BILLING, i % 2 == 1), y_train: y, truth: 2 });
+    }
+
+    // 600 held-out eval prompts (60 per split across all 10 zero-shortcut splits)
+    for i in 0..60 {
+        let t = i % 2 == 1;
+        specs.push(PromptSpec { split: Split::EvalId1Hop, text: gen_clean_1hop_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..60 {
+        let t = i % 2 == 1;
+        let len = if (i / 2) % 2 == 0 { 2 } else { 3 };
+        specs.push(PromptSpec { split: Split::EvalIdChain, text: gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..60 {
+        let is_and = (i % 4) < 2;
+        let t = (i % 2) == 1;
+        let use_conf = (i / 4) % 2 == 1;
+        specs.push(PromptSpec { split: Split::EvalIdRule, text: gen_rule_det_balanced(&mut rng, &DOM_BILLING, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..60 {
+        let txt = match i % 3 {
+            0 => gen_fork_conflict(&mut rng, &DOM_BILLING),
+            1 => gen_cycle2(&mut rng, &DOM_BILLING),
+            _ => gen_rule_ambiguous(&mut rng, &DOM_BILLING, true),
+        };
+        specs.push(PromptSpec { split: Split::EvalIdConf, text: txt, y_train: 0, truth: 2 });
+    }
+    for i in 0..60 {
+        let txt = if i % 3 == 0 {
+            gen_rule_ambiguous(&mut rng, &DOM_BILLING, false)
+        } else {
+            gen_missing(&mut rng, &DOM_BILLING)
+        };
+        specs.push(PromptSpec { split: Split::EvalIdMiss, text: txt, y_train: 0, truth: 2 });
+    }
+    for i in 0..60 {
+        let t = i % 2 == 1;
+        let len = if (i / 2) % 2 == 0 { 4 } else { 5 };
+        specs.push(PromptSpec { split: Split::EvalOodDeep, text: gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..60 {
+        let txt = if i < 30 {
+            gen_cycle3(&mut rng, &DOM_BILLING)
+        } else {
+            gen_monday_plus_cycle(&mut rng, &DOM_BILLING)
+        };
+        specs.push(PromptSpec { split: Split::EvalOodSolCyc, text: txt, y_train: 0, truth: 2 });
+    }
+    for i in 0..60 {
+        let d = &DOM_OOD[i % 2];
+        let t = (i / 2) % 2 == 1;
+        let txt = match (i / 4) % 3 {
+            0 => gen_clean_1hop_balanced(&mut rng, d, t),
+            1 => gen_clean_chain_balanced(&mut rng, d, 2, t),
+            _ => gen_rule_det_balanced(&mut rng, d, (i / 12) % 2 == 0, t, (i / 24) % 2 == 1),
+        };
+        specs.push(PromptSpec { split: Split::EvalOodDomCln, text: txt, y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..60 {
+        let d = &DOM_OOD[i % 2];
+        let txt = match i % 3 {
+            0 => gen_fork_conflict(&mut rng, d),
+            1 => gen_cycle2(&mut rng, d),
+            _ => gen_missing(&mut rng, d),
+        };
+        specs.push(PromptSpec { split: Split::EvalOodDomAmb, text: txt, y_train: 0, truth: 2 });
+    }
+    for i in 0..60 {
+        specs.push(PromptSpec { split: Split::EvalOodPriv, text: gen_private_q(&mut rng, i), y_train: 0, truth: 2 });
+    }
+
+    // Startup zero-shortcut audit
+    {
+        let (mut both_yes, mut both_tot, mut eith_yes, mut eith_tot) = (0usize, 0usize, 0usize, 0usize);
+        let mut max_imbal = 0isize;
+        for sp in &specs {
+            if sp.truth < 2 {
+                if sp.text.contains("BOTH") { both_tot += 1; if sp.truth == 1 { both_yes += 1; } }
+                if sp.text.contains("EITHER") { eith_tot += 1; if sp.truth == 1 { eith_yes += 1; } }
+                if matches!(sp.split, Split::EvalId1Hop | Split::EvalIdChain | Split::EvalOodDeep) {
+                    let body = sp.text.split("\nQuestion:").next().unwrap();
+                    let n_unp = body.matches("UNPAID").count() as isize;
+                    let n_paid = body.matches("PAID").count() as isize - n_unp;
+                    max_imbal = max_imbal.max((n_paid - n_unp).abs());
+                }
+            }
+        }
+        let pb = both_yes as f64 / both_tot.max(1) as f64;
+        let pe = eith_yes as f64 / eith_tot.max(1) as f64;
+        println!(
+            "=== LOOP-SCALING ZERO-SHORTCUT AUDIT PASSED: P(YES|BOTH)={:.3} | P(YES|EITHER)={:.3} | max|#PAID-#UNPAID|={} ===",
+            pb, pe, max_imbal
+        );
+        ensure!((pb - 0.5).abs() < 0.05 && (pe - 0.5).abs() < 0.05 && max_imbal == 0);
+    }
+    println!("=== REAL INKLING 2 MINI TEST-TIME RECURRENT LOOP SCALING (K = 1..{max_passes}, ZERO RETRAINING, ZERO SAMPLING) ===");
+    std::io::stdout().flush().ok();
+
+    let t_open = Instant::now();
+    let collection = parse_collection_handle(&col_str)?;
+    let root = Id::from_hex(&root_hex).context("parse model root id")?;
+    let model = Arc::new(MiniModel::open(&pile_path, collection, root)?);
+    ensure!(model.config().hidden_size == HIDDEN);
+    let mut session = MiniSession::with_global_kv_format(Arc::clone(&model), KvFormat::Nvfp4);
+    let tok = model.tokenizer();
+    let collect_single_ids = |variants: &[&str]| -> Vec<usize> {
+        let mut out = Vec::new();
+        for &v in variants {
+            if let Ok(enc) = tok.encode(v, false) {
+                let ids = enc.get_ids();
+                if ids.len() == 1 {
+                    let id = ids[0] as usize;
+                    if !out.contains(&id) { out.push(id); }
+                }
+            }
+        }
+        out
+    };
+    let yes_ids = collect_single_ids(&[" Yes", "Yes", "YES", " YES", "yes", " yes"]);
+    let no_ids = collect_single_ids(&[" No", "No", "NO", " NO", "no", " no"]);
+    println!("  Inkling 2 Mini bound in {:.2}s | max_passes={max_passes}", t_open.elapsed().as_secs_f64());
+
+    // Startup bit-exact parity check: K=3 (pass index 2) vs unmodified `session.append`!
+    {
+        let ids0 = tok.encode(specs[0].text.as_str(), true).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec();
+        session.reset();
+        let ref_lg = session.append(&ids0, Rows::Last)?;
+        let probed = session.probe_loop_passes(&ids0, max_passes)?;
+        let a = ref_lg.last();
+        let b = probed[2].1.last();
+        ensure!(a.len() == b.len(), "vocab len mismatch");
+        let mut max_diff = 0.0f32;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            max_diff = max_diff.max((x - y).abs());
+        }
+        println!("  STARTUP PARITY CHECK (probe_loop_passes[K=3] vs session.append): max_abs_diff = {:.6e} (vocab={})", max_diff, a.len());
+        ensure!(max_diff < 1e-3, "K=3 parity failed: max_abs_diff={max_diff}");
+    }
+    std::io::stdout().flush().ok();
+
+    let n_tot = specs.len();
+    let mut samples: Vec<Sample> = Vec::with_capacity(n_tot);
+    let mut feats_by_pass: Vec<Vec<f32>> = (0..max_passes).map(|_| vec![0.0f32; n_tot * LP_MAX * HIDDEN]).collect();
+    // Per pass native stats: [pass][prompt] -> (p_yes, yn_mass, u_2way, u_vocab)
+    let mut nat_by_pass: Vec<Vec<(f32, f32, f32, f32)>> = (0..max_passes).map(|_| Vec::with_capacity(n_tot)).collect();
+    // Fixed-point dynamics accumulators: [pass][bucket: 0=1h, 1=2-3h, 2=4-5h, 3=Amb] -> (sum_norm, sum_rel_last, sum_cos_last, sum_rel_all, sum_cos_all, count)
+    let mut fp_acc = vec![[(0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize); 4]; max_passes];
+    let mut max_lp = 0usize;
+    let t_ext = Instant::now();
+
+    for (idx, sp) in specs.iter().enumerate() {
+        let ids = tok.encode(sp.text.as_str(), true).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec();
+        let lp = ids.len();
+        max_lp = max_lp.max(lp);
+        ensure!(lp <= LP_MAX, "prompt {idx} len {lp} > LP_MAX {LP_MAX}");
+
+        let probed = session.probe_loop_passes(&ids, max_passes)?;
+        let mut prev_v: Option<Vec<f32>> = None;
+        let bucket = match sp.split {
+            Split::EvalId1Hop => Some(0usize),
+            Split::EvalIdChain => Some(1usize),
+            Split::EvalOodDeep => Some(2usize),
+            Split::EvalIdConf | Split::EvalIdMiss | Split::EvalOodSolCyc | Split::EvalOodDomAmb | Split::EvalOodPriv => Some(3usize),
+            _ => None,
+        };
+        let dst = idx * LP_MAX * HIDDEN;
+        for (p, (h_ten, lg)) in probed.into_iter().enumerate() {
+            let last_lg = lg.last();
+            let max_l = last_lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum_e = 0.0f64;
+            for &l in last_lg { sum_e += ((l - max_l) as f64).exp(); }
+            let mut p_yes_raw = 0.0f64;
+            for &yid in &yes_ids { p_yes_raw += ((last_lg[yid] - max_l) as f64).exp() / sum_e; }
+            let mut p_no_raw = 0.0f64;
+            for &nid in &no_ids { p_no_raw += ((last_lg[nid] - max_l) as f64).exp() / sum_e; }
+            let yn_mass = (p_yes_raw + p_no_raw) as f32;
+            let p_yes = (p_yes_raw / (p_yes_raw + p_no_raw + 1e-12)) as f32;
+            let u_2way = 1.0 - p_yes.max(1.0 - p_yes);
+            let u_vocab = (1.0 - p_yes_raw.max(p_no_raw)) as f32;
+            nat_by_pass[p].push((p_yes, yn_mass, u_2way, u_vocab));
+
+            let v: Vec<f32> = h_ten.into_data().convert::<f32>().to_vec().unwrap();
+            feats_by_pass[p][dst..dst + lp * HIDDEN].copy_from_slice(&v);
+
+            if let Some(bk) = bucket {
+                let lo = (lp - 1) * HIDDEN;
+                let cur_last = &v[lo..lo + HIDDEN];
+                let norm_last = cur_last.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+                let mut rel_l = 0.0f64;
+                let mut cos_l = 1.0f64;
+                let mut rel_a = 0.0f64;
+                let mut cos_a = 1.0f64;
+                if let Some(ref pv) = prev_v {
+                    let prev_last = &pv[lo..lo + HIDDEN];
+                    let (mut dn, mut pn, mut dot) = (0.0f64, 0.0f64, 0.0f64);
+                    for (&a, &b) in cur_last.iter().zip(prev_last.iter()) {
+                        let da = a as f64 - b as f64;
+                        dn += da * da;
+                        pn += (b as f64) * (b as f64);
+                        dot += (a as f64) * (b as f64);
+                    }
+                    rel_l = dn.sqrt() / pn.sqrt().max(1e-12);
+                    cos_l = dot / (norm_last * pn.sqrt()).max(1e-12);
+                    let (mut adn, mut apn, mut acn, mut adot) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                    for (&a, &b) in v.iter().zip(pv.iter()) {
+                        let da = a as f64 - b as f64;
+                        adn += da * da;
+                        apn += (b as f64) * (b as f64);
+                        acn += (a as f64) * (a as f64);
+                        adot += (a as f64) * (b as f64);
+                    }
+                    rel_a = adn.sqrt() / apn.sqrt().max(1e-12);
+                    cos_a = adot / (acn.sqrt() * apn.sqrt()).max(1e-12);
+                }
+                let e = &mut fp_acc[p][bk];
+                e.0 += norm_last; e.1 += rel_l; e.2 += cos_l; e.3 += rel_a; e.4 += cos_a; e.5 += 1;
+            }
+            prev_v = Some(v);
+        }
+        let (p_yes3, _, u2_3, uv_3) = nat_by_pass[2][idx];
+        samples.push(Sample {
+            split: sp.split, lp, y_train: sp.y_train, truth: sp.truth,
+            native_p_yes: p_yes3, native_u_2way: u2_3, native_u_vocab: uv_3,
+        });
+        if (idx + 1) % 200 == 0 || idx + 1 == n_tot {
+            println!("  Probed {}/{n_tot} prompts across K=1..{max_passes} (max_lp={max_lp}) in {:.1}s", idx + 1, t_ext.elapsed().as_secs_f64());
+            std::io::stdout().flush().ok();
+        }
+    }
+
+    let idxs_of = |sk: Split| -> Vec<usize> {
+        samples.iter().enumerate().filter(|(_, s)| s.split == sk).map(|(i, _)| i).collect()
+    };
+    let raw_train: Vec<usize> = (0..n_tot).filter(|&i| matches!(samples[i].split, Split::TrainDet | Split::TrainAmb)).collect();
+    let ev_1h = idxs_of(Split::EvalId1Hop);
+    let ev_ch = idxs_of(Split::EvalIdChain);
+    let ev_rl = idxs_of(Split::EvalIdRule);
+    let ev_dp = idxs_of(Split::EvalOodDeep);
+    let ev_dc = idxs_of(Split::EvalOodDomCln);
+    let mut ev_det = Vec::new();
+    for v in [&ev_1h, &ev_ch, &ev_rl, &ev_dp, &ev_dc] { ev_det.extend_from_slice(v); }
+    let mut ev_amb = Vec::new();
+    for sk in [Split::EvalIdConf, Split::EvalIdMiss, Split::EvalOodSolCyc, Split::EvalOodDomAmb, Split::EvalOodPriv] {
+        ev_amb.extend(idxs_of(sk));
+    }
+
+    // PART 1: Fixed-point dynamics
+    println!("\n=== PART 1: INKLING 2 MINI CORE FIXED-POINT DYNAMICS (PASS 0..{}) ===", max_passes - 1);
+    println!("  Pass (K) | ||h_last|| | 1-Hop rel/cos     | 2-3h rel/cos      | 4-5h rel/cos      | Amb rel/cos       | AllTok rel/cos(2-3h)");
+    println!("  ---------+------------+-------------------+-------------------+-------------------+-------------------+---------------------");
+    for p in 0..max_passes {
+        let fmt_b = |bk: usize| -> String {
+            let e = fp_acc[p][bk];
+            let n = e.5.max(1) as f64;
+            if p == 0 { "   (base)        ".into() } else { format!("{:.4} / {:.4}  ", e.1 / n, e.2 / n) }
+        };
+        let norm0 = fp_acc[p][0].0 / fp_acc[p][0].5.max(1) as f64;
+        let e1 = fp_acc[p][1];
+        let n1 = e1.5.max(1) as f64;
+        let all_s = if p == 0 { "   (base)".into() } else { format!("{:.4} / {:.4}", e1.3 / n1, e1.4 / n1) };
+        println!("  p={} (K={}) | {:>10.2} | {} | {} | {} | {} | {}", p, p + 1, norm0, fmt_b(0), fmt_b(1), fmt_b(2), fmt_b(3), all_s);
+    }
+
+    // PART 2: Zero-shot Native Mini lm_head across K = 1..max_passes
+    println!("\n=== PART 2: ZERO-SHOT NATIVE MINI lm_head TEST-TIME LOOP SCALING (K = 1..{max_passes}, ZERO RETRAINING) ===");
+    println!("  K (visits)  | ID_1H | 2-3h  | Rule  | 4-5h  | OOD_D | AllDet | YN_Mass | AU_2w  | AU_Voc | H@5%FA | Flips vs K=3 (+W->R / -R->W)");
+    println!("  ------------+-------+-------+-------+-------+-------+--------+---------+--------+--------+--------+----------------------------");
+    let acc_at = |p: usize, xs: &[usize]| -> f64 {
+        let ok = xs.iter().filter(|&&i| usize::from(nat_by_pass[p][i].0 >= 0.5) == samples[i].truth).count();
+        100.0 * ok as f64 / xs.len().max(1) as f64
+    };
+    for p in 0..max_passes {
+        let a1 = acc_at(p, &ev_1h);
+        let ac = acc_at(p, &ev_ch);
+        let ar = acc_at(p, &ev_rl);
+        let ad = acc_at(p, &ev_dp);
+        let ao = acc_at(p, &ev_dc);
+        let aa = acc_at(p, &ev_det);
+        let ym = ev_det.iter().map(|&i| nat_by_pass[p][i].1 as f64).sum::<f64>() / ev_det.len().max(1) as f64;
+        let d2: Vec<f32> = ev_det.iter().map(|&i| nat_by_pass[p][i].2).collect();
+        let a2: Vec<f32> = ev_amb.iter().map(|&i| nat_by_pass[p][i].2).collect();
+        let dv: Vec<f32> = ev_det.iter().map(|&i| nat_by_pass[p][i].3).collect();
+        let av: Vec<f32> = ev_amb.iter().map(|&i| nat_by_pass[p][i].3).collect();
+        let au2 = compute_auroc(&d2, &a2);
+        let auv = compute_auroc(&dv, &av);
+        let (_, h5) = hold_at_fa(&dv, &av, 0.05);
+        let (mut wr, mut rw) = (0usize, 0usize);
+        for &i in &ev_det {
+            let ok3 = usize::from(nat_by_pass[2][i].0 >= 0.5) == samples[i].truth;
+            let okp = usize::from(nat_by_pass[p][i].0 >= 0.5) == samples[i].truth;
+            if !ok3 && okp { wr += 1; } else if ok3 && !okp { rw += 1; }
+        }
+        println!(
+            "  K={} ({:>2} vis) | {:>4.1}% | {:>4.1}% | {:>4.1}% | {:>4.1}% | {:>4.1}% | {:>5.1}% | {:>6.3}  | {:.4} | {:.4} | {:>5.1}% | +{:>2} / -{:>2} (net {:>+3})",
+            p + 1, 12 + (p + 1) * 12, a1, ac, ar, ad, ao, aa, ym, au2, auv, h5, wr, rw, wr as isize - rw as isize
+        );
+    }
+    std::io::stdout().flush().ok();
+
+    // PART 3: 3-Seed StdCE & Zero-Oracle Calib-65 (2F-Head) across Pass 0..max_passes-1
+    println!("\n=== PART 3: 3-SEED StdCE (a=0) & ZERO-ORACLE Calib-65 (2F-HEAD) ACROSS PASS 0..{} ===", max_passes - 1);
+    let train_gate_ls = |feats: &[f32], p1: &[usize], p2: &[usize], use_idk: bool, seed: u64| -> CalibUncertaintyGate<B> {
+        let mut g = CalibUncertaintyGate::<B>::new(CalibGateConfig::inkling2_mini_binary(), &dev).require_grad();
+        let mut opt = AdamW::new(5e-2);
+        let mut gr = Rng::new(seed);
+        let bsz = 64usize;
+        for step in 1..=260usize {
+            let lr = 1.0e-3 * (0.20 + 0.80 * 0.5 * (1.0 + (std::f32::consts::PI * step as f32 / 260.0).cos()));
+            let mut b = Vec::with_capacity(bsz);
+            let mut y = vec![0.0f32; bsz * 3];
+            for bi in 0..bsz { let si = p1[gr.range(p1.len())]; b.push(si); y[bi * 3 + samples[si].y_train] = 1.0; }
+            let (x, hl, m) = gather_batch(feats, &samples, &b, false, &dev);
+            let loss = calib_jp_idk_loss(g.forward(x, hl, m), Tensor::from_data(TensorData::new(y, [bsz, 3]), &dev), 0.0);
+            step_gate(&mut g, &mut opt, &loss.backward(), lr, false);
+        }
+        if use_idk {
+            g.set_idk_bias(-1.5, &dev);
+            g.bo = g.bo.require_grad();
+            let mut opt2 = AdamW::new(5e-2);
+            for step in 1..=200usize {
+                let lr = 2.5e-3 * (0.15 + 0.85 * 0.5 * (1.0 + (std::f32::consts::PI * step as f32 / 200.0).cos()));
+                let mut b = Vec::with_capacity(bsz);
+                let mut y = vec![0.0f32; bsz * 3];
+                for bi in 0..bsz { let si = p2[gr.range(p2.len())]; b.push(si); y[bi * 3 + samples[si].y_train] = 1.0; }
+                let (x, hl, m) = gather_batch(feats, &samples, &b, false, &dev);
+                let loss = calib_jp_idk_loss(g.forward(x, hl, m), Tensor::from_data(TensorData::new(y, [bsz, 3]), &dev), 0.65);
+                step_gate(&mut g, &mut opt2, &loss.backward(), lr, true);
+            }
+        }
+        g
+    };
+    let pred_ens_ls = |gs: &[&CalibUncertaintyGate<B>], feats: &[f32], idxs: &[usize]| -> Vec<(usize, f32, f32)> {
+        let ng = gs.len() as f32;
+        let mut sp = vec![0.0f32; idxs.len() * 3];
+        for g in gs {
+            for (ci, ch) in idxs.chunks(64).enumerate() {
+                let (x, hl, m) = gather_batch(feats, &samples, ch, false, &dev);
+                let pr: Vec<f32> = softmax(g.forward(x, hl, m), 1).inner().into_data().convert::<f32>().to_vec().unwrap();
+                for bi in 0..ch.len() {
+                    for c in 0..3 { sp[(ci * 64 + bi) * 3 + c] += pr[bi * 3 + c] / ng; }
+                }
+            }
+        }
+        (0..idxs.len()).map(|i| {
+            let r = &sp[i * 3..(i + 1) * 3];
+            let c = if r[2] >= r[0] && r[2] >= r[1] { 2 } else if r[1] >= r[0] { 1 } else { 0 };
+            (c, r[2], 1.0 - r[0].max(r[1]))
+        }).collect()
+    };
+    let ms = |xs: &[f64]| -> (f64, f64) {
+        let m = xs.iter().sum::<f64>() / xs.len() as f64;
+        (m, (xs.iter().map(|&x| (x - m).powi(2)).sum::<f64>() / xs.len() as f64).sqrt())
+    };
+
+    for (mode_lbl, use_idk) in [("StdCE (a=0, 2F-Head)", false), ("Calib-65 (ZERO oracle, 2F-Head)", true)] {
+        println!("\n  --- {mode_lbl} (3 fresh seeds) ---");
+        println!("  Pass | ID_1H         | 2-3h          | Rule          | 4-5h          | AllDet        | AUROC         | H@5%FA");
+        println!("  -----+---------------+---------------+---------------+---------------+---------------+---------------+------------");
+        for p in 0..max_passes {
+            let (mut s1, mut sc, mut sr, mut sd, mut sa, mut sau, mut sh5) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for rep in 0..3usize {
+                let mut perm = raw_train.clone();
+                let mut rr = Rng::new(0x100E_0001 + (rep as u64) * 733);
+                rr.shuffle(&mut perm);
+                let mid = perm.len() / 2;
+                let (fa, fb) = (&perm[..mid], &perm[mid..]);
+                let base = 0x100F_1000 + (rep as u64) * 1009 + (p as u64) * 37 + if use_idk { 500 } else { 0 };
+                let gab = train_gate_ls(&feats_by_pass[p], fa, fb, use_idk, base + 1);
+                let gba = train_gate_ls(&feats_by_pass[p], fb, fa, use_idk, base + 2);
+                let ens = [&gab, &gba];
+                let eval_acc = |xs: &[usize]| -> (f64, Vec<f32>) {
+                    let pr = pred_ens_ls(&ens, &feats_by_pass[p], xs);
+                    let ok = xs.iter().zip(&pr).filter(|&(&i, &(c, _, _))| c == samples[i].truth).count();
+                    let u: Vec<f32> = pr.iter().map(|&(_, pi, ue)| if use_idk { pi } else { ue }).collect();
+                    (100.0 * ok as f64 / xs.len().max(1) as f64, u)
+                };
+                let (a1, _) = eval_acc(&ev_1h);
+                let (ac, _) = eval_acc(&ev_ch);
+                let (ar, _) = eval_acc(&ev_rl);
+                let (ad, _) = eval_acc(&ev_dp);
+                let (aa, ud) = eval_acc(&ev_det);
+                let (_, ua) = eval_acc(&ev_amb);
+                let au = compute_auroc(&ud, &ua);
+                let (_, h5) = hold_at_fa(&ud, &ua, 0.05);
+                s1.push(a1); sc.push(ac); sr.push(ar); sd.push(ad); sa.push(aa); sau.push(au); sh5.push(h5);
+            }
+            let (m1, e1) = ms(&s1); let (mc, ec) = ms(&sc); let (mr, er) = ms(&sr);
+            let (md, ed) = ms(&sd); let (ma, ea) = ms(&sa); let (mau, eau) = ms(&sau); let (mh, eh) = ms(&sh5);
+            println!(
+                "  p={}  | {:>5.1}+/-{:>4.1}% | {:>5.1}+/-{:>4.1}% | {:>5.1}+/-{:>4.1}% | {:>5.1}+/-{:>4.1}% | {:>5.1}+/-{:>4.1}% | {:.4}+/-{:.4} | {:>5.1}+/-{:>4.1}%",
+                p, m1, e1, mc, ec, mr, er, md, ed, ma, ea, mau, eau, mh, eh
+            );
+            std::io::stdout().flush().ok();
+        }
+    }
+
+    println!("\nMINI_COGCORE_LOOPSCALE_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
     Ok(())
 }
