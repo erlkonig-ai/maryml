@@ -1316,8 +1316,23 @@ impl MiniSession {
         ids: &[u32],
         num_passes: usize,
     ) -> Result<Vec<(Tensor<Bk, 2>, Logits)>> {
+        let all: Vec<usize> = (0..num_passes).collect();
+        self.probe_loop_passes_selected(ids, num_passes, &all)
+    }
+
+    /// [`Self::probe_loop_passes`], running `post` + `head` only on the pass
+    /// indices listed in `readout_passes` (returned in `readout_passes` order).
+    pub fn probe_loop_passes_selected(
+        &self,
+        ids: &[u32],
+        num_passes: usize,
+        readout_passes: &[usize],
+    ) -> Result<Vec<(Tensor<Bk, 2>, Logits)>> {
         ensure!(!ids.is_empty(), "probe_loop_passes needs at least one token");
         ensure!(num_passes >= 1, "probe_loop_passes needs num_passes >= 1");
+        for &rp in readout_passes {
+            ensure!(rp < num_passes, "readout pass {rp} >= num_passes {num_passes}");
+        }
         let limit = self.model.embedding_rows();
         if let Some((i, &id)) = ids
             .iter()
@@ -1328,6 +1343,7 @@ impl MiniSession {
         }
         let model = Arc::clone(&self.model);
         let kv_fmt = self.global_kv_format;
+        let readout = readout_passes.to_vec();
         let call = || {
             let fault = fault_cell(&model.dev);
             let mut pre_st: Vec<_> = model
@@ -1355,11 +1371,12 @@ impl MiniSession {
                             .expect("scheduled core probe visit");
                         layer.visit_fast(hs, bs, st, 0, msgs)
                     });
-            let mut out = Vec::with_capacity(num_passes);
-            for pass_out in passes {
+            let mut out = Vec::with_capacity(readout.len());
+            for rp in readout {
+                let pass_out = &passes[rp];
                 let pass_hidden = pass_out.hidden.clone();
-                let mut px = pass_out.hidden;
-                let mut pblocks = pass_out.blocks;
+                let mut px = pass_out.hidden.clone();
+                let mut pblocks = pass_out.blocks.clone();
                 let mut post_st: Vec<_> = model
                     .post
                     .iter()

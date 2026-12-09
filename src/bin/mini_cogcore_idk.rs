@@ -202,7 +202,7 @@ fn gen_clean_1hop_balanced(rng: &mut Rng, d: &Domain, truth: bool) -> String {
 /// - Distractor records balance the prompt to EXACT `#pos == #neg` (zero value-count shortcut!).
 fn gen_clean_chain_balanced(rng: &mut Rng, d: &Domain, len: usize, truth: bool) -> String {
     let ents = unique_entities(rng, d.prefix, 4);
-    let rids = unique_rec_ids(rng, len + 4);
+    let rids = unique_rec_ids(rng, len * 2 + 4);
     let mut lines = Vec::with_capacity(len + 3);
     let mut n_pos = 0isize;
     let mut n_neg = 0isize;
@@ -577,6 +577,9 @@ fn main() -> Result<()> {
     }
     if arg(&args, "--mode").as_deref() == Some("loopscale") {
         return run_loopscale_mode(&args);
+    }
+    if arg(&args, "--mode").as_deref() == Some("cycle3") {
+        return run_cycle3_mode(&args);
     }
     let pile_path = PathBuf::from(arg(&args, "--pile").context("--pile required")?);
     let col_str = arg(&args, "--collection").unwrap_or_else(|| {
@@ -2067,5 +2070,189 @@ fn run_loopscale_mode(args: &[String]) -> Result<()> {
     }
 
     println!("\nMINI_COGCORE_LOOPSCALE_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Exact two-sided McNemar binomial p-value for discordant pairs `(b = W->R, c = R->W)`.
+fn mcnemar_exact_p(b: usize, c: usize) -> f64 {
+    let n = b + c;
+    if n == 0 { return 1.0; }
+    let k = b.min(c);
+    // Sum_{i=0..=k} C(n, i) * 2^{-n}, doubled for two-sided (clamped <= 1.0).
+    let mut log_fact = vec![0.0f64; n + 1];
+    for i in 1..=n { log_fact[i] = log_fact[i - 1] + (i as f64).ln(); }
+    let ln2 = 2.0f64.ln();
+    let mut tail = 0.0f64;
+    for i in 0..=k {
+        let lp = log_fact[n] - log_fact[i] - log_fact[n - i] - (n as f64) * ln2;
+        tail += lp.exp();
+    }
+    (2.0 * tail).min(1.0)
+}
+
+/// High-power paired McNemar replication across on-phase period-3 multiples
+/// `K = 3, 6, 9, 12` (`p = 2, 5, 8, 11`) on `n = 240` zero-shortcut prompts
+/// per hop depth (`1-hop`, `2-3h`, `4-5h`, `6-7h` = `960` prompts).
+fn run_cycle3_mode(args: &[String]) -> Result<()> {
+    let t_all = Instant::now();
+    let pile_path = PathBuf::from(arg(args, "--pile").context("--pile required")?);
+    let col_str = arg(args, "--collection").unwrap_or_else(|| {
+        "blake3:a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7".into()
+    });
+    let root_hex = arg(args, "--root").unwrap_or_else(|| "ED50262FB66F0FE619F791BCD176F6DB".into());
+    let n_per: usize = arg(args, "--n-per").and_then(|s| s.parse().ok()).unwrap_or(240);
+    let readout_passes = [2usize, 5, 8, 11];
+    let ks = [3usize, 6, 9, 12];
+
+    let mut rng = Rng::new(0xC7C3_2026_1209);
+    let bucket_names = ["1-hop", "2-3h", "4-5h", "6-7h"];
+    let mut prompts: Vec<(usize, String, bool)> = Vec::with_capacity(n_per * 4);
+    for i in 0..n_per {
+        let t = i % 2 == 1;
+        prompts.push((0, gen_clean_1hop_balanced(&mut rng, &DOM_BILLING, t), t));
+    }
+    for i in 0..n_per {
+        let t = i % 2 == 1;
+        let len = if (i / 2) % 2 == 0 { 2 } else { 3 };
+        prompts.push((1, gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), t));
+    }
+    for i in 0..n_per {
+        let t = i % 2 == 1;
+        let len = if (i / 2) % 2 == 0 { 4 } else { 5 };
+        prompts.push((2, gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), t));
+    }
+    for i in 0..n_per {
+        let t = i % 2 == 1;
+        let len = if (i / 2) % 2 == 0 { 6 } else { 7 };
+        prompts.push((3, gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), t));
+    }
+    // Startup zero-shortcut audit
+    let mut max_imbal = 0isize;
+    for (_, txt, _) in &prompts {
+        let body = txt.split("\nQuestion:").next().unwrap();
+        let n_unp = body.matches("UNPAID").count() as isize;
+        let n_paid = body.matches("PAID").count() as isize - n_unp;
+        max_imbal = max_imbal.max((n_paid - n_unp).abs());
+    }
+    ensure!(max_imbal == 0, "imbalance {max_imbal}");
+    println!("=== HIGH-POWER PERIOD-3 CYCLE SCALING (K = 3, 6, 9, 12 | n={n_per}/depth = {} zero-shortcut prompts | max_imbal=0) ===", prompts.len());
+    std::io::stdout().flush().ok();
+
+    let t_open = Instant::now();
+    let collection = parse_collection_handle(&col_str)?;
+    let root = Id::from_hex(&root_hex).context("parse model root id")?;
+    let model = Arc::new(MiniModel::open(&pile_path, collection, root)?);
+    let mut session = MiniSession::with_global_kv_format(Arc::clone(&model), KvFormat::Nvfp4);
+    let tok = model.tokenizer();
+    let collect_single_ids = |variants: &[&str]| -> Vec<usize> {
+        let mut out = Vec::new();
+        for &v in variants {
+            if let Ok(enc) = tok.encode(v, false) {
+                let ids = enc.get_ids();
+                if ids.len() == 1 {
+                    let id = ids[0] as usize;
+                    if !out.contains(&id) { out.push(id); }
+                }
+            }
+        }
+        out
+    };
+    let yes_ids = collect_single_ids(&[" Yes", "Yes", "YES", " YES", "yes", " yes"]);
+    let no_ids = collect_single_ids(&[" No", "No", "NO", " NO", "no", " no"]);
+    println!("  Inkling 2 Mini bound in {:.2}s", t_open.elapsed().as_secs_f64());
+
+    // Startup bit-exact parity check at K=3 (readout index 0 = pass 2)
+    {
+        let ids0 = tok.encode(prompts[0].1.as_str(), true).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec();
+        session.reset();
+        let ref_lg = session.append(&ids0, Rows::Last)?;
+        let probed = session.probe_loop_passes_selected(&ids0, 12, &readout_passes)?;
+        let max_diff = ref_lg.last().iter().zip(probed[0].1.last()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("  STARTUP PARITY CHECK (K=3 vs session.append): max_abs_diff = {:.6e}", max_diff);
+        ensure!(max_diff < 1e-3, "K=3 parity failed: {max_diff}");
+    }
+    std::io::stdout().flush().ok();
+
+    let mut preds: Vec<[bool; 4]> = Vec::with_capacity(prompts.len());
+    let mut masses = [0.0f64; 4];
+    let mut cos_mat = [[0.0f64; 4]; 4];
+    let t_run = Instant::now();
+    for (idx, (_, txt, _)) in prompts.iter().enumerate() {
+        let ids = tok.encode(txt.as_str(), true).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec();
+        let lp = ids.len();
+        let probed = session.probe_loop_passes_selected(&ids, 12, &readout_passes)?;
+        let mut pr = [false; 4];
+        let mut lvecs: Vec<Vec<f32>> = Vec::with_capacity(4);
+        for (ci, (h_ten, lg)) in probed.into_iter().enumerate() {
+            let last_lg = lg.last();
+            let max_l = last_lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum_e = 0.0f64;
+            for &l in last_lg { sum_e += ((l - max_l) as f64).exp(); }
+            let mut py = 0.0f64;
+            for &yid in &yes_ids { py += ((last_lg[yid] - max_l) as f64).exp() / sum_e; }
+            let mut pn = 0.0f64;
+            for &nid in &no_ids { pn += ((last_lg[nid] - max_l) as f64).exp() / sum_e; }
+            pr[ci] = py >= pn;
+            masses[ci] += py + pn;
+            let v: Vec<f32> = h_ten.into_data().convert::<f32>().to_vec().unwrap();
+            let lo = (lp - 1) * HIDDEN;
+            lvecs.push(v[lo..lo + HIDDEN].to_vec());
+        }
+        let norms: Vec<f64> = lvecs.iter().map(|v| v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt()).collect();
+        for i in 0..4 {
+            for j in 0..4 {
+                let dot: f64 = lvecs[i].iter().zip(&lvecs[j]).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+                cos_mat[i][j] += dot / (norms[i] * norms[j]).max(1e-12);
+            }
+        }
+        preds.push(pr);
+        if (idx + 1) % 240 == 0 || idx + 1 == prompts.len() {
+            println!("  Probed {}/{} prompts across K=3,6,9,12 in {:.1}s", idx + 1, prompts.len(), t_run.elapsed().as_secs_f64());
+            std::io::stdout().flush().ok();
+        }
+    }
+
+    println!("\n=== ON-PHASE COSINE MATRIX cos(h_p, h_q) FOR p in {{2, 5, 8, 11}} (K=3,6,9,12 | n={}) ===", prompts.len());
+    println!("  pass     |   K=3    K=6    K=9   K=12  | Mean YN_Mass");
+    for i in 0..4 {
+        println!(
+            "  K={:<2}(p={:<2})| {:>6.3} {:>6.3} {:>6.3} {:>6.3} | {:.3}",
+            ks[i], readout_passes[i],
+            cos_mat[i][0] / prompts.len() as f64,
+            cos_mat[i][1] / prompts.len() as f64,
+            cos_mat[i][2] / prompts.len() as f64,
+            cos_mat[i][3] / prompts.len() as f64,
+            masses[i] / prompts.len() as f64,
+        );
+    }
+
+    println!("\n=== HIGH-POWER PAIRED McNEMAR TABLE (n={n_per} PER DEPTH, ZERO SHORTCUTS, EXACT TWO-SIDED BINOMIAL p) ===");
+    for (bk, &bname) in bucket_names.iter().enumerate() {
+        println!("\n  --- Depth: {bname} (n={n_per}: 120 YES + 120 NO) ---");
+        println!("  K  |   Acc   | Acc|YES | Acc|NO  | P(pred=YES) | Flips vs K=3 (+W->R / -R->W, net) | McNemar p");
+        println!("  ---+---------+---------+---------+-------------+------------------------------------+----------");
+        for ci in 0..4 {
+            let (mut ok_y, mut ok_n, mut py_cnt, mut wr, mut rw) = (0usize, 0usize, 0usize, 0usize, 0usize);
+            for (idx, &(b, _, truth)) in prompts.iter().enumerate() {
+                if b != bk { continue; }
+                let p = preds[idx][ci];
+                let p3 = preds[idx][0];
+                if p { py_cnt += 1; }
+                if p == truth { if truth { ok_y += 1; } else { ok_n += 1; } }
+                if p3 != truth && p == truth { wr += 1; }
+                else if p3 == truth && p != truth { rw += 1; }
+            }
+            let acc = 100.0 * (ok_y + ok_n) as f64 / n_per as f64;
+            let ay = 100.0 * ok_y as f64 / (n_per / 2) as f64;
+            let an = 100.0 * ok_n as f64 / (n_per / 2) as f64;
+            let py = 100.0 * py_cnt as f64 / n_per as f64;
+            let pval = if ci == 0 { 1.0 } else { mcnemar_exact_p(wr, rw) };
+            println!(
+                "  {:>2} | {:>6.2}% | {:>6.2}% | {:>6.2}% | {:>10.2}% | +{:>3} / -{:>3} (net {:>+4})            | {:.4e}",
+                ks[ci], acc, ay, an, py, wr, rw, wr as isize - rw as isize, pval
+            );
+        }
+    }
+    println!("\nMINI_COGCORE_CYCLE3_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
     Ok(())
 }
