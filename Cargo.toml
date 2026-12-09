@@ -849,6 +849,11 @@ required-features = ["inkling2-session", "smolvla"]
 name = "mini_frankenmodel_idk"
 required-features = ["inkling2-session", "smolvla"]
 
+# Unified continuous 2D visuomotor gaze + zero-oracle 4-quadrant Calib-JP-IDK vs Multi-Sample Flow-Matching Dispersion on real Inkling 2 Mini Pass 0 + SmolVLA.
+[[bin]]
+name = "mini_frankenmodel_gated_gaze"
+required-features = ["inkling2-session", "smolvla"]
+
 # De-risk the retarget: confirm autodiff flows gradients into the expert.
 [[bin]]
 name = "smolvla_grad_test"

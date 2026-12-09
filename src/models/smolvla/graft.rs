@@ -415,6 +415,19 @@ impl CalibGateConfig {
         }
     }
 
+    /// 2D quadrant + `IDK` (`{UL, UR, DL, DR, IDK}`) gate over Inkling 2 Mini's
+    /// 2304-wide `pass0_tap_images` hidden states, derived automatically from
+    /// continuous `(dpitch, dyaw)` gaze deltas via [`gaze_quadrant_index`].
+    pub fn inkling2_mini_quadrants() -> Self {
+        Self {
+            backbone_hidden: 2304,
+            d_gate: 256,
+            n_heads: 4,
+            n_actions: 4,
+            init_idk_bias: -3.0,
+        }
+    }
+
     pub fn n_classes(&self) -> usize {
         self.n_actions + 1
     }
@@ -422,6 +435,15 @@ impl CalibGateConfig {
     pub fn idk_class(&self) -> usize {
         self.n_actions
     }
+}
+
+/// Derive a 2D image quadrant (`0=UL, 1=UR, 2=DL, 3=DR`) automatically from a
+/// continuous Reachy head gaze delta `(dpitch, dyaw)` under desk-Reachy sign
+/// conventions (`dyaw > 0` looks left, `dpitch > 0` tilts down).
+pub fn gaze_quadrant_index(dpitch: f32, dyaw: f32) -> usize {
+    let row = usize::from(dpitch >= 0.0);
+    let col = usize::from(dyaw <= 0.0);
+    row * 2 + col
 }
 
 /// Backend-generic attention-pooled visual/multimodal epistemic uncertainty
@@ -697,5 +719,50 @@ mod tests {
         assert!(gate.b1.grad(&grads).is_some());
         assert!(gate.wo.grad(&grads).is_some());
         assert!(gate.bo.grad(&grads).is_some());
+
+        // 4. Quadrant derivation and 4-action Calib-JP-IDK Bayes threshold check
+        //    (uniform 50/50 vertical split UR/DR: q_max = 0.50 < 0.65 pushes IDK ahead).
+        assert_eq!(gaze_quadrant_index(-0.1, 0.2), 0); // UL
+        assert_eq!(gaze_quadrant_index(-0.1, -0.2), 1); // UR
+        assert_eq!(gaze_quadrant_index(0.1, 0.2), 2); // DL
+        assert_eq!(gaze_quadrant_index(0.1, -0.2), 3); // DR
+
+        let z_q = Tensor::<TestB, 2>::from_data(
+            TensorData::new(
+                vec![
+                    0.0f32, 0.0, 0.0, 0.0, -0.5,
+                    0.0f32, 0.0, 0.0, 0.0, -0.5,
+                ],
+                [2, 5],
+            ),
+            &dev,
+        )
+        .require_grad();
+        let y_q = Tensor::<TestB, 2>::from_data(
+            TensorData::new(
+                vec![
+                    0.0f32, 1.0, 0.0, 0.0, 0.0, // UR
+                    0.0f32, 0.0, 0.0, 1.0, 0.0, // DR
+                ],
+                [2, 5],
+            ),
+            &dev,
+        );
+        let l_q = calib_jp_idk_loss(z_q.clone(), y_q, 0.65);
+        let g_q: Vec<f32> = z_q
+            .grad(&l_q.backward())
+            .unwrap()
+            .into_data()
+            .convert::<f32>()
+            .to_vec()
+            .unwrap();
+        let g_ur = g_q[1] + g_q[6];
+        let g_dr = g_q[3] + g_q[8];
+        let g_idk = g_q[4] + g_q[9];
+        assert!(
+            g_idk < g_ur - 1e-3 && g_idk < g_dr - 1e-3,
+            "4-quadrant 50/50 vertical split (q=0.5 < 0.65) must pull IDK ahead, got {:?}",
+            g_q
+        );
     }
 }
