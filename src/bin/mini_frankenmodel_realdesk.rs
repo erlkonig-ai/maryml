@@ -865,6 +865,7 @@ fn train_fm_arm(
     loader: &WeightLoader,
     steps: usize,
     seed: u64,
+    jitter_s0: bool,
     dev: &CudaDevice,
 ) -> TrainedFm {
     let t0 = Instant::now();
@@ -928,7 +929,8 @@ fn train_fm_arm(
             let off = si * LP_MAX * HIDDEN;
             h_b.extend_from_slice(&feats[off..off + LP_MAX * HIDDEN]);
             vl.push(s.lp);
-            for d in 0..ADIM { st_b[bi * ACT_DIM + d] = s.s0[d] / DEL_SCALE; }
+            let s0_use = if jitter_s0 { syn_rand_s0(&mut rng) } else { s.s0 };
+            for d in 0..ADIM { st_b[bi * ACT_DIM + d] = s0_use[d] / DEL_SCALE; }
             t_b.push(0.02 + 0.96 * rng.u01());
             for stp in 0..CHUNK {
                 for d in 0..ADIM {
@@ -1760,9 +1762,9 @@ fn main() -> Result<()> {
         let head_tr_proto = GraftActionHead::<B>::load(&loader, GraftConfig::inkling2_mini(), &dev);
         let head_ev_proto = GraftActionHead::<Inner>::load(&loader, GraftConfig::inkling2_mini(), &dev);
 
-        let fm_real = train_fm_arm("FM-Real-SF (real-only OOF)", &sf_real, &feats_p0, &samples, &head_tr_proto, &head_ev_proto, &loader, fm_steps, 0xDF03_0001, &dev);
-        let fm_dec = train_fm_arm("FM-Decoupled (Real-OOF + 600 RealBG-Sim)", &decoupled_pool, &feats_p0, &samples, &head_tr_proto, &head_ev_proto, &loader, fm_steps, 0xDF03_0002, &dev);
-        for (name, fm) in [("FM-Real-SF (real-only OOF)", &fm_real), ("FM-Decoupled (Real-OOF + 600 RealBG-Sim)", &fm_dec)] {
+        let fm_raw = train_fm_arm("FM-Decoupled (raw s0)", &decoupled_pool, &feats_p0, &samples, &head_tr_proto, &head_ev_proto, &loader, fm_steps, 0xDF03_0002, false, &dev);
+        let fm_jit = train_fm_arm("FM-Decoupled (jitter s0)", &decoupled_pool, &feats_p0, &samples, &head_tr_proto, &head_ev_proto, &loader, fm_steps, 0xDF03_0002, true, &dev);
+        for (name, fm) in [("FM-Decoupled (raw s0)", &fm_raw), ("FM-Decoupled (jitter s0)", &fm_jit)] {
             let p_seen = rollout_fm_once(&head_ev_proto, fm, &feats_p0, &samples, &ev_seen, 2, 0xE300_0001, &dev);
             let p_uns = rollout_fm_once(&head_ev_proto, fm, &feats_p0, &samples, &ev_uns, 2, 0xE300_0002, &dev);
             let m_s = eval_real_gaze(&samples, &ev_seen, &p_seen, CROP_YAW_PX_PER_RAD, CROP_PITCH_PX_PER_RAD);
@@ -1815,7 +1817,7 @@ fn main() -> Result<()> {
             elig_uns.len(), eval_unseen_obj_obs.len(), eps_uns.len(),
         );
 
-        let mut run_cl = |arm_label: &str, fm: &TrainedFm, eps: &[ClEp], backlash: bool, seed: u64| -> Result<()> {
+        let mut run_cl = |arm_label: &str, fm: &TrainedFm, eps: &[ClEp], backlash: bool, kp: f32, seed: u64| -> Result<()> {
             if eps.is_empty() { return Ok(()); }
             let mut nrng = Rng::new(seed);
             let mut err_by_t: [Vec<f64>; 4] = Default::default();
@@ -1860,8 +1862,8 @@ fn main() -> Result<()> {
                     let out = head_ev_proto.rollout_masked_with_layers(&fm.layers, &fm.proj, h_t, &[lp], Some(st_t), n_t, 2, &dev);
                     let ov: Vec<f32> = out.into_data().convert::<f32>().to_vec().unwrap();
                     let last_off = (CHUNK - 1) * ACT_DIM;
-                    let cmd_dp = ov[last_off + 4] * DEL_SCALE;
-                    let cmd_dy = ov[last_off + 5] * DEL_SCALE;
+                    let cmd_dp = ov[last_off + 4] * DEL_SCALE * kp;
+                    let cmd_dy = ov[last_off + 5] * DEL_SCALE * kp;
                     tick_ms.push(t_tk.elapsed().as_secs_f64() * 1000.0);
 
                     let (exec_dp, exec_dy) = if backlash {
@@ -1907,14 +1909,20 @@ fn main() -> Result<()> {
             Ok(())
         };
 
-        run_cl("FM-Real-SF   | SeenUnseen  | Ideal",    &fm_real, &eps_seen, false, 0xC200_0001)?;
-        run_cl("FM-Decoupled | SeenUnseen  | Ideal",    &fm_dec,  &eps_seen, false, 0xC200_0001)?;
-        run_cl("FM-Real-SF   | SeenUnseen  | Backlash", &fm_real, &eps_seen, true,  0xC200_0002)?;
-        run_cl("FM-Decoupled | SeenUnseen  | Backlash", &fm_dec,  &eps_seen, true,  0xC200_0002)?;
-        run_cl("FM-Real-SF   | UnseenObjZS | Ideal",    &fm_real, &eps_uns,  false, 0xC200_0003)?;
-        run_cl("FM-Decoupled | UnseenObjZS | Ideal",    &fm_dec,  &eps_uns,  false, 0xC200_0003)?;
-        run_cl("FM-Real-SF   | UnseenObjZS | Backlash", &fm_real, &eps_uns,  true,  0xC200_0004)?;
-        run_cl("FM-Decoupled | UnseenObjZS | Backlash", &fm_dec,  &eps_uns,  true,  0xC200_0004)?;
+        run_cl("RawS0  | SeenUnseen  | Ideal kp=1.00", &fm_raw, &eps_seen, false, 1.00, 0xC200_0001)?;
+        run_cl("RawS0  | SeenUnseen  | Ideal kp=0.65", &fm_raw, &eps_seen, false, 0.65, 0xC200_0001)?;
+        run_cl("JitS0  | SeenUnseen  | Ideal kp=1.00", &fm_jit, &eps_seen, false, 1.00, 0xC200_0001)?;
+        run_cl("JitS0  | SeenUnseen  | Ideal kp=0.65", &fm_jit, &eps_seen, false, 0.65, 0xC200_0001)?;
+        run_cl("RawS0  | SeenUnseen  | Backl kp=1.00", &fm_raw, &eps_seen, true,  1.00, 0xC200_0002)?;
+        run_cl("JitS0  | SeenUnseen  | Backl kp=1.00", &fm_jit, &eps_seen, true,  1.00, 0xC200_0002)?;
+        run_cl("JitS0  | SeenUnseen  | Backl kp=0.75", &fm_jit, &eps_seen, true,  0.75, 0xC200_0002)?;
+        run_cl("RawS0  | UnseenObjZS | Ideal kp=1.00", &fm_raw, &eps_uns,  false, 1.00, 0xC200_0003)?;
+        run_cl("RawS0  | UnseenObjZS | Ideal kp=0.65", &fm_raw, &eps_uns,  false, 0.65, 0xC200_0003)?;
+        run_cl("JitS0  | UnseenObjZS | Ideal kp=1.00", &fm_jit, &eps_uns,  false, 1.00, 0xC200_0003)?;
+        run_cl("JitS0  | UnseenObjZS | Ideal kp=0.65", &fm_jit, &eps_uns,  false, 0.65, 0xC200_0003)?;
+        run_cl("RawS0  | UnseenObjZS | Backl kp=1.00", &fm_raw, &eps_uns,  true,  1.00, 0xC200_0004)?;
+        run_cl("JitS0  | UnseenObjZS | Backl kp=1.00", &fm_jit, &eps_uns,  true,  1.00, 0xC200_0004)?;
+        run_cl("JitS0  | UnseenObjZS | Backl kp=0.75", &fm_jit, &eps_uns,  true,  0.75, 0xC200_0004)?;
 
         // Safety gate hold-still check (0.0 deg spurious motion on off-camera & multi-lamp frames!)
         let g_abs = pred_ens(&[&r_ab, &r_ba], &feats_p0, false, &ev_abs);
@@ -2061,7 +2069,7 @@ fn main() -> Result<()> {
         let mut fm_co: Option<TrainedFm> = None;
         for &(name, tr_idxs, seed) in &fm_arms {
             if tr_idxs.len() < 16 { continue; }
-            let fm = train_fm_arm(name, tr_idxs, &feats_p0, &samples, &head_tr_proto, &head_ev_proto, &loader, fm_steps, seed, &dev);
+            let fm = train_fm_arm(name, tr_idxs, &feats_p0, &samples, &head_tr_proto, &head_ev_proto, &loader, fm_steps, seed, false, &dev);
             let p_seen = rollout_fm_once(&head_ev_proto, &fm, &feats_p0, &samples, &ev_seen, 2, 0xE200_0001, &dev);
             let p_uns = rollout_fm_once(&head_ev_proto, &fm, &feats_p0, &samples, &ev_uns, 2, 0xE200_0002, &dev);
             let m_s = eval_real_gaze(&samples, &ev_seen, &p_seen, CROP_YAW_PX_PER_RAD, CROP_PITCH_PX_PER_RAD);
@@ -2221,7 +2229,7 @@ fn main() -> Result<()> {
     let mut best_sf: Option<TrainedFm> = None;
     for &(name, tr_idxs, seed) in &fm_arms {
         if tr_idxs.len() < 16 { continue; }
-        let fm = train_fm_arm(name, tr_idxs, &feats_p0, &samples, &head_tr_proto, &head_ev_proto, &loader, fm_steps, seed, &dev);
+        let fm = train_fm_arm(name, tr_idxs, &feats_p0, &samples, &head_tr_proto, &head_ev_proto, &loader, fm_steps, seed, false, &dev);
         let p_seen = rollout_fm_once(&head_ev_proto, &fm, &feats_p0, &samples, &ev_seen, 2, 0xE100_0001, &dev);
         let p_uns = rollout_fm_once(&head_ev_proto, &fm, &feats_p0, &samples, &ev_uns, 2, 0xE100_0002, &dev);
         let m_s = eval_real_gaze(&samples, &ev_seen, &p_seen, CROP_YAW_PX_PER_RAD, CROP_PITCH_PX_PER_RAD);
