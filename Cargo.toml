@@ -844,6 +844,11 @@ required-features = ["inkling-cuda", "smolvla", "import"]
 name = "mini_frankenmodel_gaze"
 required-features = ["inkling2-session", "smolvla"]
 
+# Zero-oracle Calib-JP-IDK visual epistemic uncertainty (Unique vs Duplicate vs Absent + zero-shot unseen 4th color) on real Inkling 2 Mini taps.
+[[bin]]
+name = "mini_frankenmodel_idk"
+required-features = ["inkling2-session", "smolvla"]
+
 # De-risk the retarget: confirm autodiff flows gradients into the expert.
 [[bin]]
 name = "smolvla_grad_test"
