@@ -854,6 +854,11 @@ required-features = ["inkling2-session", "smolvla"]
 name = "mini_frankenmodel_gated_gaze"
 required-features = ["inkling2-session", "smolvla"]
 
+# Real Inkling 2 Mini language/symbolic cognitive-core depth study (Pass 0 vs Pass 1 vs Pass 2 vs native lm_head) with zero-oracle Calib-JP-IDK on open-world TribleSpace text logs.
+[[bin]]
+name = "mini_cogcore_idk"
+required-features = ["inkling2-session", "smolvla"]
+
 # De-risk the retarget: confirm autodiff flows gradients into the expert.
 [[bin]]
 name = "smolvla_grad_test"
