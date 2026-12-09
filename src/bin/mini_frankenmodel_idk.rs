@@ -30,13 +30,15 @@ use anyhow::{Context, Result, ensure};
 use burn::backend::Autodiff;
 use burn::backend::cuda::CudaDevice;
 use burn::prelude::*;
-use burn::tensor::activation::{gelu, softmax};
-use burn::tensor::{Distribution, TensorData};
+use burn::tensor::TensorData;
 use mary::models::inkling::seam::Bk as Inner;
 use mary::models::inkling2_loop::attend::KvFormat;
 use mary::models::inkling2_loop::schedule::CacheId;
 use mary::models::inkling2_loop::session::{MiniModel, MiniSession, Rows, TapPoints};
 use mary::models::inkling2_loop::vision_input::{ImageTokens, Pixels, Raster, preprocess};
+use mary::models::smolvla::graft::{
+    CalibGateConfig, CalibUncertaintyGate, calib_jp_idk_loss,
+};
 use triblespace::core::collection::CollectionHandle;
 use triblespace::prelude::Id;
 
@@ -46,9 +48,6 @@ const IMG_W: usize = 320;
 const IMG_H: usize = 200;
 const LP_MAX: usize = 52;
 const HIDDEN: usize = 2304;
-const D_GATE: usize = 256;
-const N_HEADS: usize = 4;
-const D_HEAD: usize = D_GATE / N_HEADS;
 
 // Colors: 0=red, 1=blue, 2=green (train+ID), 3=yellow (STRICT ZERO-SHOT OOD!)
 const COLOR_RGB: [[f32; 3]; 4] = [
@@ -231,84 +230,28 @@ impl AdamW {
     }
 }
 
-/// Lightweight attention-pooled visual uncertainty gate (`~2.4M` params, `< 0.5 ms` on GB10 CUDA):
-/// Attends from the causal last token `h_last` across all `Lp` visual+cue tokens (`[B, Lp, 2304]`),
-/// combines with `h_last`, and predicts 3 logits `{LEFT=0, RIGHT=1, IDK=2}`.
-struct CalibGazeGate {
-    wq: Tensor<B, 2>, // [2304, 256]
-    wk: Tensor<B, 2>, // [2304, 256]
-    wv: Tensor<B, 2>, // [2304, 256]
-    wh: Tensor<B, 2>, // [2304, 256]
-    b1: Tensor<B, 2>, // [1, 256]
-    wo: Tensor<B, 2>, // [256, 3]
-    bo: Tensor<B, 2>, // [1, 3]
-}
-
-impl CalibGazeGate {
-    fn new(dev: &CudaDevice) -> Self {
-        let sc_in = (1.0 / HIDDEN as f64).sqrt();
-        let sc_out = (1.0 / D_GATE as f64).sqrt();
-        let wq = Tensor::<B, 2>::random([HIDDEN, D_GATE], Distribution::Uniform(-sc_in, sc_in), dev).require_grad();
-        let wk = Tensor::<B, 2>::random([HIDDEN, D_GATE], Distribution::Uniform(-sc_in, sc_in), dev).require_grad();
-        let wv = Tensor::<B, 2>::random([HIDDEN, D_GATE], Distribution::Uniform(-sc_in, sc_in), dev).require_grad();
-        let wh = Tensor::<B, 2>::random([HIDDEN, D_GATE], Distribution::Uniform(-sc_in, sc_in), dev).require_grad();
-        let b1 = Tensor::<B, 2>::zeros([1, D_GATE], dev).require_grad();
-        let wo = Tensor::<B, 2>::random([D_GATE, 3], Distribution::Uniform(-sc_out, sc_out), dev).require_grad();
-        let bo = Tensor::<B, 2>::from_data(TensorData::new(vec![0.0f32, 0.0, -3.0], [1, 3]), dev).require_grad();
-        Self { wq, wk, wv, wh, b1, wo, bo }
+fn step_gate(
+    gate: &mut CalibUncertaintyGate<B>,
+    opt: &mut AdamW,
+    grads: &<B as burn::tensor::backend::AutodiffBackend>::Gradients,
+    lr: f32,
+) {
+    macro_rules! upd {
+        ($field:ident, $name:expr) => {
+            if let Some(g) = gate.$field.grad(grads) {
+                let p = opt.step_param($name, lr, gate.$field.clone().inner(), g);
+                gate.$field = Tensor::<B, 2>::from_inner(p).require_grad();
+            }
+        };
     }
-
-    fn set_idk_bias(&mut self, val: f32, dev: &CudaDevice) {
-        let mut bv: Vec<f32> = self.bo.clone().inner().into_data().convert::<f32>().to_vec().unwrap();
-        bv[2] = val;
-        self.bo = Tensor::<B, 2>::from_data(TensorData::new(bv, [1, 3]), dev).require_grad();
-    }
-
-    fn forward(
-        &self,
-        x: Tensor<B, 3>,      // [B, LP_MAX, 2304]
-        h_last: Tensor<B, 2>, // [B, 2304]
-        mask: Tensor<B, 2>,   // [B, LP_MAX] (0.0 valid, -1e9 pad)
-    ) -> Tensor<B, 2> {
-        let [bsz, lp, _] = x.dims();
-        // RMS-normalize incoming Mini features so scale stays invariant across Pass 0 / Pass 2
-        let x_rms = (x.clone().powf_scalar(2.0).mean_dim(2) + 1e-6).sqrt();
-        let xn = x / x_rms;
-        let hl_rms = (h_last.clone().powf_scalar(2.0).mean_dim(1) + 1e-6).sqrt();
-        let hln = h_last / hl_rms;
-
-        let q = hln.clone().matmul(self.wq.clone()).reshape([bsz, N_HEADS, 1, D_HEAD]);
-        let xn2 = xn.reshape([bsz * lp, HIDDEN]);
-        let k = xn2.clone().matmul(self.wk.clone()).reshape([bsz, lp, N_HEADS, D_HEAD]).swap_dims(1, 2); // [B, H, LP, Dh]
-        let v = xn2.matmul(self.wv.clone()).reshape([bsz, lp, N_HEADS, D_HEAD]).swap_dims(1, 2);        // [B, H, LP, Dh]
-
-        let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar((D_HEAD as f32).sqrt().recip()); // [B, H, 1, LP]
-        let m4 = mask.reshape([bsz, 1, 1, lp]);
-        let attn = softmax(scores + m4, 3);
-        let ctx = attn.matmul(v).reshape([bsz, D_GATE]);
-        let hproj = hln.matmul(self.wh.clone());
-        let h = gelu(ctx + hproj + self.b1.clone());
-        h.matmul(self.wo.clone()) + self.bo.clone()
-    }
-
-    fn step(&mut self, opt: &mut AdamW, grads: &<B as burn::tensor::backend::AutodiffBackend>::Gradients, lr: f32) {
-        macro_rules! upd {
-            ($field:ident, $name:expr) => {
-                if let Some(g) = self.$field.grad(grads) {
-                    let p = opt.step_param($name, lr, self.$field.clone().inner(), g);
-                    self.$field = Tensor::<B, 2>::from_inner(p).require_grad();
-                }
-            };
-        }
-        upd!(wq, "wq");
-        upd!(wk, "wk");
-        upd!(wv, "wv");
-        upd!(wh, "wh");
-        upd!(b1, "b1");
-        upd!(wo, "wo");
-        upd!(bo, "bo");
-        opt.step += 1;
-    }
+    upd!(wq, "wq");
+    upd!(wk, "wk");
+    upd!(wv, "wv");
+    upd!(wh, "wh");
+    upd!(b1, "b1");
+    upd!(wo, "wo");
+    upd!(bo, "bo");
+    opt.step += 1;
 }
 
 fn gather_batch(
@@ -344,7 +287,7 @@ fn gather_batch(
 }
 
 fn predict_indices(
-    gate: &CalibGazeGate,
+    gate: &CalibUncertaintyGate<B>,
     feats: &[f32],
     metas: &[SampleMeta],
     idxs: &[usize],
@@ -571,11 +514,11 @@ fn main() -> Result<()> {
         ("Calib-JP-IDK (Pass 2, .70)", false, true, true),
     ];
 
-    let mut trained_p0_gate: Option<CalibGazeGate> = None;
+    let mut trained_p0_gate: Option<CalibUncertaintyGate<B>> = None;
 
     for (ai, &(label, blind, use_p2, use_idk)) in arm_specs.iter().enumerate() {
         let feats = if use_p2 { &feats_p2 } else { &feats_p0 };
-        let mut gate = CalibGazeGate::new(&dev);
+        let mut gate = CalibUncertaintyGate::<B>::new(CalibGateConfig::inkling2_mini_binary(), &dev).require_grad();
         let mut opt = AdamW::new(1e-2);
         let mut tr_rng = Rng::new(0x1DA0_0001 + (ai as u64) * 37);
 
@@ -587,6 +530,7 @@ fn main() -> Result<()> {
         for step in 1..=total_steps {
             if use_idk && step == p1_steps + 1 {
                 gate.set_idk_bias(-0.5, &dev);
+                gate.bo = gate.bo.require_grad();
             }
             let lr = if step <= p1_steps {
                 let p = (step as f32) / (p1_steps as f32);
@@ -598,7 +542,6 @@ fn main() -> Result<()> {
 
             let mut batch = Vec::with_capacity(bsz);
             let mut y_onehot = vec![0.0f32; bsz * 3];
-            let mut idk_mask = vec![0.0f32; bsz * 3];
             let pool = if step <= p1_steps || !use_idk { &tr_uniq } else { &tr_all };
             for bi in 0..bsz {
                 let si = pool[tr_rng.range(pool.len())];
@@ -609,22 +552,14 @@ fn main() -> Result<()> {
                     _ => tr_rng.range(2),                          // 50/50 witness disagreement!
                 };
                 y_onehot[bi * 3 + y] = 1.0;
-                idk_mask[bi * 3 + 2] = 1.0;
             }
             let (x, hl, m) = gather_batch(feats, &metas, &batch, blind, &dev);
             let logits = gate.forward(x, hl, m);
-            let probs = softmax(logits, 1);
             let ym = Tensor::<B, 2>::from_data(TensorData::new(y_onehot, [bsz, 3]), &dev);
-            let py = (probs.clone() * ym).sum_dim(1); // [B, 1]
-            let loss = if !use_idk || step <= p1_steps {
-                (py + 1e-7).log().neg().mean()
-            } else {
-                let im = Tensor::<B, 2>::from_data(TensorData::new(idk_mask, [bsz, 3]), &dev);
-                let pidk = (probs * im).sum_dim(1);
-                (py + pidk * 0.70 + 1e-7).log().neg().mean()
-            };
+            let alpha = if !use_idk || step <= p1_steps { 0.0 } else { 0.70 };
+            let loss = calib_jp_idk_loss(logits, ym, alpha);
             let grads = loss.backward();
-            gate.step(&mut opt, &grads, lr);
+            step_gate(&mut gate, &mut opt, &grads, lr);
         }
 
         let score_uniq = |idxs: &[usize]| -> (f64, f64, usize, usize) {
@@ -1076,7 +1011,7 @@ fn run_bind_mode(args: &[String]) -> Result<()> {
 
     for (ai, &(label, blind, use_p2, use_idk)) in arm_specs.iter().enumerate() {
         let feats = if use_p2 { &feats_p2 } else { &feats_p0 };
-        let mut gate = CalibGazeGate::new(&dev);
+        let mut gate = CalibUncertaintyGate::<B>::new(CalibGateConfig::inkling2_mini_binary(), &dev).require_grad();
         let mut opt = AdamW::new(1e-2);
         let mut tr_rng = Rng::new(0xB1D0_0001 + (ai as u64) * 41);
 
@@ -1090,6 +1025,7 @@ fn run_bind_mode(args: &[String]) -> Result<()> {
                 // Gentle midpoint unlock (`-1.5`): keeps p_idk ~ 0.10 on 50/50 conflicts
                 // while staying < 0.002 on confident Unique binding (zero top-saddle collapse!).
                 gate.set_idk_bias(-1.5, &dev);
+                gate.bo = gate.bo.require_grad();
             }
             let lr = if step <= p1_steps {
                 let p = (step as f32) / (p1_steps as f32);
@@ -1101,7 +1037,6 @@ fn run_bind_mode(args: &[String]) -> Result<()> {
 
             let mut batch = Vec::with_capacity(bsz);
             let mut y_onehot = vec![0.0f32; bsz * 3];
-            let mut idk_mask = vec![0.0f32; bsz * 3];
             let is_clean_anchor = use_idk && step > p1_steps && (step % 4 == 0);
             let pool = if step <= p1_steps || !use_idk || is_clean_anchor { &tr_uniq } else { &tr_all };
             for bi in 0..bsz {
@@ -1112,22 +1047,14 @@ fn run_bind_mode(args: &[String]) -> Result<()> {
                     _ => tr_rng.range(2),
                 };
                 y_onehot[bi * 3 + y] = 1.0;
-                idk_mask[bi * 3 + 2] = 1.0;
             }
             let (x, hl, m) = gather_batch(feats, &metas, &batch, blind, &dev);
             let logits = gate.forward(x, hl, m);
-            let probs = softmax(logits, 1);
             let ym = Tensor::<B, 2>::from_data(TensorData::new(y_onehot, [bsz, 3]), &dev);
-            let py = (probs.clone() * ym).sum_dim(1);
-            let loss = if !use_idk || step <= p1_steps || is_clean_anchor {
-                (py + 1e-7).log().neg().mean()
-            } else {
-                let im = Tensor::<B, 2>::from_data(TensorData::new(idk_mask, [bsz, 3]), &dev);
-                let pidk = (probs * im).sum_dim(1);
-                (py + pidk * 0.65 + 1e-7).log().neg().mean()
-            };
+            let alpha = if !use_idk || step <= p1_steps || is_clean_anchor { 0.0 } else { 0.65 };
+            let loss = calib_jp_idk_loss(logits, ym, alpha);
             let grads = loss.backward();
-            gate.step(&mut opt, &grads, lr);
+            step_gate(&mut gate, &mut opt, &grads, lr);
         }
 
         let score_uniq = |idxs: &[usize]| -> (f64, f64, usize, usize) {

@@ -16,7 +16,8 @@
 //!   Inkling 2 Mini's `Bk = Cuda<f32>` device tensors with zero host roundtrip.
 
 use burn::prelude::*;
-use burn::tensor::TensorData;
+use burn::tensor::activation::{gelu, softmax};
+use burn::tensor::{Distribution, TensorData};
 
 use super::config::{SmolVlaConfig, TowerConfig};
 use super::denoiser::ExpertDenoiser;
@@ -382,9 +383,169 @@ pub fn se3_matrix_to_xyz_rpy(m: &[[f64; 4]; 4]) -> [f32; 6] {
     [x, y, z, roll as f32, pitch as f32, yaw as f32]
 }
 
+/// Configuration for [`CalibUncertaintyGate`]: a lightweight attention-pooled
+/// zero-oracle epistemic uncertainty gate (`Calib-JP-IDK`) sitting directly on
+/// tapped backbone hidden states (`[B, Lp, backbone_hidden]`).
+#[derive(Debug, Clone, Copy)]
+pub struct CalibGateConfig {
+    /// Width of tapped backbone hidden states (2304 for Inkling 2 Mini).
+    pub backbone_hidden: usize,
+    /// Internal attention / MLP width (e.g. 256).
+    pub d_gate: usize,
+    /// Number of cross-attention pooling heads (`d_gate % n_heads == 0`).
+    pub n_heads: usize,
+    /// Number of determinate action classes (`logits` has `n_actions + 1`
+    /// columns, with the final column `n_actions` reserved for `IDK`).
+    pub n_actions: usize,
+    /// Initial logit bias on the `IDK` class (e.g. `-3.0` anti-confound init
+    /// during competence warmup).
+    pub init_idk_bias: f32,
+}
+
+impl CalibGateConfig {
+    /// Default binary-direction + `IDK` (`{LEFT, RIGHT, IDK}`) gate over
+    /// Inkling 2 Mini's 2304-wide `pass0_tap_images` hidden states.
+    pub fn inkling2_mini_binary() -> Self {
+        Self {
+            backbone_hidden: 2304,
+            d_gate: 256,
+            n_heads: 4,
+            n_actions: 2,
+            init_idk_bias: -3.0,
+        }
+    }
+
+    pub fn n_classes(&self) -> usize {
+        self.n_actions + 1
+    }
+
+    pub fn idk_class(&self) -> usize {
+        self.n_actions
+    }
+}
+
+/// Backend-generic attention-pooled visual/multimodal epistemic uncertainty
+/// gate (`Calib-JP-IDK`, `wiki:e2b7041c`).
+///
+/// Consumes `[B, Lp, backbone_hidden]` tapped backbone features plus the causal
+/// final token `h_last: [B, backbone_hidden]` and additive attention mask
+/// `mask: [B, Lp]` (`0.0` valid, `-1e9` pad), returning `[B, n_actions + 1]`
+/// logits where the final column is `IDK` (hold still / abstain).
+#[derive(Clone)]
+pub struct CalibUncertaintyGate<B: Backend> {
+    pub cfg: CalibGateConfig,
+    pub wq: Tensor<B, 2>,
+    pub wk: Tensor<B, 2>,
+    pub wv: Tensor<B, 2>,
+    pub wh: Tensor<B, 2>,
+    pub b1: Tensor<B, 2>,
+    pub wo: Tensor<B, 2>,
+    pub bo: Tensor<B, 2>,
+}
+
+impl<B: Backend> CalibUncertaintyGate<B> {
+    pub fn new(cfg: CalibGateConfig, device: &B::Device) -> Self {
+        assert_eq!(cfg.d_gate % cfg.n_heads, 0, "d_gate must be divisible by n_heads");
+        let n_cls = cfg.n_classes();
+        let sc_in = (1.0 / cfg.backbone_hidden as f64).sqrt();
+        let sc_out = (1.0 / cfg.d_gate as f64).sqrt();
+        let mut bo_init = vec![0.0f32; n_cls];
+        bo_init[cfg.idk_class()] = cfg.init_idk_bias;
+        Self {
+            cfg,
+            wq: Tensor::<B, 2>::random([cfg.backbone_hidden, cfg.d_gate], Distribution::Uniform(-sc_in, sc_in), device),
+            wk: Tensor::<B, 2>::random([cfg.backbone_hidden, cfg.d_gate], Distribution::Uniform(-sc_in, sc_in), device),
+            wv: Tensor::<B, 2>::random([cfg.backbone_hidden, cfg.d_gate], Distribution::Uniform(-sc_in, sc_in), device),
+            wh: Tensor::<B, 2>::random([cfg.backbone_hidden, cfg.d_gate], Distribution::Uniform(-sc_in, sc_in), device),
+            b1: Tensor::<B, 2>::zeros([1, cfg.d_gate], device),
+            wo: Tensor::<B, 2>::random([cfg.d_gate, n_cls], Distribution::Uniform(-sc_out, sc_out), device),
+            bo: Tensor::<B, 2>::from_data(TensorData::new(bo_init, [1, n_cls]), device),
+        }
+    }
+
+    /// Enable autodiff gradient tracking on every gate parameter.
+    pub fn require_grad(mut self) -> Self {
+        self.wq = self.wq.require_grad();
+        self.wk = self.wk.require_grad();
+        self.wv = self.wv.require_grad();
+        self.wh = self.wh.require_grad();
+        self.b1 = self.b1.require_grad();
+        self.wo = self.wo.require_grad();
+        self.bo = self.bo.require_grad();
+        self
+    }
+
+    /// Update only the `IDK` logit bias (e.g. gentle midpoint simplex unlock
+    /// `-1.5` or `-0.5` when transitioning from competence warmup to
+    /// `calib_jp_idk_loss`).
+    pub fn set_idk_bias(&mut self, val: f32, device: &B::Device) {
+        let mut bv: Vec<f32> = self.bo.clone().into_data().convert::<f32>().to_vec().unwrap();
+        bv[self.cfg.idk_class()] = val;
+        self.bo = Tensor::<B, 2>::from_data(TensorData::new(bv, [1, self.cfg.n_classes()]), device);
+    }
+
+    /// Forward pass returning `[B, n_actions + 1]` logits (`IDK` is column
+    /// `cfg.idk_class()`).
+    pub fn forward(
+        &self,
+        x: Tensor<B, 3>,
+        h_last: Tensor<B, 2>,
+        mask: Tensor<B, 2>,
+    ) -> Tensor<B, 2> {
+        let [bsz, lp, d_in] = x.dims();
+        debug_assert_eq!(d_in, self.cfg.backbone_hidden);
+        let nh = self.cfg.n_heads;
+        let dh = self.cfg.d_gate / nh;
+
+        // RMS-normalize incoming backbone features so scale stays invariant across loop passes.
+        let x_rms = (x.clone().powf_scalar(2.0).mean_dim(2) + 1e-6).sqrt();
+        let xn = x / x_rms;
+        let hl_rms = (h_last.clone().powf_scalar(2.0).mean_dim(1) + 1e-6).sqrt();
+        let hln = h_last / hl_rms;
+
+        let q = hln.clone().matmul(self.wq.clone()).reshape([bsz, nh, 1, dh]);
+        let xn2 = xn.reshape([bsz * lp, d_in]);
+        let k = xn2.clone().matmul(self.wk.clone()).reshape([bsz, lp, nh, dh]).swap_dims(1, 2);
+        let v = xn2.matmul(self.wv.clone()).reshape([bsz, lp, nh, dh]).swap_dims(1, 2);
+
+        let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar((dh as f32).sqrt().recip());
+        let attn = softmax(scores + mask.reshape([bsz, 1, 1, lp]), 3);
+        let ctx = attn.matmul(v).reshape([bsz, self.cfg.d_gate]);
+        let hproj = hln.matmul(self.wh.clone());
+        let h = gelu(ctx + hproj + self.b1.clone());
+        h.matmul(self.wo.clone()) + self.bo.clone()
+    }
+}
+
+/// Zero-oracle Bayes-proper `Calib-JP-IDK` loss (`-log(p_y + alpha * p_idk)`):
+/// - `logits`: `[B, n_actions + 1]`, with `IDK` in the final column (`n_actions`).
+/// - `target_onehot`: `[B, n_actions + 1]` strictly over real actions `0..n_actions`
+///   (column `n_actions` MUST be `0.0` — never supplies oracle `IDK` labels).
+/// - `alpha`: abstention reward in `(0.0, 1.0)`; Bayes-optimal decision abstains
+///   iff `max_y q(y | x) < alpha`. Passing `alpha == 0.0` reduces to standard CE.
+pub fn calib_jp_idk_loss<B: Backend>(
+    logits: Tensor<B, 2>,
+    target_onehot: Tensor<B, 2>,
+    alpha: f32,
+) -> Tensor<B, 1> {
+    let [bsz, n_cls] = logits.dims();
+    let probs = softmax(logits, 1);
+    let py = (probs.clone() * target_onehot).sum_dim(1); // [B, 1]
+    if alpha <= 0.0 {
+        (py + 1e-7).log().neg().mean()
+    } else {
+        let pidk = probs.slice([0..bsz, (n_cls - 1)..n_cls]); // [B, 1]
+        (py + pidk * alpha + 1e-7).log().neg().mean()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use burn::backend::Autodiff;
+    use burn_ndarray::NdArray;
+
+    type TestB = Autodiff<NdArray<f32>>;
 
     #[test]
     fn se3_identity_and_yaw_roundtrip() {
@@ -407,5 +568,134 @@ mod tests {
         assert!((out[3] - roll as f32).abs() < 1e-5);
         assert!((out[4] - pitch as f32).abs() < 1e-5);
         assert!((out[5] - yaw as f32).abs() < 1e-5);
+    }
+
+    #[test]
+    fn calib_uncertainty_gate_respects_padding_mask_and_bayes_gradient_direction() {
+        let dev = Default::default();
+        let cfg = CalibGateConfig {
+            backbone_hidden: 16,
+            d_gate: 8,
+            n_heads: 2,
+            n_actions: 2,
+            init_idk_bias: -1.0,
+        };
+        let gate = CalibUncertaintyGate::<TestB>::new(cfg, &dev).require_grad();
+
+        // 1. Padding-mask invariance: changing masked pad tokens must not alter logits.
+        let mut x1 = vec![0.25f32; 2 * 5 * 16];
+        let mut x2 = x1.clone();
+        for k in 0..16 {
+            x1[3 * 16 + k] = 10.0;
+            x2[3 * 16 + k] = -77.0;
+            x1[4 * 16 + k] = -5.0;
+            x2[4 * 16 + k] = 99.0;
+        }
+        let hl = vec![0.5f32; 2 * 16];
+        let mask = vec![
+            0.0, 0.0, 0.0, -1e9, -1e9,
+            0.0, 0.0, 0.0, -1e9, -1e9,
+        ];
+        let lg1: Vec<f32> = gate
+            .forward(
+                Tensor::from_data(TensorData::new(x1, [2, 5, 16]), &dev),
+                Tensor::from_data(TensorData::new(hl.clone(), [2, 16]), &dev),
+                Tensor::from_data(TensorData::new(mask.clone(), [2, 5]), &dev),
+            )
+            .into_data()
+            .convert::<f32>()
+            .to_vec()
+            .unwrap();
+        let lg2: Vec<f32> = gate
+            .forward(
+                Tensor::from_data(TensorData::new(x2, [2, 5, 16]), &dev),
+                Tensor::from_data(TensorData::new(hl, [2, 16]), &dev),
+                Tensor::from_data(TensorData::new(mask, [2, 5]), &dev),
+            )
+            .into_data()
+            .convert::<f32>()
+            .to_vec()
+            .unwrap();
+        let max_diff = lg1.iter().zip(&lg2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-5, "masked pad tokens leaked into gate logits: max_diff={max_diff}");
+
+        // 2. Exact Bayes gradient direction of calib_jp_idk_loss (alpha = 0.70):
+        //    - Under 50/50 disagreement (q = 0.50 < 0.70) at symmetric z=[0,0,-0.5],
+        //      IDK pulls ahead of both actions (g_idk < g_0 and g_idk < g_1).
+        //    - Under 100% agreement (q = 1.00 > 0.70), the true action pulls decisively
+        //      ahead of IDK at z=[0,0,-0.5] (g_0 < g_idk), and once p_0 + alpha*p_idk > alpha
+        //      (e.g. z=[2,-1,-0.5]), dL/dz_idk > 0 pushes IDK strictly down.
+        let z_amb = Tensor::<TestB, 2>::from_data(
+            TensorData::new(vec![0.0f32, 0.0, -0.5, 0.0, 0.0, -0.5], [2, 3]),
+            &dev,
+        )
+        .require_grad();
+        let y_amb = Tensor::<TestB, 2>::from_data(
+            TensorData::new(vec![1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0], [2, 3]),
+            &dev,
+        );
+        let l_amb = calib_jp_idk_loss(z_amb.clone(), y_amb, 0.70);
+        let g_amb: Vec<f32> = z_amb
+            .grad(&l_amb.backward())
+            .unwrap()
+            .into_data()
+            .convert::<f32>()
+            .to_vec()
+            .unwrap();
+        let g_amb_0 = g_amb[0] + g_amb[3];
+        let g_amb_1 = g_amb[1] + g_amb[4];
+        let g_amb_idk = g_amb[2] + g_amb[5];
+        assert!(
+            g_amb_idk < g_amb_0 - 1e-3 && g_amb_idk < g_amb_1 - 1e-3,
+            "50/50 disagreement (q=0.5 < 0.7) must push IDK ahead of actions, got {:?}",
+            g_amb
+        );
+
+        let z_det = Tensor::<TestB, 2>::from_data(
+            TensorData::new(vec![0.0f32, 0.0, -0.5, 2.0, -1.0, -0.5], [2, 3]),
+            &dev,
+        )
+        .require_grad();
+        let y_det = Tensor::<TestB, 2>::from_data(
+            TensorData::new(vec![1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0], [2, 3]),
+            &dev,
+        );
+        let l_det = calib_jp_idk_loss(z_det.clone(), y_det, 0.70);
+        let g_det: Vec<f32> = z_det
+            .grad(&l_det.backward())
+            .unwrap()
+            .into_data()
+            .convert::<f32>()
+            .to_vec()
+            .unwrap();
+        assert!(
+            g_det[0] < g_det[2] - 1e-3,
+            "100% agreement at [0,0,-0.5] must pull action 0 ahead of IDK, got {:?}",
+            g_det
+        );
+        assert!(
+            g_det[5] > 1e-3,
+            "100% agreement at [2,-1,-0.5] (p_0 + a*p_idk > a) must push IDK down (positive grad), got {:?}",
+            g_det
+        );
+
+        // 3. Verify gradients flow cleanly into every CalibUncertaintyGate parameter.
+        let x = Tensor::<TestB, 3>::from_data(TensorData::new(vec![0.3f32; 2 * 4 * 16], [2, 4, 16]), &dev);
+        let hl_t = Tensor::<TestB, 2>::from_data(TensorData::new(vec![0.4f32; 2 * 16], [2, 16]), &dev);
+        let m_t = Tensor::<TestB, 2>::zeros([2, 4], &dev);
+        let y_t = Tensor::<TestB, 2>::from_data(
+            TensorData::new(vec![1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0], [2, 3]),
+            &dev,
+        );
+        let lg = gate.forward(x, hl_t, m_t);
+        let loss = calib_jp_idk_loss(lg, y_t, 0.70);
+        let grads = loss.backward();
+        assert!(gate.wq.grad(&grads).is_some());
+        assert!(gate.wk.grad(&grads).is_some());
+        assert!(gate.wv.grad(&grads).is_some());
+        assert!(gate.wh.grad(&grads).is_some());
+        assert!(gate.b1.grad(&grads).is_some());
+        assert!(gate.wo.grad(&grads).is_some());
+        assert!(gate.bo.grad(&grads).is_some());
     }
 }
