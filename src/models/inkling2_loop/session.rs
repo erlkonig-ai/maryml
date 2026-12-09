@@ -1415,6 +1415,141 @@ impl MiniSession {
         }
     }
 
+    /// Stateless causal mechanism probe across `num_passes` core passes:
+    /// captures last-token `layer12_in` (`blocks.last()`), `layer17_out` (`hidden`),
+    /// Layer-6 & Layer-17 Q-stream cross-pass messages (`messages[n-1, 0, ..]`),
+    /// and post-loop `Logits`, optionally replacing the per-pass hard reset to
+    /// `x_0` with residual carry (`no_reset = true` -> `Plant::NoReset`).
+    pub fn probe_loop_mechanism(
+        &self,
+        ids: &[u32],
+        num_passes: usize,
+        no_reset: bool,
+    ) -> Result<Vec<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Logits)>> {
+        ensure!(!ids.is_empty() && num_passes >= 1);
+        let model = Arc::clone(&self.model);
+        let kv_fmt = self.global_kv_format;
+        let first_core = model.config().loop_config.core_start;
+        let last_core = model.config().loop_config.core_end - 1;
+        let plant = if no_reset {
+            Some(super::loop_core::Plant::NoReset)
+        } else {
+            None
+        };
+        let call = || {
+            let fault = fault_cell(&model.dev);
+            let mut pre_st: Vec<_> = model
+                .pre
+                .iter()
+                .map(|l| l.new_state(&model.dev, &fault, kv_fmt))
+                .collect();
+            let mut core_st =
+                model
+                    .core
+                    .new_state_for_passes(num_passes, &model.dev, &fault, kv_fmt);
+            let mut x = model.embed(ids);
+            let [n, h] = x.dims();
+            let mut blocks = Vec::new();
+            for (i, layer) in model.pre.iter().enumerate() {
+                x = layer.forward(x, &mut blocks, &mut pre_st[i]);
+            }
+            let mut msg_first: Vec<Vec<f32>> = vec![vec![0.0f32; h]; num_passes];
+            let mut msg_last: Vec<Vec<f32>> = vec![vec![0.0f32; h]; num_passes];
+            let passes = model.core.forward_with_passes(
+                num_passes,
+                x,
+                &blocks,
+                plant,
+                |id, layer, hs, bs, msgs| {
+                    if let Some(m) = msgs {
+                        if id.layer == first_core {
+                            msg_first[id.pass] = m
+                                .clone()
+                                .slice([n - 1..n, 0..1, 0..h])
+                                .into_data()
+                                .convert::<f32>()
+                                .to_vec()
+                                .unwrap();
+                        } else if id.layer == last_core {
+                            msg_last[id.pass] = m
+                                .clone()
+                                .slice([n - 1..n, 0..1, 0..h])
+                                .into_data()
+                                .convert::<f32>()
+                                .to_vec()
+                                .unwrap();
+                        }
+                    }
+                    let st = core_st
+                        .visits
+                        .get_mut(&id)
+                        .expect("scheduled core mech visit");
+                    layer.visit_fast(hs, bs, st, 0, msgs)
+                },
+            );
+            let mut out = Vec::with_capacity(num_passes);
+            for (p, pass_out) in passes.into_iter().enumerate() {
+                let l12_last = pass_out
+                    .blocks
+                    .last()
+                    .unwrap()
+                    .clone()
+                    .slice([n - 1..n, 0..h])
+                    .into_data()
+                    .convert::<f32>()
+                    .to_vec()
+                    .unwrap();
+                let l17_last = pass_out
+                    .hidden
+                    .clone()
+                    .slice([n - 1..n, 0..h])
+                    .into_data()
+                    .convert::<f32>()
+                    .to_vec()
+                    .unwrap();
+                let mut px = pass_out.hidden;
+                let mut pblocks = pass_out.blocks;
+                let mut post_st: Vec<_> = model
+                    .post
+                    .iter()
+                    .map(|l| l.new_state(&model.dev, &fault, kv_fmt))
+                    .collect();
+                for (i, layer) in model.post.iter().enumerate() {
+                    px = layer.forward(px, &mut pblocks, &mut post_st[i]);
+                }
+                let tail_blocks: Vec<Tensor<Bk, 2>> = pblocks
+                    .into_iter()
+                    .map(|v| v.slice([n - 1..n, 0..h]))
+                    .collect();
+                let tail_x = px.slice([n - 1..n, 0..h]);
+                let lg = model.head.forward(tail_blocks, tail_x);
+                let values = lg.into_data().convert::<f32>().to_vec().expect("f32");
+                out.push((
+                    l12_last,
+                    l17_last,
+                    std::mem::take(&mut msg_first[p]),
+                    std::mem::take(&mut msg_last[p]),
+                    Logits {
+                        rows: 1,
+                        vocab: model.head.vocab,
+                        values,
+                    },
+                ));
+            }
+            if let Some(flag) = read_fault(&fault) {
+                panic!("router logit is non-finite, logit {}", flag - 1);
+            }
+            out
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+            Ok(res) => Ok(res),
+            Err(cause) => {
+                let why = panic_text(&*cause);
+                Err(anyhow!("probe_loop_mechanism failed: {why}"))
+            }
+        }
+    }
+
     /// [`Self::append`] projecting `images` directly on the device with no
     /// GPU-to-host-to-GPU feature roundtrip. Every placeholder
     /// ([`MiniModel::image_token_id`]) in `ids` receives the next projected

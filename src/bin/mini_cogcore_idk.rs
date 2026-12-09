@@ -581,6 +581,9 @@ fn main() -> Result<()> {
     if arg(&args, "--mode").as_deref() == Some("cycle3") {
         return run_cycle3_mode(&args);
     }
+    if arg(&args, "--mode").as_deref() == Some("msgmech") {
+        return run_msgmech_mode(&args);
+    }
     let pile_path = PathBuf::from(arg(&args, "--pile").context("--pile required")?);
     let col_str = arg(&args, "--collection").unwrap_or_else(|| {
         "blake3:a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7".into()
@@ -2254,5 +2257,145 @@ fn run_cycle3_mode(args: &[String]) -> Result<()> {
         }
     }
     println!("\nMINI_COGCORE_CYCLE3_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Direct causal dissection of Inkling 2 Mini's period-3 limit cycle:
+/// compares Normal (per-pass hard reset to `x_0`) vs `Plant::NoReset` (residual carry),
+/// measuring `layer12_in` cosine matrix, `layer17_out` cosine matrix, cross-pass
+/// Q-message norms & cosine matrices (`L6` & `L17`), and zero-shot `1-hop` / `2-3h`
+/// accuracy across `K = 1..9`.
+fn run_msgmech_mode(args: &[String]) -> Result<()> {
+    let t_all = Instant::now();
+    let pile_path = PathBuf::from(arg(args, "--pile").context("--pile required")?);
+    let col_str = arg(args, "--collection").unwrap_or_else(|| {
+        "blake3:a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7".into()
+    });
+    let root_hex = arg(args, "--root").unwrap_or_else(|| "ED50262FB66F0FE619F791BCD176F6DB".into());
+    let max_passes = 9usize;
+    let n_per = 60usize;
+
+    let mut rng = Rng::new(0x1337_2026_1209);
+    let mut prompts: Vec<(usize, String, bool)> = Vec::with_capacity(n_per * 2);
+    for i in 0..n_per {
+        let t = i % 2 == 1;
+        prompts.push((0, gen_clean_1hop_balanced(&mut rng, &DOM_BILLING, t), t));
+    }
+    for i in 0..n_per {
+        let t = i % 2 == 1;
+        let len = if (i / 2) % 2 == 0 { 2 } else { 3 };
+        prompts.push((1, gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), t));
+    }
+
+    let collection = parse_collection_handle(&col_str)?;
+    let root = Id::from_hex(&root_hex).context("parse model root id")?;
+    let model = Arc::new(MiniModel::open(&pile_path, collection, root)?);
+    let session = MiniSession::with_global_kv_format(Arc::clone(&model), KvFormat::Nvfp4);
+    let tok = model.tokenizer();
+    let collect_single_ids = |variants: &[&str]| -> Vec<usize> {
+        let mut out = Vec::new();
+        for &v in variants {
+            if let Ok(enc) = tok.encode(v, false) {
+                let ids = enc.get_ids();
+                if ids.len() == 1 {
+                    let id = ids[0] as usize;
+                    if !out.contains(&id) { out.push(id); }
+                }
+            }
+        }
+        out
+    };
+    let yes_ids = collect_single_ids(&[" Yes", "Yes", "YES", " YES", "yes", " yes"]);
+    let no_ids = collect_single_ids(&[" No", "No", "NO", " NO", "no", " no"]);
+
+    let vec_norm = |v: &[f32]| -> f64 { v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt() };
+    let vec_cos = |a: &[f32], b: &[f32]| -> f64 {
+        let na = vec_norm(a);
+        let nb = vec_norm(b);
+        if na < 1e-12 || nb < 1e-12 { return 0.0; }
+        a.iter().zip(b).map(|(&x, &y)| (x as f64) * (y as f64)).sum::<f64>() / (na * nb)
+    };
+
+    for (arm_name, no_reset) in [("ARM A: NORMAL MINI (HARD RESET TO x_0)", false), ("ARM B: PLANT::NORESET (RESIDUAL CARRY)", true)] {
+        let mut c_l12 = vec![vec![0.0f64; max_passes]; max_passes];
+        let mut c_l17 = vec![vec![0.0f64; max_passes]; max_passes];
+        let mut c_m6 = vec![vec![0.0f64; max_passes]; max_passes];
+        let mut c_m17 = vec![vec![0.0f64; max_passes]; max_passes];
+        let mut norm_l12 = vec![0.0f64; max_passes];
+        let mut norm_l17 = vec![0.0f64; max_passes];
+        let mut norm_m6 = vec![0.0f64; max_passes];
+        let mut norm_m17 = vec![0.0f64; max_passes];
+        let mut cos_l12_l17 = vec![0.0f64; max_passes];
+        let mut cos_m6_src12 = vec![0.0f64; max_passes];
+        let mut cos_m6_src17 = vec![0.0f64; max_passes];
+        let mut acc = vec![[0usize; 2]; max_passes];
+        let mut yn_mass = vec![0.0f64; max_passes];
+
+        for &(bk, ref txt, truth) in &prompts {
+            let ids = tok.encode(txt.as_str(), true).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec();
+            let res = session.probe_loop_mechanism(&ids, max_passes, no_reset)?;
+            for p in 0..max_passes {
+                norm_l12[p] += vec_norm(&res[p].0);
+                norm_l17[p] += vec_norm(&res[p].1);
+                norm_m6[p] += vec_norm(&res[p].2);
+                norm_m17[p] += vec_norm(&res[p].3);
+                cos_l12_l17[p] += vec_cos(&res[p].0, &res[p].1);
+                if p > 0 {
+                    cos_m6_src12[p] += vec_cos(&res[p].2, &res[p - 1].0);
+                    cos_m6_src17[p] += vec_cos(&res[p].2, &res[p - 1].1);
+                }
+                let last_lg = res[p].4.last();
+                let max_l = last_lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum_e = 0.0f64;
+                for &l in last_lg { sum_e += ((l - max_l) as f64).exp(); }
+                let mut py = 0.0f64;
+                for &yid in &yes_ids { py += ((last_lg[yid] - max_l) as f64).exp() / sum_e; }
+                let mut pn = 0.0f64;
+                for &nid in &no_ids { pn += ((last_lg[nid] - max_l) as f64).exp() / sum_e; }
+                yn_mass[p] += py + pn;
+                if (py >= pn) == truth { acc[p][bk] += 1; }
+                for q in 0..max_passes {
+                    c_l12[p][q] += vec_cos(&res[p].0, &res[q].0);
+                    c_l17[p][q] += vec_cos(&res[p].1, &res[q].1);
+                    c_m6[p][q] += vec_cos(&res[p].2, &res[q].2);
+                    c_m17[p][q] += vec_cos(&res[p].3, &res[q].3);
+                }
+            }
+        }
+        let n = prompts.len() as f64;
+        println!("\n================================================================================");
+        println!("  {arm_name} (n={})", prompts.len());
+        println!("================================================================================");
+        println!("  p (K) | ||L12||  ||L17||  cos(12,17) | ||m6||  ||m17||  cos(m6,p-1:12) cos(m6,p-1:17) | 1-hop  2-3h   YN_Mass");
+        for p in 0..max_passes {
+            println!(
+                "  p={}({}) | {:>7.2}  {:>7.2}    {:>6.3}   | {:>6.2}  {:>6.2}      {:>6.3}          {:>6.3}     | {:>5.1}% {:>5.1}%  {:.3}",
+                p, p + 1,
+                norm_l12[p] / n, norm_l17[p] / n, cos_l12_l17[p] / n,
+                norm_m6[p] / n, norm_m17[p] / n,
+                if p == 0 { 0.0 } else { cos_m6_src12[p] / n },
+                if p == 0 { 0.0 } else { cos_m6_src17[p] / n },
+                100.0 * acc[p][0] as f64 / n_per as f64,
+                100.0 * acc[p][1] as f64 / n_per as f64,
+                yn_mass[p] / n,
+            );
+        }
+        let print_mat = |title: &str, m: &[Vec<f64>]| {
+            println!("\n  --- {title} ---");
+            print!("  p |");
+            for q in 0..max_passes { print!("  p={q}  "); }
+            println!();
+            for p in 0..max_passes {
+                print!("  {p} |");
+                for q in 0..max_passes { print!(" {:>5.2} ", m[p][q] / n); }
+                println!();
+            }
+        };
+        print_mat("L12_in 9x9 cosine", &c_l12);
+        print_mat("L17_out 9x9 cosine", &c_l17);
+        print_mat("L6 Q-message 9x9 cosine (p=1..8)", &c_m6);
+        std::io::stdout().flush().ok();
+    }
+    println!("\nMINI_COGCORE_MSGMECH_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
     Ok(())
 }
