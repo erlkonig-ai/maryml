@@ -46,8 +46,9 @@ use mary::models::inkling2_loop::session::{MiniModel, MiniSession, Rows, TapPoin
 use mary::models::inkling2_loop::vision_input::{Pixels, Raster, preprocess};
 use mary::models::smolvla::denoiser::ExpertDenoiser;
 use mary::models::smolvla::graft::{
-    CalibGateConfig, CalibUncertaintyGate, GraftActionHead, GraftConfig, calib_jp_idk_loss,
-    flow_matching_smooth_loss, gaze_quadrant_index, masked_denoise_masks,
+    CalibGateConfig, CalibUncertaintyGate, GRAFT_LORA_PROJS, GraftActionHead, GraftConfig,
+    GraftLoraAdapter, calib_jp_idk_loss, flow_matching_smooth_loss, gaze_quadrant_index,
+    masked_denoise_masks, persist_f32_tensors_to_pile,
 };
 use mary::models::smolvla::layers::ExpertLayer;
 use mary::models::smolvla::projections::Linear;
@@ -791,9 +792,6 @@ impl Lora {
     fn delta(&self) -> Tensor<B, 2> {
         self.b.clone().matmul(self.a.clone()).mul_scalar(self.scale)
     }
-    fn delta_inner(&self) -> Tensor<Inner, 2> {
-        self.b.clone().inner().matmul(self.a.clone().inner()).mul_scalar(self.scale)
-    }
 }
 
 fn step_gate(
@@ -884,6 +882,15 @@ fn hold_at_fa(neg_scores: &[f32], pos_scores: &[f32], max_fa: f64) -> (f32, f64)
 struct TrainedFm {
     proj: Tensor<Inner, 2>,
     layers: Vec<ExpertLayer<Inner>>,
+    adapter: GraftLoraAdapter<Inner>,
+}
+
+fn open_smolvla_loader(path: &std::path::Path) -> Result<WeightLoader> {
+    if path.extension().and_then(|s| s.to_str()) == Some("pile") {
+        WeightLoader::from_pile(path)
+    } else {
+        Ok(WeightLoader::SingleFile(SingleFileLoader::new(path)))
+    }
 }
 
 fn train_fm_arm(
@@ -1018,15 +1025,30 @@ fn train_fm_arm(
             std::io::stdout().flush().ok();
         }
     }
-    let layers: Vec<ExpertLayer<Inner>> = (0..head_ev_proto.denoiser.n_layers())
-        .map(|l| {
-            head_ev_proto.denoiser.layer(l).map_linears(|nm, lin| Linear {
-                weight: lin.weight.clone() + loras[&format!("{l}.{nm}")].delta_inner(),
-                bias: lin.bias.clone(),
-            })
-        })
-        .collect();
-    TrainedFm { proj: projector.inner(), layers }
+    let proj_inner = projector.inner();
+    let mut lora_layers = Vec::with_capacity(head_ev_proto.denoiser.n_layers());
+    for l in 0..head_ev_proto.denoiser.n_layers() {
+        let pair = |nm: &str| {
+            let lo = &loras[&format!("{l}.{nm}")];
+            (lo.a.clone().inner(), lo.b.clone().inner())
+        };
+        lora_layers.push([
+            pair(GRAFT_LORA_PROJS[0]),
+            pair(GRAFT_LORA_PROJS[1]),
+            pair(GRAFT_LORA_PROJS[2]),
+            pair(GRAFT_LORA_PROJS[3]),
+            pair(GRAFT_LORA_PROJS[4]),
+            pair(GRAFT_LORA_PROJS[5]),
+            pair(GRAFT_LORA_PROJS[6]),
+        ]);
+    }
+    let adapter = GraftLoraAdapter {
+        projector: proj_inner.clone(),
+        scale: alpha / rank as f32,
+        layers: lora_layers,
+    };
+    let layers = adapter.merge_into(&head_ev_proto.denoiser);
+    TrainedFm { proj: proj_inner, layers, adapter }
 }
 
 fn rollout_fm_once(
@@ -1112,6 +1134,8 @@ fn main() -> Result<()> {
         "blake3:7e4125dea3f76494d05dc3df7b99a8c060a1ed6bf46967272984059e585a6a80".into()
     });
     let root_hex = arg(&args, "--root").unwrap_or_else(|| "ED50262FB66F0FE619F791BCD176F6DB".into());
+    let infer_pile = arg(&args, "--infer-pile").map(PathBuf::from);
+    let save_pile = arg(&args, "--save-pile").map(PathBuf::from);
     let decoupled_cl = args.iter().any(|s| s == "--decoupled-cl");
     let real_bg_sim = args.iter().any(|s| s == "--real-bg-sim");
     let sim_cotrain = decoupled_cl || real_bg_sim || args.iter().any(|s| s == "--sim-cotrain");
@@ -1330,6 +1354,113 @@ fn main() -> Result<()> {
         eval_lamp_obs.len()
     );
     std::io::stdout().flush().ok();
+
+    if let Some(ref apath) = infer_pile {
+        println!("=== STANDALONE PILE-BACKED FRANKENMODEL LIVE GATED GAZE INFERENCE (ZERO TRAINING, ZERO SAFETENSORS FOR ADAPTER) ===");
+        let model_col = parse_collection_handle(&model_col_str)?;
+        let root = Id::from_hex(&root_hex).context("parse model root id")?;
+        let model = Arc::new(MiniModel::open(&pile_path, model_col, root)?);
+        let geom = model.vision_geometry()?;
+        let img_tok_id = model.image_token_id();
+        let mut session = MiniSession::with_global_kv_format(Arc::clone(&model), KvFormat::Nvfp4);
+        let tok = model.tokenizer();
+
+        let smol_loader = open_smolvla_loader(&smolvla_path)?;
+        let head_ev = GraftActionHead::<Inner>::load(&smol_loader, GraftConfig::inkling2_mini(), &dev);
+        let ad_loader = WeightLoader::from_pile(apath)?;
+        let gate_cfg = CalibGateConfig::inkling2_mini_quadrants();
+        let gate_a = CalibUncertaintyGate::<Inner>::load(&ad_loader, "gate_a", gate_cfg, &dev);
+        let gate_b = CalibUncertaintyGate::<Inner>::load(&ad_loader, "gate_b", gate_cfg, &dev);
+        let adapter = GraftLoraAdapter::<Inner>::load(&ad_loader, "graft", head_ev.denoiser.n_layers(), &dev);
+        let merged_layers = adapter.merge_into(&head_ev.denoiser);
+        println!("  Loaded Mini + SmolVLA + Frankenmodel adapter pile ({}) cleanly.", apath.display());
+
+        let mut run_one = |label: &str, rgb: &[u8], cue: &str, s0: [f32; ADIM], real_dp_dy: Option<(f32, f32)>| -> Result<f64> {
+            let t0 = Instant::now();
+            let im = preprocess(geom, Raster { width: IMG_W, height: IMG_H, pixels: Pixels::Rgb8(rgb) })
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let tail = tok.encode(cue, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec();
+            let mut ids = Vec::with_capacity(im.tokens() + tail.len());
+            ids.resize(im.tokens(), img_tok_id);
+            ids.extend_from_slice(&tail);
+            let lp = ids.len();
+            ensure!(lp <= LP_MAX, "lp {lp} > LP_MAX {LP_MAX}");
+
+            let tap = session.pass0_tap_images(&ids, std::slice::from_ref(&im))?;
+            // Keep tapped Inkling 2 Mini hidden states 100% device-resident (zero host round-trip).
+            let hl_t = tap.clone().slice([(lp - 1)..lp, 0..HIDDEN]);
+            let x_t = if lp < LP_MAX {
+                let pad = Tensor::<Inner, 2>::zeros([LP_MAX - lp, HIDDEN], &dev);
+                Tensor::cat(vec![tap, pad], 0).unsqueeze_dim::<3>(0)
+            } else {
+                tap.unsqueeze_dim::<3>(0)
+            };
+            let mut m_b = vec![-1e9f32; LP_MAX];
+            for j in 0..lp { m_b[j] = 0.0; }
+            let m_t = Tensor::<Inner, 2>::from_data(TensorData::new(m_b, [1, LP_MAX]), &dev);
+            let pa: Vec<f32> = softmax(gate_a.forward(x_t.clone(), hl_t.clone(), m_t.clone()), 1).into_data().convert::<f32>().to_vec().unwrap();
+            let pb: Vec<f32> = softmax(gate_b.forward(x_t.clone(), hl_t, m_t), 1).into_data().convert::<f32>().to_vec().unwrap();
+            let mut probs = [0.0f32; 5];
+            for c in 0..5 { probs[c] = 0.5 * (pa[c] + pb[c]); }
+            let mut best_c = 0usize;
+            for c in 1..5 { if probs[c] > probs[best_c] { best_c = c; } }
+            let pidk = probs[4];
+
+            let (dp, dy) = if best_c == 4 {
+                (0.0f32, 0.0f32)
+            } else {
+                let mut st_b = vec![0.0f32; ACT_DIM];
+                for d in 0..ADIM { st_b[d] = s0[d] / DEL_SCALE; }
+                let mut nrng = Rng::new(0x1AFE_2026);
+                let n_b: Vec<f32> = (0..CHUNK * ACT_DIM).map(|_| nrng.normal()).collect();
+                let st_t = Tensor::<Inner, 3>::from_data(TensorData::new(st_b, [1, 1, ACT_DIM]), &dev);
+                let n_t = Tensor::<Inner, 3>::from_data(TensorData::new(n_b, [1, CHUNK, ACT_DIM]), &dev);
+                let out = head_ev.rollout_masked_with_layers(&merged_layers, &adapter.projector, x_t, &[lp], Some(st_t), n_t, 2, &dev);
+                let ov: Vec<f32> = out.into_data().convert::<f32>().to_vec().unwrap();
+                let last_off = (CHUNK - 1) * ACT_DIM;
+                (ov[last_off + 4] * DEL_SCALE, ov[last_off + 5] * DEL_SCALE)
+            };
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if let Some((rdp, rdy)) = real_dp_dy {
+                println!(
+                    "  {:<36} | {:<4} p_idk={:.3} | pred(dp={:+.2},dy={:+.2}) vs real({:+.2},{:+.2}) rad | {:>5.1}ms ({:>4.1}Hz)",
+                    label, if best_c == 4 { "HOLD" } else { "ACT" }, pidk, dp, dy, rdp, rdy, ms, 1000.0 / ms
+                );
+            } else {
+                println!(
+                    "  {:<36} | {:<4} p_idk={:.3} | pred(dp={:+.2}deg, dy={:+.2}deg) | {:>5.1}ms ({:>4.1}Hz)",
+                    label, if best_c == 4 { "HOLD" } else { "ACT" }, pidk, dp.to_degrees(), dy.to_degrees(), ms, 1000.0 / ms
+                );
+            }
+            Ok(ms)
+        };
+
+        if let Some(img_path) = arg(&args, "--image") {
+            let cue = arg(&args, "--cue").unwrap_or_else(|| " Look at the bookshelf.".into());
+            let cue_sp = if cue.starts_with(' ') { cue } else { format!(" {cue}") };
+            let img = image::open(&img_path)?.to_rgb8();
+            let (iw, ih) = (img.width() as usize, img.height() as usize);
+            let rgb = crop_resize_rgb(img.as_raw(), iw, ih, 0.0, 0.0, iw as f32, ih as f32, false);
+            run_one(&img_path, &rgb, &cue_sp, [0.0; ADIM], None)?;
+        } else {
+            let mut times = Vec::new();
+            for o in &real_obs {
+                if !o.is_step {
+                    let rgb = crop_resize_rgb(&o.rgb, o.w, o.h, 0.0, 0.0, o.w as f32, o.h as f32, false);
+                    let uc = o.u * (IMG_W as f32 / o.w as f32);
+                    let vc = o.v * (IMG_H as f32 / o.h as f32);
+                    let (rdp, rdy) = delta_from_px(uc, vc, FULL_YAW_PX_PER_RAD, FULL_PITCH_PX_PER_RAD);
+                    let lbl = format!("{} ({})", o.obj_key, o.gaze_hex);
+                    times.push(run_one(&lbl, &rgb, o.cue, o.s0, Some((rdp, rdy)))?);
+                }
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med = times[times.len() / 2];
+            println!("  Median live pile-backed tick: {:.1} ms ({:.1} Hz)", med, 1000.0 / med);
+        }
+        println!("\nMINI_FRANKEN_INFER_PILE_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
+        return Ok(());
+    }
 
     // 2. Bind real Inkling 2 Mini (`ED50262F`)
     let t_open = Instant::now();
@@ -1789,7 +1920,7 @@ fn main() -> Result<()> {
         std::io::stdout().flush().ok();
 
         println!("\n=== PART 2 (DECOUPLED): SINGLE-SHOT 2D GRAFTACTIONHEAD (2-STEP EULER ON PASS 0) ===");
-        let loader = WeightLoader::SingleFile(SingleFileLoader::new(&smolvla_path));
+        let loader = open_smolvla_loader(&smolvla_path)?;
         let head_tr_proto = GraftActionHead::<B>::load(&loader, GraftConfig::inkling2_mini(), &dev);
         let head_ev_proto = GraftActionHead::<Inner>::load(&loader, GraftConfig::inkling2_mini(), &dev);
 
@@ -1965,6 +2096,47 @@ fn main() -> Result<()> {
             g_lmp.iter().filter(|x| x.0 == 4).count(), ev_lmp.len(),
             100.0 * g_lmp.iter().filter(|x| x.0 == 4).count() as f64 / ev_lmp.len().max(1) as f64,
         );
+
+        if let Some(ref spath) = save_pile {
+            let mut all_tensors = r_ab.export_tensors("gate_a");
+            all_tensors.extend(r_ba.export_tensors("gate_b"));
+            all_tensors.extend(fm_jit.adapter.export_tensors("graft"));
+            let _ = std::fs::remove_file(spath);
+            let key = ed25519_dalek::SigningKey::from_bytes(&[0xA9u8; 32]);
+            let root_id = persist_f32_tensors_to_pile(
+                &all_tensors,
+                spath,
+                &key,
+                "erlkonig-ai/mini-frankenmodel-realdesk",
+                "frankenmodel-realdesk-jits0.pile",
+            )?;
+            let sz_mb = std::fs::metadata(spath)?.len() as f64 / (1024.0 * 1024.0);
+            println!(
+                "  SAVED FRANKENMODEL PILE: {} ({:.2} MiB, {} tensors, root={:x})",
+                spath.display(), sz_mb, all_tensors.len(), root_id
+            );
+
+            // Immediate bit-exact reload parity check via WeightLoader::from_pile!
+            let ad_loader = WeightLoader::from_pile(spath)?;
+            let gcfg = CalibGateConfig::inkling2_mini_quadrants();
+            let ga2 = CalibUncertaintyGate::<Inner>::load(&ad_loader, "gate_a", gcfg, &dev);
+            let gb2 = CalibUncertaintyGate::<Inner>::load(&ad_loader, "gate_b", gcfg, &dev);
+            let ad2 = GraftLoraAdapter::<Inner>::load(&ad_loader, "graft", head_ev_proto.denoiser.n_layers(), &dev);
+            let fm2 = TrainedFm { proj: ad2.projector.clone(), layers: ad2.merge_into(&head_ev_proto.denoiser), adapter: ad2 };
+            let p_mem = rollout_fm_once(&head_ev_proto, &fm_jit, &feats_p0, &samples, &ev_full, 2, 0xE900_0001, &dev);
+            let p_rel = rollout_fm_once(&head_ev_proto, &fm2, &feats_p0, &samples, &ev_full, 2, 0xE900_0001, &dev);
+            let fm_diff = p_mem.iter().zip(&p_rel)
+                .map(|((p1, y1), (p2, y2))| (p1 - p2).abs().max((y1 - y2).abs()))
+                .fold(0.0f32, f32::max);
+            let (xf, hlf, mf) = gather_gate_batch(&feats_p0, &samples, &ev_full, false, &dev);
+            let g_mem: Vec<f32> = (softmax(r_ab.forward(xf.clone(), hlf.clone(), mf.clone()), 1) + softmax(r_ba.forward(xf.clone(), hlf.clone(), mf.clone()), 1))
+                .mul_scalar(0.5).inner().into_data().convert::<f32>().to_vec().unwrap();
+            let g_rel: Vec<f32> = (softmax(ga2.forward(xf.clone().inner(), hlf.clone().inner(), mf.clone().inner()), 1) + softmax(gb2.forward(xf.inner(), hlf.inner(), mf.inner()), 1))
+                .mul_scalar(0.5).into_data().convert::<f32>().to_vec().unwrap();
+            let gate_diff = g_mem.iter().zip(&g_rel).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            println!("  PILE RELOAD PARITY CHECK (ev_full n={}): gate_max_abs_diff={:.6e} | fm_max_abs_diff={:.6e}", ev_full.len(), gate_diff, fm_diff);
+            ensure!(gate_diff < 1e-6 && fm_diff < 1e-6, "pile reload parity mismatch: gate={gate_diff} fm={fm_diff}");
+        }
         println!("\nMINI_FRANKEN_DECOUPLED_CL_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
         return Ok(());
     }
@@ -2086,7 +2258,7 @@ fn main() -> Result<()> {
         std::io::stdout().flush().ok();
 
         println!("\n=== PART B (SIM-TO-REAL & CO-TRAINING): CONTINUOUS 2D GRAFTACTIONHEAD (2-STEP EULER ON PASS 0) ===");
-        let loader = WeightLoader::SingleFile(SingleFileLoader::new(&smolvla_path));
+        let loader = open_smolvla_loader(&smolvla_path)?;
         let head_tr_proto = GraftActionHead::<B>::load(&loader, GraftConfig::inkling2_mini(), &dev);
         let head_ev_proto = GraftActionHead::<Inner>::load(&loader, GraftConfig::inkling2_mini(), &dev);
 

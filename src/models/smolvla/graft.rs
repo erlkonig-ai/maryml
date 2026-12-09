@@ -15,9 +15,14 @@
 //! - Stays 100% backend-generic `<B: Backend>` so inference runs directly on
 //!   Inkling 2 Mini's `Bk = Cuda<f32>` device tensors with zero host roundtrip.
 
+use std::path::Path;
+
 use burn::prelude::*;
 use burn::tensor::activation::{gelu, softmax};
 use burn::tensor::{Distribution, TensorData};
+use ed25519_dalek::SigningKey;
+use triblespace::prelude::blobencodings::UTF8String;
+use triblespace::prelude::{BlobStorePut, Fragment, Id, Pile, entity};
 
 use super::config::{SmolVlaConfig, TowerConfig};
 use super::denoiser::ExpertDenoiser;
@@ -537,6 +542,225 @@ impl<B: Backend> CalibUncertaintyGate<B> {
         let h = gelu(ctx + hproj + self.b1.clone());
         h.matmul(self.wo.clone()) + self.bo.clone()
     }
+
+    /// Export all 7 gate weight tensors as `(name, f32_values, shape)` under
+    /// `prefix` (e.g. `"gate_a"` -> `"gate_a.wq"`, ..., `"gate_a.bo"`), ready
+    /// for native TribleSpace pile persistence via [`persist_f32_tensors_to_pile`].
+    pub fn export_tensors(&self, prefix: &str) -> Vec<(String, Vec<f32>, Vec<usize>)> {
+        let dump2 = |name: &str, t: &Tensor<B, 2>| -> (String, Vec<f32>, Vec<usize>) {
+            let [r, c] = t.dims();
+            let v: Vec<f32> = t.clone().into_data().convert::<f32>().to_vec().unwrap();
+            (format!("{prefix}.{name}"), v, vec![r, c])
+        };
+        vec![
+            dump2("wq", &self.wq),
+            dump2("wk", &self.wk),
+            dump2("wv", &self.wv),
+            dump2("wh", &self.wh),
+            dump2("b1", &self.b1),
+            dump2("wo", &self.wo),
+            dump2("bo", &self.bo),
+        ]
+    }
+
+    /// Load all 7 gate weight tensors from any [`WeightLoader`] (including
+    /// [`WeightLoader::from_pile`] with zero safetensors dependencies).
+    pub fn load(
+        loader: &WeightLoader,
+        prefix: &str,
+        cfg: CalibGateConfig,
+        device: &B::Device,
+    ) -> Self {
+        Self {
+            cfg,
+            wq: loader.load_tensor(&format!("{prefix}.wq"), device),
+            wk: loader.load_tensor(&format!("{prefix}.wk"), device),
+            wv: loader.load_tensor(&format!("{prefix}.wv"), device),
+            wh: loader.load_tensor(&format!("{prefix}.wh"), device),
+            b1: loader.load_tensor(&format!("{prefix}.b1"), device),
+            wo: loader.load_tensor(&format!("{prefix}.wo"), device),
+            bo: loader.load_tensor(&format!("{prefix}.bo"), device),
+        }
+    }
+}
+
+/// Ordered linear-projection names inside each SmolVLA [`ExpertLayer`] adapted
+/// by [`GraftLoraAdapter`].
+pub const GRAFT_LORA_PROJS: [&str; 7] = [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+];
+
+/// Persistent, backend-generic Frankenmodel graft adapter: backbone-to-VLM
+/// linear projector (`[vlm_width, backbone_hidden]`) plus low-rank `(A, B)`
+/// LoRA weights for every [`ExpertLayer`] linear projection.
+///
+/// Exported as ordinary content-addressed F32 tensor leaves via
+/// [`persist_f32_tensors_to_pile`] and reloaded bit-exact via
+/// [`WeightLoader::from_pile`] — keeping `smolvla_base` frozen and deduplicated.
+#[derive(Clone)]
+pub struct GraftLoraAdapter<B: Backend> {
+    pub projector: Tensor<B, 2>,
+    pub scale: f32,
+    /// Per expert layer `0..n_layers`, ordered by [`GRAFT_LORA_PROJS`]: `(a [rank, in], b [out, rank])`.
+    pub layers: Vec<[(Tensor<B, 2>, Tensor<B, 2>); 7]>,
+}
+
+impl<B: Backend> GraftLoraAdapter<B> {
+    /// Export the projector, scale scalar, and all `n_layers x 7 x 2` LoRA
+    /// tensors under `prefix` for native pile persistence.
+    pub fn export_tensors(&self, prefix: &str) -> Vec<(String, Vec<f32>, Vec<usize>)> {
+        let mut out = Vec::with_capacity(2 + self.layers.len() * 14);
+        let [pr, pc] = self.projector.dims();
+        out.push((
+            format!("{prefix}.projector"),
+            self.projector.clone().into_data().convert::<f32>().to_vec().unwrap(),
+            vec![pr, pc],
+        ));
+        out.push((format!("{prefix}.lora_scale"), vec![self.scale], vec![1]));
+        for (l, lyr) in self.layers.iter().enumerate() {
+            for (pi, nm) in GRAFT_LORA_PROJS.iter().enumerate() {
+                let (ref a, ref b) = lyr[pi];
+                let [ar, ac] = a.dims();
+                let [br, bc] = b.dims();
+                out.push((
+                    format!("{prefix}.lora.{l}.{nm}.a"),
+                    a.clone().into_data().convert::<f32>().to_vec().unwrap(),
+                    vec![ar, ac],
+                ));
+                out.push((
+                    format!("{prefix}.lora.{l}.{nm}.b"),
+                    b.clone().into_data().convert::<f32>().to_vec().unwrap(),
+                    vec![br, bc],
+                ));
+            }
+        }
+        out
+    }
+
+    /// Reload a persisted [`GraftLoraAdapter`] from any [`WeightLoader`].
+    pub fn load(
+        loader: &WeightLoader,
+        prefix: &str,
+        n_layers: usize,
+        device: &B::Device,
+    ) -> Self {
+        let projector: Tensor<B, 2> = loader.load_tensor(&format!("{prefix}.projector"), device);
+        let scale_t: Tensor<B, 1> = loader.load_tensor(&format!("{prefix}.lora_scale"), device);
+        let scale = scale_t.into_data().convert::<f32>().to_vec().unwrap()[0];
+        let mut layers = Vec::with_capacity(n_layers);
+        for l in 0..n_layers {
+            let pair = |nm: &str| {
+                let a: Tensor<B, 2> = loader.load_tensor(&format!("{prefix}.lora.{l}.{nm}.a"), device);
+                let b: Tensor<B, 2> = loader.load_tensor(&format!("{prefix}.lora.{l}.{nm}.b"), device);
+                (a, b)
+            };
+            layers.push([
+                pair("q_proj"),
+                pair("k_proj"),
+                pair("v_proj"),
+                pair("o_proj"),
+                pair("gate_proj"),
+                pair("up_proj"),
+                pair("down_proj"),
+            ]);
+        }
+        Self { projector, scale, layers }
+    }
+
+    /// Merge all LoRA deltas (`scale * B @ A`) into `denoiser`'s frozen
+    /// [`ExpertLayer`] weights for zero-overhead inference rollouts.
+    pub fn merge_into(&self, denoiser: &ExpertDenoiser<B>) -> Vec<ExpertLayer<B>> {
+        assert_eq!(self.layers.len(), denoiser.n_layers());
+        (0..denoiser.n_layers())
+            .map(|l| {
+                denoiser.layer(l).map_linears(|nm, lin| {
+                    let pi = GRAFT_LORA_PROJS
+                        .iter()
+                        .position(|&p| p == nm)
+                        .unwrap_or_else(|| panic!("unknown expert projection {nm}"));
+                    let (ref a, ref b) = self.layers[l][pi];
+                    let delta = b.clone().matmul(a.clone()).mul_scalar(self.scale);
+                    Linear {
+                        weight: lin.weight.clone() + delta,
+                        bias: lin.bias.clone(),
+                    }
+                })
+            })
+            .collect()
+    }
+}
+
+/// Persist named F32 tensors directly into an on-disk TribleSpace `.pile`
+/// using Mary's native content-addressed model-graph format (`format::put_raw` +
+/// `ingest::build_model_root` + `model_collection::publish_model_fragment`).
+///
+/// Works without the `import` feature and reloads via [`WeightLoader::from_pile`].
+/// Returns the content-derived 32-hex model root [`Id`].
+pub fn persist_f32_tensors_to_pile(
+    tensors: &[(String, Vec<f32>, Vec<usize>)],
+    pile_path: &Path,
+    signing_key: &SigningKey,
+    source: &str,
+    label: &str,
+) -> anyhow::Result<Id> {
+    if !pile_path.exists() {
+        std::fs::File::create(pile_path)
+            .map_err(|e| anyhow::anyhow!("create pile {}: {e}", pile_path.display()))?;
+    }
+    let mut pile = Pile::open(pile_path)
+        .map_err(|e| anyhow::anyhow!("open pile {}: {e:?}", pile_path.display()))?;
+    pile.refresh()
+        .map_err(|e| anyhow::anyhow!("refresh pile {}: {e:?}", pile_path.display()))?;
+    let _col = crate::model_collection::model_collection_or_create(&mut pile, signing_key)?;
+
+    let mut members: Vec<Id> = Vec::with_capacity(tensors.len());
+    let mut facts = Fragment::empty();
+    for (name, data, shape) in tensors {
+        let shp: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+        let leaf = crate::format::put_raw(&mut pile, data, &shp)
+            .map_err(|e| anyhow::anyhow!("put_raw {name}: {e}"))?;
+        let leaf_id = leaf.root().expect("leaf root");
+        facts += leaf;
+        let kind = match shape.len() {
+            1 => "vector",
+            2 => "matrix",
+            3 => "conv",
+            _ => "tensor",
+        };
+        let name_h = pile
+            .put::<UTF8String, _>(name.clone())
+            .map_err(|e| anyhow::anyhow!("put name {name}: {e:?}"))?;
+        let kind_h = pile
+            .put::<UTF8String, _>(kind.to_owned())
+            .map_err(|e| anyhow::anyhow!("put kind {name}: {e:?}"))?;
+        let m = entity! { _ @
+            crate::format::attrs::kind: kind_h,
+            crate::format::attrs::safetensor_path: name_h,
+            crate::format::attrs::weight: leaf_id,
+        };
+        members.push(m.root().expect("member root"));
+        facts += m;
+    }
+    let root = crate::ingest::build_model_root(
+        &mut pile,
+        source,
+        "f32",
+        members,
+        facts,
+        &[label.to_owned()],
+    )
+    .map_err(|e| anyhow::anyhow!("build_model_root: {e}"))?;
+    let root_id = root.root().expect("model root id");
+    crate::model_collection::publish_model_fragment(&mut pile, signing_key, root)?;
+    pile.close()
+        .map_err(|e| anyhow::anyhow!("close pile {}: {e:?}", pile_path.display()))?;
+    Ok(root_id)
 }
 
 /// Zero-oracle Bayes-proper `Calib-JP-IDK` loss (`-log(p_y + alpha * p_idk)`):
@@ -764,5 +988,81 @@ mod tests {
             "4-quadrant 50/50 vertical split (q=0.5 < 0.65) must pull IDK ahead, got {:?}",
             g_q
         );
+    }
+
+    #[test]
+    fn graft_gate_and_lora_adapter_roundtrip_bit_exact_through_pile() {
+        let dev = Default::default();
+        let cfg = CalibGateConfig {
+            backbone_hidden: 12,
+            d_gate: 8,
+            n_heads: 2,
+            n_actions: 4,
+            init_idk_bias: -1.25,
+        };
+        let gate = CalibUncertaintyGate::<NdArray<f32>>::new(cfg, &dev);
+        let mk_ab = |r: usize, c: usize, v: f32| {
+            (
+                Tensor::<NdArray<f32>, 2>::from_data(TensorData::new(vec![v; 2 * c], [2, c]), &dev),
+                Tensor::<NdArray<f32>, 2>::from_data(TensorData::new(vec![v * 0.5; r * 2], [r, 2]), &dev),
+            )
+        };
+        let adapter = GraftLoraAdapter::<NdArray<f32>> {
+            projector: Tensor::from_data(TensorData::new(vec![0.125f32; 6 * 12], [6, 12]), &dev),
+            scale: 2.0,
+            layers: vec![[
+                mk_ab(4, 6, 0.1),
+                mk_ab(4, 6, 0.2),
+                mk_ab(4, 6, 0.3),
+                mk_ab(6, 4, 0.4),
+                mk_ab(8, 6, 0.5),
+                mk_ab(8, 6, 0.6),
+                mk_ab(6, 8, 0.7),
+            ]],
+        };
+
+        let mut tensors = gate.export_tensors("gate_a");
+        tensors.extend(adapter.export_tensors("graft"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mary-graft-roundtrip-{}.pile",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let key = SigningKey::from_bytes(&[0x42u8; 32]);
+        let root_id = persist_f32_tensors_to_pile(
+            &tensors,
+            &tmp,
+            &key,
+            "mary/graft-unit-test",
+            "graft-test.pile",
+        )
+        .expect("persist to pile");
+        assert_eq!(format!("{root_id:x}").len(), 32);
+
+        let loader = WeightLoader::from_pile(&tmp).expect("reload from pile");
+        let gate2 = CalibUncertaintyGate::<NdArray<f32>>::load(&loader, "gate_a", cfg, &dev);
+        let adapter2 = GraftLoraAdapter::<NdArray<f32>>::load(&loader, "graft", 1, &dev);
+        let _ = std::fs::remove_file(&tmp);
+
+        // Bit-exact gate forward parity
+        let x = Tensor::from_data(TensorData::new(vec![0.25f32; 2 * 4 * 12], [2, 4, 12]), &dev);
+        let hl = Tensor::from_data(TensorData::new(vec![0.5f32; 2 * 12], [2, 12]), &dev);
+        let mask = Tensor::zeros([2, 4], &dev);
+        let lg1: Vec<f32> = gate.forward(x.clone(), hl.clone(), mask.clone()).into_data().to_vec().unwrap();
+        let lg2: Vec<f32> = gate2.forward(x, hl, mask).into_data().to_vec().unwrap();
+        let gate_diff = lg1.iter().zip(&lg2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert_eq!(gate_diff, 0.0, "gate pile roundtrip must be bit-exact");
+
+        // Bit-exact projector + LoRA delta parity
+        let p1: Vec<f32> = adapter.projector.into_data().to_vec().unwrap();
+        let p2: Vec<f32> = adapter2.projector.into_data().to_vec().unwrap();
+        assert_eq!(p1, p2, "projector pile roundtrip must be bit-exact");
+        assert_eq!(adapter.scale, adapter2.scale);
+        for pi in 0..7 {
+            let d1: Vec<f32> = adapter.layers[0][pi].1.clone().matmul(adapter.layers[0][pi].0.clone()).into_data().to_vec().unwrap();
+            let d2: Vec<f32> = adapter2.layers[0][pi].1.clone().matmul(adapter2.layers[0][pi].0.clone()).into_data().to_vec().unwrap();
+            assert_eq!(d1, d2, "lora delta {pi} pile roundtrip must be bit-exact");
+        }
     }
 }
