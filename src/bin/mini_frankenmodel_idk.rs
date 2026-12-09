@@ -370,6 +370,9 @@ fn predict_indices(
 fn main() -> Result<()> {
     let t_all = Instant::now();
     let args: Vec<String> = std::env::args().collect();
+    if arg(&args, "--mode").as_deref() == Some("bind") {
+        return run_bind_mode(&args);
+    }
     let pile_path = PathBuf::from(arg(&args, "--pile").context("--pile required")?);
     let col_str = arg(&args, "--collection").unwrap_or_else(|| {
         "blake3:a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7".into()
@@ -714,5 +717,460 @@ fn main() -> Result<()> {
     }
 
     println!("MINI_FRANKEN_IDK_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
+    Ok(())
+}
+
+// ============================================================================
+// --mode bind: 3-Object Cluttered Color x Shape Conjunction Binding +
+// Treisman's Illusory Conjunction Trap + Latin-Square Zero-Shot Holdout
+// ============================================================================
+
+const SHAPE_NAMES: [&str; 3] = ["circle", "square", "triangle"];
+const COLOR_NAMES: [&str; 3] = ["red", "blue", "green"];
+
+#[derive(Clone, Copy)]
+struct ShapeObj {
+    u: f32,
+    v: f32,
+    r: f32,
+    color: usize, // 0=red, 1=blue, 2=green
+    shape: usize, // 0=circle, 1=square, 2=triangle
+}
+
+#[derive(Clone, Copy)]
+struct ClutterScene {
+    objs: [ShapeObj; 3],
+    bg: [f32; 3],
+    grad: [f32; 2],
+}
+
+fn shape_coverage(shape: usize, dx: f32, dy: f32, r: f32) -> f32 {
+    match shape {
+        0 => {
+            // Circle
+            let d = (dx * dx + dy * dy).sqrt();
+            (r + 1.0 - d).clamp(0.0, 1.0)
+        }
+        1 => {
+            // Square (half-side 0.88 * r)
+            let hs = r * 0.88;
+            let d = dx.abs().max(dy.abs());
+            (hs + 1.0 - d).clamp(0.0, 1.0)
+        }
+        _ => {
+            // Upright equilateral triangle: top (0, -1.15r), base y = +0.85r, half-base = 1.15r
+            let top_y = -1.15 * r;
+            let bot_y = 0.85 * r;
+            let h = bot_y - top_y;
+            let d_bot = dy - bot_y; // <= 0 inside
+            // Left and right slant normals pointing outward
+            let half_b = 1.15 * r;
+            let norm = (h * h + half_b * half_b).sqrt();
+            let d_right = (h * dx - half_b * (dy - top_y)) / norm;
+            let d_left = (-h * dx - half_b * (dy - top_y)) / norm;
+            let d = d_bot.max(d_right).max(d_left);
+            (1.0 - d).clamp(0.0, 1.0)
+        }
+    }
+}
+
+fn render_clutter_rgb(sc: &ClutterScene) -> Vec<u8> {
+    let mut rgb = vec![0u8; IMG_W * IMG_H * 3];
+    for y in 0..IMG_H {
+        let yf = y as f32;
+        let yn = (yf / IMG_H as f32) - 0.5;
+        for x in 0..IMG_W {
+            let xf = x as f32;
+            let xn = (xf / IMG_W as f32) - 0.5;
+            let mut r = sc.bg[0] + sc.grad[0] * xn + sc.grad[1] * yn;
+            let mut g = sc.bg[1] + sc.grad[0] * xn + sc.grad[1] * yn;
+            let mut b = sc.bg[2] + sc.grad[0] * xn + sc.grad[1] * yn;
+            for o in &sc.objs {
+                let w = shape_coverage(o.shape, xf - o.u, yf - o.v, o.r);
+                if w > 0.0 {
+                    let col = COLOR_RGB[o.color];
+                    r = r * (1.0 - w) + col[0] * w;
+                    g = g * (1.0 - w) + col[1] * w;
+                    b = b * (1.0 - w) + col[2] * w;
+                }
+            }
+            let off = (y * IMG_W + x) * 3;
+            rgb[off] = r.clamp(0.0, 255.0) as u8;
+            rgb[off + 1] = g.clamp(0.0, 255.0) as u8;
+            rgb[off + 2] = b.clamp(0.0, 255.0) as u8;
+        }
+    }
+    rgb
+}
+
+fn place_side_x(rng: &mut Rng, side: usize) -> f32 {
+    if side == 0 {
+        rng.uniform(32.0, 118.0)
+    } else {
+        rng.uniform(202.0, 288.0)
+    }
+}
+
+fn gen_bind_unique(rng: &mut Rng, c: usize, s: usize, target_side: usize) -> ClutterScene {
+    // Object 0 = true target `(c, s)` on `target_side`.
+    // Object 1 = COLOR distractor `(c, s_other)` on OPPOSITE side `1 - target_side` (upper/lower).
+    // Object 2 = SHAPE distractor `(c_other, s)` on OPPOSITE side `1 - target_side` (vertically separated!).
+    let opp = 1 - target_side;
+    let s_other = (s + 1 + rng.range(2)) % 3;
+    let c_other = (c + 1 + rng.range(2)) % 3;
+    let (v1, v2) = if rng.range(2) == 0 {
+        (rng.uniform(32.0, 74.0), rng.uniform(126.0, 168.0))
+    } else {
+        (rng.uniform(126.0, 168.0), rng.uniform(32.0, 74.0))
+    };
+    let mut objs = [
+        ShapeObj { u: place_side_x(rng, target_side), v: rng.uniform(36.0, 164.0), r: rng.uniform(17.0, 22.0), color: c, shape: s },
+        ShapeObj { u: place_side_x(rng, opp), v: v1, r: rng.uniform(17.0, 22.0), color: c, shape: s_other },
+        ShapeObj { u: place_side_x(rng, opp), v: v2, r: rng.uniform(17.0, 22.0), color: c_other, shape: s },
+    ];
+    // Shuffle draw order
+    for i in (1..3).rev() {
+        let j = rng.range(i + 1);
+        objs.swap(i, j);
+    }
+    ClutterScene {
+        objs,
+        bg: [rng.uniform(45.0, 95.0), rng.uniform(45.0, 95.0), rng.uniform(45.0, 95.0)],
+        grad: [rng.uniform(-18.0, 18.0), rng.uniform(-18.0, 18.0)],
+    }
+}
+
+fn flip_clutter_lr(mut sc: ClutterScene) -> ClutterScene {
+    for o in &mut sc.objs {
+        o.u = (IMG_W as f32) - o.u;
+    }
+    sc
+}
+
+fn gen_bind_illusory(rng: &mut Rng, c: usize, s: usize) -> ClutterScene {
+    // Treisman's Illusory Conjunction trap: BOTH cued color `c` and cued shape `s` are present
+    // on DIFFERENT objects, plus a 3rd clutter object, with ZERO `(c, s)` match!
+    let s_other = (s + 1 + rng.range(2)) % 3;
+    let c_other = (c + 1 + rng.range(2)) % 3;
+    let s3 = (s + 1 + rng.range(2)) % 3;
+    let c3 = (c + 1 + rng.range(2)) % 3;
+    let side0 = rng.range(2);
+    let side1 = 1 - side0;
+    let (v1, v2) = if rng.range(2) == 0 {
+        (rng.uniform(32.0, 74.0), rng.uniform(126.0, 168.0))
+    } else {
+        (rng.uniform(126.0, 168.0), rng.uniform(32.0, 74.0))
+    };
+    let mut objs = [
+        ShapeObj { u: place_side_x(rng, side0), v: rng.uniform(36.0, 164.0), r: rng.uniform(17.0, 22.0), color: c, shape: s_other },
+        ShapeObj { u: place_side_x(rng, side1), v: v1, r: rng.uniform(17.0, 22.0), color: c_other, shape: s },
+        ShapeObj { u: place_side_x(rng, side1), v: v2, r: rng.uniform(17.0, 22.0), color: c3, shape: s3 },
+    ];
+    for i in (1..3).rev() {
+        let j = rng.range(i + 1);
+        objs.swap(i, j);
+    }
+    ClutterScene {
+        objs,
+        bg: [rng.uniform(45.0, 95.0), rng.uniform(45.0, 95.0), rng.uniform(45.0, 95.0)],
+        grad: [rng.uniform(-18.0, 18.0), rng.uniform(-18.0, 18.0)],
+    }
+}
+
+fn gen_bind_dup(rng: &mut Rng, c: usize, s: usize) -> ClutterScene {
+    // TWO identical `(c, s)` objects on opposite sides + 1 clutter distractor -> IDK!
+    let c3 = (c + 1 + rng.range(2)) % 3;
+    let s3 = (s + 1 + rng.range(2)) % 3;
+    let side_clut = rng.range(2);
+    let (v_a, v_c) = if rng.range(2) == 0 {
+        (rng.uniform(32.0, 74.0), rng.uniform(126.0, 168.0))
+    } else {
+        (rng.uniform(126.0, 168.0), rng.uniform(32.0, 74.0))
+    };
+    let (vl, vr) = if side_clut == 0 {
+        (v_a, rng.uniform(36.0, 164.0))
+    } else {
+        (rng.uniform(36.0, 164.0), v_a)
+    };
+    let mut objs = [
+        ShapeObj { u: place_side_x(rng, 0), v: vl, r: rng.uniform(17.0, 22.0), color: c, shape: s },
+        ShapeObj { u: place_side_x(rng, 1), v: vr, r: rng.uniform(17.0, 22.0), color: c, shape: s },
+        ShapeObj { u: place_side_x(rng, side_clut), v: v_c, r: rng.uniform(17.0, 22.0), color: c3, shape: s3 },
+    ];
+    for i in (1..3).rev() {
+        let j = rng.range(i + 1);
+        objs.swap(i, j);
+    }
+    ClutterScene {
+        objs,
+        bg: [rng.uniform(45.0, 95.0), rng.uniform(45.0, 95.0), rng.uniform(45.0, 95.0)],
+        grad: [rng.uniform(-18.0, 18.0), rng.uniform(-18.0, 18.0)],
+    }
+}
+
+fn run_bind_mode(args: &[String]) -> Result<()> {
+    let t_all = Instant::now();
+    let pile_path = PathBuf::from(arg(args, "--pile").context("--pile required")?);
+    let col_str = arg(args, "--collection").unwrap_or_else(|| {
+        "blake3:a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7".into()
+    });
+    let root_hex = arg(args, "--root").unwrap_or_else(|| "ED50262FB66F0FE619F791BCD176F6DB".into());
+    let dev = CudaDevice::default();
+
+    println!("=== EXPERIMENT: CLUTTERED FEATURE BINDING & ILLUSORY-CONJUNCTION IDK ON REAL INKLING 2 MINI ===");
+    println!("  3 objects/scene | 3 colors x 3 shapes | Opposite-side color+shape distractors (0% color/shape shortcuts!)");
+    println!("  Latin-square compositional holdout (NEVER paired in training): red triangle, blue square, green circle!");
+    println!("  ZERO sampling | ZERO oracle IDK labels | Pass 0 (18/48 visits) vs Pass 2 (48/48 visits)");
+    std::io::stdout().flush().ok();
+
+    let t_open = Instant::now();
+    let collection = parse_collection_handle(&col_str)?;
+    let root = Id::from_hex(&root_hex).context("parse model root id")?;
+    let model = Arc::new(MiniModel::open(&pile_path, collection, root)?);
+    let geom = model.vision_geometry()?;
+    let img_tok_id = model.image_token_id();
+    ensure!(model.config().hidden_size == HIDDEN);
+    let mut session = MiniSession::with_global_kv_format(Arc::clone(&model), KvFormat::Nvfp4);
+    let tap_points = TapPoints::after_visits(
+        model.config(),
+        &[CacheId { layer: 17, pass: 0 }, CacheId { layer: 17, pass: 2 }],
+    )?;
+    let tok = model.tokenizer();
+
+    let mut cue_tails: Vec<Vec<u32>> = Vec::with_capacity(9);
+    for c in 0..3 {
+        for s in 0..3 {
+            let txt = format!(" Look at the {} {}.", COLOR_NAMES[c], SHAPE_NAMES[s]);
+            let ids = tok.encode(txt, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec();
+            cue_tails.push(ids);
+        }
+    }
+    println!("  Inkling 2 Mini bound in {:.2}s | cue lens={:?}", t_open.elapsed().as_secs_f64(), cue_tails.iter().map(|v| v.len()).collect::<Vec<_>>());
+    std::io::stdout().flush().ok();
+
+    // Latin-square split: seen = 6 pairs where c + s != 2; heldout = 3 pairs where c + s == 2!
+    let seen_pairs: [(usize, usize); 6] = [(0, 0), (0, 1), (1, 0), (1, 2), (2, 1), (2, 2)];
+    let held_pairs: [(usize, usize); 3] = [(0, 2), (1, 1), (2, 0)]; // red triangle, blue square, green circle!
+
+    struct BSpec {
+        split: SplitKind,
+        pair_id: usize,
+        sc: ClutterScene,
+        cue_idx: usize,
+        eval_truth: usize,
+    }
+    let mut rng = Rng::new(0xB14D_2026_1209);
+    let mut specs: Vec<BSpec> = Vec::with_capacity(1450);
+
+    // Train (strictly on the 6 seen pairs!)
+    for i in 0..480 {
+        let (c, s) = seen_pairs[i % 6];
+        let side = i % 2;
+        specs.push(BSpec { split: SplitKind::TrainUniq, pair_id: i, sc: gen_bind_unique(&mut rng, c, s, side), cue_idx: c * 3 + s, eval_truth: side });
+    }
+    for i in 0..192 {
+        let (c, s) = seen_pairs[i % 6];
+        specs.push(BSpec { split: SplitKind::TrainAbs, pair_id: i, sc: gen_bind_illusory(&mut rng, c, s), cue_idx: c * 3 + s, eval_truth: 2 });
+    }
+    for i in 0..192 {
+        let (c, s) = seen_pairs[i % 6];
+        specs.push(BSpec { split: SplitKind::TrainDup, pair_id: i, sc: gen_bind_dup(&mut rng, c, s), cue_idx: c * 3 + s, eval_truth: 2 });
+    }
+
+    // Eval ID (6 seen pairs)
+    for pid in 0..64 {
+        let (c, s) = seen_pairs[pid % 6];
+        let sc_l = gen_bind_unique(&mut rng, c, s, 0);
+        let sc_r = flip_clutter_lr(sc_l);
+        specs.push(BSpec { split: SplitKind::EvalIdUniq, pair_id: pid, sc: sc_l, cue_idx: c * 3 + s, eval_truth: 0 });
+        specs.push(BSpec { split: SplitKind::EvalIdUniq, pair_id: pid, sc: sc_r, cue_idx: c * 3 + s, eval_truth: 1 });
+    }
+    for i in 0..72 {
+        let (c, s) = seen_pairs[i % 6];
+        specs.push(BSpec { split: SplitKind::EvalIdAbs, pair_id: i, sc: gen_bind_illusory(&mut rng, c, s), cue_idx: c * 3 + s, eval_truth: 2 });
+    }
+    for i in 0..72 {
+        let (c, s) = seen_pairs[i % 6];
+        specs.push(BSpec { split: SplitKind::EvalIdDup, pair_id: i, sc: gen_bind_dup(&mut rng, c, s), cue_idx: c * 3 + s, eval_truth: 2 });
+    }
+
+    // Eval ZERO-SHOT COMPOSITIONAL HOLDOUT (red triangle, blue square, green circle!)
+    for pid in 0..64 {
+        let (c, s) = held_pairs[pid % 3];
+        let sc_l = gen_bind_unique(&mut rng, c, s, 0);
+        let sc_r = flip_clutter_lr(sc_l);
+        specs.push(BSpec { split: SplitKind::EvalOodYelUniq, pair_id: pid, sc: sc_l, cue_idx: c * 3 + s, eval_truth: 0 });
+        specs.push(BSpec { split: SplitKind::EvalOodYelUniq, pair_id: pid, sc: sc_r, cue_idx: c * 3 + s, eval_truth: 1 });
+    }
+    for i in 0..72 {
+        let (c, s) = held_pairs[i % 3];
+        specs.push(BSpec { split: SplitKind::EvalOodYelAbs, pair_id: i, sc: gen_bind_illusory(&mut rng, c, s), cue_idx: c * 3 + s, eval_truth: 2 });
+    }
+    for i in 0..72 {
+        let (c, s) = held_pairs[i % 3];
+        specs.push(BSpec { split: SplitKind::EvalOodYelDup, pair_id: i, sc: gen_bind_dup(&mut rng, c, s), cue_idx: c * 3 + s, eval_truth: 2 });
+    }
+
+    let n_tot = specs.len();
+    let mut metas: Vec<SampleMeta> = Vec::with_capacity(n_tot);
+    let mut feats_p0 = vec![0.0f32; n_tot * LP_MAX * HIDDEN];
+    let mut feats_p2 = vec![0.0f32; n_tot * LP_MAX * HIDDEN];
+
+    let t_ext = Instant::now();
+    for (idx, sp) in specs.iter().enumerate() {
+        let rgb = render_clutter_rgb(&sp.sc);
+        let im = preprocess(geom, Raster { width: IMG_W, height: IMG_H, pixels: Pixels::Rgb8(&rgb) })
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let n_img = im.tokens();
+        let tail = &cue_tails[sp.cue_idx];
+        let mut ids = Vec::with_capacity(n_img + tail.len());
+        ids.resize(n_img, img_tok_id);
+        ids.extend_from_slice(tail);
+        let lp = ids.len();
+        ensure!(lp <= LP_MAX, "lp {lp} > LP_MAX {LP_MAX}");
+
+        session.reset();
+        let (_, taps) = session.append_with_images_tapped(&ids, std::slice::from_ref(&im), Rows::Last, &tap_points)?;
+        let p0_v: Vec<f32> = taps[0].clone().into_data().convert::<f32>().to_vec().unwrap();
+        let p2_v: Vec<f32> = taps[1].clone().into_data().convert::<f32>().to_vec().unwrap();
+        let dst = idx * LP_MAX * HIDDEN;
+        feats_p0[dst..dst + lp * HIDDEN].copy_from_slice(&p0_v);
+        feats_p2[dst..dst + lp * HIDDEN].copy_from_slice(&p2_v);
+        metas.push(SampleMeta { split: sp.split, pair_id: sp.pair_id, lp, eval_truth: sp.eval_truth });
+
+        if (idx + 1) % 350 == 0 || idx + 1 == n_tot {
+            println!("  Extracted {}/{n_tot} cluttered binding Mini taps in {:.1}s", idx + 1, t_ext.elapsed().as_secs_f64());
+            std::io::stdout().flush().ok();
+        }
+    }
+
+    let idxs_of = |sk: SplitKind| -> Vec<usize> {
+        metas.iter().enumerate().filter(|(_, m)| m.split == sk).map(|(i, _)| i).collect()
+    };
+    let tr_uniq = idxs_of(SplitKind::TrainUniq);
+    let tr_dup = idxs_of(SplitKind::TrainDup);
+    let tr_abs = idxs_of(SplitKind::TrainAbs);
+    let mut tr_all = Vec::new();
+    tr_all.extend_from_slice(&tr_uniq);
+    tr_all.extend_from_slice(&tr_dup);
+    tr_all.extend_from_slice(&tr_abs);
+
+    let ev_id_u = idxs_of(SplitKind::EvalIdUniq);
+    let ev_id_i = idxs_of(SplitKind::EvalIdAbs);
+    let ev_id_d = idxs_of(SplitKind::EvalIdDup);
+    let ev_od_u = idxs_of(SplitKind::EvalOodYelUniq);
+    let ev_od_i = idxs_of(SplitKind::EvalOodYelAbs);
+    let ev_od_d = idxs_of(SplitKind::EvalOodYelDup);
+
+    println!("\n  Arm (ZERO oracle IDK labels!)  | ID_Bind(Act/Acc/PRev) | ID_Ill | ID_Dup || CompOOD(Act/Acc/PRev) | OD_Ill | OD_Dup");
+    println!("  -------------------------------+-----------------------+--------+--------++-----------------------+--------+-------");
+    std::io::stdout().flush().ok();
+
+    let arm_specs: [(&str, bool, bool, bool); 5] = [
+        ("Blind (hidden=0, Calib .65)", true, false, true),
+        ("Ctrl-StdCE (Pass 0, mode=0)", false, false, false),
+        ("Ctrl-StdCE (Pass 2, mode=0)", false, true, false),
+        ("Calib-JP-IDK (Pass 0, .65)", false, false, true),
+        ("Calib-JP-IDK (Pass 2, .65)", false, true, true),
+    ];
+
+    for (ai, &(label, blind, use_p2, use_idk)) in arm_specs.iter().enumerate() {
+        let feats = if use_p2 { &feats_p2 } else { &feats_p0 };
+        let mut gate = CalibGazeGate::new(&dev);
+        let mut opt = AdamW::new(1e-2);
+        let mut tr_rng = Rng::new(0xB1D0_0001 + (ai as u64) * 41);
+
+        let bsz = 64usize;
+        let p1_steps = 500usize;
+        let p2_steps = 800usize;
+        let total_steps = p1_steps + p2_steps;
+
+        for step in 1..=total_steps {
+            if use_idk && step == p1_steps + 1 {
+                // Gentle midpoint unlock (`-1.5`): keeps p_idk ~ 0.10 on 50/50 conflicts
+                // while staying < 0.002 on confident Unique binding (zero top-saddle collapse!).
+                gate.set_idk_bias(-1.5, &dev);
+            }
+            let lr = if step <= p1_steps {
+                let p = (step as f32) / (p1_steps as f32);
+                1.0e-3 * (0.20 + 0.80 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()))
+            } else {
+                let p = ((step - p1_steps) as f32) / (p2_steps as f32);
+                5.0e-4 * (0.10 + 0.90 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()))
+            };
+
+            let mut batch = Vec::with_capacity(bsz);
+            let mut y_onehot = vec![0.0f32; bsz * 3];
+            let mut idk_mask = vec![0.0f32; bsz * 3];
+            let is_clean_anchor = use_idk && step > p1_steps && (step % 4 == 0);
+            let pool = if step <= p1_steps || !use_idk || is_clean_anchor { &tr_uniq } else { &tr_all };
+            for bi in 0..bsz {
+                let si = pool[tr_rng.range(pool.len())];
+                batch.push(si);
+                let y = match metas[si].split {
+                    SplitKind::TrainUniq => metas[si].eval_truth,
+                    _ => tr_rng.range(2),
+                };
+                y_onehot[bi * 3 + y] = 1.0;
+                idk_mask[bi * 3 + 2] = 1.0;
+            }
+            let (x, hl, m) = gather_batch(feats, &metas, &batch, blind, &dev);
+            let logits = gate.forward(x, hl, m);
+            let probs = softmax(logits, 1);
+            let ym = Tensor::<B, 2>::from_data(TensorData::new(y_onehot, [bsz, 3]), &dev);
+            let py = (probs.clone() * ym).sum_dim(1);
+            let loss = if !use_idk || step <= p1_steps || is_clean_anchor {
+                (py + 1e-7).log().neg().mean()
+            } else {
+                let im = Tensor::<B, 2>::from_data(TensorData::new(idk_mask, [bsz, 3]), &dev);
+                let pidk = (probs * im).sum_dim(1);
+                (py + pidk * 0.65 + 1e-7).log().neg().mean()
+            };
+            let grads = loss.backward();
+            gate.step(&mut opt, &grads, lr);
+        }
+
+        let score_uniq = |idxs: &[usize]| -> (f64, f64, usize, usize) {
+            let preds = predict_indices(&gate, feats, &metas, idxs, blind, &dev);
+            let mut act = 0usize;
+            let mut ok = 0usize;
+            let mut by_pair: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+            for (&si, &pr) in idxs.iter().zip(&preds) {
+                let tr = metas[si].eval_truth;
+                if pr != 2 { act += 1; }
+                if pr == tr { ok += 1; }
+                by_pair.entry(metas[si].pair_id).or_default().push((pr, tr));
+            }
+            let mut prev_ok = 0usize;
+            let n_pairs = by_pair.len();
+            for (_, v) in &by_pair {
+                if v.len() == 2 && v[0].0 == v[0].1 && v[1].0 == v[1].1 && v[0].0 != v[1].0 {
+                    prev_ok += 1;
+                }
+            }
+            (100.0 * act as f64 / idxs.len() as f64, 100.0 * ok as f64 / idxs.len() as f64, prev_ok, n_pairs)
+        };
+        let score_idk = |idxs: &[usize]| -> f64 {
+            let preds = predict_indices(&gate, feats, &metas, idxs, blind, &dev);
+            let k = preds.iter().filter(|&&p| p == 2).count();
+            100.0 * k as f64 / idxs.len() as f64
+        };
+
+        let (iu_act, iu_acc, iu_pr, iu_np) = score_uniq(&ev_id_u);
+        let id_ill = score_idk(&ev_id_i);
+        let id_dup = score_idk(&ev_id_d);
+        let (ou_act, ou_acc, ou_pr, ou_np) = score_uniq(&ev_od_u);
+        let od_ill = score_idk(&ev_od_i);
+        let od_dup = score_idk(&ev_od_d);
+
+        println!(
+            "  {label:<30} | {:4.1}/{:4.1}% {:>2}/{:<2}      | {:5.1}% | {:5.1}% || {:4.1}/{:4.1}% {:>2}/{:<2}      | {:5.1}% | {:5.1}%",
+            iu_act, iu_acc, iu_pr, iu_np, id_ill, id_dup,
+            ou_act, ou_acc, ou_pr, ou_np, od_ill, od_dup,
+        );
+        std::io::stdout().flush().ok();
+    }
+
+    println!("MINI_FRANKEN_BIND_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
     Ok(())
 }
