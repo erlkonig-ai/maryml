@@ -81,36 +81,67 @@ const CROP_PITCH_PX_PER_RAD: f32 = 765.0 * (IMG_H as f32 / CROP_H as f32); // 38
 const FULL_YAW_PX_PER_RAD: f32 = 890.0 * (IMG_W as f32 / 1280.0);          // 222.5
 const FULL_PITCH_PX_PER_RAD: f32 = 765.0 * (IMG_H as f32 / 720.0);         // 212.5
 
-// Body schema IDs verbatim from `faculties/src/schemas/body.rs`.
+// Foreign read-only body schema IDs verbatim from `faculties/src/schemas/body.rs`
+// (constructed via `Attribute::{from_fragment_unchecked, anchored}` rather than
+// `attributes!` so mary's own metadata_backfill schema catalog stays scoped to
+// mary-owned attributes).
 const KIND_GAZE: Id = id_hex!("F8026BC298568981365790167D946E00");
+
+fn pinned_foreign<S: triblespace::core::inline::InlineEncoding>(id: Id) -> triblespace::core::attribute::Attribute<S> {
+    triblespace::core::attribute::Attribute::<S>::from_fragment_unchecked(
+        triblespace::core::trible::Fragment::rooted(id, TribleSet::new()),
+    )
+}
 
 mod body_capture {
     use super::*;
-    attributes! {
-        "FC033C3E4E74105D83E8C44004AD8EB7" unsafe as pub frame: Handle<RawBytes>;
-        "4E12AEBAB07830F8EEEF997957EA27D4" unsafe as pub note: Handle<UTF8String>;
-        "509530F784B438714D7A6F2A236F2CFB" unsafe as pub pose: Handle<UTF8String>;
-    }
+    use std::sync::LazyLock;
+    use triblespace::core::attribute::Attribute;
+    #[allow(non_upper_case_globals)]
+    pub static frame: LazyLock<Attribute<Handle<RawBytes>>> =
+        LazyLock::new(|| pinned_foreign(id_hex!("FC033C3E4E74105D83E8C44004AD8EB7")));
+    #[allow(non_upper_case_globals)]
+    pub static note: LazyLock<Attribute<Handle<UTF8String>>> =
+        LazyLock::new(|| pinned_foreign(id_hex!("4E12AEBAB07830F8EEEF997957EA27D4")));
+    #[allow(non_upper_case_globals)]
+    pub static pose: LazyLock<Attribute<Handle<UTF8String>>> =
+        LazyLock::new(|| pinned_foreign(id_hex!("509530F784B438714D7A6F2A236F2CFB")));
 }
 
 mod body_gaze {
     use super::*;
-    attributes! {
-        "35A2E6E4E5867735C9E325B50305FA91" as pub aimed_in: GenId;
-        "4978742E89B52D0749B49B2C09C84DC7" as pub u: F64;
-        "96EA6B952DC6B90BD9A403254FED1713" as pub v: F64;
-        "CF80F8E29F5355EA4184F4AF2F8335CE" as pub outcome: Handle<UTF8String>;
-        "89B18BBF3057C34BAE776ACCDE46EE4C" as pub step: GenId;
-    }
+    use std::sync::LazyLock;
+    use triblespace::core::attribute::Attribute;
+    #[allow(non_upper_case_globals)]
+    pub static aimed_in: LazyLock<Attribute<GenId>> =
+        LazyLock::new(|| Attribute::anchored(id_hex!("35A2E6E4E5867735C9E325B50305FA91")));
+    #[allow(non_upper_case_globals)]
+    pub static u: LazyLock<Attribute<F64>> =
+        LazyLock::new(|| Attribute::anchored(id_hex!("4978742E89B52D0749B49B2C09C84DC7")));
+    #[allow(non_upper_case_globals)]
+    pub static v: LazyLock<Attribute<F64>> =
+        LazyLock::new(|| Attribute::anchored(id_hex!("96EA6B952DC6B90BD9A403254FED1713")));
+    #[allow(non_upper_case_globals)]
+    pub static outcome: LazyLock<Attribute<Handle<UTF8String>>> =
+        LazyLock::new(|| Attribute::anchored(id_hex!("CF80F8E29F5355EA4184F4AF2F8335CE")));
+    #[allow(non_upper_case_globals)]
+    pub static step: LazyLock<Attribute<GenId>> =
+        LazyLock::new(|| Attribute::anchored(id_hex!("89B18BBF3057C34BAE776ACCDE46EE4C")));
 }
 
 mod body_gaze_step {
     use super::*;
-    attributes! {
-        "9B18E11A5DE33B671A7A6117F33F142E" as pub fresh: GenId;
-        "2ACA5C60B8BA9AD492DB6F1456888842" as pub found_u: F64;
-        "39D81BFAD1336BFFCED3A30E41D9459C" as pub found_v: F64;
-    }
+    use std::sync::LazyLock;
+    use triblespace::core::attribute::Attribute;
+    #[allow(non_upper_case_globals)]
+    pub static fresh: LazyLock<Attribute<GenId>> =
+        LazyLock::new(|| Attribute::anchored(id_hex!("9B18E11A5DE33B671A7A6117F33F142E")));
+    #[allow(non_upper_case_globals)]
+    pub static found_u: LazyLock<Attribute<F64>> =
+        LazyLock::new(|| Attribute::anchored(id_hex!("2ACA5C60B8BA9AD492DB6F1456888842")));
+    #[allow(non_upper_case_globals)]
+    pub static found_v: LazyLock<Attribute<F64>> =
+        LazyLock::new(|| Attribute::anchored(id_hex!("39D81BFAD1336BFFCED3A30E41D9459C")));
 }
 
 fn arg(args: &[String], key: &str) -> Option<String> {
