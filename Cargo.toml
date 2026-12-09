@@ -859,6 +859,11 @@ required-features = ["inkling2-session", "smolvla"]
 name = "mini_cogcore_idk"
 required-features = ["inkling2-session", "smolvla"]
 
+# Real-world desk-Reachy visuomotor gaze & zero-oracle Calib-JP-IDK directly over KIND_GAZE captures in self.pile (real Inkling 2 Mini + SmolVLA).
+[[bin]]
+name = "mini_frankenmodel_realdesk"
+required-features = ["inkling2-session", "smolvla"]
+
 # De-risk the retarget: confirm autodiff flows gradients into the expert.
 [[bin]]
 name = "smolvla_grad_test"
