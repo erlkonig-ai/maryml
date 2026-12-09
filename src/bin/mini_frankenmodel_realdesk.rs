@@ -150,12 +150,233 @@ impl Rng {
     fn range(&mut self, n: usize) -> usize {
         (self.next_u64() as usize) % n
     }
+    fn uniform(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.u01()
+    }
     fn shuffle<T>(&mut self, xs: &mut [T]) {
         for i in (1..xs.len()).rev() {
             let j = self.range(i + 1);
             xs.swap(i, j);
         }
     }
+}
+
+const SYN_COLOR_RGB: [[f32; 3]; 4] = [
+    [232.0, 34.0, 34.0],  // red
+    [36.0, 78.0, 236.0],  // blue
+    [38.0, 198.0, 64.0],  // green
+    [238.0, 206.0, 32.0], // yellow
+];
+const SYN_COLOR_NAMES: [&str; 4] = ["red", "blue", "green", "yellow"];
+const SYN_SHAPE_NAMES: [&str; 3] = ["circle", "square", "triangle"];
+
+#[derive(Clone, Copy)]
+struct SynObj {
+    u: f32,
+    v: f32,
+    r: f32,
+    color: usize,
+    shape: usize,
+}
+
+struct SynSpec {
+    split: Split,
+    objs: [SynObj; 3],
+    bg: [f32; 3],
+    grad: [f32; 2],
+    s0: [f32; ADIM],
+    cue: String,
+    u_px: f32,
+    v_px: f32,
+    label: String,
+}
+
+fn syn_shape_cov(shape: usize, dx: f32, dy: f32, r: f32) -> f32 {
+    match shape {
+        0 => (r + 1.0 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0),
+        1 => (r * 0.88 + 1.0 - dx.abs().max(dy.abs())).clamp(0.0, 1.0),
+        _ => {
+            let top_y = -1.15 * r;
+            let bot_y = 0.85 * r;
+            let h = bot_y - top_y;
+            let d_bot = dy - bot_y;
+            let half_b = 1.15 * r;
+            let norm = (h * h + half_b * half_b).sqrt();
+            let d_right = (h * dx - half_b * (dy - top_y)) / norm;
+            let d_left = (-h * dx - half_b * (dy - top_y)) / norm;
+            (1.0 - d_bot.max(d_right).max(d_left)).clamp(0.0, 1.0)
+        }
+    }
+}
+
+fn render_syn_rgb(sp: &SynSpec) -> Vec<u8> {
+    let mut rgb = vec![0u8; IMG_W * IMG_H * 3];
+    for y in 0..IMG_H {
+        let yf = y as f32;
+        let yn = (yf / IMG_H as f32) - 0.5;
+        for x in 0..IMG_W {
+            let xf = x as f32;
+            let xn = (xf / IMG_W as f32) - 0.5;
+            let mut r = sp.bg[0] + sp.grad[0] * xn + sp.grad[1] * yn;
+            let mut g = sp.bg[1] + sp.grad[0] * xn + sp.grad[1] * yn;
+            let mut b = sp.bg[2] + sp.grad[0] * xn + sp.grad[1] * yn;
+            for o in &sp.objs {
+                let w = syn_shape_cov(o.shape, xf - o.u, yf - o.v, o.r);
+                if w > 0.0 {
+                    let col = SYN_COLOR_RGB[o.color];
+                    r = r * (1.0 - w) + col[0] * w;
+                    g = g * (1.0 - w) + col[1] * w;
+                    b = b * (1.0 - w) + col[2] * w;
+                }
+            }
+            let off = (y * IMG_W + x) * 3;
+            rgb[off] = r.clamp(0.0, 255.0) as u8;
+            rgb[off + 1] = g.clamp(0.0, 255.0) as u8;
+            rgb[off + 2] = b.clamp(0.0, 255.0) as u8;
+        }
+    }
+    rgb
+}
+
+fn syn_place_quad(rng: &mut Rng, q: usize) -> (f32, f32) {
+    let u = if (q & 1) == 0 { rng.uniform(28.0, 128.0) } else { rng.uniform(192.0, 292.0) };
+    let v = if (q >> 1) == 0 { rng.uniform(22.0, 76.0) } else { rng.uniform(124.0, 178.0) };
+    (u, v)
+}
+
+fn syn_rand_s0(rng: &mut Rng) -> [f32; ADIM] {
+    let mut s0 = [0.0f32; ADIM];
+    s0[0] = rng.uniform(-0.01, 0.01);
+    s0[1] = rng.uniform(-0.01, 0.01);
+    s0[2] = rng.uniform(-0.01, 0.01);
+    s0[3] = rng.uniform(-0.04, 0.04);
+    s0[4] = rng.uniform(-0.22, 0.22);
+    s0[5] = rng.uniform(-0.50, 0.50);
+    s0[7] = rng.uniform(-0.15, 0.15);
+    s0[8] = rng.uniform(-0.15, 0.15);
+    s0
+}
+
+fn syn_bg(rng: &mut Rng) -> ([f32; 3], [f32; 2]) {
+    let base = rng.uniform(45.0, 215.0);
+    let bg = [
+        (base + rng.uniform(-18.0, 18.0)).clamp(20.0, 235.0),
+        (base + rng.uniform(-18.0, 18.0)).clamp(20.0, 235.0),
+        (base + rng.uniform(-18.0, 18.0)).clamp(20.0, 235.0),
+    ];
+    let grad = [rng.uniform(-35.0, 35.0), rng.uniform(-35.0, 35.0)];
+    (bg, grad)
+}
+
+fn gen_syn_pool(rng: &mut Rng) -> Vec<SynSpec> {
+    let mut out = Vec::with_capacity(600);
+    let pick_other = |rng: &mut Rng, n: usize, skip: usize| -> usize {
+        (skip + 1 + rng.range(n - 1)) % n
+    };
+    let mut push_spec = |rng: &mut Rng, split: Split, mut objs: [SynObj; 3], c: usize, s: usize, u_px: f32, v_px: f32, tag: &str| {
+        for i in (1..3).rev() {
+            let j = rng.range(i + 1);
+            objs.swap(i, j);
+        }
+        let (bg, grad) = syn_bg(rng);
+        out.push(SynSpec {
+            split,
+            objs,
+            bg,
+            grad,
+            s0: syn_rand_s0(rng),
+            cue: format!(" Look at the {} {}.", SYN_COLOR_NAMES[c], SYN_SHAPE_NAMES[s]),
+            u_px,
+            v_px,
+            label: format!("syn_{tag}:{}_{}", SYN_COLOR_NAMES[c], SYN_SHAPE_NAMES[s]),
+        });
+    };
+
+    // 360 unique 3-object cluttered binding scenes (target + color-distractor + shape-distractor)
+    for i in 0..360usize {
+        let c = i % 4;
+        let s = (i / 4) % 3;
+        let q_t = (i / 12) % 4;
+        let mut qs = [0usize, 1, 2, 3];
+        qs.swap(0, q_t);
+        let j1 = 1 + rng.range(3);
+        qs.swap(1, j1);
+        let j2 = 2 + rng.range(2);
+        qs.swap(2, j2);
+        let (ut, vt) = syn_place_quad(rng, qs[0]);
+        let (u1, v1) = syn_place_quad(rng, qs[1]);
+        let (u2, v2) = syn_place_quad(rng, qs[2]);
+        let c2 = pick_other(rng, 4, c);
+        let s2 = pick_other(rng, 3, s);
+        let objs = [
+            SynObj { u: ut, v: vt, r: rng.uniform(11.0, 24.0), color: c, shape: s },
+            SynObj { u: u1, v: v1, r: rng.uniform(11.0, 24.0), color: c, shape: s2 },
+            SynObj { u: u2, v: v2, r: rng.uniform(11.0, 24.0), color: c2, shape: s },
+        ];
+        push_spec(rng, Split::SynTrainVis, objs, c, s, ut, vt, "vis");
+    }
+    // 80 duplicate scenes (40 opposite-side + 40 same-side vertical, fixed random quadrant target)
+    for i in 0..80usize {
+        let c = i % 4;
+        let s = (i / 4) % 3;
+        let q0 = rng.range(4);
+        let q1 = if i < 40 { q0 ^ 1 } else { q0 ^ 2 };
+        let q2 = (0..4).find(|&q| q != q0 && q != q1).unwrap();
+        let (u0, v0) = syn_place_quad(rng, q0);
+        let (u1, v1) = syn_place_quad(rng, q1);
+        let (u2, v2) = syn_place_quad(rng, q2);
+        let c2 = pick_other(rng, 4, c);
+        let s2 = pick_other(rng, 3, s);
+        let objs = [
+            SynObj { u: u0, v: v0, r: rng.uniform(11.0, 22.0), color: c, shape: s },
+            SynObj { u: u1, v: v1, r: rng.uniform(11.0, 22.0), color: c, shape: s },
+            SynObj { u: u2, v: v2, r: rng.uniform(11.0, 22.0), color: c2, shape: s2 },
+        ];
+        let rq = if rng.range(2) == 0 { q0 } else { q1 };
+        let (ru, rv) = syn_place_quad(rng, rq);
+        push_spec(rng, Split::SynTrainAmb, objs, c, s, ru, rv, "dup");
+    }
+    // 80 Treisman illusory conjunction scenes (color-distractor + shape-distractor, no conjunction)
+    for i in 0..80usize {
+        let c = i % 4;
+        let s = (i / 4) % 3;
+        let mut qs = [0usize, 1, 2, 3];
+        rng.shuffle(&mut qs);
+        let (u0, v0) = syn_place_quad(rng, qs[0]);
+        let (u1, v1) = syn_place_quad(rng, qs[1]);
+        let (u2, v2) = syn_place_quad(rng, qs[2]);
+        let c2 = pick_other(rng, 4, c);
+        let s2 = pick_other(rng, 3, s);
+        let c3 = pick_other(rng, 4, c);
+        let s3 = pick_other(rng, 3, s);
+        let objs = [
+            SynObj { u: u0, v: v0, r: rng.uniform(11.0, 22.0), color: c, shape: s2 },
+            SynObj { u: u1, v: v1, r: rng.uniform(11.0, 22.0), color: c2, shape: s },
+            SynObj { u: u2, v: v2, r: rng.uniform(11.0, 22.0), color: c3, shape: s3 },
+        ];
+        let rq = rng.range(4);
+        let (ru, rv) = syn_place_quad(rng, rq);
+        push_spec(rng, Split::SynTrainAmb, objs, c, s, ru, rv, "illus");
+    }
+    // 80 completely absent scenes (cued color never present on canvas!)
+    for i in 0..80usize {
+        let c = i % 4;
+        let s = (i / 4) % 3;
+        let mut qs = [0usize, 1, 2, 3];
+        rng.shuffle(&mut qs);
+        let (u0, v0) = syn_place_quad(rng, qs[0]);
+        let (u1, v1) = syn_place_quad(rng, qs[1]);
+        let (u2, v2) = syn_place_quad(rng, qs[2]);
+        let objs = [
+            SynObj { u: u0, v: v0, r: rng.uniform(11.0, 22.0), color: pick_other(rng, 4, c), shape: rng.range(3) },
+            SynObj { u: u1, v: v1, r: rng.uniform(11.0, 22.0), color: pick_other(rng, 4, c), shape: rng.range(3) },
+            SynObj { u: u2, v: v2, r: rng.uniform(11.0, 22.0), color: pick_other(rng, 4, c), shape: rng.range(3) },
+        ];
+        let rq = rng.range(4);
+        let (ru, rv) = syn_place_quad(rng, rq);
+        push_spec(rng, Split::SynTrainAmb, objs, c, s, ru, rv, "abs");
+    }
+    out
 }
 
 /// Normalize a real `body gaze` capture note into a leak-free object cue
@@ -376,6 +597,8 @@ enum Split {
     TrainVis,
     TrainAbs,
     TrainLamp,
+    SynTrainVis,
+    SynTrainAmb,
     EvalSeenUnseenPose,
     EvalUnseenObj,
     EvalAbsent,
@@ -769,11 +992,19 @@ fn main() -> Result<()> {
         "blake3:7e4125dea3f76494d05dc3df7b99a8c060a1ed6bf46967272984059e585a6a80".into()
     });
     let root_hex = arg(&args, "--root").unwrap_or_else(|| "ED50262FB66F0FE619F791BCD176F6DB".into());
-    let fm_steps: usize = arg(&args, "--fm-steps").and_then(|s| s.parse().ok()).unwrap_or(600);
+    let sim_cotrain = args.iter().any(|s| s == "--sim-cotrain");
+    let fm_steps: usize = arg(&args, "--fm-steps")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(if sim_cotrain { 800 } else { 600 });
     let dev = CudaDevice::default();
 
-    println!("=== REAL-WORLD PHYSICAL DESK-REACHY FRANKENMODEL & ZERO-ORACLE CALIB-JP-IDK (NATIVE SELF.PILE) ===");
-    println!("  ZERO synthetic shapes | ZERO side files | ZERO directional cue words | ZERO sampling | ZERO oracle IDK");
+    if sim_cotrain {
+        println!("=== SIM-TO-REAL & SYNTHETIC+REAL CO-TRAINING ON REAL PHYSICAL DESK-REACHY (NATIVE SELF.PILE) ===");
+        println!("  445.0/382.5 px/rad matched crop geometry | ZERO oracle IDK | ZERO domain flags | ZERO directional words | ZERO sampling");
+    } else {
+        println!("=== REAL-WORLD PHYSICAL DESK-REACHY FRANKENMODEL & ZERO-ORACLE CALIB-JP-IDK (NATIVE SELF.PILE) ===");
+        println!("  ZERO synthetic shapes | ZERO side files | ZERO directional cue words | ZERO sampling | ZERO oracle IDK");
+    }
     std::io::stdout().flush().ok();
 
     // 1. Single read-only open of `self.pile` -> native `find!` over `KIND_GAZE` in `body` collection!
@@ -1164,12 +1395,27 @@ fn main() -> Result<()> {
         }
     }
 
-    // 4. Extract Pass 0 + Pass 2 taps from real Inkling 2 Mini!
-    let n_tot = cspecs.len();
+    // 4. Extract Pass 0 (+ Pass 2 when pure-real) taps from real Inkling 2 Mini!
+    let syn_specs: Vec<SynSpec> = if sim_cotrain {
+        let mut srng = Rng::new(0x51A0_2026_1209);
+        let ss = gen_syn_pool(&mut srng);
+        for s in &ss {
+            let low = s.cue.to_lowercase();
+            for &w in &FORBIDDEN {
+                ensure!(!low.contains(w), "directional leak word {w:?} in synthetic cue {:?}", s.cue);
+            }
+        }
+        println!("  Generated {} raw uncurated synthetic scenes (360 vis + 80 dup + 80 illus + 80 abs), leak audit passed", ss.len());
+        ss
+    } else {
+        Vec::new()
+    };
+    let n_real = cspecs.len();
+    let n_tot = n_real + syn_specs.len();
     let mut samples: Vec<Sample> = Vec::with_capacity(n_tot);
     let mut feats_p0 = vec![0.0f32; n_tot * LP_MAX * HIDDEN];
-    let mut feats_p2 = vec![0.0f32; n_tot * LP_MAX * HIDDEN];
-    let mut cue_cache: HashMap<&'static str, Vec<u32>> = HashMap::new();
+    let mut feats_p2 = if sim_cotrain { Vec::new() } else { vec![0.0f32; n_tot * LP_MAX * HIDDEN] };
+    let mut cue_cache: HashMap<String, Vec<u32>> = HashMap::new();
     let t_ext = Instant::now();
 
     for (idx, sp) in cspecs.iter().enumerate() {
@@ -1178,7 +1424,7 @@ fn main() -> Result<()> {
         let im = preprocess(geom, Raster { width: IMG_W, height: IMG_H, pixels: Pixels::Rgb8(&rgb) })
             .map_err(|e| anyhow::anyhow!(e))?;
         let n_img = im.tokens();
-        let tail = cue_cache.entry(o.cue).or_insert_with(|| {
+        let tail = cue_cache.entry(o.cue.to_string()).or_insert_with(|| {
             tok.encode(o.cue, false).unwrap().get_ids().to_vec()
         });
         let mut ids = Vec::with_capacity(n_img + tail.len());
@@ -1187,13 +1433,19 @@ fn main() -> Result<()> {
         let lp = ids.len();
         ensure!(lp <= LP_MAX, "lp {lp} > LP_MAX {LP_MAX}");
 
-        session.reset();
-        let (_, taps) = session.append_with_images_tapped(&ids, std::slice::from_ref(&im), Rows::Last, &tap_points)?;
-        let v0: Vec<f32> = taps[0].clone().into_data().convert::<f32>().to_vec().unwrap();
-        let v2: Vec<f32> = taps[1].clone().into_data().convert::<f32>().to_vec().unwrap();
         let dst = idx * LP_MAX * HIDDEN;
-        feats_p0[dst..dst + lp * HIDDEN].copy_from_slice(&v0);
-        feats_p2[dst..dst + lp * HIDDEN].copy_from_slice(&v2);
+        if sim_cotrain {
+            let tap = session.pass0_tap_images(&ids, std::slice::from_ref(&im))?;
+            let v0: Vec<f32> = tap.into_data().convert::<f32>().to_vec().unwrap();
+            feats_p0[dst..dst + lp * HIDDEN].copy_from_slice(&v0);
+        } else {
+            session.reset();
+            let (_, taps) = session.append_with_images_tapped(&ids, std::slice::from_ref(&im), Rows::Last, &tap_points)?;
+            let v0: Vec<f32> = taps[0].clone().into_data().convert::<f32>().to_vec().unwrap();
+            let v2: Vec<f32> = taps[1].clone().into_data().convert::<f32>().to_vec().unwrap();
+            feats_p0[dst..dst + lp * HIDDEN].copy_from_slice(&v0);
+            feats_p2[dst..dst + lp * HIDDEN].copy_from_slice(&v2);
+        }
 
         let (dpitch, dyaw) = delta_from_px(sp.u_px, sp.v_px, sp.yaw_ppr, sp.pitch_ppr);
         let quad = gaze_quadrant_index(dpitch, dyaw);
@@ -1202,8 +1454,40 @@ fn main() -> Result<()> {
             split: sp.split, pair_id: sp.pair_id, pair_slot: sp.pair_slot,
             lp, s0: o.s0, u_px: sp.u_px, v_px: sp.v_px, dpitch, dyaw, quad, actions, label: sp.label.clone(),
         });
-        if (idx + 1) % 300 == 0 || idx + 1 == n_tot {
-            println!("  Extracted {}/{n_tot} real-desk Mini taps (Pass 0 + Pass 2) in {:.1}s", idx + 1, t_ext.elapsed().as_secs_f64());
+        if (idx + 1) % 300 == 0 || idx + 1 == n_real {
+            println!("  Extracted {}/{n_real} real-desk Mini taps in {:.1}s", idx + 1, t_ext.elapsed().as_secs_f64());
+            std::io::stdout().flush().ok();
+        }
+    }
+    for (si, sp) in syn_specs.iter().enumerate() {
+        let idx = n_real + si;
+        let rgb = render_syn_rgb(sp);
+        let im = preprocess(geom, Raster { width: IMG_W, height: IMG_H, pixels: Pixels::Rgb8(&rgb) })
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let n_img = im.tokens();
+        let tail = cue_cache.entry(sp.cue.clone()).or_insert_with(|| {
+            tok.encode(sp.cue.as_str(), false).unwrap().get_ids().to_vec()
+        });
+        let mut ids = Vec::with_capacity(n_img + tail.len());
+        ids.resize(n_img, img_tok_id);
+        ids.extend_from_slice(tail);
+        let lp = ids.len();
+        ensure!(lp <= LP_MAX, "syn lp {lp} > LP_MAX {LP_MAX}");
+
+        let tap = session.pass0_tap_images(&ids, std::slice::from_ref(&im))?;
+        let v0: Vec<f32> = tap.into_data().convert::<f32>().to_vec().unwrap();
+        let dst = idx * LP_MAX * HIDDEN;
+        feats_p0[dst..dst + lp * HIDDEN].copy_from_slice(&v0);
+
+        let (dpitch, dyaw) = delta_from_px(sp.u_px, sp.v_px, CROP_YAW_PX_PER_RAD, CROP_PITCH_PX_PER_RAD);
+        let quad = gaze_quadrant_index(dpitch, dyaw);
+        let actions = min_jerk_trajectory(sp.s0, dpitch, dyaw);
+        samples.push(Sample {
+            split: sp.split, pair_id: si, pair_slot: 0,
+            lp, s0: sp.s0, u_px: sp.u_px, v_px: sp.v_px, dpitch, dyaw, quad, actions, label: sp.label.clone(),
+        });
+        if (si + 1) % 300 == 0 || si + 1 == syn_specs.len() {
+            println!("  Extracted {}/{} synthetic Mini Pass-0 taps in {:.1}s", si + 1, syn_specs.len(), t_ext.elapsed().as_secs_f64());
             std::io::stdout().flush().ok();
         }
     }
@@ -1211,20 +1495,29 @@ fn main() -> Result<()> {
     let of = |sk: Split| -> Vec<usize> { samples.iter().enumerate().filter(|(_, s)| s.split == sk).map(|(i, _)| i).collect() };
     let tr_vis = of(Split::TrainVis);
     let raw_tr: Vec<usize> = (0..n_tot).filter(|&i| matches!(samples[i].split, Split::TrainVis | Split::TrainAbs | Split::TrainLamp)).collect();
+    let syn_vis = of(Split::SynTrainVis);
+    let raw_syn: Vec<usize> = (0..n_tot).filter(|&i| matches!(samples[i].split, Split::SynTrainVis | Split::SynTrainAmb)).collect();
+    let mut raw_both = raw_tr.clone();
+    raw_both.extend_from_slice(&raw_syn);
+    let mut oracle_both = tr_vis.clone();
+    oracle_both.extend_from_slice(&syn_vis);
     let ev_seen = of(Split::EvalSeenUnseenPose);
     let ev_uns = of(Split::EvalUnseenObj);
     let ev_abs = of(Split::EvalAbsent);
     let ev_lmp = of(Split::EvalMultiLamp);
     let ev_full = of(Split::EvalFullFrame);
 
-    // 5. Part 1: 3-Seed Zero-Oracle Gate-K4-2Fold-Head (Blind vs Pass 0 vs Pass 2)
+    let p1_steps = if sim_cotrain { 260usize } else { 220usize };
+    let p2_steps = if sim_cotrain { 200usize } else { 180usize };
+
+    // 5. Part 1: 3-Seed Zero-Oracle Gate-K4-2Fold-Head
     let train_gate = |feats: &[f32], blind: bool, p1: &[usize], p2: &[usize], use_idk: bool, seed: u64| -> CalibUncertaintyGate<B> {
         let mut g = CalibUncertaintyGate::<B>::new(CalibGateConfig::inkling2_mini_quadrants(), &dev).require_grad();
         let mut opt = AdamW::new(5e-2);
         let mut gr = Rng::new(seed);
         let bsz = 64usize;
-        for step in 1..=220usize {
-            let lr = 1.0e-3 * (0.20 + 0.80 * 0.5 * (1.0 + (std::f32::consts::PI * step as f32 / 220.0).cos()));
+        for step in 1..=p1_steps {
+            let lr = 1.0e-3 * (0.20 + 0.80 * 0.5 * (1.0 + (std::f32::consts::PI * step as f32 / p1_steps as f32).cos()));
             let mut b = Vec::with_capacity(bsz);
             let mut y = vec![0.0f32; bsz * 5];
             for bi in 0..bsz { let si = p1[gr.range(p1.len())]; b.push(si); y[bi * 5 + samples[si].quad] = 1.0; }
@@ -1236,8 +1529,8 @@ fn main() -> Result<()> {
             g.set_idk_bias(-1.5, &dev);
             g.bo = g.bo.require_grad();
             let mut opt2 = AdamW::new(5e-2);
-            for step in 1..=180usize {
-                let lr = 2.5e-3 * (0.15 + 0.85 * 0.5 * (1.0 + (std::f32::consts::PI * step as f32 / 180.0).cos()));
+            for step in 1..=p2_steps {
+                let lr = 2.5e-3 * (0.15 + 0.85 * 0.5 * (1.0 + (std::f32::consts::PI * step as f32 / p2_steps as f32).cos()));
                 let mut b = Vec::with_capacity(bsz);
                 let mut y = vec![0.0f32; bsz * 5];
                 for bi in 0..bsz { let si = p2[gr.range(p2.len())]; b.push(si); y[bi * 5 + samples[si].quad] = 1.0; }
@@ -1269,6 +1562,184 @@ fn main() -> Result<()> {
             (b, r[4], u_ent)
         }).collect()
     };
+
+    let ms = |xs: &[f64]| -> (f64, f64) {
+        let m = xs.iter().sum::<f64>() / xs.len() as f64;
+        (m, (xs.iter().map(|&x| (x - m).powi(2)).sum::<f64>() / xs.len() as f64).sqrt())
+    };
+
+    if sim_cotrain {
+        println!("\n=== PART A (SIM-TO-REAL & CO-TRAINING): 3-SEED ZERO-ORACLE GATE-K4-2FOLD-HEAD (PASS 0) ===");
+        println!("  Arm (seed 0)               | SeenPose(Act/Acc) | UnseenObj(Act/Acc) | RealAbs | MultiLamp | AU_Seen | AU_Uns  | AU_All  | H@5%FA");
+        println!("  ---------------------------+-------------------+--------------------+---------+-----------+---------+---------+---------+-------");
+        std::io::stdout().flush().ok();
+
+        let cotrain_arms: [(&str, &[usize], bool); 4] = [
+            ("Blind (hidden=0)",           &raw_tr,   true),
+            ("Real-Only (600 raw real)",   &raw_tr,   false),
+            ("Sim-Only ZS (600 raw syn)",  &raw_syn,  false),
+            ("Sim+Real CoTrain (1200)",    &raw_both, false),
+        ];
+        let mut s_au_s: [Vec<f64>; 4] = Default::default();
+        let mut s_au_u: [Vec<f64>; 4] = Default::default();
+        let mut s_au_a: [Vec<f64>; 4] = Default::default();
+        let mut s_h5: [Vec<f64>; 4] = Default::default();
+        let mut s_uact: [Vec<f64>; 4] = Default::default();
+        let mut s_uacc: [Vec<f64>; 4] = Default::default();
+        let mut s_abs: [Vec<f64>; 4] = Default::default();
+        let mut s_lmp: [Vec<f64>; 4] = Default::default();
+
+        // Store seed-0 2-fold gates + fold splits for arms 1, 2, 3 (Real-Only, Sim-Only ZS, Sim+Real)
+        let mut saved_gates: [Option<(CalibUncertaintyGate<B>, CalibUncertaintyGate<B>, Vec<usize>, Vec<usize>)>; 4] =
+            [None, None, None, None];
+
+        for rep in 0..3usize {
+            for (ai, &(name, pool, blind)) in cotrain_arms.iter().enumerate() {
+                let mut perm = pool.to_vec();
+                let mut sr = Rng::new(0xC07A_0001 + (rep as u64) * 733 + (ai as u64) * 19);
+                sr.shuffle(&mut perm);
+                let mid = perm.len() / 2;
+                let (fa, fb) = (&perm[..mid], &perm[mid..]);
+                let base = 0xC07B_1000 + (rep as u64) * 1009 + (ai as u64) * 37;
+                let gab = train_gate(&feats_p0, blind, fa, fb, true, base + 1);
+                let gba = train_gate(&feats_p0, blind, fb, fa, true, base + 2);
+                let ens = [&gab, &gba];
+                let su = |xs: &[usize]| -> (f64, f64, Vec<f32>) {
+                    let p = pred_ens(&ens, &feats_p0, blind, xs);
+                    let act = p.iter().filter(|&&(c, _, _)| c != 4).count();
+                    let ok = xs.iter().zip(&p).filter(|&(&si, &(c, _, _))| c == samples[si].quad).count();
+                    let n = xs.len().max(1) as f64;
+                    (100.0 * act as f64 / n, 100.0 * ok as f64 / n, p.iter().map(|&(_, pi, _)| pi).collect())
+                };
+                let sa = |xs: &[usize]| -> (f64, Vec<f32>) {
+                    let p = pred_ens(&ens, &feats_p0, blind, xs);
+                    let h = p.iter().filter(|&&(c, _, _)| c == 4).count();
+                    (100.0 * h as f64 / xs.len().max(1) as f64, p.iter().map(|&(_, pi, _)| pi).collect())
+                };
+                let (s_act, s_acc, d_seen) = su(&ev_seen);
+                let (u_act, u_acc, d_uns) = su(&ev_uns);
+                let (h_ab, u_ab) = sa(&ev_abs);
+                let (h_lm, u_lm) = sa(&ev_lmp);
+                let mut d_all = d_seen.clone(); d_all.extend_from_slice(&d_uns);
+                let mut u_all = u_ab.clone(); u_all.extend_from_slice(&u_lm);
+                let au_s = compute_auroc(&d_seen, &u_all);
+                let au_u = compute_auroc(&d_uns, &u_all);
+                let au_a = compute_auroc(&d_all, &u_all);
+                let (_, h5) = hold_at_fa(&d_seen, &u_all, 0.05);
+                s_au_s[ai].push(au_s); s_au_u[ai].push(au_u); s_au_a[ai].push(au_a); s_h5[ai].push(h5);
+                s_uact[ai].push(u_act); s_uacc[ai].push(u_acc); s_abs[ai].push(h_ab); s_lmp[ai].push(h_lm);
+                if rep == 0 {
+                    println!(
+                        "  {:<26} | {:>5.1}% / {:>5.1}%    | {:>5.1}% / {:>5.1}%     | {:>6.1}% | {:>8.1}% | {:.4}  | {:.4}  | {:.4}  | {:>5.1}%",
+                        name, s_act, s_acc, u_act, u_acc, h_ab, h_lm, au_s, au_u, au_a, h5
+                    );
+                    std::io::stdout().flush().ok();
+                    if ai >= 1 {
+                        saved_gates[ai] = Some((gab, gba, fa.to_vec(), fb.to_vec()));
+                    }
+                }
+            }
+        }
+        println!("\n  --- 3-Seed Sim-to-Real / Co-Training Gate Stability ---");
+        for ai in 0..4 {
+            let (ms_s, ss_s) = ms(&s_au_s[ai]);
+            let (ms_u, ss_u) = ms(&s_au_u[ai]);
+            let (ms_a, ss_a) = ms(&s_au_a[ai]);
+            let (mh, sh) = ms(&s_h5[ai]);
+            println!(
+                "  {:<26} | AU_Seen={:.4}+/-{:.4} | AU_Uns={:.4}+/-{:.4} | AU_All={:.4}+/-{:.4} | H@5%FA={:>5.1}+/-{:>4.1}% | UnsAct={:>5.1}% (Acc={:>5.1}%) | Abs={:>5.1}% | Lamp={:>5.1}%",
+                cotrain_arms[ai].0, ms_s, ss_s, ms_u, ss_u, ms_a, ss_a, mh, sh,
+                ms(&s_uact[ai]).0, ms(&s_uacc[ai]).0, ms(&s_abs[ai]).0, ms(&s_lmp[ai]).0
+            );
+        }
+
+        let oof_filter = |label: &str, g_ab: &CalibUncertaintyGate<B>, g_ba: &CalibUncertaintyGate<B>, fa: &[usize], fb: &[usize]| -> Vec<usize> {
+            let pa = pred_ens(&[g_ba], &feats_p0, false, fa);
+            let pb = pred_ens(&[g_ab], &feats_p0, false, fb);
+            let mut kept = Vec::new();
+            let (mut kr, mut ks, mut kar, mut kas) = (0usize, 0usize, 0usize, 0usize);
+            for (&si, &(c, _, _)) in fa.iter().zip(&pa).chain(fb.iter().zip(&pb)) {
+                if c != 4 {
+                    kept.push(si);
+                    match samples[si].split {
+                        Split::TrainVis => kr += 1,
+                        Split::SynTrainVis => ks += 1,
+                        Split::TrainAbs | Split::TrainLamp => kar += 1,
+                        Split::SynTrainAmb => kas += 1,
+                        _ => {}
+                    }
+                }
+            }
+            println!(
+                "  Zero-Oracle OOF Filter [{label}]: kept {}/{} (real_vis={kr}, syn_vis={ks}, real_amb_leaked={kar}, syn_amb_leaked={kas})",
+                kept.len(), fa.len() + fb.len()
+            );
+            kept
+        };
+        let (r_ab, r_ba, r_fa, r_fb) = saved_gates[1].as_ref().unwrap();
+        let (s_ab, s_ba, s_fa, s_fb) = saved_gates[2].as_ref().unwrap();
+        let (b_ab, b_ba, b_fa, b_fb) = saved_gates[3].as_ref().unwrap();
+        let sf_real = oof_filter("Real-Only", r_ab, r_ba, r_fa, r_fb);
+        let sf_syn = oof_filter("Sim-Only ZS", s_ab, s_ba, s_fa, s_fb);
+        let sf_both = oof_filter("Sim+Real CoTrain", b_ab, b_ba, b_fa, b_fb);
+        std::io::stdout().flush().ok();
+
+        println!("\n=== PART B (SIM-TO-REAL & CO-TRAINING): CONTINUOUS 2D GRAFTACTIONHEAD (2-STEP EULER ON PASS 0) ===");
+        let loader = WeightLoader::SingleFile(SingleFileLoader::new(&smolvla_path));
+        let head_tr_proto = GraftActionHead::<B>::load(&loader, GraftConfig::inkling2_mini(), &dev);
+        let head_ev_proto = GraftActionHead::<Inner>::load(&loader, GraftConfig::inkling2_mini(), &dev);
+
+        let fm_arms: [(&str, &[usize], u64); 4] = [
+            ("FM-Real-SF (real-only OOF baseline)",           &sf_real,     0xDF02_0001),
+            ("FM-Sim-Only-ZS (syn OOF, 0 real photos!)",      &sf_syn,      0xDF02_0002),
+            ("FM-Sim+Real-SF (unified OOF, 0 oracle)",        &sf_both,     0xDF02_0003),
+            ("FM-Sim+Real-Oracle (360 syn + 360 real UB)",    &oracle_both, 0xDF02_0004),
+        ];
+        let mut fm_zs: Option<TrainedFm> = None;
+        let mut fm_co: Option<TrainedFm> = None;
+        for &(name, tr_idxs, seed) in &fm_arms {
+            if tr_idxs.len() < 16 { continue; }
+            let fm = train_fm_arm(name, tr_idxs, &feats_p0, &samples, &head_tr_proto, &head_ev_proto, &loader, fm_steps, seed, &dev);
+            let p_seen = rollout_fm_once(&head_ev_proto, &fm, &feats_p0, &samples, &ev_seen, 2, 0xE200_0001, &dev);
+            let p_uns = rollout_fm_once(&head_ev_proto, &fm, &feats_p0, &samples, &ev_uns, 2, 0xE200_0002, &dev);
+            let m_s = eval_real_gaze(&samples, &ev_seen, &p_seen, CROP_YAW_PX_PER_RAD, CROP_PITCH_PX_PER_RAD);
+            let m_u = eval_real_gaze(&samples, &ev_uns, &p_uns, CROP_YAW_PX_PER_RAD, CROP_PITCH_PX_PER_RAD);
+            println!(
+                "  => {name}\n     SeenObj_UnseenPose (real steps): err={:.2}deg (med {:.2}deg) <=5deg={:.1}% QuadAcc={:.1}% PairRevLR={}/{}\n     UnseenObj_ZeroShot (held objs) : err={:.2}deg (med {:.2}deg) <=5deg={:.1}% QuadAcc={:.1}% PairRevLR={}/{}",
+                m_s.0, m_s.1, m_s.2, m_s.3, m_s.4, m_s.5,
+                m_u.0, m_u.1, m_u.2, m_u.3, m_u.4, m_u.5,
+            );
+            std::io::stdout().flush().ok();
+            if name.starts_with("FM-Sim-Only-ZS") { fm_zs = Some(fm); }
+            else if name.starts_with("FM-Sim+Real-SF") { fm_co = Some(fm); }
+        }
+
+        if let (Some(f_zs), Some(f_co)) = (fm_zs, fm_co) {
+            println!("\n=== PART C: UNALTERED RAW 1280x720 FULL-FRAME READOUT (SIM-ONLY ZS vs SIM+REAL CO-TRAINED) ===");
+            let g_zs = pred_ens(&[s_ab, s_ba], &feats_p0, false, &ev_full);
+            let g_co = pred_ens(&[b_ab, b_ba], &feats_p0, false, &ev_full);
+            let p_zs = rollout_fm_once(&head_ev_proto, &f_zs, &feats_p0, &samples, &ev_full, 2, 0xE200_0003, &dev);
+            let p_co = rollout_fm_once(&head_ev_proto, &f_co, &feats_p0, &samples, &ev_full, 2, 0xE200_0003, &dev);
+            for (idx_f, &si) in ev_full.iter().enumerate() {
+                let s = &samples[si];
+                let (cz, pz, _) = g_zs[idx_f];
+                let (cc, pc, _) = g_co[idx_f];
+                let (zdp, zdy) = p_zs[idx_f];
+                let (cdp, cdy) = p_co[idx_f];
+                let z_ok = (zdy * s.dyaw > 0.0) || s.dyaw.abs() < 0.05;
+                let c_ok = (cdy * s.dyaw > 0.0) || s.dyaw.abs() < 0.05;
+                println!(
+                    "  {:<34} | real({:+.2},{:+.2}) | ZS: p={:.2}({:<4}) ({:+.2},{:+.2} {}) | Co: p={:.2}({:<4}) ({:+.2},{:+.2} {})",
+                    s.label, s.dpitch, s.dyaw,
+                    pz, if cz == 4 { "HOLD" } else { "ACT" }, zdp, zdy, if z_ok { "OK" } else { "fl" },
+                    pc, if cc == 4 { "HOLD" } else { "ACT" }, cdp, cdy, if c_ok { "OK" } else { "fl" },
+                );
+            }
+        }
+
+        println!("\nMINI_FRANKEN_SIM2REAL_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
+        return Ok(());
+    }
 
     println!("\n=== PART 1 (REAL DESK PIXELS): 3-SEED ZERO-ORACLE GATE-K4-2FOLD-HEAD (BLIND vs StdCE vs PASS 0 vs PASS 2) ===");
     println!("  Arm (seed 0)            | SeenUnseenPose(Act/Acc) | UnseenObj_ZS(Act/Acc) | RealAbs | MultiLamp | AU_Seen | AU_All | H@5%FA");
@@ -1340,10 +1811,6 @@ fn main() -> Result<()> {
             }
         }
     }
-    let ms = |xs: &[f64]| -> (f64, f64) {
-        let m = xs.iter().sum::<f64>() / xs.len() as f64;
-        (m, (xs.iter().map(|&x| (x - m).powi(2)).sum::<f64>() / xs.len() as f64).sqrt())
-    };
     println!("\n  --- 3-Seed Real-Desk Gate Stability ---");
     for ai in 0..5 {
         let (ms_s, ss_s) = ms(&g_au_seen[ai]);
