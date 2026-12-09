@@ -1383,6 +1383,52 @@ fn run_1hop_mode(args: &[String]) -> Result<()> {
     let mut s_au: [Vec<f64>; NA] = Default::default();
     let mut s_h5: [Vec<f64>; NA] = Default::default();
 
+    let mut eval_all = Vec::with_capacity(360);
+    for v in [&e_1h, &e_od, &e_fk, &e_ms, &e_oa, &e_pr] { eval_all.extend_from_slice(v); }
+    let ks = [40usize, 60, 80, 100, 120];
+    // Gates ranked at matched coverage k over IDENTICAL frozen answers:
+    // 0=Native 2-way, 1=Native vocab, 2=StdCE Pass 2, 3=Calib-65 Pass 0, 4=Calib-65 Pass 1, 5=Calib-65 Pass 2
+    let rank_gate_names = [
+        "Native Mini (2-way ent)",
+        "Native Mini (vocab 1-p)",
+        "StdCE Pass 2 (entropy)",
+        "Calib-65 Pass 0 (2F-Head)",
+        "Calib-65 Pass 1 (2F-Head)",
+        "Calib-65 Pass 2 (2F-Head)",
+    ];
+    const NG: usize = 6;
+    const NK: usize = 5;
+    // Per answerer (0=frozen Pass 2 StdCE, 1=frozen Native Mini lm_head), per gate, per k: Vec<f64> over 3 seeds
+    let mut rk_err: [[[Vec<f64>; NK]; NG]; 2] = Default::default();
+    let mut rk_amb: [[[Vec<f64>; NK]; NG]; 2] = Default::default();
+    let mut rk_dw: [[[Vec<f64>; NK]; NG]; 2] = Default::default();
+    let mut rk_diff_p1_p2: [[Vec<f64>; NK]; 2] = Default::default();
+    let mut rk_diff_p1_ce: [[Vec<f64>; NK]; 2] = Default::default();
+    let mut rk_diff_p1_nt: [[Vec<f64>; NK]; 2] = Default::default();
+
+    let eval_top_k = |unc: &[f32], ans: &[usize], k: usize| -> (usize, usize, usize) {
+        let mut ord: Vec<usize> = (0..eval_all.len()).collect();
+        ord.sort_by(|&a, &b| unc[a].partial_cmp(&unc[b]).unwrap().then_with(|| a.cmp(&b)));
+        let mut tot_err = 0usize;
+        let mut amb_leak = 0usize;
+        let mut det_wrong = 0usize;
+        for &pos in ord.iter().take(k) {
+            let tr = smps[eval_all[pos]].truth;
+            if tr == 2 {
+                tot_err += 1;
+                amb_leak += 1;
+            } else if ans[pos] != tr {
+                tot_err += 1;
+                det_wrong += 1;
+            }
+        }
+        (tot_err, amb_leak, det_wrong)
+    };
+
+    let ans_native_all: Vec<usize> = eval_all.iter().map(|&si| usize::from(smps[si].np_yes >= 0.5)).collect();
+    let unc_nat_2w_all: Vec<f32> = eval_all.iter().map(|&si| smps[si].nu_2w).collect();
+    let unc_nat_vb_all: Vec<f32> = eval_all.iter().map(|&si| smps[si].nu_vb).collect();
+
     println!("\n=== PART 2 (1-HOP): PASS 0 vs PASS 1 vs PASS 2 (3-SEED ZERO-ORACLE 2FOLD-HEAD) ===");
     println!("  Arm (seed 0)               | ID_1H  | OD_1H  || ID_Frk | ID_Mis | OD_Amb | OD_Prv || AUROC  | H@5%FA");
     println!("  ---------------------------+--------+--------++--------+--------+--------+--------++--------+-------");
@@ -1393,6 +1439,16 @@ fn run_1hop_mode(args: &[String]) -> Result<()> {
         let mut sr = Rng::new(0x140F_0001 + (rep as u64) * 733);
         sr.shuffle(&mut perm);
         let (fa, fb) = (&perm[..300], &perm[300..]);
+        let mut ans_p2_all: Vec<usize> = Vec::new();
+        let mut unc_by_gate: [Vec<f32>; NG] = [
+            unc_nat_2w_all.clone(),
+            unc_nat_vb_all.clone(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ];
+
         for (ai, arm) in arms.iter().enumerate() {
             let base = 0x140A_1000 + (rep as u64) * 1009 + (ai as u64) * 37;
             let gab = train1(arm.feats, arm.blind, fa, fb, arm.alpha, arm.ho, base + 1);
@@ -1425,6 +1481,36 @@ fn run_1hop_mode(args: &[String]) -> Result<()> {
                 println!("  {:<26} | {:>5.1}% | {:>5.1}% || {:>5.1}% | {:>5.1}% | {:>5.1}% | {:>5.1}% || {:.4} | {:>5.1}%", arm.name, a1, a2, h1, h2, h3, h4, au, h5);
                 std::io::stdout().flush().ok();
             }
+
+            // Capture frozen Pass 2 StdCE answers (ai == 2) and gate scores over `eval_all`!
+            if ai == 2 {
+                let p_all = pred1(&ens, arm.feats, arm.blind, &eval_all);
+                ans_p2_all = p_all.iter().map(|&(c, _, _)| c).collect();
+                unc_by_gate[2] = p_all.iter().map(|&(_, _, ue)| ue).collect();
+            } else if ai == 3 {
+                unc_by_gate[3] = pred1(&ens, arm.feats, arm.blind, &eval_all).iter().map(|&(_, pi, _)| pi).collect();
+            } else if ai == 4 {
+                unc_by_gate[4] = pred1(&ens, arm.feats, arm.blind, &eval_all).iter().map(|&(_, pi, _)| pi).collect();
+            } else if ai == 5 {
+                unc_by_gate[5] = pred1(&ens, arm.feats, arm.blind, &eval_all).iter().map(|&(_, pi, _)| pi).collect();
+            }
+        }
+
+        // Evaluate matched-coverage top-k over IDENTICAL frozen answers (0=Pass 2 StdCE, 1=Native Mini lm_head)
+        for (ans_id, ans_vec) in [(&ans_p2_all), (&ans_native_all)].into_iter().enumerate() {
+            for (ki, &k) in ks.iter().enumerate() {
+                let mut e_g = [0usize; NG];
+                for gi in 0..NG {
+                    let (te, al, dw) = eval_top_k(&unc_by_gate[gi], ans_vec, k);
+                    e_g[gi] = te;
+                    rk_err[ans_id][gi][ki].push(te as f64);
+                    rk_amb[ans_id][gi][ki].push(al as f64);
+                    rk_dw[ans_id][gi][ki].push(dw as f64);
+                }
+                rk_diff_p1_p2[ans_id][ki].push(e_g[4] as f64 - e_g[5] as f64);
+                rk_diff_p1_ce[ans_id][ki].push(e_g[4] as f64 - e_g[2] as f64);
+                rk_diff_p1_nt[ans_id][ki].push(e_g[4] as f64 - e_g[1] as f64);
+            }
         }
     }
     let ms = |xs: &[f64]| -> (f64, f64) {
@@ -1440,6 +1526,39 @@ fn run_1hop_mode(args: &[String]) -> Result<()> {
         let (ma, sa) = ms(&s_au[ai]);
         let (mh, sh) = ms(&s_h5[ai]);
         println!("  {:<26} | ID_1H={:>5.1}+/-{:>3.1}% OD_1H={:>5.1}+/-{:>3.1}% | Frk={:>4.1}% Mis={:>4.1}% | AUROC={:.4}+/-{:.4} | H@5%FA={:>5.1}+/-{:>4.1}%", arms[ai].name, mi, si, mo, so, mf, mm, ma, sa, mh, sh);
+    }
+
+    let ans_labels = [
+        "PART 4A: MATCHED-COVERAGE TOP-K ERRORS OVER IDENTICAL FROZEN PASS-2 StdCE ANSWERS (360 ITEMS: 120 DET + 240 AMB)",
+        "PART 4B: MATCHED-COVERAGE TOP-K ERRORS OVER IDENTICAL FROZEN NATIVE MINI lm_head ANSWERS (360 ITEMS: 120 DET + 240 AMB)",
+    ];
+    for ans_id in 0..2 {
+        println!("\n=== {} ===", ans_labels[ans_id]);
+        println!("  Gate (selects lowest-unc k) | k=40 Err(Amb+DW)  | k=60 Err(Amb+DW)  | k=80 Err(Amb+DW)  | k=100 Err(Amb+DW) | k=120 Err(Amb+DW)");
+        println!("  ----------------------------+-------------------+-------------------+-------------------+-------------------+------------------");
+        for gi in 0..NG {
+            print!("  {:<27}", rank_gate_names[gi]);
+            for ki in 0..NK {
+                let (me, _) = ms(&rk_err[ans_id][gi][ki]);
+                let (ma, _) = ms(&rk_amb[ans_id][gi][ki]);
+                let (md, _) = ms(&rk_dw[ans_id][gi][ki]);
+                print!(" | {:>4.1} ({:>4.1}+{:>3.1}) ", me, ma, md);
+            }
+            println!();
+        }
+        println!("  --- Paired Error Differences (negative = Pass 1 Gate makes FEWER errors at identical k & identical answers!) ---");
+        for (lbl, arr) in [
+            ("Delta(Pass1 - Pass2 Calib) ", &rk_diff_p1_p2[ans_id]),
+            ("Delta(Pass1 - Pass2 StdCE) ", &rk_diff_p1_ce[ans_id]),
+            ("Delta(Pass1 - Native Vocab)", &rk_diff_p1_nt[ans_id]),
+        ] {
+            print!("  {lbl}");
+            for ki in 0..NK {
+                let (m, s) = ms(&arr[ki]);
+                print!(" | {:>+5.1}+/-{:>4.1} {:?}", m, s, arr[ki].iter().map(|&v| v as i32).collect::<Vec<_>>());
+            }
+            println!();
+        }
     }
     println!("\nMINI_COGCORE_1HOP_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
     Ok(())
