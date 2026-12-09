@@ -184,6 +184,7 @@ struct SynSpec {
     objs: [SynObj; 3],
     bg: [f32; 3],
     grad: [f32; 2],
+    real_bg: Option<(usize, f32, f32, bool)>,
     s0: [f32; ADIM],
     cue: String,
     u_px: f32,
@@ -209,19 +210,35 @@ fn syn_shape_cov(shape: usize, dx: f32, dy: f32, r: f32) -> f32 {
     }
 }
 
-fn render_syn_rgb(sp: &SynSpec) -> Vec<u8> {
-    let mut rgb = vec![0u8; IMG_W * IMG_H * 3];
+fn render_syn_rgb(sp: &SynSpec, real_obs: &[RealObs]) -> Vec<u8> {
+    let mut rgb = if let Some((oi, ox, oy, fx)) = sp.real_bg {
+        let o = &real_obs[oi];
+        crop_resize_rgb(&o.rgb, o.w, o.h, ox, oy, CROP_W as f32, CROP_H as f32, fx)
+    } else {
+        let mut buf = vec![0u8; IMG_W * IMG_H * 3];
+        for y in 0..IMG_H {
+            let yn = (y as f32 / IMG_H as f32) - 0.5;
+            for x in 0..IMG_W {
+                let xn = (x as f32 / IMG_W as f32) - 0.5;
+                let off = (y * IMG_W + x) * 3;
+                buf[off] = (sp.bg[0] + sp.grad[0] * xn + sp.grad[1] * yn).clamp(0.0, 255.0) as u8;
+                buf[off + 1] = (sp.bg[1] + sp.grad[0] * xn + sp.grad[1] * yn).clamp(0.0, 255.0) as u8;
+                buf[off + 2] = (sp.bg[2] + sp.grad[0] * xn + sp.grad[1] * yn).clamp(0.0, 255.0) as u8;
+            }
+        }
+        buf
+    };
+    let alpha_scale = if sp.real_bg.is_some() { 0.92f32 } else { 1.0f32 };
     for y in 0..IMG_H {
         let yf = y as f32;
-        let yn = (yf / IMG_H as f32) - 0.5;
         for x in 0..IMG_W {
             let xf = x as f32;
-            let xn = (xf / IMG_W as f32) - 0.5;
-            let mut r = sp.bg[0] + sp.grad[0] * xn + sp.grad[1] * yn;
-            let mut g = sp.bg[1] + sp.grad[0] * xn + sp.grad[1] * yn;
-            let mut b = sp.bg[2] + sp.grad[0] * xn + sp.grad[1] * yn;
+            let off = (y * IMG_W + x) * 3;
+            let mut r = rgb[off] as f32;
+            let mut g = rgb[off + 1] as f32;
+            let mut b = rgb[off + 2] as f32;
             for o in &sp.objs {
-                let w = syn_shape_cov(o.shape, xf - o.u, yf - o.v, o.r);
+                let w = syn_shape_cov(o.shape, xf - o.u, yf - o.v, o.r) * alpha_scale;
                 if w > 0.0 {
                     let col = SYN_COLOR_RGB[o.color];
                     r = r * (1.0 - w) + col[0] * w;
@@ -229,7 +246,6 @@ fn render_syn_rgb(sp: &SynSpec) -> Vec<u8> {
                     b = b * (1.0 - w) + col[2] * w;
                 }
             }
-            let off = (y * IMG_W + x) * 3;
             rgb[off] = r.clamp(0.0, 255.0) as u8;
             rgb[off + 1] = g.clamp(0.0, 255.0) as u8;
             rgb[off + 2] = b.clamp(0.0, 255.0) as u8;
@@ -268,8 +284,9 @@ fn syn_bg(rng: &mut Rng) -> ([f32; 3], [f32; 2]) {
     (bg, grad)
 }
 
-fn gen_syn_pool(rng: &mut Rng) -> Vec<SynSpec> {
-    let mut out = Vec::with_capacity(600);
+fn gen_syn_pool(rng: &mut Rng, real_bg_pool: Option<(&[usize], &[RealObs])>) -> Vec<SynSpec> {
+    let (n_vis, n_each_amb) = if real_bg_pool.is_some() { (600usize, 120usize) } else { (360usize, 80usize) };
+    let mut out = Vec::with_capacity(n_vis + 3 * n_each_amb);
     let pick_other = |rng: &mut Rng, n: usize, skip: usize| -> usize {
         (skip + 1 + rng.range(n - 1)) % n
     };
@@ -279,11 +296,19 @@ fn gen_syn_pool(rng: &mut Rng) -> Vec<SynSpec> {
             objs.swap(i, j);
         }
         let (bg, grad) = syn_bg(rng);
+        let real_bg = real_bg_pool.map(|(bg_idxs, all_obs)| {
+            let oi = bg_idxs[rng.range(bg_idxs.len())];
+            let o = &all_obs[oi];
+            let max_ox = (o.w as f32 - CROP_W as f32).max(0.0);
+            let max_oy = (o.h as f32 - CROP_H as f32).max(0.0);
+            (oi, max_ox * rng.u01(), max_oy * rng.u01(), rng.range(2) == 1)
+        });
         out.push(SynSpec {
             split,
             objs,
             bg,
             grad,
+            real_bg,
             s0: syn_rand_s0(rng),
             cue: format!(" Look at the {} {}.", SYN_COLOR_NAMES[c], SYN_SHAPE_NAMES[s]),
             u_px,
@@ -292,8 +317,8 @@ fn gen_syn_pool(rng: &mut Rng) -> Vec<SynSpec> {
         });
     };
 
-    // 360 unique 3-object cluttered binding scenes (target + color-distractor + shape-distractor)
-    for i in 0..360usize {
+    // Unique 3-object cluttered binding scenes (target + color-distractor + shape-distractor)
+    for i in 0..n_vis {
         let c = i % 4;
         let s = (i / 4) % 3;
         let q_t = (i / 12) % 4;
@@ -315,12 +340,12 @@ fn gen_syn_pool(rng: &mut Rng) -> Vec<SynSpec> {
         ];
         push_spec(rng, Split::SynTrainVis, objs, c, s, ut, vt, "vis");
     }
-    // 80 duplicate scenes (40 opposite-side + 40 same-side vertical, fixed random quadrant target)
-    for i in 0..80usize {
+    // Duplicate scenes (half opposite-side + half same-side vertical, fixed random quadrant target)
+    for i in 0..n_each_amb {
         let c = i % 4;
         let s = (i / 4) % 3;
         let q0 = rng.range(4);
-        let q1 = if i < 40 { q0 ^ 1 } else { q0 ^ 2 };
+        let q1 = if i < n_each_amb / 2 { q0 ^ 1 } else { q0 ^ 2 };
         let q2 = (0..4).find(|&q| q != q0 && q != q1).unwrap();
         let (u0, v0) = syn_place_quad(rng, q0);
         let (u1, v1) = syn_place_quad(rng, q1);
@@ -336,8 +361,8 @@ fn gen_syn_pool(rng: &mut Rng) -> Vec<SynSpec> {
         let (ru, rv) = syn_place_quad(rng, rq);
         push_spec(rng, Split::SynTrainAmb, objs, c, s, ru, rv, "dup");
     }
-    // 80 Treisman illusory conjunction scenes (color-distractor + shape-distractor, no conjunction)
-    for i in 0..80usize {
+    // Treisman illusory conjunction scenes (color-distractor + shape-distractor, no conjunction)
+    for i in 0..n_each_amb {
         let c = i % 4;
         let s = (i / 4) % 3;
         let mut qs = [0usize, 1, 2, 3];
@@ -358,8 +383,8 @@ fn gen_syn_pool(rng: &mut Rng) -> Vec<SynSpec> {
         let (ru, rv) = syn_place_quad(rng, rq);
         push_spec(rng, Split::SynTrainAmb, objs, c, s, ru, rv, "illus");
     }
-    // 80 completely absent scenes (cued color never present on canvas!)
-    for i in 0..80usize {
+    // Completely absent scenes (cued color never present on canvas!)
+    for i in 0..n_each_amb {
         let c = i % 4;
         let s = (i / 4) % 3;
         let mut qs = [0usize, 1, 2, 3];
@@ -992,13 +1017,17 @@ fn main() -> Result<()> {
         "blake3:7e4125dea3f76494d05dc3df7b99a8c060a1ed6bf46967272984059e585a6a80".into()
     });
     let root_hex = arg(&args, "--root").unwrap_or_else(|| "ED50262FB66F0FE619F791BCD176F6DB".into());
-    let sim_cotrain = args.iter().any(|s| s == "--sim-cotrain");
+    let real_bg_sim = args.iter().any(|s| s == "--real-bg-sim");
+    let sim_cotrain = real_bg_sim || args.iter().any(|s| s == "--sim-cotrain");
     let fm_steps: usize = arg(&args, "--fm-steps")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(if sim_cotrain { 800 } else { 600 });
+        .unwrap_or(if real_bg_sim { 900 } else if sim_cotrain { 800 } else { 600 });
     let dev = CudaDevice::default();
 
-    if sim_cotrain {
+    if real_bg_sim {
+        println!("=== REAL-BACKGROUND COMPOSITED SIM-TO-REAL & CO-TRAINING ON PHYSICAL DESK-REACHY (NATIVE SELF.PILE) ===");
+        println!("  Shapes composited strictly onto 8 unlabeled training room frames (ZERO eval-frame BG leak) | 445/382.5 px/rad | ZERO oracle IDK | ZERO domain flags | ZERO sampling");
+    } else if sim_cotrain {
         println!("=== SIM-TO-REAL & SYNTHETIC+REAL CO-TRAINING ON REAL PHYSICAL DESK-REACHY (NATIVE SELF.PILE) ===");
         println!("  445.0/382.5 px/rad matched crop geometry | ZERO oracle IDK | ZERO domain flags | ZERO directional words | ZERO sampling");
     } else {
@@ -1397,15 +1426,30 @@ fn main() -> Result<()> {
 
     // 4. Extract Pass 0 (+ Pass 2 when pure-real) taps from real Inkling 2 Mini!
     let syn_specs: Vec<SynSpec> = if sim_cotrain {
-        let mut srng = Rng::new(0x51A0_2026_1209);
-        let ss = gen_syn_pool(&mut srng);
+        let mut srng = Rng::new(if real_bg_sim { 0x51A1_2026_1209 } else { 0x51A0_2026_1209 });
+        let bg_arg = if real_bg_sim {
+            Some((train_vis_obs.as_slice(), real_obs.as_slice()))
+        } else {
+            None
+        };
+        let ss = gen_syn_pool(&mut srng, bg_arg);
         for s in &ss {
             let low = s.cue.to_lowercase();
             for &w in &FORBIDDEN {
                 ensure!(!low.contains(w), "directional leak word {w:?} in synthetic cue {:?}", s.cue);
             }
+            if let Some((bg_oi, _, _, _)) = s.real_bg {
+                ensure!(
+                    train_vis_obs.contains(&bg_oi),
+                    "real-bg leak: bg_oi {bg_oi} not in train_vis_obs"
+                );
+            }
         }
-        println!("  Generated {} raw uncurated synthetic scenes (360 vis + 80 dup + 80 illus + 80 abs), leak audit passed", ss.len());
+        println!(
+            "  Generated {} raw uncurated {} scenes (leak & train-only-BG audit passed)",
+            ss.len(),
+            if real_bg_sim { "RealBG-Sim" } else { "flat-synthetic" }
+        );
         ss
     } else {
         Vec::new()
@@ -1461,7 +1505,7 @@ fn main() -> Result<()> {
     }
     for (si, sp) in syn_specs.iter().enumerate() {
         let idx = n_real + si;
-        let rgb = render_syn_rgb(sp);
+        let rgb = render_syn_rgb(sp, &real_obs);
         let im = preprocess(geom, Raster { width: IMG_W, height: IMG_H, pixels: Pixels::Rgb8(&rgb) })
             .map_err(|e| anyhow::anyhow!(e))?;
         let n_img = im.tokens();
@@ -1507,8 +1551,8 @@ fn main() -> Result<()> {
     let ev_lmp = of(Split::EvalMultiLamp);
     let ev_full = of(Split::EvalFullFrame);
 
-    let p1_steps = if sim_cotrain { 260usize } else { 220usize };
-    let p2_steps = if sim_cotrain { 200usize } else { 180usize };
+    let p1_steps = if real_bg_sim { 420usize } else if sim_cotrain { 260usize } else { 220usize };
+    let p2_steps = if real_bg_sim { 220usize } else if sim_cotrain { 200usize } else { 180usize };
 
     // 5. Part 1: 3-Seed Zero-Oracle Gate-K4-2Fold-Head
     let train_gate = |feats: &[f32], blind: bool, p1: &[usize], p2: &[usize], use_idk: bool, seed: u64| -> CalibUncertaintyGate<B> {
