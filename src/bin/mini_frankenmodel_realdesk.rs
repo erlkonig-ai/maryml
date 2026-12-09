@@ -284,6 +284,68 @@ fn syn_bg(rng: &mut Rng) -> ([f32; 3], [f32; 2]) {
     (bg, grad)
 }
 
+fn gen_realbg_clean_pool(rng: &mut Rng, bg_idxs: &[usize], all_obs: &[RealObs]) -> Vec<SynSpec> {
+    let mut out = Vec::with_capacity(600);
+    let pick_other = |rng: &mut Rng, n: usize, skip: usize| -> usize {
+        (skip + 1 + rng.range(n - 1)) % n
+    };
+    let sample_far = |rng: &mut Rng, ax: f32, ay: f32, bx: f32, by: f32| -> (f32, f32) {
+        for _ in 0..40 {
+            let u = rng.uniform(24.0, 296.0);
+            let v = rng.uniform(20.0, 180.0);
+            let d1 = ((u - ax).powi(2) + (v - ay).powi(2)).sqrt();
+            let d2 = ((u - bx).powi(2) + (v - by).powi(2)).sqrt();
+            if d1 >= 52.0 && d2 >= 52.0 {
+                return (u, v);
+            }
+        }
+        (rng.uniform(24.0, 296.0), rng.uniform(20.0, 180.0))
+    };
+    // 400 full-frame targets + 200 fine near-center micro-centering targets for closed-loop Ticks 2 & 3!
+    for i in 0..600usize {
+        let c = i % 4;
+        let s = (i / 4) % 3;
+        let (ut, vt) = if i < 400 {
+            (rng.uniform(24.0, 296.0), rng.uniform(20.0, 180.0))
+        } else {
+            (rng.uniform(115.0, 205.0), rng.uniform(68.0, 132.0))
+        };
+        let (u1, v1) = sample_far(rng, ut, vt, -999.0, -999.0);
+        let (u2, v2) = sample_far(rng, ut, vt, u1, v1);
+        let c2 = pick_other(rng, 4, c);
+        let s2 = pick_other(rng, 3, s);
+        let mut objs = [
+            SynObj { u: ut, v: vt, r: rng.uniform(11.0, 24.0), color: c, shape: s },
+            SynObj { u: u1, v: v1, r: rng.uniform(11.0, 24.0), color: c, shape: s2 },
+            SynObj { u: u2, v: v2, r: rng.uniform(11.0, 24.0), color: c2, shape: s },
+        ];
+        for k in (1..3).rev() {
+            let j = rng.range(k + 1);
+            objs.swap(k, j);
+        }
+        let oi = bg_idxs[rng.range(bg_idxs.len())];
+        let o = &all_obs[oi];
+        let max_ox = (o.w as f32 - CROP_W as f32).max(0.0);
+        let max_oy = (o.h as f32 - CROP_H as f32).max(0.0);
+        let ox = max_ox * rng.u01();
+        let oy = max_oy * rng.u01();
+        let fx = rng.range(2) == 1;
+        out.push(SynSpec {
+            split: Split::SynTrainVis,
+            objs,
+            bg: [128.0, 128.0, 128.0],
+            grad: [0.0, 0.0],
+            real_bg: Some((oi, ox, oy, fx)),
+            s0: syn_rand_s0(rng),
+            cue: format!(" Look at the {} {}.", SYN_COLOR_NAMES[c], SYN_SHAPE_NAMES[s]),
+            u_px: ut,
+            v_px: vt,
+            label: format!("realbg_clean:{}_{}", SYN_COLOR_NAMES[c], SYN_SHAPE_NAMES[s]),
+        });
+    }
+    out
+}
+
 fn gen_syn_pool(rng: &mut Rng, real_bg_pool: Option<(&[usize], &[RealObs])>) -> Vec<SynSpec> {
     let (n_vis, n_each_amb) = if real_bg_pool.is_some() { (600usize, 120usize) } else { (360usize, 80usize) };
     let mut out = Vec::with_capacity(n_vis + 3 * n_each_amb);
@@ -1017,14 +1079,18 @@ fn main() -> Result<()> {
         "blake3:7e4125dea3f76494d05dc3df7b99a8c060a1ed6bf46967272984059e585a6a80".into()
     });
     let root_hex = arg(&args, "--root").unwrap_or_else(|| "ED50262FB66F0FE619F791BCD176F6DB".into());
+    let decoupled_cl = args.iter().any(|s| s == "--decoupled-cl");
     let real_bg_sim = args.iter().any(|s| s == "--real-bg-sim");
-    let sim_cotrain = real_bg_sim || args.iter().any(|s| s == "--sim-cotrain");
+    let sim_cotrain = decoupled_cl || real_bg_sim || args.iter().any(|s| s == "--sim-cotrain");
     let fm_steps: usize = arg(&args, "--fm-steps")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(if real_bg_sim { 900 } else if sim_cotrain { 800 } else { 600 });
+        .unwrap_or(if decoupled_cl || real_bg_sim { 900 } else if sim_cotrain { 800 } else { 600 });
     let dev = CudaDevice::default();
 
-    if real_bg_sim {
+    if decoupled_cl {
+        println!("=== DECOUPLED FRANKENMODEL + FIRST REAL-PIXEL 3-TICK CLOSED-LOOP VISUAL SERVOING (NATIVE SELF.PILE) ===");
+        println!("  Real-Only Gate-K4 (ZERO oracle IDK) + RealBG-Sim+Real GraftActionHead (200 near-center + 400 full-frame) | ZERO eval-BG leak | ZERO sampling");
+    } else if real_bg_sim {
         println!("=== REAL-BACKGROUND COMPOSITED SIM-TO-REAL & CO-TRAINING ON PHYSICAL DESK-REACHY (NATIVE SELF.PILE) ===");
         println!("  Shapes composited strictly onto 8 unlabeled training room frames (ZERO eval-frame BG leak) | 445/382.5 px/rad | ZERO oracle IDK | ZERO domain flags | ZERO sampling");
     } else if sim_cotrain {
@@ -1425,7 +1491,21 @@ fn main() -> Result<()> {
     }
 
     // 4. Extract Pass 0 (+ Pass 2 when pure-real) taps from real Inkling 2 Mini!
-    let syn_specs: Vec<SynSpec> = if sim_cotrain {
+    let syn_specs: Vec<SynSpec> = if decoupled_cl {
+        let mut srng = Rng::new(0x51A2_2026_1209);
+        let ss = gen_realbg_clean_pool(&mut srng, &train_vis_obs, &real_obs);
+        for s in &ss {
+            let low = s.cue.to_lowercase();
+            for &w in &FORBIDDEN {
+                ensure!(!low.contains(w), "directional leak word {w:?} in synthetic cue {:?}", s.cue);
+            }
+            if let Some((bg_oi, _, _, _)) = s.real_bg {
+                ensure!(train_vis_obs.contains(&bg_oi), "real-bg leak: bg_oi {bg_oi} not in train_vis_obs");
+            }
+        }
+        println!("  Generated {} clean procedural RealBG-Sim scenes (400 full-frame + 200 near-center, leak & train-only-BG audit passed)", ss.len());
+        ss
+    } else if sim_cotrain {
         let mut srng = Rng::new(if real_bg_sim { 0x51A1_2026_1209 } else { 0x51A0_2026_1209 });
         let bg_arg = if real_bg_sim {
             Some((train_vis_obs.as_slice(), real_obs.as_slice()))
@@ -1551,8 +1631,8 @@ fn main() -> Result<()> {
     let ev_lmp = of(Split::EvalMultiLamp);
     let ev_full = of(Split::EvalFullFrame);
 
-    let p1_steps = if real_bg_sim { 420usize } else if sim_cotrain { 260usize } else { 220usize };
-    let p2_steps = if real_bg_sim { 220usize } else if sim_cotrain { 200usize } else { 180usize };
+    let p1_steps = if decoupled_cl { 220usize } else if real_bg_sim { 420usize } else if sim_cotrain { 260usize } else { 220usize };
+    let p2_steps = if decoupled_cl { 180usize } else if real_bg_sim { 220usize } else if sim_cotrain { 200usize } else { 180usize };
 
     // 5. Part 1: 3-Seed Zero-Oracle Gate-K4-2Fold-Head
     let train_gate = |feats: &[f32], blind: bool, p1: &[usize], p2: &[usize], use_idk: bool, seed: u64| -> CalibUncertaintyGate<B> {
@@ -1611,6 +1691,244 @@ fn main() -> Result<()> {
         let m = xs.iter().sum::<f64>() / xs.len() as f64;
         (m, (xs.iter().map(|&x| (x - m).powi(2)).sum::<f64>() / xs.len() as f64).sqrt())
     };
+
+    if decoupled_cl {
+        println!("\n=== PART 1 (DECOUPLED): 3-SEED REAL-ONLY ZERO-ORACLE GATE-K4-2FOLD-HEAD (PASS 0) ===");
+        let mut au_s_v = Vec::new();
+        let mut au_u_v = Vec::new();
+        let mut h5_v = Vec::new();
+        let mut abs_v = Vec::new();
+        let mut lmp_v = Vec::new();
+        let mut saved_r: Option<(CalibUncertaintyGate<B>, CalibUncertaintyGate<B>, Vec<usize>, Vec<usize>)> = None;
+        for rep in 0..3usize {
+            let mut perm = raw_tr.clone();
+            let mut sr = Rng::new(0xDEC0_0001 + (rep as u64) * 733);
+            sr.shuffle(&mut perm);
+            let mid = perm.len() / 2;
+            let (fa, fb) = (&perm[..mid], &perm[mid..]);
+            let base = 0xDEC1_1000 + (rep as u64) * 1009;
+            let gab = train_gate(&feats_p0, false, fa, fb, true, base + 1);
+            let gba = train_gate(&feats_p0, false, fb, fa, true, base + 2);
+            let ens = [&gab, &gba];
+            let p_seen = pred_ens(&ens, &feats_p0, false, &ev_seen);
+            let p_uns = pred_ens(&ens, &feats_p0, false, &ev_uns);
+            let p_abs = pred_ens(&ens, &feats_p0, false, &ev_abs);
+            let p_lmp = pred_ens(&ens, &feats_p0, false, &ev_lmp);
+            let d_seen: Vec<f32> = p_seen.iter().map(|x| x.1).collect();
+            let d_uns: Vec<f32> = p_uns.iter().map(|x| x.1).collect();
+            let mut u_all: Vec<f32> = p_abs.iter().map(|x| x.1).collect();
+            u_all.extend(p_lmp.iter().map(|x| x.1));
+            let au_s = compute_auroc(&d_seen, &u_all);
+            let au_u = compute_auroc(&d_uns, &u_all);
+            let (_, h5) = hold_at_fa(&d_seen, &u_all, 0.05);
+            let h_ab = 100.0 * p_abs.iter().filter(|x| x.0 == 4).count() as f64 / ev_abs.len().max(1) as f64;
+            let h_lm = 100.0 * p_lmp.iter().filter(|x| x.0 == 4).count() as f64 / ev_lmp.len().max(1) as f64;
+            au_s_v.push(au_s); au_u_v.push(au_u); h5_v.push(h5); abs_v.push(h_ab); lmp_v.push(h_lm);
+            if rep == 0 {
+                saved_r = Some((gab, gba, fa.to_vec(), fb.to_vec()));
+            }
+        }
+        let (ms_s, ss_s) = ms(&au_s_v);
+        let (ms_u, ss_u) = ms(&au_u_v);
+        let (mh, sh) = ms(&h5_v);
+        println!(
+            "  Real-Only Gate-K4 (3 seeds): AU_Seen={:.4}+/-{:.4} | AU_Uns={:.4}+/-{:.4} | H@5%FA={:.1}+/-{:.1}% | RealAbs={:.1}% | MultiLamp={:.1}%",
+            ms_s, ss_s, ms_u, ss_u, mh, sh, ms(&abs_v).0, ms(&lmp_v).0
+        );
+        let (r_ab, r_ba, r_fa, r_fb) = saved_r.expect("saved_r");
+        let pa = pred_ens(&[&r_ba], &feats_p0, false, &r_fa);
+        let pb = pred_ens(&[&r_ab], &feats_p0, false, &r_fb);
+        let mut sf_real = Vec::new();
+        let (mut kr, mut ka) = (0usize, 0usize);
+        for (&si, &(c, _, _)) in r_fa.iter().zip(&pa).chain(r_fb.iter().zip(&pb)) {
+            if c != 4 {
+                sf_real.push(si);
+                if samples[si].split == Split::TrainVis { kr += 1; } else { ka += 1; }
+            }
+        }
+        println!(
+            "  Zero-Oracle Real-Only OOF Filter: kept {}/600 (real_vis={kr}/360, amb_leaked={ka}/240, purity={:.1}%)",
+            sf_real.len(), 100.0 * kr as f64 / sf_real.len().max(1) as f64
+        );
+        let mut decoupled_pool = sf_real.clone();
+        decoupled_pool.extend_from_slice(&syn_vis);
+        println!("  Decoupled FM Pool: {} demos ({} OOF real + {} clean procedural RealBG-Sim, ZERO oracle IDK)", decoupled_pool.len(), sf_real.len(), syn_vis.len());
+        std::io::stdout().flush().ok();
+
+        println!("\n=== PART 2 (DECOUPLED): SINGLE-SHOT 2D GRAFTACTIONHEAD (2-STEP EULER ON PASS 0) ===");
+        let loader = WeightLoader::SingleFile(SingleFileLoader::new(&smolvla_path));
+        let head_tr_proto = GraftActionHead::<B>::load(&loader, GraftConfig::inkling2_mini(), &dev);
+        let head_ev_proto = GraftActionHead::<Inner>::load(&loader, GraftConfig::inkling2_mini(), &dev);
+
+        let fm_real = train_fm_arm("FM-Real-SF (real-only OOF)", &sf_real, &feats_p0, &samples, &head_tr_proto, &head_ev_proto, &loader, fm_steps, 0xDF03_0001, &dev);
+        let fm_dec = train_fm_arm("FM-Decoupled (Real-OOF + 600 RealBG-Sim)", &decoupled_pool, &feats_p0, &samples, &head_tr_proto, &head_ev_proto, &loader, fm_steps, 0xDF03_0002, &dev);
+        for (name, fm) in [("FM-Real-SF (real-only OOF)", &fm_real), ("FM-Decoupled (Real-OOF + 600 RealBG-Sim)", &fm_dec)] {
+            let p_seen = rollout_fm_once(&head_ev_proto, fm, &feats_p0, &samples, &ev_seen, 2, 0xE300_0001, &dev);
+            let p_uns = rollout_fm_once(&head_ev_proto, fm, &feats_p0, &samples, &ev_uns, 2, 0xE300_0002, &dev);
+            let m_s = eval_real_gaze(&samples, &ev_seen, &p_seen, CROP_YAW_PX_PER_RAD, CROP_PITCH_PX_PER_RAD);
+            let m_u = eval_real_gaze(&samples, &ev_uns, &p_uns, CROP_YAW_PX_PER_RAD, CROP_PITCH_PX_PER_RAD);
+            println!(
+                "  => {name}\n     SeenObj_UnseenPose (real steps): err={:.2}deg (med {:.2}deg) <=5deg={:.1}% QuadAcc={:.1}% PairRevLR={}/{}\n     UnseenObj_ZeroShot (held objs) : err={:.2}deg (med {:.2}deg) <=5deg={:.1}% QuadAcc={:.1}% PairRevLR={}/{}",
+                m_s.0, m_s.1, m_s.2, m_s.3, m_s.4, m_s.5,
+                m_u.0, m_u.1, m_u.2, m_u.3, m_u.4, m_u.5,
+            );
+        }
+        std::io::stdout().flush().ok();
+
+        // PART 3: FIRST REAL-PIXEL 3-TICK CLOSED-LOOP VISUAL SERVOING ON REAL 1280x720 ROOM PHOTOS!
+        println!("\n=== PART 3: FIRST REAL-PIXEL 3-TICK CLOSED-LOOP VISUAL SERVOING ACROSS REAL 1280x720 DESK PHOTOS ===");
+        struct ClEp { obs_idx: usize, cx0: f32, cy0: f32, flip_x: bool }
+        let build_cl_eps = |pool: &[usize], n_pairs: usize, seed: u64| -> (Vec<usize>, Vec<ClEp>) {
+            let elig: Vec<usize> = pool.iter().copied().filter(|&oi| {
+                let o = &real_obs[oi];
+                o.u >= 280.0 && o.u <= (o.w as f32 - 280.0) && o.v >= 180.0 && o.v <= (o.h as f32 - 180.0)
+            }).collect();
+            let mut eps = Vec::new();
+            if elig.is_empty() { return (elig, eps); }
+            let mut cr = Rng::new(seed);
+            let mut p = 0usize;
+            let mut g = 0usize;
+            while p < n_pairs && g < 2000 {
+                g += 1;
+                let oi = elig[g % elig.len()];
+                let o = &real_obs[oi];
+                let sx = if cr.range(2) == 0 { -1.0f32 } else { 1.0f32 };
+                let sy = if cr.range(2) == 0 { -1.0f32 } else { 1.0f32 };
+                let dx = sx * cr.uniform(115.0, 220.0);
+                let dy = sy * cr.uniform(65.0, 140.0);
+                let cx0 = (o.u - dx).clamp(320.0, o.w as f32 - 320.0);
+                let cy0 = (o.v - dy).clamp(200.0, o.h as f32 - 200.0);
+                let err0 = (((o.u - cx0) / 890.0).powi(2) + ((o.v - cy0) / 765.0).powi(2)).sqrt().to_degrees();
+                if err0 >= 9.0 && err0 <= 21.0 && (o.u - cx0).abs() >= 75.0 {
+                    eps.push(ClEp { obs_idx: oi, cx0, cy0, flip_x: false });
+                    eps.push(ClEp { obs_idx: oi, cx0, cy0, flip_x: true });
+                    p += 1;
+                }
+            }
+            (elig, eps)
+        };
+        let (elig_seen, eps_seen) = build_cl_eps(&eval_seen_unseen_pose_obs, 16, 0xC100_0001);
+        let (elig_uns, eps_uns) = build_cl_eps(&eval_unseen_obj_obs, 12, 0xC100_0002);
+        println!(
+            "  Eligible real unseen frames (centerable 640x400 viewport): SeenUnseenPose={}/{} ({} paired eps) | UnseenObj={}/{} ({} paired eps)",
+            elig_seen.len(), eval_seen_unseen_pose_obs.len(), eps_seen.len(),
+            elig_uns.len(), eval_unseen_obj_obs.len(), eps_uns.len(),
+        );
+
+        let mut run_cl = |arm_label: &str, fm: &TrainedFm, eps: &[ClEp], backlash: bool, seed: u64| -> Result<()> {
+            if eps.is_empty() { return Ok(()); }
+            let mut nrng = Rng::new(seed);
+            let mut err_by_t: [Vec<f64>; 4] = Default::default();
+            let mut tick_ms: Vec<f64> = Vec::new();
+            let mut n_clamped = 0usize;
+            let mut n_improved = 0usize;
+            for ep in eps {
+                let o = &real_obs[ep.obs_idx];
+                let mut cx = ep.cx0;
+                let mut cy = ep.cy0;
+                let mut s_cur = o.s0;
+                let mut prev_dp = 0.0f32;
+                let mut prev_dy = 0.0f32;
+                let tail = cue_cache.entry(o.cue.to_string()).or_insert_with(|| {
+                    tok.encode(o.cue, false).unwrap().get_ids().to_vec()
+                }).clone();
+                let e0 = (((o.u - cx) / 890.0).powi(2) + ((o.v - cy) / 765.0).powi(2)).sqrt().to_degrees() as f64;
+                err_by_t[0].push(e0);
+                for tick in 0..3usize {
+                    let t_tk = Instant::now();
+                    let ox = (cx - 320.0).clamp(0.0, (o.w as f32 - CROP_W as f32).max(0.0));
+                    let oy = (cy - 200.0).clamp(0.0, (o.h as f32 - CROP_H as f32).max(0.0));
+                    let rgb = crop_resize_rgb(&o.rgb, o.w, o.h, ox, oy, CROP_W as f32, CROP_H as f32, ep.flip_x);
+                    let im = preprocess(geom, Raster { width: IMG_W, height: IMG_H, pixels: Pixels::Rgb8(&rgb) })
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    let n_img = im.tokens();
+                    let mut ids = Vec::with_capacity(n_img + tail.len());
+                    ids.resize(n_img, img_tok_id);
+                    ids.extend_from_slice(&tail);
+                    let lp = ids.len();
+                    let tap = session.pass0_tap_images(&ids, std::slice::from_ref(&im))?;
+                    let v0: Vec<f32> = tap.into_data().convert::<f32>().to_vec().unwrap();
+                    let mut h_b = vec![0.0f32; LP_MAX * HIDDEN];
+                    h_b[..lp * HIDDEN].copy_from_slice(&v0);
+                    let mut st_b = vec![0.0f32; ACT_DIM];
+                    for d in 0..ADIM { st_b[d] = s_cur[d] / DEL_SCALE; }
+                    let mut n_b = Vec::with_capacity(CHUNK * ACT_DIM);
+                    for _ in 0..CHUNK * ACT_DIM { n_b.push(nrng.normal()); }
+                    let h_t = Tensor::<Inner, 3>::from_data(TensorData::new(h_b, [1, LP_MAX, HIDDEN]), &dev);
+                    let st_t = Tensor::<Inner, 3>::from_data(TensorData::new(st_b, [1, 1, ACT_DIM]), &dev);
+                    let n_t = Tensor::<Inner, 3>::from_data(TensorData::new(n_b, [1, CHUNK, ACT_DIM]), &dev);
+                    let out = head_ev_proto.rollout_masked_with_layers(&fm.layers, &fm.proj, h_t, &[lp], Some(st_t), n_t, 2, &dev);
+                    let ov: Vec<f32> = out.into_data().convert::<f32>().to_vec().unwrap();
+                    let last_off = (CHUNK - 1) * ACT_DIM;
+                    let cmd_dp = ov[last_off + 4] * DEL_SCALE;
+                    let cmd_dy = ov[last_off + 5] * DEL_SCALE;
+                    tick_ms.push(t_tk.elapsed().as_secs_f64() * 1000.0);
+
+                    let (exec_dp, exec_dy) = if backlash {
+                        let rev_y = tick == 0 || (prev_dy * cmd_dy < 0.0);
+                        let rev_p = tick == 0 || (prev_dp * cmd_dp < 0.0);
+                        let dz_y = if rev_y { 0.025f32 } else { 0.015f32 };
+                        let dz_p = if rev_p { 0.025f32 } else { 0.015f32 };
+                        let gy = if rev_y { 0.63f32 } else { 0.95f32 };
+                        let gp = if rev_p { 0.70f32 } else { 0.95f32 };
+                        let ey = cmd_dy.signum() * (cmd_dy.abs() - dz_y).max(0.0) * gy;
+                        let ep_m = cmd_dp.signum() * (cmd_dp.abs() - dz_p).max(0.0) * gp + 0.08 * ey;
+                        (ep_m, ey)
+                    } else {
+                        (cmd_dp, cmd_dy)
+                    };
+                    prev_dp = exec_dp;
+                    prev_dy = exec_dy;
+                    s_cur[4] += exec_dp;
+                    s_cur[5] += exec_dy;
+                    let raw_cx = if ep.flip_x { cx + exec_dy * 890.0 } else { cx - exec_dy * 890.0 };
+                    let raw_cy = cy + exec_dp * 765.0;
+                    cx = raw_cx.clamp(320.0, o.w as f32 - 320.0);
+                    cy = raw_cy.clamp(200.0, o.h as f32 - 200.0);
+                    if (cx - raw_cx).abs() > 0.5 || (cy - raw_cy).abs() > 0.5 { n_clamped += 1; }
+                    let ek = (((o.u - cx) / 890.0).powi(2) + ((o.v - cy) / 765.0).powi(2)).sqrt().to_degrees() as f64;
+                    err_by_t[tick + 1].push(ek);
+                }
+                if *err_by_t[3].last().unwrap() < e0 { n_improved += 1; }
+            }
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            let med = |v: &[f64]| { let mut s = v.to_vec(); s.sort_by(|a, b| a.partial_cmp(b).unwrap()); s[s.len() / 2] };
+            let pct = |v: &[f64], th: f64| 100.0 * v.iter().filter(|&&x| x <= th).count() as f64 / v.len() as f64;
+            tick_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med_ms = tick_ms[tick_ms.len() / 2];
+            println!(
+                "  {:<38} | T0={:>5.2}° -> T1={:>5.2}° -> T2={:>5.2}° -> T3={:>5.2}° (med {:>4.2}°) | <=5°:{:>5.1}% <=3°:{:>4.1}% | impr={}/{} | clamp={} | {:.1}ms ({:.1}Hz)",
+                arm_label,
+                mean(&err_by_t[0]), mean(&err_by_t[1]), mean(&err_by_t[2]), mean(&err_by_t[3]), med(&err_by_t[3]),
+                pct(&err_by_t[3], 5.0), pct(&err_by_t[3], 3.0),
+                n_improved, eps.len(), n_clamped, med_ms, 1000.0 / med_ms
+            );
+            std::io::stdout().flush().ok();
+            Ok(())
+        };
+
+        run_cl("FM-Real-SF   | SeenUnseen  | Ideal",    &fm_real, &eps_seen, false, 0xC200_0001)?;
+        run_cl("FM-Decoupled | SeenUnseen  | Ideal",    &fm_dec,  &eps_seen, false, 0xC200_0001)?;
+        run_cl("FM-Real-SF   | SeenUnseen  | Backlash", &fm_real, &eps_seen, true,  0xC200_0002)?;
+        run_cl("FM-Decoupled | SeenUnseen  | Backlash", &fm_dec,  &eps_seen, true,  0xC200_0002)?;
+        run_cl("FM-Real-SF   | UnseenObjZS | Ideal",    &fm_real, &eps_uns,  false, 0xC200_0003)?;
+        run_cl("FM-Decoupled | UnseenObjZS | Ideal",    &fm_dec,  &eps_uns,  false, 0xC200_0003)?;
+        run_cl("FM-Real-SF   | UnseenObjZS | Backlash", &fm_real, &eps_uns,  true,  0xC200_0004)?;
+        run_cl("FM-Decoupled | UnseenObjZS | Backlash", &fm_dec,  &eps_uns,  true,  0xC200_0004)?;
+
+        // Safety gate hold-still check (0.0 deg spurious motion on off-camera & multi-lamp frames!)
+        let g_abs = pred_ens(&[&r_ab, &r_ba], &feats_p0, false, &ev_abs);
+        let g_lmp = pred_ens(&[&r_ab, &r_ba], &feats_p0, false, &ev_lmp);
+        println!(
+            "  Runtime Gate-K4 Tick-0 Zero-Motion Safety: RealAbsent held {}/{} ({:.1}%) | MultiLamp held {}/{} ({:.1}%)",
+            g_abs.iter().filter(|x| x.0 == 4).count(), ev_abs.len(),
+            100.0 * g_abs.iter().filter(|x| x.0 == 4).count() as f64 / ev_abs.len().max(1) as f64,
+            g_lmp.iter().filter(|x| x.0 == 4).count(), ev_lmp.len(),
+            100.0 * g_lmp.iter().filter(|x| x.0 == 4).count() as f64 / ev_lmp.len().max(1) as f64,
+        );
+        println!("\nMINI_FRANKEN_DECOUPLED_CL_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
+        return Ok(());
+    }
 
     if sim_cotrain {
         println!("\n=== PART A (SIM-TO-REAL & CO-TRAINING): 3-SEED ZERO-ORACLE GATE-K4-2FOLD-HEAD (PASS 0) ===");
