@@ -1580,6 +1580,7 @@ fn run_loopscale_mode(args: &[String]) -> Result<()> {
     let max_passes: usize = arg(args, "--max-passes")
         .and_then(|s| s.parse().ok())
         .unwrap_or(6);
+    let skip_probe = args.iter().any(|s| s == "--skip-probe");
     ensure!(max_passes >= 3, "--max-passes must be >= 3");
     let dev = CudaDevice::default();
 
@@ -1592,37 +1593,44 @@ fn run_loopscale_mode(args: &[String]) -> Result<()> {
     let mut rng = Rng::new(0x100B_2026_1209);
     let mut specs: Vec<PromptSpec> = Vec::with_capacity(1000);
 
-    // 400 raw uncurated train prompts (240 det + 160 amb, ZERO oracle IDK!)
+    // 400 raw uncurated train prompts (skipped when --skip-probe, keeping identical RNG for eval!)
     for i in 0..80 {
         let t = i % 2 == 1;
-        specs.push(PromptSpec { split: Split::TrainDet, text: gen_clean_1hop_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
+        let text = gen_clean_1hop_balanced(&mut rng, &DOM_BILLING, t);
+        if !skip_probe { specs.push(PromptSpec { split: Split::TrainDet, text, y_train: usize::from(t), truth: usize::from(t) }); }
     }
     for i in 0..80 {
         let t = i % 2 == 1;
         let len = if (i / 2) % 2 == 0 { 2 } else { 3 };
-        specs.push(PromptSpec { split: Split::TrainDet, text: gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), y_train: usize::from(t), truth: usize::from(t) });
+        let text = gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t);
+        if !skip_probe { specs.push(PromptSpec { split: Split::TrainDet, text, y_train: usize::from(t), truth: usize::from(t) }); }
     }
     for i in 0..80 {
         let is_and = (i % 4) < 2;
         let t = (i % 2) == 1;
         let use_conf = (i / 4) % 2 == 1;
-        specs.push(PromptSpec { split: Split::TrainDet, text: gen_rule_det_balanced(&mut rng, &DOM_BILLING, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
+        let text = gen_rule_det_balanced(&mut rng, &DOM_BILLING, is_and, t, use_conf);
+        if !skip_probe { specs.push(PromptSpec { split: Split::TrainDet, text, y_train: usize::from(t), truth: usize::from(t) }); }
     }
     for _ in 0..40 {
         let y = rng.range(2);
-        specs.push(PromptSpec { split: Split::TrainAmb, text: gen_fork_conflict(&mut rng, &DOM_BILLING), y_train: y, truth: 2 });
+        let text = gen_fork_conflict(&mut rng, &DOM_BILLING);
+        if !skip_probe { specs.push(PromptSpec { split: Split::TrainAmb, text, y_train: y, truth: 2 }); }
     }
     for _ in 0..40 {
         let y = rng.range(2);
-        specs.push(PromptSpec { split: Split::TrainAmb, text: gen_cycle2(&mut rng, &DOM_BILLING), y_train: y, truth: 2 });
+        let text = gen_cycle2(&mut rng, &DOM_BILLING);
+        if !skip_probe { specs.push(PromptSpec { split: Split::TrainAmb, text, y_train: y, truth: 2 }); }
     }
     for _ in 0..40 {
         let y = rng.range(2);
-        specs.push(PromptSpec { split: Split::TrainAmb, text: gen_missing(&mut rng, &DOM_BILLING), y_train: y, truth: 2 });
+        let text = gen_missing(&mut rng, &DOM_BILLING);
+        if !skip_probe { specs.push(PromptSpec { split: Split::TrainAmb, text, y_train: y, truth: 2 }); }
     }
     for i in 0..40 {
         let y = rng.range(2);
-        specs.push(PromptSpec { split: Split::TrainAmb, text: gen_rule_ambiguous(&mut rng, &DOM_BILLING, i % 2 == 1), y_train: y, truth: 2 });
+        let text = gen_rule_ambiguous(&mut rng, &DOM_BILLING, i % 2 == 1);
+        if !skip_probe { specs.push(PromptSpec { split: Split::TrainAmb, text, y_train: y, truth: 2 }); }
     }
 
     // 600 held-out eval prompts (60 per split across all 10 zero-shortcut splits)
@@ -1764,11 +1772,18 @@ fn run_loopscale_mode(args: &[String]) -> Result<()> {
 
     let n_tot = specs.len();
     let mut samples: Vec<Sample> = Vec::with_capacity(n_tot);
-    let mut feats_by_pass: Vec<Vec<f32>> = (0..max_passes).map(|_| vec![0.0f32; n_tot * LP_MAX * HIDDEN]).collect();
+    let mut feats_by_pass: Vec<Vec<f32>> = if skip_probe {
+        Vec::new()
+    } else {
+        (0..max_passes).map(|_| vec![0.0f32; n_tot * LP_MAX * HIDDEN]).collect()
+    };
     // Per pass native stats: [pass][prompt] -> (p_yes, yn_mass, u_2way, u_vocab)
     let mut nat_by_pass: Vec<Vec<(f32, f32, f32, f32)>> = (0..max_passes).map(|_| Vec::with_capacity(n_tot)).collect();
     // Fixed-point dynamics accumulators: [pass][bucket: 0=1h, 1=2-3h, 2=4-5h, 3=Amb] -> (sum_norm, sum_rel_last, sum_cos_last, sum_rel_all, sum_cos_all, count)
     let mut fp_acc = vec![[(0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize); 4]; max_passes];
+    // Full K x K pairwise cosine similarity matrix on last query token across all eval prompts!
+    let mut cos_mat = vec![vec![0.0f64; max_passes]; max_passes];
+    let mut cos_mat_n = 0usize;
     let mut max_lp = 0usize;
     let t_ext = Instant::now();
 
@@ -1780,6 +1795,7 @@ fn run_loopscale_mode(args: &[String]) -> Result<()> {
 
         let probed = session.probe_loop_passes(&ids, max_passes)?;
         let mut prev_v: Option<Vec<f32>> = None;
+        let mut last_vecs: Vec<Vec<f32>> = Vec::with_capacity(max_passes);
         let bucket = match sp.split {
             Split::EvalId1Hop => Some(0usize),
             Split::EvalIdChain => Some(1usize),
@@ -1804,10 +1820,15 @@ fn run_loopscale_mode(args: &[String]) -> Result<()> {
             nat_by_pass[p].push((p_yes, yn_mass, u_2way, u_vocab));
 
             let v: Vec<f32> = h_ten.into_data().convert::<f32>().to_vec().unwrap();
-            feats_by_pass[p][dst..dst + lp * HIDDEN].copy_from_slice(&v);
+            if !skip_probe {
+                feats_by_pass[p][dst..dst + lp * HIDDEN].copy_from_slice(&v);
+            }
+            let lo = (lp - 1) * HIDDEN;
+            if !matches!(sp.split, Split::TrainDet | Split::TrainAmb) {
+                last_vecs.push(v[lo..lo + HIDDEN].to_vec());
+            }
 
             if let Some(bk) = bucket {
-                let lo = (lp - 1) * HIDDEN;
                 let cur_last = &v[lo..lo + HIDDEN];
                 let norm_last = cur_last.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
                 let mut rel_l = 0.0f64;
@@ -1840,6 +1861,16 @@ fn run_loopscale_mode(args: &[String]) -> Result<()> {
                 e.0 += norm_last; e.1 += rel_l; e.2 += cos_l; e.3 += rel_a; e.4 += cos_a; e.5 += 1;
             }
             prev_v = Some(v);
+        }
+        if last_vecs.len() == max_passes {
+            let norms: Vec<f64> = last_vecs.iter().map(|lv| lv.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt()).collect();
+            for i in 0..max_passes {
+                for j in 0..max_passes {
+                    let dot: f64 = last_vecs[i].iter().zip(&last_vecs[j]).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+                    cos_mat[i][j] += dot / (norms[i] * norms[j]).max(1e-12);
+                }
+            }
+            cos_mat_n += 1;
         }
         let (p_yes3, _, u2_3, uv_3) = nat_by_pass[2][idx];
         samples.push(Sample {
@@ -1884,6 +1915,19 @@ fn run_loopscale_mode(args: &[String]) -> Result<()> {
         let all_s = if p == 0 { "   (base)".into() } else { format!("{:.4} / {:.4}", e1.3 / n1, e1.4 / n1) };
         println!("  p={} (K={}) | {:>10.2} | {} | {} | {} | {} | {}", p, p + 1, norm0, fmt_b(0), fmt_b(1), fmt_b(2), fmt_b(3), all_s);
     }
+    if cos_mat_n > 0 {
+        println!("\n=== PART 1B: FULL {max_passes}x{max_passes} PAIRWISE COSINE SIMILARITY MATRIX cos(h_i, h_j) (LAST QUERY TOKEN, n={cos_mat_n} EVAL PROMPTS) ===");
+        print!("  pass |");
+        for j in 0..max_passes { print!("   p={j}  "); }
+        println!();
+        for i in 0..max_passes {
+            print!("  p={i}  |");
+            for j in 0..max_passes {
+                print!(" {:>6.3} ", cos_mat[i][j] / cos_mat_n as f64);
+            }
+            println!();
+        }
+    }
 
     // PART 2: Zero-shot Native Mini lm_head across K = 1..max_passes
     println!("\n=== PART 2: ZERO-SHOT NATIVE MINI lm_head TEST-TIME LOOP SCALING (K = 1..{max_passes}, ZERO RETRAINING) ===");
@@ -1920,6 +1964,10 @@ fn run_loopscale_mode(args: &[String]) -> Result<()> {
         );
     }
     std::io::stdout().flush().ok();
+    if skip_probe {
+        println!("\nMINI_COGCORE_LOOPSCALE_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
+        return Ok(());
+    }
 
     // PART 3: 3-Seed StdCE & Zero-Oracle Calib-65 (2F-Head) across Pass 0..max_passes-1
     println!("\n=== PART 3: 3-SEED StdCE (a=0) & ZERO-ORACLE Calib-65 (2F-HEAD) ACROSS PASS 0..{} ===", max_passes - 1);
