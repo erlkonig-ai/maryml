@@ -124,6 +124,19 @@ pub enum Rows {
     Tail(usize),
 }
 
+/// An additive activation steering vector applied to Inkling 2 Mini's residual
+/// stream immediately after a chosen core visit `(layer, pass)`.
+#[derive(Debug, Clone)]
+pub struct SteerSpec {
+    /// Core visit `(layer, pass)` after which `delta` is added (`core_start..core_end`, `pass < num_passes`).
+    pub target: CacheId,
+    /// Additive perturbation of length `hidden_size` (`2304` on Mini).
+    pub delta: Vec<f32>,
+    /// If true, add `delta` only to the final prompt position (`row = n - 1`);
+    /// if false, broadcast `delta` across all positions `0..n`.
+    pub last_token_only: bool,
+}
+
 /// `[rows, vocab]` softcapped f32 logits. The last row predicts the token at
 /// [`MiniSession::position`].
 #[derive(Debug, Clone)]
@@ -1587,6 +1600,162 @@ impl MiniSession {
             Err(cause) => {
                 let why = panic_text(&*cause);
                 Err(anyhow!("probe_loop_mechanism failed: {why}"))
+            }
+        }
+    }
+
+    /// Stateless 3-pass forward with optional causal activation steering inside
+    /// Inkling 2 Mini's looped core. Returns the last-token hidden state at the
+    /// end of every core pass (`[num_passes][hidden_size]`, captured after any
+    /// steering applied at that pass) plus the final `lm_head` logits of the
+    /// last token. Leaves this session's KV caches untouched.
+    pub fn probe_passes_and_steer(
+        &self,
+        ids: &[u32],
+        steer: Option<&SteerSpec>,
+    ) -> Result<(Vec<Vec<f32>>, Logits)> {
+        ensure!(!ids.is_empty(), "probe_passes_and_steer needs at least one token");
+        let cfg = self.model.config();
+        let hidden = cfg.hidden_size;
+        let num_passes = cfg.loop_config.num_passes;
+        let core_start = cfg.loop_config.core_start;
+        let core_end = cfg.loop_config.core_end;
+        let limit = self.model.embedding_rows();
+        if let Some((i, &id)) = ids
+            .iter()
+            .enumerate()
+            .find(|(_, id)| **id as usize >= limit)
+        {
+            bail!("token {i} is id {id}, the embedding has {limit} rows");
+        }
+        if let Some(s) = steer {
+            ensure!(
+                s.delta.len() == hidden,
+                "steer delta len {} != hidden_size {}",
+                s.delta.len(),
+                hidden
+            );
+            ensure!(
+                s.delta.iter().all(|v| v.is_finite()),
+                "steer delta contains non-finite value"
+            );
+            ensure!(
+                s.target.pass < num_passes,
+                "steer pass {} >= num_passes {}",
+                s.target.pass,
+                num_passes
+            );
+            ensure!(
+                s.target.layer >= core_start && s.target.layer < core_end,
+                "steer layer {} outside core {}..{}",
+                s.target.layer,
+                core_start,
+                core_end
+            );
+        }
+        let model = Arc::clone(&self.model);
+        let kv_fmt = self.global_kv_format;
+        let steer_owned = steer.cloned();
+        let call = || {
+            let fault = fault_cell(&model.dev);
+            let mut pre_st: Vec<_> = model
+                .pre
+                .iter()
+                .map(|l| l.new_state(&model.dev, &fault, kv_fmt))
+                .collect();
+            let mut core_st =
+                model
+                    .core
+                    .new_state_for_passes(num_passes, &model.dev, &fault, kv_fmt);
+            let mut x = model.embed(ids);
+            let [n, h] = x.dims();
+            let mut blocks = Vec::new();
+            for (i, layer) in model.pre.iter().enumerate() {
+                x = layer.forward(x, &mut blocks, &mut pre_st[i]);
+            }
+            let passes = model.core.forward_with_passes(
+                num_passes,
+                x,
+                &blocks,
+                None,
+                |id, layer, hs, bs, msgs| {
+                    let st = core_st
+                        .visits
+                        .get_mut(&id)
+                        .expect("scheduled core steer visit");
+                    let mut out = layer.visit_fast(hs, bs, st, 0, msgs);
+                    if let Some(s) = steer_owned.as_ref()
+                        && id == s.target
+                    {
+                        let dev = out.device();
+                        if s.last_token_only {
+                            let mut mat = vec![0.0f32; n * h];
+                            mat[(n - 1) * h..n * h].copy_from_slice(&s.delta);
+                            let d = Tensor::<Bk, 2>::from_data(TensorData::new(mat, [n, h]), &dev);
+                            out = out + d;
+                        } else {
+                            let d = Tensor::<Bk, 1>::from_data(
+                                TensorData::new(s.delta.clone(), [h]),
+                                &dev,
+                            )
+                            .reshape([1, h]);
+                            out = out + d;
+                        }
+                    }
+                    out
+                },
+            );
+            let mut pass_hiddens = Vec::with_capacity(num_passes);
+            for p in &passes {
+                let row = p
+                    .hidden
+                    .clone()
+                    .slice([n - 1..n, 0..h])
+                    .into_data()
+                    .convert::<f32>()
+                    .to_vec()
+                    .expect("f32");
+                pass_hiddens.push(row);
+            }
+            let last_pass = passes.into_iter().last().expect("at least one core pass");
+            let mut px = last_pass.hidden;
+            let mut pblocks = last_pass.blocks;
+            let mut post_st: Vec<_> = model
+                .post
+                .iter()
+                .map(|l| l.new_state(&model.dev, &fault, kv_fmt))
+                .collect();
+            for (i, layer) in model.post.iter().enumerate() {
+                px = layer.forward(px, &mut pblocks, &mut post_st[i]);
+            }
+            let tail_blocks: Vec<Tensor<Bk, 2>> = pblocks
+                .into_iter()
+                .map(|v| v.slice([n - 1..n, 0..h]))
+                .collect();
+            let tail_x = px.slice([n - 1..n, 0..h]);
+            let head = model
+                .head
+                .as_ref()
+                .expect("MiniModel opened with open_pass0_only cannot run probe_passes_and_steer");
+            let lg = head.forward(tail_blocks, tail_x);
+            let values = lg.into_data().convert::<f32>().to_vec().expect("f32");
+            if let Some(flag) = read_fault(&fault) {
+                panic!("router logit is non-finite, logit {}", flag - 1);
+            }
+            (
+                pass_hiddens,
+                Logits {
+                    rows: 1,
+                    vocab: head.vocab,
+                    values,
+                },
+            )
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+            Ok(res) => Ok(res),
+            Err(cause) => {
+                let why = panic_text(&*cause);
+                Err(anyhow!("probe_passes_and_steer failed: {why}"))
             }
         }
     }
