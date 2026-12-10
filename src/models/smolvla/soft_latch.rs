@@ -323,7 +323,7 @@ impl<B: Backend> SoftLatchCore<B> {
         let (latch_enc, latch_dec) = if cfg.k_lat > 0 {
             (
                 Some(init_linear(&mut rng, cfg.k_lat, cfg.d_model, true, std_d, dev)),
-                Some(init_linear(&mut rng, cfg.d_model, cfg.k_lat, false, 0.25, dev)),
+                Some(init_linear(&mut rng, cfg.d_model, cfg.k_lat, false, 0.05, dev)),
             )
         } else {
             (None, None)

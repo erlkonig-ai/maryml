@@ -762,10 +762,43 @@ fn query_loss_for_mode(
 }
 
 struct EvalCol {
+    acc_k6: f64,
     acc_fixed: f64,
     acc_h2: f64,
     wrong_h2: f64,
     ek_h2: f64,
+    rel_step_last: f64,
+    p_idk_scores: Vec<f32>,
+}
+
+fn compute_auroc(neg_scores: &[f32], pos_scores: &[f32]) -> f64 {
+    if neg_scores.is_empty() || pos_scores.is_empty() {
+        return 0.5;
+    }
+    let mut wins = 0.0f64;
+    for &p in pos_scores {
+        for &n in neg_scores {
+            if p > n {
+                wins += 1.0;
+            } else if (p - n).abs() <= 1e-12 {
+                wins += 0.5;
+            }
+        }
+    }
+    wins / ((neg_scores.len() * pos_scores.len()) as f64)
+}
+
+fn hold_at_fa(neg_scores: &[f32], pos_scores: &[f32], max_fa: f64) -> f64 {
+    if neg_scores.is_empty() || pos_scores.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = neg_scores.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let k = ((1.0 - max_fa) * (sorted.len() as f64)).ceil() as usize;
+    let idx = k.min(sorted.len().saturating_sub(1));
+    let thr = sorted[idx];
+    let held = pos_scores.iter().filter(|&&s| s > thr).count();
+    100.0 * (held as f64) / (pos_scores.len() as f64)
 }
 
 fn eval_split(
@@ -784,10 +817,15 @@ fn eval_split(
         .map(|(i, _)| i)
         .collect();
     let n = idxs.len();
+    let mut ok_k6 = 0usize;
     let mut ok_fix = 0usize;
     let mut ok_h2 = 0usize;
     let mut wr_h2 = 0usize;
     let mut k_sum = 0usize;
+    let mut rel_sum = 0.0f64;
+    let mut rel_n = 0usize;
+    let mut p_idk_scores = Vec::with_capacity(n);
+    let k6_idx = (6usize.min(max_k)) - 1;
 
     for chunk in idxs.chunks(16) {
         let bsz = chunk.len();
@@ -829,6 +867,17 @@ fn eval_split(
             .then(|| Tensor::<Inner, 2>::from_data(TensorData::new(pos, [bsz, t_max]), dev));
         let outs = core.forward_all_passes(xt, mt, pt.as_ref(), max_k);
 
+        if max_k >= 2 {
+            let h_prev = &outs[max_k - 2].hidden;
+            let h_last = &outs[max_k - 1].hidden;
+            let diff_n = (h_last.clone() - h_prev.clone()).powf_scalar(2.0).sum().into_scalar().sqrt() as f64;
+            let base_n = h_prev.clone().powf_scalar(2.0).sum().into_scalar().sqrt() as f64;
+            if base_n > 1e-8 {
+                rel_sum += diff_n / base_n;
+                rel_n += 1;
+            }
+        }
+
         let mut probs_per_sample: Vec<Vec<[f32; 3]>> = vec![Vec::with_capacity(max_k); bsz];
         for o in &outs {
             let p_all = softmax(o.query_logits.clone(), 2)
@@ -843,7 +892,19 @@ fn eval_split(
         }
         for (bi, &si) in chunk.iter().enumerate() {
             let truth = samples[si].truth;
+            let p6 = probs_per_sample[bi][k6_idx];
+            let pred_k6 = if p6[0] >= p6[1] && p6[0] >= p6[2] {
+                0
+            } else if p6[1] >= p6[0] && p6[1] >= p6[2] {
+                1
+            } else {
+                2
+            };
+            if pred_k6 == truth {
+                ok_k6 += 1;
+            }
             let last = probs_per_sample[bi][max_k - 1];
+            p_idk_scores.push(last[2]);
             let pred_fix = if last[0] >= last[1] && last[0] >= last[2] {
                 0
             } else if last[1] >= last[0] && last[1] >= last[2] {
@@ -869,10 +930,13 @@ fn eval_split(
     }
     let nf = n.max(1) as f64;
     EvalCol {
+        acc_k6: 100.0 * (ok_k6 as f64) / nf,
         acc_fixed: 100.0 * (ok_fix as f64) / nf,
         acc_h2: 100.0 * (ok_h2 as f64) / nf,
         wrong_h2: 100.0 * (wr_h2 as f64) / nf,
         ek_h2: (k_sum as f64) / nf,
+        rel_step_last: if rel_n > 0 { rel_sum / rel_n as f64 } else { 0.0 },
+        p_idk_scores,
     }
 }
 
@@ -946,23 +1010,23 @@ fn main() -> Result<()> {
     }
 
     let mut rng = Rng::new(0x50F7_1A7C_2026_1210);
-    let mut specs: Vec<PromptSpec> = Vec::with_capacity(2300);
+    let mut specs: Vec<PromptSpec> = Vec::with_capacity(2900);
 
-    // 1A. Fold-A Clean Determinate pool (`960` Domain-A prompts): trains Stage-1 SoftLatchCore.
-    for i in 0..160 {
+    // 1A. Fold-A Clean Determinate pool (`1,600` Domain-A prompts): trains Stage-1 SoftLatchCore.
+    for i in 0..240 {
         let t = i % 2 == 1;
         specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_1hop_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
     }
-    for i in 0..480 {
+    for i in 0..800 {
         let t = i % 2 == 1;
         let len = 2 + ((i / 2) % 4); // L = 2, 3, 4, 5 (inductive base case!)
         specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), y_train: usize::from(t), truth: usize::from(t) });
     }
-    for i in 0..160 {
+    for i in 0..280 {
         let t = i % 2 == 1;
         specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_cycle_tail_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
     }
-    for i in 0..160 {
+    for i in 0..280 {
         let is_and = (i % 4) < 2;
         let t = (i % 2) == 1;
         let use_conf = (i / 4) % 2 == 1;
@@ -1258,20 +1322,21 @@ fn main() -> Result<()> {
         .map(|(i, _)| i)
         .collect();
 
-    let arms: [(&str, usize, usize, usize); 3] = [
-        ("Arm 1: Flat K=1 (k_lat=0)", 0, 1, 1),
-        ("Arm 2: Residual Loop (k_lat=0, K=1..10)", 0, 4, 10),
-        ("Arm 3: Decoupled Soft-Latch (k_lat=16, K=1..10)", 16, 4, 10),
+    let arms: [(&str, usize, usize, usize); 4] = [
+        ("Arm 1: Flat K=1 (3L, k_lat=0)", 0, 1, 1),
+        ("Arm 2: Residual Loop (3L, k_lat=0, K=1..12)", 0, 5, 12),
+        ("Arm 3: Decoupled Soft-Latch (3L, k_lat=16, K=1..12)", 16, 5, 12),
+        ("Arm 4: Decoupled Soft-Latch (3L, k_lat=32, K=1..12)", 32, 5, 12),
     ];
 
     let bsz = 16usize;
     for (ai, &(name, k_lat, k_train_min, max_eval_k)) in arms.iter().enumerate() {
         let ta = Instant::now();
         let mut cfg = SoftLatchConfig::inkling2_mini_default();
-        cfg.n_layers = 2;
+        cfg.n_layers = 3;
         cfg.k_lat = k_lat;
         let mut core = SoftLatchCore::<B>::init(cfg, seed + (ai as u64) * 31, &dev).require_grad();
-        let mut opt = SoftLatchAdamW::<Inner>::new(2e-2);
+        let mut opt = SoftLatchAdamW::<Inner>::new(3e-2);
         let mut trng = Rng::new(seed.wrapping_add(0xA11CE_0000 + ai as u64));
 
         println!("\n============================================================================================");
@@ -1279,7 +1344,8 @@ fn main() -> Result<()> {
         println!("============================================================================================");
         std::io::stdout().flush().ok();
 
-        // Stage 1: Determinate Fold-A ONLY (`960` prompts; per-line peeling aux + Std-CE query; ZERO ambiguous/IDK!)
+        // Stage 1: Determinate Fold-A ONLY (`1,600` prompts; 25% feature dropout on frozen Mini taps;
+        //          per-line peeling aux + Std-CE query; ZERO ambiguous/IDK!)
         let mut ema_aux = 1.0f64;
         for step in 1..=s1_steps {
             let p = step as f32 / s1_steps as f32;
@@ -1292,8 +1358,18 @@ fn main() -> Result<()> {
             for _ in 0..bsz {
                 batch.push(train_det_a[trng.range(train_det_a.len())]);
             }
-            let (xt, mt, pt, t_max) = gather_batch(&feats_bf16, &samples, &batch, rope, &dev);
-            let k_run = if k_train_min == 1 { 1 } else { k_train_min + trng.range(3) }; // 4..6
+            let (mut xt, mt, pt, t_max) = gather_batch(&feats_bf16, &samples, &batch, rope, &dev);
+            // Channel-wise 25% inverted feature dropout on frozen Mini `[B, 1, 2304]` prevents `in_proj` memorization.
+            let mut dmask = vec![0.0f32; bsz * HIDDEN];
+            for v in &mut dmask {
+                if trng.range(4) != 0 {
+                    *v = 4.0 / 3.0;
+                }
+            }
+            let drop_t = Tensor::<B, 3>::from_data(TensorData::new(dmask, [bsz, 1, HIDDEN]), &dev);
+            xt = xt.mul(drop_t);
+
+            let k_run = if k_train_min == 1 { 1 } else { k_train_min + trng.range(4) }; // 5..8
             let outs = core.forward_all_passes(xt, mt, pt.as_ref(), k_run);
             let last = &outs[k_run - 1];
             let q_lg = gather_query_logits(last.query_logits.clone(), &samples, &batch, t_max, &dev);
@@ -1307,7 +1383,7 @@ fn main() -> Result<()> {
             let grads = loss.backward();
             opt.step(&mut core, &grads, lr, 1.0);
             ema_aux = if step == 1 { aux_v } else { 0.95 * ema_aux + 0.05 * aux_v };
-            if step == 400 || step == 1000 || step == s1_steps {
+            if step == 500 || step == 1000 || step == s1_steps {
                 let inner_c = strip_autodiff(&core);
                 let e_1h = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalId1Hop, rope, max_eval_k, &dev);
                 let e_ch = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalIdChain, rope, max_eval_k, &dev);
@@ -1315,19 +1391,19 @@ fn main() -> Result<()> {
                 let e_od = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalOodDeep, rope, max_eval_k, &dev);
                 let e_dm = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalOodDomCln, rope, max_eval_k, &dev);
                 println!(
-                    "  [S1] step {step:>4}/{s1_steps} | ema_aux={ema_aux:.4} | ID_1H={:.1}% ID_Ch={:.1}% ID_Rl={:.1}% OOD6..8={:.1}% OOD_DomCln={:.1}% ({:.1}s)",
-                    e_1h.acc_fixed, e_ch.acc_fixed, e_rl.acc_fixed, e_od.acc_fixed, e_dm.acc_fixed, ta.elapsed().as_secs_f64()
+                    "  [S1] step {step:>4}/{s1_steps} | ema_aux={ema_aux:.4} | K=6(Ch/O68/Dm): {:.1}/{:.1}/{:.1}% | K={max_eval_k}(1H/Ch/Rl/O68/Dm): {:.1}/{:.1}/{:.1}/{:.1}/{:.1}% | rel={:.4} ({:.1}s)",
+                    e_ch.acc_k6, e_od.acc_k6, e_dm.acc_k6,
+                    e_1h.acc_fixed, e_ch.acc_fixed, e_rl.acc_fixed, e_od.acc_fixed, e_dm.acc_fixed,
+                    e_od.rel_step_last, ta.elapsed().as_secs_f64()
                 );
                 std::io::stdout().flush().ok();
             }
         }
 
         // Stage 2: Strictly Out-of-Fold Frozen-Core Calibration (`387`-param `query_head` ONLY!)
-        //   1. Extract frozen Stage-1 `ln_f(h_last_tok)` across passes `1..k_cal` on all `640` unseen
-        //      `TrainDetB U TrainAmb` prompts (ZERO oracle `IDK`, ZERO clean/dirty flags!).
-        //   2. Calibrate ONLY `query_head` (`3 x 128 + 3 = 387` params) with `Calib-JP-IDK (a = 0.65)`:
-        //      cannot overfit random-label `TrainAmb` and preserves 100% of Stage-1 peeling!
-        let k_cal = if k_train_min == 1 { 1 } else { 6 };
+        //   Pure Bayes-proper `Calib-JP-IDK (alpha = 0.65)` from midpoint `b[2] = -0.5` (NO unanchored
+        //   `alpha = 1.0` burn-in -> zero top vanishing-gradient saddle, ZERO oracle `IDK`, ZERO clean/dirty flags!).
+        let k_cal = if k_train_min == 1 { 1 } else { 8 };
         let mut inner_c = strip_autodiff(&core);
         let d_mod = cfg.d_model;
         let n_cal = train_oof_cal.len();
@@ -1391,7 +1467,7 @@ fn main() -> Result<()> {
             }
         }
 
-        // Fit the 387-param `query_head` on frozen OOF `[n_cal, k_cal, d_mod]` (`100%` device-resident!)
+        // Fit the 387-param `query_head` on frozen OOF `[n_cal, k_cal, d_mod]` with pure Bayes-proper `alpha = 0.65`!
         let mut qw = Tensor::<B, 2>::from_inner(inner_c.query_head.weight.clone()).require_grad();
         let mut qb_vec = inner_c
             .query_head
@@ -1402,7 +1478,7 @@ fn main() -> Result<()> {
             .into_data()
             .to_vec::<f32>()
             .unwrap();
-        qb_vec[2] = -0.5; // midpoint simplex unlock
+        qb_vec[2] = -0.5;
         let mut qb = Tensor::<B, 1>::from_data(TensorData::new(qb_vec, [3]), &dev).require_grad();
         let cal_hn_t = Tensor::<B, 3>::from_data(TensorData::new(cal_hn, [n_cal, k_cal, d_mod]), &dev);
         let cal_y_t = Tensor::<B, 2>::from_data(TensorData::new(cal_y, [n_cal, 3]), &dev);
@@ -1413,18 +1489,18 @@ fn main() -> Result<()> {
         let (b1, b2, eps, wd_h) = (0.9f32, 0.999f32, 1e-8f32, 1e-2f32);
         for s2 in 1..=s2_steps {
             let p = s2 as f32 / s2_steps as f32;
-            let lr = 5.0e-3 * (0.10 + 0.90 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()));
-            let alpha = if s2 <= 150 { 1.0f32 } else { 0.65f32 };
+            let lr = 3.0e-3 * (0.10 + 0.90 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()));
             let kp = if k_cal == 1 {
                 0
             } else if s2 % 2 == 0 {
                 k_cal - 1
             } else {
-                trng.range(k_cal)
+                // Sample across passes 2..k_cal-1 (all trained/converging loop depths) for clean Halt-2!
+                2 + trng.range(k_cal - 2)
             };
             let h_k = cal_hn_t.clone().narrow(1, kp, 1).reshape([n_cal, d_mod]);
             let lg = h_k.matmul(qw.clone().transpose()) + qb.clone().unsqueeze();
-            let loss = calib_jp_idk_loss(lg, cal_y_t.clone(), alpha);
+            let loss = calib_jp_idk_loss(lg, cal_y_t.clone(), 0.65);
             let grads = loss.backward();
             let bc1 = 1.0 - b1.powi(s2 as i32);
             let bc2 = 1.0 - b2.powi(s2 as i32);
@@ -1450,7 +1526,18 @@ fn main() -> Result<()> {
             .iter()
             .map(|&(_, sp)| eval_split(&inner_c, &feats_bf16, &samples, sp, rope, max_eval_k, &dev))
             .collect();
+        let det_scores: Vec<f32> = cols[0..5].iter().flat_map(|c| c.p_idk_scores.iter().copied()).collect();
+        let amb_scores: Vec<f32> = cols[5..10].iter().flat_map(|c| c.p_idk_scores.iter().copied()).collect();
+        let auroc_all = compute_auroc(&det_scores, &amb_scores);
+        let h5_all = hold_at_fa(&det_scores, &amb_scores, 0.05);
+        println!("  [S2 OOF Calib-0.65] AUROC(AllDet vs AllAmb)={auroc_all:.4} | Hold@5%FA={h5_all:.1}% | rel_step(OOD68@{max_eval_k})={:.4}", cols[3].rel_step_last);
         println!("  Metric       | ID_1H | ID_Ch | ID_Rl | OOD68 | ODmCl || ID_Cf | ID_Ms | OD_Cy | ODmAm | OD_Pr");
+        print!("  Fixed K=6    |");
+        for (ci, c) in cols.iter().enumerate() {
+            if ci == 5 { print!(" |"); }
+            print!(" {:4.1}% |", c.acc_k6);
+        }
+        println!();
         print!("  Fixed K={:<2}   |", max_eval_k);
         for (ci, c) in cols.iter().enumerate() {
             if ci == 5 { print!(" |"); }
@@ -1477,18 +1564,23 @@ fn main() -> Result<()> {
         println!("\n  arm_elapsed={:.1}s", ta.elapsed().as_secs_f64());
         std::io::stdout().flush().ok();
 
-        if ai == 2 {
+        if ai == 2 || ai == 3 {
             if let Some(ref spath) = save_pile {
+                let p_out = if ai == 2 {
+                    spath.clone()
+                } else {
+                    spath.with_file_name("mini_cogcore_softlatch_k32_bf16.pile")
+                };
                 let tensors = inner_c.export_tensors("cog_latch");
                 let key = SigningKey::from_bytes(&[0x50u8; 32]);
                 let root_id = persist_bf16_tensors_to_pile(
                     &tensors,
-                    spath,
+                    &p_out,
                     &key,
                     "mini-cogcore-softlatch-bf16",
                     "mini-cogcore-softlatch-bf16",
                 )?;
-                println!("  SAVED_SOFTLATCH_PILE path={} tensors={} root={root_id:x}", spath.display(), tensors.len());
+                println!("  SAVED_SOFTLATCH_PILE path={} tensors={} root={root_id:x}", p_out.display(), tensors.len());
             }
         }
     }
