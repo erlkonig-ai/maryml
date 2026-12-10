@@ -1561,6 +1561,103 @@ fn main() -> Result<()> {
             if ci == 5 { print!(" |"); }
             print!(" {:5.2} |", c.ek_h2);
         }
+        println!("\n  [S2-A Head-Only OOF] elapsed={:.1}s", ta.elapsed().as_secs_f64());
+        std::io::stdout().flush().ok();
+
+        // Stage 2-B: Frozen-`in_proj` Recurrent Core Co-Adaptation (`450` steps, ZERO oracle `IDK`,
+        //   ZERO clean/dirty flags on open batches, `25%` clean anchor, `25%` feature dropout!).
+        //   Directly tests whether keeping `in_proj` (295K) frozen while letting the recurrent
+        //   `layers` + `Soft-Latch` + `query_head` co-adapt unlocks conflict/cycle/missing/rule
+        //   epistemic features without triggering fixed-target prompt memorization!
+        let mut core_b = core.clone();
+        core_b.set_query_head_bias(2, -0.5);
+        let mut opt_b = SoftLatchAdamW::<Inner>::new(3e-2);
+        let s2b_steps = 450usize;
+        let train_open_all: Vec<usize> = samples
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches!(s.split, Split::TrainDetB | Split::TrainAmb))
+            .map(|(i, _)| i)
+            .collect();
+        for s2b in 1..=s2b_steps {
+            let p = s2b as f32 / s2b_steps as f32;
+            let lr = 4.0e-4 * (0.10 + 0.90 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()));
+            let is_clean_anchor = s2b % 4 == 0;
+            let pool = if is_clean_anchor { &train_det_a } else { &train_open_all };
+            let mut batch = Vec::with_capacity(bsz);
+            for _ in 0..bsz {
+                batch.push(pool[trng.range(pool.len())]);
+            }
+            let (mut xt, mt, pt, t_max) = gather_batch(&feats_bf16, &samples, &batch, rope, &dev);
+            let mut dmask = vec![0.0f32; bsz * HIDDEN];
+            for v in &mut dmask {
+                if trng.range(4) != 0 {
+                    *v = 4.0 / 3.0;
+                }
+            }
+            xt = xt.mul(Tensor::<B, 3>::from_data(TensorData::new(dmask, [bsz, 1, HIDDEN]), &dev));
+
+            let k_run = if k_train_min == 1 { 1 } else { k_train_min + trng.range(4) }; // 5..8
+            let outs = core_b.forward_all_passes(xt, mt, pt.as_ref(), k_run);
+            let q_mode = if is_clean_anchor { 0usize } else { 2usize };
+            let q_alpha = if is_clean_anchor { 0.0f32 } else { 0.65f32 };
+            let q_last = gather_query_logits(outs[k_run - 1].query_logits.clone(), &samples, &batch, t_max, &dev);
+            let mut lq = query_loss_for_mode(q_last, &samples, &batch, q_mode, q_alpha, &dev);
+            if k_run > 1 && !is_clean_anchor {
+                let ka = trng.range(k_run - 1);
+                let q_early = gather_query_logits(outs[ka].query_logits.clone(), &samples, &batch, t_max, &dev);
+                let lq_early = query_loss_for_mode(q_early, &samples, &batch, 2, 0.65, &dev);
+                lq = (lq + lq_early).mul_scalar(0.5);
+            }
+            let loss = if let Some(la) = aux_ce_loss(outs[k_run - 1].aux_logits.clone(), &samples, &batch, t_max, &dev) {
+                lq + la.mul_scalar(1.5)
+            } else {
+                lq
+            };
+            let grads = loss.backward();
+            opt_b.step_with_freeze(&mut core_b, &grads, lr, 1.0, true);
+        }
+
+        let inner_b = strip_autodiff(&core_b);
+        let cols_b: Vec<EvalCol> = eval_splits
+            .iter()
+            .map(|&(_, sp)| eval_split(&inner_b, &feats_bf16, &samples, sp, rope, max_eval_k, &dev))
+            .collect();
+        let det_b: Vec<f32> = cols_b[0..5].iter().flat_map(|c| c.p_idk_scores.iter().copied()).collect();
+        let amb_b: Vec<f32> = cols_b[5..10].iter().flat_map(|c| c.p_idk_scores.iter().copied()).collect();
+        let auroc_b = compute_auroc(&det_b, &amb_b);
+        let h5_b = hold_at_fa(&det_b, &amb_b, 0.05);
+        println!("  [S2-B Frozen-in_proj Co-Adapt (450 steps)] AUROC(AllDet vs AllAmb)={auroc_b:.4} | Hold@5%FA={h5_b:.1}% | rel_step(OOD68@{max_eval_k})={:.4}", cols_b[3].rel_step_last);
+        println!("  Metric       | ID_1H | ID_Ch | ID_Rl | OOD68 | ODmCl || ID_Cf | ID_Ms | OD_Cy | ODmAm | OD_Pr");
+        print!("  Fixed K=6    |");
+        for (ci, c) in cols_b.iter().enumerate() {
+            if ci == 5 { print!(" |"); }
+            print!(" {:4.1}% |", c.acc_k6);
+        }
+        println!();
+        print!("  Fixed K={:<2}   |", max_eval_k);
+        for (ci, c) in cols_b.iter().enumerate() {
+            if ci == 5 { print!(" |"); }
+            print!(" {:4.1}% |", c.acc_fixed);
+        }
+        println!();
+        print!("  Halt-2       |");
+        for (ci, c) in cols_b.iter().enumerate() {
+            if ci == 5 { print!(" |"); }
+            print!(" {:4.1}% |", c.acc_h2);
+        }
+        println!();
+        print!("  Wrong(Halt2) |");
+        for (ci, c) in cols_b.iter().enumerate() {
+            if ci == 5 { print!(" |"); }
+            print!(" {:4.1}% |", c.wrong_h2);
+        }
+        println!();
+        print!("  E[k] (Halt2) |");
+        for (ci, c) in cols_b.iter().enumerate() {
+            if ci == 5 { print!(" |"); }
+            print!(" {:5.2} |", c.ek_h2);
+        }
         println!("\n  arm_elapsed={:.1}s", ta.elapsed().as_secs_f64());
         std::io::stdout().flush().ok();
 
@@ -1571,7 +1668,7 @@ fn main() -> Result<()> {
                 } else {
                     spath.with_file_name("mini_cogcore_softlatch_k32_bf16.pile")
                 };
-                let tensors = inner_c.export_tensors("cog_latch");
+                let tensors = inner_b.export_tensors("cog_latch");
                 let key = SigningKey::from_bytes(&[0x50u8; 32]);
                 let root_id = persist_bf16_tensors_to_pile(
                     &tensors,

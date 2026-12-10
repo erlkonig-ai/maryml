@@ -620,6 +620,17 @@ impl<B: Backend> SoftLatchAdamW<B> {
         lr: f32,
         clip_norm: f32,
     ) {
+        self.step_with_freeze(core, grads, lr, clip_norm, false);
+    }
+
+    pub fn step_with_freeze(
+        &mut self,
+        core: &mut SoftLatchCore<Autodiff<B>>,
+        grads: &burn::backend::autodiff::grads::Gradients,
+        lr: f32,
+        clip_norm: f32,
+        freeze_in_proj: bool,
+    ) {
         self.step += 1;
         // Compute global L2 norm 100% on device (single scalar sync instead of ~40 per step).
         let dev = core.in_norm.weight.device();
@@ -701,8 +712,10 @@ impl<B: Backend> SoftLatchAdamW<B> {
             }
         };
 
-        upd_1d(self, "in_norm", &mut core.in_norm.weight, false);
-        upd_lin(self, "in_proj", &mut core.in_proj);
+        if !freeze_in_proj {
+            upd_1d(self, "in_norm", &mut core.in_norm.weight, false);
+            upd_lin(self, "in_proj", &mut core.in_proj);
+        }
         for (i, l) in core.layers.iter_mut().enumerate() {
             upd_1d(self, &format!("l{i}.ln1"), &mut l.ln1.weight, false);
             upd_lin(self, &format!("l{i}.q"), &mut l.q_proj);
