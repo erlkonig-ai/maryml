@@ -1564,26 +1564,22 @@ fn main() -> Result<()> {
         println!("\n  [S2-A Head-Only OOF] elapsed={:.1}s", ta.elapsed().as_secs_f64());
         std::io::stdout().flush().ok();
 
-        // Stage 2-B: Frozen-`in_proj` Recurrent Core Co-Adaptation (`450` steps, ZERO oracle `IDK`,
-        //   ZERO clean/dirty flags on open batches, `25%` clean anchor, `25%` feature dropout!).
-        //   Directly tests whether keeping `in_proj` (295K) frozen while letting the recurrent
-        //   `layers` + `Soft-Latch` + `query_head` co-adapt unlocks conflict/cycle/missing/rule
-        //   epistemic features without triggering fixed-target prompt memorization!
+        // Stage 2-B: Frozen-`in_proj` Recurrent Core Co-Adaptation (`450` steps on Fold B1 = even indices
+        //   of `train_oof_cal`, ZERO oracle `IDK`, ZERO clean/dirty flags on open batches, `25%` clean anchor,
+        //   `25%` feature dropout!), followed by Stage 2-C: strictly OOF Fold-B2 (`odd` indices) `387`-param
+        //   pure `Calib-JP-IDK (alpha=0.65)` `query_head` calibration (ZERO `Std-CE` anchors -> exact Bayes
+        //   argmax threshold on the `S2-B` epistemic features!).
         let mut core_b = core.clone();
         core_b.set_query_head_bias(2, -0.5);
         let mut opt_b = SoftLatchAdamW::<Inner>::new(3e-2);
         let s2b_steps = 450usize;
-        let train_open_all: Vec<usize> = samples
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| matches!(s.split, Split::TrainDetB | Split::TrainAmb))
-            .map(|(i, _)| i)
-            .collect();
+        let train_b1: Vec<usize> = train_oof_cal.iter().step_by(2).copied().collect();
+        let train_b2: Vec<usize> = train_oof_cal.iter().skip(1).step_by(2).copied().collect();
         for s2b in 1..=s2b_steps {
             let p = s2b as f32 / s2b_steps as f32;
             let lr = 4.0e-4 * (0.10 + 0.90 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()));
             let is_clean_anchor = s2b % 4 == 0;
-            let pool = if is_clean_anchor { &train_det_a } else { &train_open_all };
+            let pool = if is_clean_anchor { &train_det_a } else { &train_b1 };
             let mut batch = Vec::with_capacity(bsz);
             for _ in 0..bsz {
                 batch.push(pool[trng.range(pool.len())]);
@@ -1618,7 +1614,7 @@ fn main() -> Result<()> {
             opt_b.step_with_freeze(&mut core_b, &grads, lr, 1.0, true);
         }
 
-        let inner_b = strip_autodiff(&core_b);
+        let mut inner_b = strip_autodiff(&core_b);
         let cols_b: Vec<EvalCol> = eval_splits
             .iter()
             .map(|&(_, sp)| eval_split(&inner_b, &feats_bf16, &samples, sp, rope, max_eval_k, &dev))
@@ -1627,34 +1623,134 @@ fn main() -> Result<()> {
         let amb_b: Vec<f32> = cols_b[5..10].iter().flat_map(|c| c.p_idk_scores.iter().copied()).collect();
         let auroc_b = compute_auroc(&det_b, &amb_b);
         let h5_b = hold_at_fa(&det_b, &amb_b, 0.05);
-        println!("  [S2-B Frozen-in_proj Co-Adapt (450 steps)] AUROC(AllDet vs AllAmb)={auroc_b:.4} | Hold@5%FA={h5_b:.1}% | rel_step(OOD68@{max_eval_k})={:.4}", cols_b[3].rel_step_last);
+        println!("  [S2-B Frozen-in_proj Co-Adapt (450 steps, Fold B1)] AUROC={auroc_b:.4} | Hold@5%FA={h5_b:.1}% | rel_step(OOD68@{max_eval_k})={:.4}", cols_b[3].rel_step_last);
+
+        // Stage 2-C: Strictly OOF Fold-B2 (`320` unseen prompts) `387`-param pure `Calib-JP-IDK (a=0.65)` head calibration!
+        let n_b2 = train_b2.len();
+        let mut b2_hn = vec![0.0f32; n_b2 * k_cal * d_mod];
+        let mut b2_y = vec![0.0f32; n_b2 * 3];
+        for (ci_base, chunk) in train_b2.chunks(16).enumerate() {
+            let bsz_c = chunk.len();
+            let t_max = chunk.iter().map(|&si| samples[si].lp).max().unwrap_or(1).div_ceil(16) * 16;
+            let t_max = t_max.min(LP_MAX);
+            let mut x = vec![0.0f32; bsz_c * t_max * HIDDEN];
+            let mut mask = vec![0.0f32; bsz_c * t_max];
+            let mut pos = if rope != RopeKind::None { vec![0.0f32; bsz_c * t_max] } else { Vec::new() };
+            for (bi, &si) in chunk.iter().enumerate() {
+                let s = &samples[si];
+                let lp = s.lp.min(t_max);
+                let src_base = si * LP_MAX * HIDDEN;
+                let dst_base = bi * t_max * HIDDEN;
+                for j in 0..lp * HIDDEN {
+                    x[dst_base + j] = bf16::from_bits(feats_bf16[src_base + j]).to_f32();
+                }
+                for t in 0..lp {
+                    mask[bi * t_max + t] = 1.0;
+                    match rope {
+                        RopeKind::FactScoped => pos[bi * t_max + t] = s.fact_pos[t],
+                        RopeKind::Standard1D => pos[bi * t_max + t] = t as f32,
+                        RopeKind::None => {}
+                    }
+                }
+                let ci = ci_base * 16 + bi;
+                b2_y[ci * 3 + s.y_train] = 1.0;
+            }
+            let xt = Tensor::<Inner, 3>::from_data(TensorData::new(x, [bsz_c, t_max, HIDDEN]), &dev);
+            let mt = Tensor::<Inner, 2>::from_data(TensorData::new(mask, [bsz_c, t_max]), &dev);
+            let pt = (rope != RopeKind::None)
+                .then(|| Tensor::<Inner, 2>::from_data(TensorData::new(pos, [bsz_c, t_max]), &dev));
+            let outs = inner_b.forward_all_passes(xt, mt, pt.as_ref(), k_cal);
+            for (kp, o) in outs.iter().enumerate() {
+                let hn_all = inner_b.ln_f.forward(o.hidden.clone()).into_data().to_vec::<f32>().unwrap();
+                for (bi, &si) in chunk.iter().enumerate() {
+                    let ci = ci_base * 16 + bi;
+                    let lp = samples[si].lp.min(t_max);
+                    let src = (bi * t_max + (lp - 1)) * d_mod;
+                    let dst = (ci * k_cal + kp) * d_mod;
+                    b2_hn[dst..dst + d_mod].copy_from_slice(&hn_all[src..src + d_mod]);
+                }
+            }
+        }
+        let mut qw_c = Tensor::<B, 2>::from_inner(inner_b.query_head.weight.clone()).require_grad();
+        let mut qb_c_vec = inner_b.query_head.bias.as_ref().unwrap().clone().into_data().to_vec::<f32>().unwrap();
+        qb_c_vec[2] = -0.5;
+        let mut qb_c = Tensor::<B, 1>::from_data(TensorData::new(qb_c_vec, [3]), &dev).require_grad();
+        let b2_hn_t = Tensor::<B, 3>::from_data(TensorData::new(b2_hn, [n_b2, k_cal, d_mod]), &dev);
+        let b2_y_t = Tensor::<B, 2>::from_data(TensorData::new(b2_y, [n_b2, 3]), &dev);
+        let mut mw_c = Tensor::<Inner, 2>::zeros([3, d_mod], &dev);
+        let mut vw_c = Tensor::<Inner, 2>::zeros([3, d_mod], &dev);
+        let mut mb_c = Tensor::<Inner, 1>::zeros([3], &dev);
+        let mut vb_c = Tensor::<Inner, 1>::zeros([3], &dev);
+        for s2c in 1..=800 {
+            let p = s2c as f32 / 800.0;
+            let lr = 3.0e-3 * (0.10 + 0.90 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()));
+            let kp = if k_cal == 1 {
+                0
+            } else if s2c % 2 == 0 {
+                k_cal - 1
+            } else {
+                2 + trng.range(k_cal - 2)
+            };
+            let h_k = b2_hn_t.clone().narrow(1, kp, 1).reshape([n_b2, d_mod]);
+            let lg = h_k.matmul(qw_c.clone().transpose()) + qb_c.clone().unsqueeze();
+            let loss = calib_jp_idk_loss(lg, b2_y_t.clone(), 0.65);
+            let grads = loss.backward();
+            let bc1 = 1.0 - b1.powi(s2c as i32);
+            let bc2 = 1.0 - b2.powi(s2c as i32);
+            if let Some(gw) = qw_c.grad(&grads) {
+                mw_c = mw_c.mul_scalar(b1) + gw.clone().mul_scalar(1.0 - b1);
+                vw_c = vw_c.mul_scalar(b2) + gw.clone().mul(gw).mul_scalar(1.0 - b2);
+                let upd = (mw_c.clone().div_scalar(bc1)) / (vw_c.clone().div_scalar(bc2).sqrt() + eps);
+                let nw = qw_c.clone().inner().mul_scalar(1.0 - lr * wd_h) - upd.mul_scalar(lr);
+                qw_c = Tensor::<B, 2>::from_inner(nw).require_grad();
+            }
+            if let Some(gb) = qb_c.grad(&grads) {
+                mb_c = mb_c.mul_scalar(b1) + gb.clone().mul_scalar(1.0 - b1);
+                vb_c = vb_c.mul_scalar(b2) + gb.clone().mul(gb).mul_scalar(1.0 - b2);
+                let upd = (mb_c.clone().div_scalar(bc1)) / (vb_c.clone().div_scalar(bc2).sqrt() + eps);
+                let nb = qb_c.clone().inner() - upd.mul_scalar(lr);
+                qb_c = Tensor::<B, 1>::from_inner(nb).require_grad();
+            }
+        }
+        inner_b.query_head.weight = qw_c.inner();
+        inner_b.query_head.bias = Some(qb_c.inner());
+
+        let cols_c: Vec<EvalCol> = eval_splits
+            .iter()
+            .map(|&(_, sp)| eval_split(&inner_b, &feats_bf16, &samples, sp, rope, max_eval_k, &dev))
+            .collect();
+        let det_c: Vec<f32> = cols_c[0..5].iter().flat_map(|c| c.p_idk_scores.iter().copied()).collect();
+        let amb_c: Vec<f32> = cols_c[5..10].iter().flat_map(|c| c.p_idk_scores.iter().copied()).collect();
+        let auroc_c = compute_auroc(&det_c, &amb_c);
+        let h5_c = hold_at_fa(&det_c, &amb_c, 0.05);
+        println!("  [S2-C Post-CoAdapt OOF Fold-B2 Head Calib-0.65] AUROC={auroc_c:.4} | Hold@5%FA={h5_c:.1}% | rel_step(OOD68@{max_eval_k})={:.4}", cols_c[3].rel_step_last);
         println!("  Metric       | ID_1H | ID_Ch | ID_Rl | OOD68 | ODmCl || ID_Cf | ID_Ms | OD_Cy | ODmAm | OD_Pr");
         print!("  Fixed K=6    |");
-        for (ci, c) in cols_b.iter().enumerate() {
+        for (ci, c) in cols_c.iter().enumerate() {
             if ci == 5 { print!(" |"); }
             print!(" {:4.1}% |", c.acc_k6);
         }
         println!();
         print!("  Fixed K={:<2}   |", max_eval_k);
-        for (ci, c) in cols_b.iter().enumerate() {
+        for (ci, c) in cols_c.iter().enumerate() {
             if ci == 5 { print!(" |"); }
             print!(" {:4.1}% |", c.acc_fixed);
         }
         println!();
         print!("  Halt-2       |");
-        for (ci, c) in cols_b.iter().enumerate() {
+        for (ci, c) in cols_c.iter().enumerate() {
             if ci == 5 { print!(" |"); }
             print!(" {:4.1}% |", c.acc_h2);
         }
         println!();
         print!("  Wrong(Halt2) |");
-        for (ci, c) in cols_b.iter().enumerate() {
+        for (ci, c) in cols_c.iter().enumerate() {
             if ci == 5 { print!(" |"); }
             print!(" {:4.1}% |", c.wrong_h2);
         }
         println!();
         print!("  E[k] (Halt2) |");
-        for (ci, c) in cols_b.iter().enumerate() {
+        for (ci, c) in cols_c.iter().enumerate() {
             if ci == 5 { print!(" |"); }
             print!(" {:5.2} |", c.ek_h2);
         }
