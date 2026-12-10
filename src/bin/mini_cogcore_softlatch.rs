@@ -1625,11 +1625,14 @@ fn main() -> Result<()> {
         let h5_b = hold_at_fa(&det_b, &amb_b, 0.05);
         println!("  [S2-B Frozen-in_proj Co-Adapt (450 steps, Fold B1)] AUROC={auroc_b:.4} | Hold@5%FA={h5_b:.1}% | rel_step(OOD68@{max_eval_k})={:.4}", cols_b[3].rel_step_last);
 
-        // Stage 2-C: Strictly OOF Fold-B2 (`320` unseen prompts) `387`-param pure `Calib-JP-IDK (a=0.65)` head calibration!
+        // Stage 2-C: 1-Parameter Scalar `b[IDK]` Bayes-Threshold Calibration on strictly unseen OOF
+        //   Fold B2 (`320` prompts = 160 Det + 160 Amb, ZERO oracle `IDK`, ZERO clean/dirty flags).
+        //   Shifting ONLY the single scalar `qb[2] += delta` is strictly monotone in `p_idk`:
+        //   preserves 100.0% of S2-B's AUROC & Hold@5%FA with ZERO overfitting (`1` DOF vs `320` prompts)!
         let n_b2 = train_b2.len();
-        let mut b2_hn = vec![0.0f32; n_b2 * k_cal * d_mod];
-        let mut b2_y = vec![0.0f32; n_b2 * 3];
-        for (ci_base, chunk) in train_b2.chunks(16).enumerate() {
+        let mut b2_logits: Vec<[f32; 3]> = Vec::with_capacity(n_b2);
+        let mut b2_y_idx: Vec<usize> = Vec::with_capacity(n_b2);
+        for chunk in train_b2.chunks(16) {
             let bsz_c = chunk.len();
             let t_max = chunk.iter().map(|&si| samples[si].lp).max().unwrap_or(1).div_ceil(16) * 16;
             let t_max = t_max.min(LP_MAX);
@@ -1652,68 +1655,55 @@ fn main() -> Result<()> {
                         RopeKind::None => {}
                     }
                 }
-                let ci = ci_base * 16 + bi;
-                b2_y[ci * 3 + s.y_train] = 1.0;
             }
             let xt = Tensor::<Inner, 3>::from_data(TensorData::new(x, [bsz_c, t_max, HIDDEN]), &dev);
             let mt = Tensor::<Inner, 2>::from_data(TensorData::new(mask, [bsz_c, t_max]), &dev);
             let pt = (rope != RopeKind::None)
                 .then(|| Tensor::<Inner, 2>::from_data(TensorData::new(pos, [bsz_c, t_max]), &dev));
             let outs = inner_b.forward_all_passes(xt, mt, pt.as_ref(), k_cal);
-            for (kp, o) in outs.iter().enumerate() {
-                let hn_all = inner_b.ln_f.forward(o.hidden.clone()).into_data().to_vec::<f32>().unwrap();
-                for (bi, &si) in chunk.iter().enumerate() {
-                    let ci = ci_base * 16 + bi;
-                    let lp = samples[si].lp.min(t_max);
-                    let src = (bi * t_max + (lp - 1)) * d_mod;
-                    let dst = (ci * k_cal + kp) * d_mod;
-                    b2_hn[dst..dst + d_mod].copy_from_slice(&hn_all[src..src + d_mod]);
-                }
+            let q_all = outs[k_cal - 1].query_logits.clone().into_data().to_vec::<f32>().unwrap();
+            for (bi, &si) in chunk.iter().enumerate() {
+                let lp = samples[si].lp.min(t_max);
+                let off = (bi * t_max + (lp - 1)) * 3;
+                b2_logits.push([q_all[off], q_all[off + 1], q_all[off + 2]]);
+                b2_y_idx.push(samples[si].y_train);
             }
         }
-        let mut qw_c = Tensor::<B, 2>::from_inner(inner_b.query_head.weight.clone()).require_grad();
-        let mut qb_c_vec = inner_b.query_head.bias.as_ref().unwrap().clone().into_data().to_vec::<f32>().unwrap();
-        qb_c_vec[2] = -0.5;
-        let mut qb_c = Tensor::<B, 1>::from_data(TensorData::new(qb_c_vec, [3]), &dev).require_grad();
-        let b2_hn_t = Tensor::<B, 3>::from_data(TensorData::new(b2_hn, [n_b2, k_cal, d_mod]), &dev);
-        let b2_y_t = Tensor::<B, 2>::from_data(TensorData::new(b2_y, [n_b2, 3]), &dev);
-        let mut mw_c = Tensor::<Inner, 2>::zeros([3, d_mod], &dev);
-        let mut vw_c = Tensor::<Inner, 2>::zeros([3, d_mod], &dev);
-        let mut mb_c = Tensor::<Inner, 1>::zeros([3], &dev);
-        let mut vb_c = Tensor::<Inner, 1>::zeros([3], &dev);
-        for s2c in 1..=800 {
-            let p = s2c as f32 / 800.0;
-            let lr = 3.0e-3 * (0.10 + 0.90 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()));
-            let kp = if k_cal == 1 {
-                0
-            } else if s2c % 2 == 0 {
-                k_cal - 1
-            } else {
-                2 + trng.range(k_cal - 2)
-            };
-            let h_k = b2_hn_t.clone().narrow(1, kp, 1).reshape([n_b2, d_mod]);
-            let lg = h_k.matmul(qw_c.clone().transpose()) + qb_c.clone().unsqueeze();
-            let loss = calib_jp_idk_loss(lg, b2_y_t.clone(), 0.65);
-            let grads = loss.backward();
-            let bc1 = 1.0 - b1.powi(s2c as i32);
-            let bc2 = 1.0 - b2.powi(s2c as i32);
-            if let Some(gw) = qw_c.grad(&grads) {
-                mw_c = mw_c.mul_scalar(b1) + gw.clone().mul_scalar(1.0 - b1);
-                vw_c = vw_c.mul_scalar(b2) + gw.clone().mul(gw).mul_scalar(1.0 - b2);
-                let upd = (mw_c.clone().div_scalar(bc1)) / (vw_c.clone().div_scalar(bc2).sqrt() + eps);
-                let nw = qw_c.clone().inner().mul_scalar(1.0 - lr * wd_h) - upd.mul_scalar(lr);
-                qw_c = Tensor::<B, 2>::from_inner(nw).require_grad();
+        // Exact 1D global minimization of `Calib-JP-IDK (alpha = 0.65)` over `delta in [-4.0, +8.0]` (step 0.05).
+        let mut best_delta = 0.0f32;
+        let mut best_loss = f64::INFINITY;
+        for step_d in -80..=160 {
+            let delta = step_d as f32 * 0.05;
+            let mut lsum = 0.0f64;
+            for (lg, &yi) in b2_logits.iter().zip(&b2_y_idx) {
+                let z0 = lg[0] as f64;
+                let z1 = lg[1] as f64;
+                let z2 = (lg[2] + delta) as f64;
+                let zm = z0.max(z1).max(z2);
+                let e0 = (z0 - zm).exp();
+                let e1 = (z1 - zm).exp();
+                let e2 = (z2 - zm).exp();
+                let es = e0 + e1 + e2;
+                let py = if yi == 0 { e0 / es } else { e1 / es };
+                let pidk = e2 / es;
+                lsum -= (py + 0.65 * pidk + 1e-12).ln();
             }
-            if let Some(gb) = qb_c.grad(&grads) {
-                mb_c = mb_c.mul_scalar(b1) + gb.clone().mul_scalar(1.0 - b1);
-                vb_c = vb_c.mul_scalar(b2) + gb.clone().mul(gb).mul_scalar(1.0 - b2);
-                let upd = (mb_c.clone().div_scalar(bc1)) / (vb_c.clone().div_scalar(bc2).sqrt() + eps);
-                let nb = qb_c.clone().inner() - upd.mul_scalar(lr);
-                qb_c = Tensor::<B, 1>::from_inner(nb).require_grad();
+            if lsum < best_loss {
+                best_loss = lsum;
+                best_delta = delta;
             }
         }
-        inner_b.query_head.weight = qw_c.inner();
-        inner_b.query_head.bias = Some(qb_c.inner());
+        let mut qb_c_vec = inner_b
+            .query_head
+            .bias
+            .as_ref()
+            .unwrap()
+            .clone()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        qb_c_vec[2] += best_delta;
+        inner_b.query_head.bias = Some(Tensor::<Inner, 1>::from_data(TensorData::new(qb_c_vec, [3]), &dev));
 
         let cols_c: Vec<EvalCol> = eval_splits
             .iter()
@@ -1723,7 +1713,7 @@ fn main() -> Result<()> {
         let amb_c: Vec<f32> = cols_c[5..10].iter().flat_map(|c| c.p_idk_scores.iter().copied()).collect();
         let auroc_c = compute_auroc(&det_c, &amb_c);
         let h5_c = hold_at_fa(&det_c, &amb_c, 0.05);
-        println!("  [S2-C Post-CoAdapt OOF Fold-B2 Head Calib-0.65] AUROC={auroc_c:.4} | Hold@5%FA={h5_c:.1}% | rel_step(OOD68@{max_eval_k})={:.4}", cols_c[3].rel_step_last);
+        println!("  [S2-C Post-CoAdapt 1-Param b[IDK] Calib (delta={best_delta:+.2}, Fold B2)] AUROC={auroc_c:.4} | Hold@5%FA={h5_c:.1}% | rel_step(OOD68@{max_eval_k})={:.4}", cols_c[3].rel_step_last);
         println!("  Metric       | ID_1H | ID_Ch | ID_Rl | OOD68 | ODmCl || ID_Cf | ID_Ms | OD_Cy | ODmAm | OD_Pr");
         print!("  Fixed K=6    |");
         for (ci, c) in cols_c.iter().enumerate() {
