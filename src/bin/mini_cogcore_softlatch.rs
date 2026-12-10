@@ -138,6 +138,34 @@ const DOM_TRAIN_MULTI: [Domain; 3] = [
     },
 ];
 
+const DOM_TRAIN_WIDE: [Domain; 18] = [
+    DOM_BILLING,
+    Domain { prefix: "KEY", group_prefix: "GATE", pos: "GRANTED", neg: "REVOKED", q_single: "is currently GRANTED", rule_and: "opens only if BOTH", rule_or: "opens if EITHER", q_rule: "open" },
+    Domain { prefix: "PKG", group_prefix: "SVC", pos: "VERIFIED", neg: "REJECTED", q_single: "is currently VERIFIED", rule_and: "starts only if BOTH", rule_or: "starts if EITHER", q_rule: "start" },
+    Domain { prefix: "PRT", group_prefix: "BUS", pos: "OPEN", neg: "CLOSED", q_single: "is currently OPEN", rule_and: "routes only if BOTH", rule_or: "routes if EITHER", q_rule: "route" },
+    Domain { prefix: "JOB", group_prefix: "PIP", pos: "ACTIVE", neg: "INACTIVE", q_single: "is currently ACTIVE", rule_and: "runs only if BOTH", rule_or: "runs if EITHER", q_rule: "run" },
+    Domain { prefix: "SRV", group_prefix: "CLU", pos: "ONLINE", neg: "OFFLINE", q_single: "is currently ONLINE", rule_and: "serves only if BOTH", rule_or: "serves if EITHER", q_rule: "serve" },
+    Domain { prefix: "MTR", group_prefix: "ARM", pos: "ENABLED", neg: "DISABLED", q_single: "is currently ENABLED", rule_and: "moves only if BOTH", rule_or: "moves if EITHER", q_rule: "move" },
+    Domain { prefix: "CRT", group_prefix: "TLS", pos: "VALID", neg: "EXPIRED", q_single: "is currently VALID", rule_and: "handshakes only if BOTH", rule_or: "handshakes if EITHER", q_rule: "handshake" },
+    Domain { prefix: "REQ", group_prefix: "CHG", pos: "APPROVED", neg: "DENIED", q_single: "is currently APPROVED", rule_and: "merges only if BOTH", rule_or: "merges if EITHER", q_rule: "merge" },
+    Domain { prefix: "VOL", group_prefix: "FS", pos: "MOUNTED", neg: "UNMOUNTED", q_single: "is currently MOUNTED", rule_and: "writes only if BOTH", rule_or: "writes if EITHER", q_rule: "write" },
+    Domain { prefix: "SEN", group_prefix: "ALM", pos: "ARMED", neg: "DISARMED", q_single: "is currently ARMED", rule_and: "triggers only if BOTH", rule_or: "triggers if EITHER", q_rule: "trigger" },
+    Domain { prefix: "REP", group_prefix: "SYN", pos: "SYNCED", neg: "STALE", q_single: "is currently SYNCED", rule_and: "commits only if BOTH", rule_or: "commits if EITHER", q_rule: "commit" },
+    Domain { prefix: "WKT", group_prefix: "BLD", pos: "CLEAN", neg: "DIRTY", q_single: "is currently CLEAN", rule_and: "publishes only if BOTH", rule_or: "publishes if EITHER", q_rule: "publish" },
+    Domain { prefix: "WRK", group_prefix: "QUE", pos: "READY", neg: "BUSY", q_single: "is currently READY", rule_and: "accepts only if BOTH", rule_or: "accepts if EITHER", q_rule: "accept" },
+    Domain { prefix: "LNK", group_prefix: "NET", pos: "LINKED", neg: "BROKEN", q_single: "is currently LINKED", rule_and: "forwards only if BOTH", rule_or: "forwards if EITHER", q_rule: "forward" },
+    Domain { prefix: "ZNE", group_prefix: "LAB", pos: "SAFE", neg: "UNSAFE", q_single: "is currently SAFE", rule_and: "unlocks only if BOTH", rule_or: "unlocks if EITHER", q_rule: "unlock" },
+    Domain { prefix: "ACC", group_prefix: "TRN", pos: "FUNDED", neg: "FROZEN", q_single: "is currently FUNDED", rule_and: "settles only if BOTH", rule_or: "settles if EITHER", q_rule: "settle" },
+    Domain { prefix: "DOC", group_prefix: "CTR", pos: "SIGNED", neg: "UNSIGNED", q_single: "is currently SIGNED", rule_and: "executes only if BOTH", rule_or: "executes if EITHER", q_rule: "execute" },
+];
+
+const DOM_OOD_WIDE: [Domain; 4] = [
+    Domain { prefix: "MOD", group_prefix: "REL", pos: "PASSED", neg: "FAILED", q_single: "currently PASSED", rule_and: "deploys only if BOTH", rule_or: "deploys if EITHER", q_rule: "deploy" },
+    Domain { prefix: "VLV", group_prefix: "ACT", pos: "SEALED", neg: "VENTED", q_single: "is currently SEALED", rule_and: "locks only if BOTH", rule_or: "locks if EITHER", q_rule: "lock" },
+    Domain { prefix: "BAT", group_prefix: "PWR", pos: "CHARGED", neg: "DRAINED", q_single: "is currently CHARGED", rule_and: "boots only if BOTH", rule_or: "boots if EITHER", q_rule: "boot" },
+    Domain { prefix: "NOD", group_prefix: "POL", pos: "TRUSTED", neg: "BLOCKED", q_single: "is currently TRUSTED", rule_and: "admits only if BOTH", rule_or: "admits if EITHER", q_rule: "admit" },
+];
+
 const DOM_OOD: [Domain; 2] = [
     Domain {
         prefix: "MOD",
@@ -607,6 +635,8 @@ struct Sample {
     fact_pos: Vec<f32>,
     /// `(token_idx, peel_label)` supervision targets on clean determinate prompts.
     aux_targets: Vec<(usize, i32)>,
+    /// All `(token_idx, byte_start, byte_end)` lines for `--peel-verify` graph compression -> Mini `lm_head`.
+    all_lines: Vec<(usize, usize, usize)>,
 }
 
 fn map_fact_positions_and_aux(
@@ -1029,18 +1059,28 @@ fn main() -> Result<()> {
         vec![arg(&args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(17063)]
     };
     let tap_pass: usize = arg(&args, "--tap-pass").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let wide_domains = args.iter().any(|s| s == "--wide-domains");
     let multi_domain = args.iter().any(|s| s == "--multi-domain");
+    let peel_verify = args.iter().any(|s| s == "--peel-verify");
     let max_train_len: usize = arg(&args, "--max-train-len").and_then(|s| s.parse().ok()).unwrap_or(5);
     let save_pile = arg(&args, "--save-pile").map(PathBuf::from);
     let dev = CudaDevice::default();
 
-    let train_doms: &[Domain] = if multi_domain { &DOM_TRAIN_MULTI } else { std::slice::from_ref(&DOM_BILLING) };
-    let chain_span = (max_train_len.saturating_sub(1)).max(1); // e.g. max=5 -> L=2..5 (4); max=6 -> L=2..6 (5)
-    let ood_min_len = max_train_len + 1; // 6 -> L=6..8; 7 -> L=7..10
+    let train_doms: &[Domain] = if wide_domains {
+        &DOM_TRAIN_WIDE
+    } else if multi_domain {
+        &DOM_TRAIN_MULTI
+    } else {
+        std::slice::from_ref(&DOM_BILLING)
+    };
+    let ood_doms: &[Domain] = if wide_domains { &DOM_OOD_WIDE } else { &DOM_OOD };
+    let chain_span = (max_train_len.saturating_sub(1)).max(1);
+    let ood_min_len = max_train_len + 1;
     let ood_span = if max_train_len >= 6 { 4 } else { 3 };
     println!(
-        "  config: multi_domain={multi_domain} ({} train domains) | train_L=2..{max_train_len} | OOD_L={ood_min_len}..{}",
+        "  config: train_domains={} | ood_domains={} | train_L=2..{max_train_len} | OOD_L={ood_min_len}..{} | peel_verify={peel_verify}",
         train_doms.len(),
+        ood_doms.len(),
         ood_min_len + ood_span - 1
     );
 
@@ -1072,11 +1112,10 @@ fn main() -> Result<()> {
         specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_cycle_tail_balanced(&mut rng, d, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..280 {
-        let d = &train_doms[i % train_doms.len()];
-        let k = i / train_doms.len();
-        let is_and = (k % 4) < 2;
-        let t = (k % 2) == 1;
-        let use_conf = (k / 4) % 2 == 1;
+        let is_and = (i % 4) < 2;
+        let t = (i % 2) == 1;
+        let use_conf = (i / 4) % 2 == 1;
+        let d = &train_doms[(i / 4) % train_doms.len()];
         specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_rule_det_balanced(&mut rng, d, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
     }
 
@@ -1098,11 +1137,10 @@ fn main() -> Result<()> {
         specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_cycle_tail_balanced(&mut rng, d, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..64 {
-        let d = &train_doms[i % train_doms.len()];
-        let k = i / train_doms.len();
-        let is_and = (k % 4) < 2;
-        let t = (k % 2) == 1;
-        let use_conf = (k / 4) % 2 == 1;
+        let is_and = (i % 4) < 2;
+        let t = (i % 2) == 1;
+        let use_conf = (i / 4) % 2 == 1;
+        let d = &train_doms[(i / 4) % train_doms.len()];
         specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_rule_det_balanced(&mut rng, d, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..80 {
@@ -1139,11 +1177,10 @@ fn main() -> Result<()> {
         specs.push(PromptSpec { split: Split::EvalIdChain, bp: gen_clean_chain_balanced(&mut rng, d, len, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..60 {
-        let d = &train_doms[i % train_doms.len()];
-        let k = i / train_doms.len();
-        let is_and = (k % 4) < 2;
-        let t = (k % 2) == 1;
-        let use_conf = (k / 4) % 2 == 1;
+        let is_and = (i % 4) < 2;
+        let t = (i % 2) == 1;
+        let use_conf = (i / 4) % 2 == 1;
+        let d = &train_doms[(i / 4) % train_doms.len()];
         specs.push(PromptSpec { split: Split::EvalIdRule, bp: gen_rule_det_balanced(&mut rng, d, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..60 {
@@ -1153,12 +1190,14 @@ fn main() -> Result<()> {
         specs.push(PromptSpec { split: Split::EvalOodDeep, bp: gen_clean_chain_balanced(&mut rng, d, len, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..60 {
-        let d = &DOM_OOD[i % 2];
-        let t = (i / 2) % 2 == 1;
-        let bp = match (i / 4) % 3 {
+        let kind = i % 3;
+        let k = i / 3; // 0..20
+        let t = (k % 2) == 1;
+        let d = &ood_doms[(k / 4) % ood_doms.len()];
+        let bp = match kind {
             0 => gen_clean_1hop_balanced(&mut rng, d, t),
-            1 => gen_clean_chain_balanced(&mut rng, d, 2 + ((i / 12) % chain_span), t),
-            _ => gen_rule_det_balanced(&mut rng, d, (i / 12) % 2 == 0, t, (i / 24) % 2 == 1),
+            1 => gen_clean_chain_balanced(&mut rng, d, 2 + ((k / 2) % chain_span), t),
+            _ => gen_rule_det_balanced(&mut rng, d, (k % 4) < 2, t, (k / 4) % 2 == 1),
         };
         specs.push(PromptSpec { split: Split::EvalOodDomCln, bp, y_train: usize::from(t), truth: usize::from(t) });
     }
@@ -1190,8 +1229,8 @@ fn main() -> Result<()> {
         specs.push(PromptSpec { split: Split::EvalOodSolCyc, bp, y_train: 0, truth: 2 });
     }
     for i in 0..60 {
-        let d = &DOM_OOD[i % 2];
-        let bp = match i % 3 {
+        let d = &ood_doms[i % ood_doms.len()];
+        let bp = match (i / ood_doms.len()) % 3 {
             0 => gen_fork_conflict(&mut rng, d),
             1 => gen_cycle2(&mut rng, d),
             _ => gen_missing(&mut rng, d),
@@ -1280,18 +1319,29 @@ fn main() -> Result<()> {
 
     // Pre-tokenize all prompts once (fast CPU check!) to verify `max_lp <= LP_MAX` before GPU extraction.
     let n_tot = specs.len();
-    let mut pre_encs: Vec<(Vec<u32>, Vec<f32>, Vec<(usize, i32)>)> = Vec::with_capacity(n_tot);
+    let mut pre_encs: Vec<(Vec<u32>, Vec<f32>, Vec<(usize, i32)>, Vec<(usize, usize, usize)>)> = Vec::with_capacity(n_tot);
     let mut max_lp = 0usize;
     for (idx, sp) in specs.iter().enumerate() {
         let enc = tok
             .encode(sp.bp.text.as_str(), true)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let ids = enc.get_ids().to_vec();
+        let offsets = enc.get_offsets();
         let lp = ids.len();
         max_lp = max_lp.max(lp);
         ensure!(lp <= LP_MAX, "prompt {idx} len {lp} > LP_MAX {LP_MAX}");
-        let (fact_pos, aux_targets) = map_fact_positions_and_aux(&sp.bp, enc.get_offsets());
-        pre_encs.push((ids, fact_pos, aux_targets));
+        let (fact_pos, aux_targets) = map_fact_positions_and_aux(&sp.bp, offsets);
+        let mut all_lines = Vec::with_capacity(sp.bp.line_spans.len());
+        for &(s, e, _) in &sp.bp.line_spans {
+            let mut last_tok = None;
+            for (ti, &(bs, be)) in offsets.iter().enumerate() {
+                if be > s && bs < e { last_tok = Some(ti); }
+            }
+            if let Some(ti) = last_tok {
+                all_lines.push((ti, s, e));
+            }
+        }
+        pre_encs.push((ids, fact_pos, aux_targets, all_lines));
     }
     println!("  pre-tokenized {n_tot} prompts OK | max_lp={max_lp} <= LP_MAX={LP_MAX}");
     std::io::stdout().flush().ok();
@@ -1301,7 +1351,7 @@ fn main() -> Result<()> {
     let mut samples: Vec<Sample> = Vec::with_capacity(n_tot);
     let t_ext = Instant::now();
 
-    for (idx, (sp, (ids, fact_pos, aux_targets))) in specs.iter().zip(pre_encs).enumerate() {
+    for (idx, (sp, (ids, fact_pos, aux_targets, all_lines))) in specs.iter().zip(pre_encs).enumerate() {
         let lp = ids.len();
 
         session.reset();
@@ -1341,6 +1391,7 @@ fn main() -> Result<()> {
             native_p_yes: p_yes_2way,
             fact_pos,
             aux_targets,
+            all_lines,
         });
         if (idx + 1) % 300 == 0 || idx + 1 == n_tot {
             println!("  extracted {}/{n_tot} frozen Mini Pass-{tap_pass} taps (max_lp={max_lp}, {:.1}s)", idx + 1, t_ext.elapsed().as_secs_f64());
@@ -1348,9 +1399,9 @@ fn main() -> Result<()> {
         }
     }
 
-    // Drop Mini from VRAM before training the 3 tiny cognitive-graft arms!
-    drop(session);
-    drop(model);
+    // Keep Mini alive only when `--peel-verify` is requested; otherwise free VRAM before training.
+    let mut kept_session = if peel_verify { Some(session) } else { drop(session); None };
+    let kept_model = if peel_verify { Some(model) } else { drop(model); None };
 
     // Arm 0: Print Native Mini lm_head baseline across all 10 held-out splits
     let eval_splits = [
@@ -1850,6 +1901,81 @@ fn main() -> Result<()> {
             s2c_wr,
         });
 
+        if seed == seeds[0] {
+            if let (Some(sess), Some(mdl)) = (kept_session.as_mut(), kept_model.as_ref()) {
+                let tok_pv = mdl.tokenizer();
+                print!("  [Peel-Filter ({name}) -> Native Mini lm_head (ZERO sampling!)]");
+                for &(lbl, sp_k) in &eval_splits[0..5] {
+                    let idxs: Vec<usize> = samples.iter().enumerate().filter(|(_, s)| s.split == sp_k).map(|(i, _)| i).collect();
+                    let (mut ok, mut tot, mut lines_in, mut lines_out) = (0usize, 0usize, 0usize, 0usize);
+                    for chunk in idxs.chunks(16) {
+                        let bsz_c = chunk.len();
+                        let t_max = chunk.iter().map(|&si| samples[si].lp).max().unwrap_or(1).div_ceil(16) * 16;
+                        let t_max = t_max.min(LP_MAX);
+                        let mut x = vec![0.0f32; bsz_c * t_max * HIDDEN];
+                        let mut mask = vec![0.0f32; bsz_c * t_max];
+                        let mut pos = if rope != RopeKind::None { vec![0.0f32; bsz_c * t_max] } else { Vec::new() };
+                        for (bi, &si) in chunk.iter().enumerate() {
+                            let s = &samples[si];
+                            let lp = s.lp.min(t_max);
+                            let sb = si * LP_MAX * HIDDEN;
+                            let db = bi * t_max * HIDDEN;
+                            for j in 0..lp * HIDDEN { x[db + j] = bf16::from_bits(feats_bf16[sb + j]).to_f32(); }
+                            for t in 0..lp {
+                                mask[bi * t_max + t] = 1.0;
+                                match rope {
+                                    RopeKind::FactScoped => pos[bi * t_max + t] = s.fact_pos[t],
+                                    RopeKind::Standard1D => pos[bi * t_max + t] = t as f32,
+                                    RopeKind::None => {}
+                                }
+                            }
+                        }
+                        let xt = Tensor::<Inner, 3>::from_data(TensorData::new(x, [bsz_c, t_max, HIDDEN]), &dev);
+                        let mt = Tensor::<Inner, 2>::from_data(TensorData::new(mask, [bsz_c, t_max]), &dev);
+                        let pt = (rope != RopeKind::None)
+                            .then(|| Tensor::<Inner, 2>::from_data(TensorData::new(pos, [bsz_c, t_max]), &dev));
+                        let outs = inner_b.forward_all_passes(xt, mt, pt.as_ref(), max_eval_k);
+                        let av = outs[max_eval_k - 1].aux_logits.clone().into_data().to_vec::<f32>().unwrap();
+                        for (bi, &si) in chunk.iter().enumerate() {
+                            let full_txt = &specs[si].bp.text;
+                            let mut peeled = String::from("Facts:\n");
+                            for &(ti, bs, be) in &samples[si].all_lines {
+                                lines_in += 1;
+                                let line_str = &full_txt[bs..be];
+                                let off = (bi * t_max + ti) * 4;
+                                let mut cls = 0usize;
+                                for c in 1..4 { if av[off + c] > av[off + cls] { cls = c; } }
+                                if cls == (PEEL_ROOT_LIVE as usize) || line_str.starts_with("- Rule:") {
+                                    peeled.push_str(line_str);
+                                    lines_out += 1;
+                                }
+                            }
+                            peeled.push_str(&full_txt[specs[si].bp.question_byte_start..]);
+                            let enc = tok_pv.encode(peeled.as_str(), true).map_err(|e| anyhow::anyhow!("{e}"))?;
+                            sess.reset();
+                            let (lg, _) = sess.append_tapped(enc.get_ids(), Rows::Last, &tap_points, false)?;
+                            let last_lg = lg.last();
+                            let max_l = last_lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            let mut py = 0.0f64;
+                            let mut pn = 0.0f64;
+                            for &yid in &yes_ids { py += ((last_lg[yid] - max_l) as f64).exp(); }
+                            for &nid in &no_ids { pn += ((last_lg[nid] - max_l) as f64).exp(); }
+                            let pred = usize::from(py >= pn);
+                            if pred == samples[si].truth { ok += 1; }
+                            tot += 1;
+                        }
+                    }
+                    print!(
+                        " {lbl}={:.1}%({:.1}->{:.1}L)",
+                        100.0 * ok as f64 / tot.max(1) as f64,
+                        lines_in as f64 / tot.max(1) as f64,
+                        lines_out as f64 / tot.max(1) as f64
+                    );
+                }
+                println!();
+                std::io::stdout().flush().ok();
+            }
+        }
         if ai == 2 && seed == seeds[0] {
             if let Some(ref spath) = save_pile {
                 let tensors = inner_b.export_tensors("cog_latch");
