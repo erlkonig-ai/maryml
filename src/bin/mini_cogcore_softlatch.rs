@@ -995,10 +995,16 @@ fn main() -> Result<()> {
         "none" => RopeKind::None,
         other => anyhow::bail!("unknown --rope {other} (expected fact|1d|none)"),
     };
-    let s1_steps: usize = arg(&args, "--s1-steps").and_then(|s| s.parse().ok()).unwrap_or(1600);
+    let s1_steps: usize = arg(&args, "--s1-steps").and_then(|s| s.parse().ok()).unwrap_or(2000);
     let s2_steps: usize = arg(&args, "--s2-steps").and_then(|s| s.parse().ok()).unwrap_or(1200);
-    let seed: u64 = arg(&args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(17063);
-    let tap_pass: usize = arg(&args, "--tap-pass").and_then(|s| s.parse().ok()).unwrap_or(2);
+    let seeds: Vec<u64> = if let Some(list) = arg(&args, "--seeds") {
+        list.split(',')
+            .filter_map(|s| s.trim().parse::<u64>().ok())
+            .collect()
+    } else {
+        vec![arg(&args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(17063)]
+    };
+    let tap_pass: usize = arg(&args, "--tap-pass").and_then(|s| s.parse().ok()).unwrap_or(0);
     let save_pile = arg(&args, "--save-pile").map(PathBuf::from);
     let dev = CudaDevice::default();
 
@@ -1033,10 +1039,9 @@ fn main() -> Result<()> {
         specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_rule_det_balanced(&mut rng, &DOM_BILLING, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
     }
 
-    // 1B. Strictly Out-of-Fold Uncurated Stage-2 Calibration pool (`320` unseen DetB + `320` Amb = `640` prompts):
-    //     calibrates ONLY the 387-param `query_head` on frozen Stage-1 core activations with ZERO oracle `IDK`
-    //     and ZERO clean/dirty flags (eliminating the fixed-target memorization-vs-abstention race, Wiki 12eb9f22).
-    for i in 0..64 {
+    // 1B. Strictly Out-of-Fold Uncurated Stage-2 Calibration pool (`384` unseen DetB + `320` Amb = `704` prompts):
+    //     balanced 4-line 1-hop coverage (`128` 1-hop matching 4-line forks/cycles/missing) + ZERO oracle `IDK`.
+    for i in 0..128 {
         let t = i % 2 == 1;
         specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_1hop_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
     }
@@ -1204,8 +1209,9 @@ fn main() -> Result<()> {
     let yes_ids = collect_single_ids(&[" Yes", "Yes", "YES", " YES", "yes", " yes"]);
     let no_ids = collect_single_ids(&[" No", "No", "NO", " NO", "no", " no"]);
     println!(
-        "=== REAL INKLING 2 MINI -> SOFT-LATCH COGNITIVE GRAFT (tap_pass={tap_pass}, rope={}, s1={s1_steps}, s2={s2_steps}, seed={seed}) ===",
-        match rope { RopeKind::FactScoped => "fact", RopeKind::Standard1D => "1d", RopeKind::None => "none" }
+        "=== REAL INKLING 2 MINI -> SOFT-LATCH COGNITIVE GRAFT (tap_pass={tap_pass}, rope={}, s1={s1_steps}, s2={s2_steps}, seeds={:?}) ===",
+        match rope { RopeKind::FactScoped => "fact", RopeKind::Standard1D => "1d", RopeKind::None => "none" },
+        seeds
     );
     println!("  Mini bound in {:.2}s | prompts={} | yes_ids={:?} no_ids={:?}", t_open.elapsed().as_secs_f64(), specs.len(), yes_ids, no_ids);
     std::io::stdout().flush().ok();
@@ -1322,15 +1328,31 @@ fn main() -> Result<()> {
         .map(|(i, _)| i)
         .collect();
 
-    let arms: [(&str, usize, usize, usize); 4] = [
+    let arms: [(&str, usize, usize, usize); 3] = [
         ("Arm 1: Flat K=1 (3L, k_lat=0)", 0, 1, 1),
         ("Arm 2: Residual Loop (3L, k_lat=0, K=1..12)", 0, 5, 12),
         ("Arm 3: Decoupled Soft-Latch (3L, k_lat=16, K=1..12)", 16, 5, 12),
-        ("Arm 4: Decoupled Soft-Latch (3L, k_lat=32, K=1..12)", 32, 5, 12),
     ];
 
+    // Collect per-arm across-seed summary stats: (s1_1h, s1_ch, s1_rl, s1_o68, s1_dm, rel, s2a_au, s2b_au, s2b_h5, s2c_cols[10])
+    #[derive(Clone)]
+    struct SeedRec {
+        s1: [f64; 5],
+        rel: f64,
+        s2a_au: f64,
+        s2b_au: f64,
+        s2b_h5: f64,
+        s2c_h2: [f64; 10],
+        s2c_wr: [f64; 10],
+    }
+    let mut agg: Vec<Vec<SeedRec>> = vec![Vec::new(); arms.len()];
+
     let bsz = 16usize;
-    for (ai, &(name, k_lat, k_train_min, max_eval_k)) in arms.iter().enumerate() {
+    for &seed in &seeds {
+        println!("\n############################################################################################");
+        println!("  SEED {seed} (tap_pass={tap_pass})");
+        println!("############################################################################################");
+        for (ai, &(name, k_lat, k_train_min, max_eval_k)) in arms.iter().enumerate() {
         let ta = Instant::now();
         let mut cfg = SoftLatchConfig::inkling2_mini_default();
         cfg.n_layers = 3;
@@ -1340,9 +1362,11 @@ fn main() -> Result<()> {
         let mut trng = Rng::new(seed.wrapping_add(0xA11CE_0000 + ai as u64));
 
         println!("\n============================================================================================");
-        println!("  {name} | params={} ({:.3}% of Mini)", core.param_count(), 100.0 * core.param_count() as f64 / 1.4e9);
+        println!("  [seed {seed}] {name} | params={} ({:.3}% of Mini)", core.param_count(), 100.0 * core.param_count() as f64 / 1.4e9);
         println!("============================================================================================");
         std::io::stdout().flush().ok();
+
+        let mut last_s1 = [0.0f64; 5];
 
         // Stage 1: Determinate Fold-A ONLY (`1,600` prompts; 25% feature dropout on frozen Mini taps;
         //          per-line peeling aux + Std-CE query; ZERO ambiguous/IDK!)
@@ -1390,6 +1414,7 @@ fn main() -> Result<()> {
                 let e_rl = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalIdRule, rope, max_eval_k, &dev);
                 let e_od = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalOodDeep, rope, max_eval_k, &dev);
                 let e_dm = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalOodDomCln, rope, max_eval_k, &dev);
+                last_s1 = [e_1h.acc_fixed, e_ch.acc_fixed, e_rl.acc_fixed, e_od.acc_fixed, e_dm.acc_fixed];
                 println!(
                     "  [S1] step {step:>4}/{s1_steps} | ema_aux={ema_aux:.4} | K=6(Ch/O68/Dm): {:.1}/{:.1}/{:.1}% | K={max_eval_k}(1H/Ch/Rl/O68/Dm): {:.1}/{:.1}/{:.1}/{:.1}/{:.1}% | rel={:.4} ({:.1}s)",
                     e_ch.acc_k6, e_od.acc_k6, e_dm.acc_k6,
@@ -1669,10 +1694,10 @@ fn main() -> Result<()> {
                 b2_y_idx.push(samples[si].y_train);
             }
         }
-        // Exact 1D global minimization of `Calib-JP-IDK (alpha = 0.65)` over `delta in [-4.0, +8.0]` (step 0.05).
+        // Exact 1D global minimization of `Calib-JP-IDK (alpha = 0.65)` over `delta in [-8.0, +24.0]` (step 0.05).
         let mut best_delta = 0.0f32;
         let mut best_loss = f64::INFINITY;
-        for step_d in -80..=160 {
+        for step_d in -160..=480 {
             let delta = step_d as f32 * 0.05;
             let mut lsum = 0.0f64;
             for (lg, &yi) in b2_logits.iter().zip(&b2_y_idx) {
@@ -1747,24 +1772,74 @@ fn main() -> Result<()> {
         println!("\n  arm_elapsed={:.1}s", ta.elapsed().as_secs_f64());
         std::io::stdout().flush().ok();
 
-        if ai == 2 || ai == 3 {
+        let mut s2c_h2 = [0.0f64; 10];
+        let mut s2c_wr = [0.0f64; 10];
+        for ci in 0..10 {
+            s2c_h2[ci] = cols_c[ci].acc_h2;
+            s2c_wr[ci] = cols_c[ci].wrong_h2;
+        }
+        agg[ai].push(SeedRec {
+            s1: last_s1,
+            rel: cols_c[3].rel_step_last,
+            s2a_au: auroc_all,
+            s2b_au: auroc_b,
+            s2b_h5: h5_b,
+            s2c_h2,
+            s2c_wr,
+        });
+
+        if ai == 2 && seed == seeds[0] {
             if let Some(ref spath) = save_pile {
-                let p_out = if ai == 2 {
-                    spath.clone()
-                } else {
-                    spath.with_file_name("mini_cogcore_softlatch_k32_bf16.pile")
-                };
                 let tensors = inner_b.export_tensors("cog_latch");
                 let key = SigningKey::from_bytes(&[0x50u8; 32]);
                 let root_id = persist_bf16_tensors_to_pile(
                     &tensors,
-                    &p_out,
+                    spath,
                     &key,
                     "mini-cogcore-softlatch-bf16",
                     "mini-cogcore-softlatch-bf16",
                 )?;
-                println!("  SAVED_SOFTLATCH_PILE path={} tensors={} root={root_id:x}", p_out.display(), tensors.len());
+                println!("  SAVED_SOFTLATCH_PILE path={} tensors={} root={root_id:x}", spath.display(), tensors.len());
             }
+        }
+        }
+    }
+
+    if seeds.len() > 1 {
+        let ms = |xs: &[f64]| -> (f64, f64) {
+            let m = xs.iter().sum::<f64>() / xs.len() as f64;
+            let v = xs.iter().map(|&x| (x - m).powi(2)).sum::<f64>() / xs.len() as f64;
+            (m, v.sqrt())
+        };
+        println!("\n============================================================================================");
+        println!("  MULTI-SEED AGGREGATE (n_seeds={}, tap_pass={tap_pass})", seeds.len());
+        println!("============================================================================================");
+        for (ai, &(name, _, _, _)) in arms.iter().enumerate() {
+            let rs = &agg[ai];
+            let (m_1h, s_1h) = ms(&rs.iter().map(|r| r.s1[0]).collect::<Vec<_>>());
+            let (m_ch, s_ch) = ms(&rs.iter().map(|r| r.s1[1]).collect::<Vec<_>>());
+            let (m_rl, s_rl) = ms(&rs.iter().map(|r| r.s1[2]).collect::<Vec<_>>());
+            let (m_o6, s_o6) = ms(&rs.iter().map(|r| r.s1[3]).collect::<Vec<_>>());
+            let (m_dm, s_dm) = ms(&rs.iter().map(|r| r.s1[4]).collect::<Vec<_>>());
+            let (m_rel, _) = ms(&rs.iter().map(|r| r.rel).collect::<Vec<_>>());
+            let (m_a, s_a) = ms(&rs.iter().map(|r| r.s2a_au).collect::<Vec<_>>());
+            let (m_b, s_b) = ms(&rs.iter().map(|r| r.s2b_au).collect::<Vec<_>>());
+            let (m_h5, s_h5) = ms(&rs.iter().map(|r| r.s2b_h5).collect::<Vec<_>>());
+            println!("  {name}");
+            println!("    S1: ID_1H={m_1h:.1}±{s_1h:.1}% | ID_Ch={m_ch:.1}±{s_ch:.1}% | ID_Rl={m_rl:.1}±{s_rl:.1}% | OOD6..8={m_o6:.1}±{s_o6:.1}% | ODmCl={m_dm:.1}±{s_dm:.1}% | rel={m_rel:.4}");
+            println!("    S2: S2A_AUROC={m_a:.4}±{s_a:.4} | S2B_AUROC={m_b:.4}±{s_b:.4} | S2B_Hold@5%FA={m_h5:.1}±{s_h5:.1}%");
+            print!("    S2C_Halt2: ");
+            for (ci, &(lbl, _)) in eval_splits.iter().enumerate() {
+                let (mc, sc) = ms(&rs.iter().map(|r| r.s2c_h2[ci]).collect::<Vec<_>>());
+                print!("{lbl}={mc:.1}±{sc:.1}% ");
+            }
+            println!();
+            print!("    S2C_Wrong: ");
+            for (ci, &(lbl, _)) in eval_splits.iter().enumerate() {
+                let (mw, _) = ms(&rs.iter().map(|r| r.s2c_wr[ci]).collect::<Vec<_>>());
+                print!("{lbl}={mw:.1}% ");
+            }
+            println!();
         }
     }
 
