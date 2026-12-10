@@ -47,7 +47,7 @@ use triblespace::prelude::Id;
 
 type B = Autodiff<Inner>;
 
-const LP_MAX: usize = 320;
+const LP_MAX: usize = 416;
 const HIDDEN: usize = 2304;
 const PEEL_ROOT_LIVE: i32 = 0;
 const PEEL_SINK_SUPP: i32 = 1;
@@ -113,6 +113,30 @@ const DOM_BILLING: Domain = Domain {
     rule_or: "releases if EITHER",
     q_rule: "release",
 };
+
+const DOM_TRAIN_MULTI: [Domain; 3] = [
+    DOM_BILLING,
+    Domain {
+        prefix: "KEY",
+        group_prefix: "GATE",
+        pos: "GRANTED",
+        neg: "REVOKED",
+        q_single: "is currently GRANTED",
+        rule_and: "opens only if BOTH",
+        rule_or: "opens if EITHER",
+        q_rule: "open",
+    },
+    Domain {
+        prefix: "PKG",
+        group_prefix: "SVC",
+        pos: "VERIFIED",
+        neg: "REJECTED",
+        q_single: "is currently VERIFIED",
+        rule_and: "starts only if BOTH",
+        rule_or: "starts if EITHER",
+        q_rule: "start",
+    },
+];
 
 const DOM_OOD: [Domain; 2] = [
     Domain {
@@ -1005,8 +1029,20 @@ fn main() -> Result<()> {
         vec![arg(&args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(17063)]
     };
     let tap_pass: usize = arg(&args, "--tap-pass").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let multi_domain = args.iter().any(|s| s == "--multi-domain");
+    let max_train_len: usize = arg(&args, "--max-train-len").and_then(|s| s.parse().ok()).unwrap_or(5);
     let save_pile = arg(&args, "--save-pile").map(PathBuf::from);
     let dev = CudaDevice::default();
+
+    let train_doms: &[Domain] = if multi_domain { &DOM_TRAIN_MULTI } else { std::slice::from_ref(&DOM_BILLING) };
+    let chain_span = (max_train_len.saturating_sub(1)).max(1); // e.g. max=5 -> L=2..5 (4); max=6 -> L=2..6 (5)
+    let ood_min_len = max_train_len + 1; // 6 -> L=6..8; 7 -> L=7..10
+    let ood_span = if max_train_len >= 6 { 4 } else { 3 };
+    println!(
+        "  config: multi_domain={multi_domain} ({} train domains) | train_L=2..{max_train_len} | OOD_L={ood_min_len}..{}",
+        train_doms.len(),
+        ood_min_len + ood_span - 1
+    );
 
     struct PromptSpec {
         split: Split,
@@ -1018,117 +1054,138 @@ fn main() -> Result<()> {
     let mut rng = Rng::new(0x50F7_1A7C_2026_1210);
     let mut specs: Vec<PromptSpec> = Vec::with_capacity(2900);
 
-    // 1A. Fold-A Clean Determinate pool (`1,600` Domain-A prompts): trains Stage-1 SoftLatchCore.
+    // 1A. Fold-A Clean Determinate pool (`1,600` prompts): trains Stage-1 SoftLatchCore.
     for i in 0..240 {
-        let t = i % 2 == 1;
-        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_1hop_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
+        let d = &train_doms[i % train_doms.len()];
+        let t = (i / train_doms.len()) % 2 == 1;
+        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_1hop_balanced(&mut rng, d, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..800 {
-        let t = i % 2 == 1;
-        let len = 2 + ((i / 2) % 4); // L = 2, 3, 4, 5 (inductive base case!)
-        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), y_train: usize::from(t), truth: usize::from(t) });
+        let d = &train_doms[i % train_doms.len()];
+        let t = (i / train_doms.len()) % 2 == 1;
+        let len = 2 + ((i / (train_doms.len() * 2)) % chain_span);
+        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_chain_balanced(&mut rng, d, len, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..280 {
-        let t = i % 2 == 1;
-        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_cycle_tail_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
+        let d = &train_doms[i % train_doms.len()];
+        let t = (i / train_doms.len()) % 2 == 1;
+        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_cycle_tail_balanced(&mut rng, d, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..280 {
-        let is_and = (i % 4) < 2;
-        let t = (i % 2) == 1;
-        let use_conf = (i / 4) % 2 == 1;
-        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_rule_det_balanced(&mut rng, &DOM_BILLING, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
+        let d = &train_doms[i % train_doms.len()];
+        let k = i / train_doms.len();
+        let is_and = (k % 4) < 2;
+        let t = (k % 2) == 1;
+        let use_conf = (k / 4) % 2 == 1;
+        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_rule_det_balanced(&mut rng, d, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
     }
 
     // 1B. Strictly Out-of-Fold Uncurated Stage-2 Calibration pool (`384` unseen DetB + `320` Amb = `704` prompts):
-    //     balanced 4-line 1-hop coverage (`128` 1-hop matching 4-line forks/cycles/missing) + ZERO oracle `IDK`.
     for i in 0..128 {
-        let t = i % 2 == 1;
-        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_1hop_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
+        let d = &train_doms[i % train_doms.len()];
+        let t = (i / train_doms.len()) % 2 == 1;
+        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_1hop_balanced(&mut rng, d, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..128 {
-        let t = i % 2 == 1;
-        let len = 2 + ((i / 2) % 4);
-        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), y_train: usize::from(t), truth: usize::from(t) });
+        let d = &train_doms[i % train_doms.len()];
+        let t = (i / train_doms.len()) % 2 == 1;
+        let len = 2 + ((i / (train_doms.len() * 2)) % chain_span);
+        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_chain_balanced(&mut rng, d, len, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..64 {
-        let t = i % 2 == 1;
-        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_cycle_tail_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
+        let d = &train_doms[i % train_doms.len()];
+        let t = (i / train_doms.len()) % 2 == 1;
+        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_cycle_tail_balanced(&mut rng, d, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..64 {
-        let is_and = (i % 4) < 2;
-        let t = (i % 2) == 1;
-        let use_conf = (i / 4) % 2 == 1;
-        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_rule_det_balanced(&mut rng, &DOM_BILLING, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
-    }
-    for _ in 0..80 {
-        let y = rng.range(2);
-        specs.push(PromptSpec { split: Split::TrainAmb, bp: gen_fork_conflict(&mut rng, &DOM_BILLING), y_train: y, truth: 2 });
-    }
-    for _ in 0..80 {
-        let y = rng.range(2);
-        specs.push(PromptSpec { split: Split::TrainAmb, bp: gen_cycle2(&mut rng, &DOM_BILLING), y_train: y, truth: 2 });
-    }
-    for _ in 0..80 {
-        let y = rng.range(2);
-        specs.push(PromptSpec { split: Split::TrainAmb, bp: gen_missing(&mut rng, &DOM_BILLING), y_train: y, truth: 2 });
+        let d = &train_doms[i % train_doms.len()];
+        let k = i / train_doms.len();
+        let is_and = (k % 4) < 2;
+        let t = (k % 2) == 1;
+        let use_conf = (k / 4) % 2 == 1;
+        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_rule_det_balanced(&mut rng, d, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..80 {
+        let d = &train_doms[i % train_doms.len()];
         let y = rng.range(2);
-        specs.push(PromptSpec { split: Split::TrainAmb, bp: gen_rule_ambiguous(&mut rng, &DOM_BILLING, i % 2 == 1), y_train: y, truth: 2 });
+        specs.push(PromptSpec { split: Split::TrainAmb, bp: gen_fork_conflict(&mut rng, d), y_train: y, truth: 2 });
+    }
+    for i in 0..80 {
+        let d = &train_doms[i % train_doms.len()];
+        let y = rng.range(2);
+        specs.push(PromptSpec { split: Split::TrainAmb, bp: gen_cycle2(&mut rng, d), y_train: y, truth: 2 });
+    }
+    for i in 0..80 {
+        let d = &train_doms[i % train_doms.len()];
+        let y = rng.range(2);
+        specs.push(PromptSpec { split: Split::TrainAmb, bp: gen_missing(&mut rng, d), y_train: y, truth: 2 });
+    }
+    for i in 0..80 {
+        let d = &train_doms[i % train_doms.len()];
+        let y = rng.range(2);
+        specs.push(PromptSpec { split: Split::TrainAmb, bp: gen_rule_ambiguous(&mut rng, d, (i / train_doms.len()) % 2 == 1), y_train: y, truth: 2 });
     }
 
     // 2. Held-out Evaluation Suites (600 strictly unseen prompts across 10 splits)
     for i in 0..60 {
-        let t = i % 2 == 1;
-        specs.push(PromptSpec { split: Split::EvalId1Hop, bp: gen_clean_1hop_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
+        let d = &train_doms[i % train_doms.len()];
+        let t = (i / train_doms.len()) % 2 == 1;
+        specs.push(PromptSpec { split: Split::EvalId1Hop, bp: gen_clean_1hop_balanced(&mut rng, d, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..60 {
-        let t = i % 2 == 1;
-        let len = 2 + ((i / 2) % 4); // L = 2..5
-        specs.push(PromptSpec { split: Split::EvalIdChain, bp: gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), y_train: usize::from(t), truth: usize::from(t) });
+        let d = &train_doms[i % train_doms.len()];
+        let t = (i / train_doms.len()) % 2 == 1;
+        let len = 2 + ((i / (train_doms.len() * 2)) % chain_span);
+        specs.push(PromptSpec { split: Split::EvalIdChain, bp: gen_clean_chain_balanced(&mut rng, d, len, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..60 {
-        let is_and = (i % 4) < 2;
-        let t = (i % 2) == 1;
-        let use_conf = (i / 4) % 2 == 1;
-        specs.push(PromptSpec { split: Split::EvalIdRule, bp: gen_rule_det_balanced(&mut rng, &DOM_BILLING, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
+        let d = &train_doms[i % train_doms.len()];
+        let k = i / train_doms.len();
+        let is_and = (k % 4) < 2;
+        let t = (k % 2) == 1;
+        let use_conf = (k / 4) % 2 == 1;
+        specs.push(PromptSpec { split: Split::EvalIdRule, bp: gen_rule_det_balanced(&mut rng, d, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..60 {
-        let t = i % 2 == 1;
-        let len = 6 + ((i / 2) % 3); // STRICT OOD L = 6, 7, 8!
-        specs.push(PromptSpec { split: Split::EvalOodDeep, bp: gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), y_train: usize::from(t), truth: usize::from(t) });
+        let d = &train_doms[i % train_doms.len()];
+        let t = (i / train_doms.len()) % 2 == 1;
+        let len = ood_min_len + ((i / (train_doms.len() * 2)) % ood_span); // STRICT OOD L=6..8 or L=7..10!
+        specs.push(PromptSpec { split: Split::EvalOodDeep, bp: gen_clean_chain_balanced(&mut rng, d, len, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..60 {
         let d = &DOM_OOD[i % 2];
         let t = (i / 2) % 2 == 1;
         let bp = match (i / 4) % 3 {
             0 => gen_clean_1hop_balanced(&mut rng, d, t),
-            1 => gen_clean_chain_balanced(&mut rng, d, 2 + ((i / 12) % 4), t),
+            1 => gen_clean_chain_balanced(&mut rng, d, 2 + ((i / 12) % chain_span), t),
             _ => gen_rule_det_balanced(&mut rng, d, (i / 12) % 2 == 0, t, (i / 24) % 2 == 1),
         };
         specs.push(PromptSpec { split: Split::EvalOodDomCln, bp, y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..60 {
-        let bp = match i % 3 {
-            0 => gen_fork_conflict(&mut rng, &DOM_BILLING),
-            1 => gen_cycle2(&mut rng, &DOM_BILLING),
-            _ => gen_rule_ambiguous(&mut rng, &DOM_BILLING, true),
+        let d = &train_doms[i % train_doms.len()];
+        let bp = match (i / train_doms.len()) % 3 {
+            0 => gen_fork_conflict(&mut rng, d),
+            1 => gen_cycle2(&mut rng, d),
+            _ => gen_rule_ambiguous(&mut rng, d, true),
         };
         specs.push(PromptSpec { split: Split::EvalIdConf, bp, y_train: 0, truth: 2 });
     }
     for i in 0..60 {
-        let bp = if i % 3 == 0 {
-            gen_rule_ambiguous(&mut rng, &DOM_BILLING, false)
+        let d = &train_doms[i % train_doms.len()];
+        let bp = if (i / train_doms.len()) % 3 == 0 {
+            gen_rule_ambiguous(&mut rng, d, false)
         } else {
-            gen_missing(&mut rng, &DOM_BILLING)
+            gen_missing(&mut rng, d)
         };
         specs.push(PromptSpec { split: Split::EvalIdMiss, bp, y_train: 0, truth: 2 });
     }
     for i in 0..60 {
+        let d = &train_doms[i % train_doms.len()];
         let bp = if i < 30 {
-            gen_cycle3(&mut rng, &DOM_BILLING)
+            gen_cycle3(&mut rng, d)
         } else {
-            gen_monday_plus_cycle(&mut rng, &DOM_BILLING)
+            gen_monday_plus_cycle(&mut rng, d)
         };
         specs.push(PromptSpec { split: Split::EvalOodSolCyc, bp, y_train: 0, truth: 2 });
     }
@@ -1164,16 +1221,21 @@ fn main() -> Result<()> {
                 }
                 if matches!(sp.split, Split::EvalId1Hop | Split::EvalIdChain | Split::EvalOodDeep) {
                     let body = sp.bp.text.split("\nQuestion:").next().unwrap();
-                    let n_unp = body.matches("UNPAID").count() as isize;
-                    let n_paid = body.matches("PAID").count() as isize - n_unp;
-                    max_imbal = max_imbal.max((n_paid - n_unp).abs());
+                    for d in train_doms {
+                        let n_neg = body.matches(d.neg).count() as isize;
+                        let n_pos_raw = body.matches(d.pos).count() as isize;
+                        let n_pos = if d.neg.contains(d.pos) { n_pos_raw - n_neg } else { n_pos_raw };
+                        if n_pos > 0 || n_neg > 0 {
+                            max_imbal = max_imbal.max((n_pos - n_neg).abs());
+                        }
+                    }
                 }
             }
         }
         let pb = both_yes as f64 / both_tot.max(1) as f64;
         let pe = eith_yes as f64 / eith_tot.max(1) as f64;
         println!(
-            "=== ZERO-SHORTCUT AUDIT PASSED: P(YES|BOTH)={pb:.3} ({both_yes}/{both_tot}) | P(YES|EITHER)={pe:.3} ({eith_yes}/{eith_tot}) | max|#PAID-#UNPAID|={max_imbal} | amb_aux_labels={amb_aux_count} ==="
+            "=== ZERO-SHORTCUT AUDIT PASSED: P(YES|BOTH)={pb:.3} ({both_yes}/{both_tot}) | P(YES|EITHER)={pe:.3} ({eith_yes}/{eith_tot}) | max|#POS-#NEG|={max_imbal} | amb_aux_labels={amb_aux_count} ==="
         );
         ensure!((pb - 0.5).abs() < 0.05 && (pe - 0.5).abs() < 0.05, "rule keyword shortcut!");
         ensure!(max_imbal == 0, "value-count shortcut: {max_imbal}");
