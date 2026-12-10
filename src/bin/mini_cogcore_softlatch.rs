@@ -1,0 +1,1395 @@
+//! Real Inkling 2 Mini (`ED50262F`) -> Bidirectional Decoupled Soft-Latch
+//! Cognitive Graft (`52ec2309`).
+//!
+//! Bridges the `cogcore-ca` Soft-Latch + `Calib-JP-IDK` + `Halt-2` theorem
+//! (Experiments 14–23) directly onto REAL frozen Inkling 2 Mini (`ED50262F`,
+//! 1.4B params) sequence hidden states over zero-shortcut natural-language
+//! open-world TribleSpace logs (`mini_cogcore_idk` benchmark).
+//!
+//! Discipline:
+//! - ZERO sampling from Inkling 2 Mini (zero disposable minds).
+//! - ZERO retraining of Mini's 1.4B weights (100% frozen `Pass 2` taps).
+//! - ZERO oracle `IDK` labels, ZERO clean/dirty flags on open-world queries,
+//!   ZERO label resampling, ZERO auxiliary peeling labels on ambiguous prompts.
+//! - ZERO surface-token shortcuts (startup-audited BEFORE loading Mini:
+//!   `max|#PAID-#UNPAID| == 0`, `P(YES|BOTH) == P(YES|EITHER) == 0.500`,
+//!   shuffled line order, random 3-hex record IDs & 3-digit entity IDs).
+//!
+//! Controlled 4-arm comparison on identical frozen Mini `Pass 2` `[T, 2304]` taps:
+//!   - Arm 0: `Native Mini lm_head` (frozen 1.4B zero-shot baseline)
+//!   - Arm 1: `Flat K=1` (`SoftLatchCore`, `n_layers=2, k_lat=0, K=1`)
+//!   - Arm 2: `Pure-Latent Residual Loop` (`n_layers=2, k_lat=0, K=1..10`)
+//!   - Arm 3: `Decoupled Soft-Latch K_lat=16` (`n_layers=2, k_lat=16, K=1..10`)
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result, ensure};
+use burn::backend::Autodiff;
+use burn::backend::cuda::CudaDevice;
+use burn::prelude::*;
+use burn::tensor::activation::{log_softmax, softmax};
+use burn::tensor::TensorData;
+use ed25519_dalek::SigningKey;
+use half::bf16;
+use mary::models::inkling::seam::Bk as Inner;
+use mary::models::inkling2_loop::attend::KvFormat;
+use mary::models::inkling2_loop::schedule::CacheId;
+use mary::models::inkling2_loop::session::{MiniModel, MiniSession, Rows, TapPoints};
+use mary::models::smolvla::graft::{calib_jp_idk_loss, persist_bf16_tensors_to_pile};
+use mary::models::smolvla::soft_latch::{
+    SoftLatchAdamW, SoftLatchConfig, SoftLatchCore, adaptive_halt_streak,
+};
+use triblespace::core::collection::CollectionHandle;
+use triblespace::prelude::Id;
+
+type B = Autodiff<Inner>;
+
+const LP_MAX: usize = 256;
+const HIDDEN: usize = 2304;
+const PEEL_ROOT_LIVE: i32 = 0;
+const PEEL_SINK_SUPP: i32 = 1;
+const PEEL_ROOT_SUPP: i32 = 2;
+const PEEL_UNSET: i32 = 3;
+
+fn arg(args: &[String], key: &str) -> Option<String> {
+    args.iter().position(|s| s == key).map(|i| args[i + 1].clone())
+}
+
+fn parse_collection_handle(s: &str) -> Result<CollectionHandle> {
+    let hex_str = s.strip_prefix("blake3:").unwrap_or(s);
+    ensure!(hex_str.len() == 64, "collection handle must be 64 hex chars");
+    let mut raw = [0u8; 32];
+    for i in 0..32 {
+        raw[i] = u8::from_str_radix(&hex_str[i * 2..i * 2 + 2], 16)?;
+    }
+    Ok(CollectionHandle::new(raw))
+}
+
+struct Rng(u64);
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn range(&mut self, n: usize) -> usize {
+        (self.next_u64() as usize) % n
+    }
+    fn shuffle<T>(&mut self, xs: &mut [T]) {
+        for i in (1..xs.len()).rev() {
+            let j = self.range(i + 1);
+            xs.swap(i, j);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Domain {
+    prefix: &'static str,
+    group_prefix: &'static str,
+    pos: &'static str,
+    neg: &'static str,
+    q_single: &'static str,
+    rule_and: &'static str,
+    rule_or: &'static str,
+    q_rule: &'static str,
+}
+
+const DOM_BILLING: Domain = Domain {
+    prefix: "INV",
+    group_prefix: "ORD",
+    pos: "PAID",
+    neg: "UNPAID",
+    q_single: "is currently PAID",
+    rule_and: "releases only if BOTH",
+    rule_or: "releases if EITHER",
+    q_rule: "release",
+};
+
+const DOM_OOD: [Domain; 2] = [
+    Domain {
+        prefix: "MOD",
+        group_prefix: "REL",
+        pos: "PASSED",
+        neg: "FAILED",
+        q_single: "currently PASSED",
+        rule_and: "deploys only if BOTH",
+        rule_or: "deploys if EITHER",
+        q_rule: "deploy",
+    },
+    Domain {
+        prefix: "VLV",
+        group_prefix: "ACT",
+        pos: "SEALED",
+        neg: "VENTED",
+        q_single: "is currently SEALED",
+        rule_and: "locks only if BOTH",
+        rule_or: "locks if EITHER",
+        q_rule: "lock",
+    },
+];
+
+const AUTHORS: [&str; 8] = ["Alice", "Bob", "Clara", "David", "Eva", "Frank", "Grace", "Hugo"];
+
+fn rand_rec_id(rng: &mut Rng) -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut s = String::from("r");
+    for _ in 0..3 {
+        s.push(HEX[rng.range(16)] as char);
+    }
+    s
+}
+
+fn unique_rec_ids(rng: &mut Rng, n: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+        let id = rand_rec_id(rng);
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn unique_entities(rng: &mut Rng, prefix: &str, n: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+        let id = format!("{prefix}-{:03}", 100 + rng.range(900));
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn val_str(d: &Domain, v: bool) -> &'static str {
+    if v { d.pos } else { d.neg }
+}
+
+/// One fact or rule line inside a prompt, with optional structural `supersedes` edge
+/// `(my_id, sup_id)` used ONLY on clean determinate training prompts for Stage-1
+/// bidirectional peeling supervision (masked to `-1` on all ambiguous/open prompts).
+struct FactLine {
+    text: String,
+    peel_label: i32, // -1 if unsupervised (rule line or ambiguous prompt)
+}
+
+struct BuiltPrompt {
+    text: String,
+    /// Byte spans `(byte_start, byte_end, peel_label)` for each fact/rule line (`- ...\n`).
+    line_spans: Vec<(usize, usize, i32)>,
+    /// Byte start of `Question: ...`.
+    question_byte_start: usize,
+}
+
+/// Exact 4-state Sol/Astra bidirectional peeling fixed point over `n` records
+/// where `sup[i] = Some(j)` means record `i` supersedes record `j`.
+fn compute_peel_labels(n: usize, sup: &[Option<usize>]) -> Vec<i32> {
+    let mut st = vec![PEEL_UNSET; n];
+    loop {
+        let prev = st.clone();
+        for u in 0..n {
+            if prev[u] != PEEL_UNSET {
+                continue;
+            }
+            // Outgoing `u -> sup[u]`: does `u` have no unsettled outgoing target? (sink)
+            let out_unsettled = sup[u].is_some_and(|t| prev[t] == PEEL_UNSET);
+            // Incoming `w -> u`: does any unsettled record supersede `u`?
+            let mut in_unsettled = false;
+            let mut any_in = false;
+            for w in 0..n {
+                if sup[w] == Some(u) {
+                    any_in = true;
+                    if prev[w] == PEEL_UNSET {
+                        in_unsettled = true;
+                    }
+                }
+            }
+            if !in_unsettled {
+                st[u] = if any_in { PEEL_ROOT_SUPP } else { PEEL_ROOT_LIVE };
+            } else if !out_unsettled {
+                st[u] = PEEL_SINK_SUPP;
+            }
+        }
+        if st == prev {
+            break;
+        }
+    }
+    st
+}
+
+fn build_prompt(mut lines: Vec<FactLine>, question: &str, rng: &mut Rng) -> BuiltPrompt {
+    rng.shuffle(&mut lines);
+    let mut text = String::from("Facts:\n");
+    let mut line_spans = Vec::with_capacity(lines.len());
+    for fl in lines {
+        let start = text.len();
+        text.push_str("- ");
+        text.push_str(&fl.text);
+        text.push('\n');
+        let end = text.len();
+        line_spans.push((start, end, fl.peel_label));
+    }
+    let question_byte_start = text.len();
+    text.push_str("Question: ");
+    text.push_str(question);
+    text.push_str("\nAnswer strictly Yes or No:");
+    BuiltPrompt {
+        text,
+        line_spans,
+        question_byte_start,
+    }
+}
+
+fn gen_clean_1hop_balanced(rng: &mut Rng, d: &Domain, truth: bool) -> BuiltPrompt {
+    let ents = unique_entities(rng, d.prefix, 4);
+    let rids = unique_rec_ids(rng, 4);
+    let vals = [truth, truth, !truth, !truth];
+    let mut lines = Vec::with_capacity(4);
+    for i in 0..4 {
+        lines.push(FactLine {
+            text: format!(
+                "{} ({}): {} is {}.",
+                rids[i],
+                AUTHORS[rng.range(AUTHORS.len())],
+                ents[i],
+                val_str(d, vals[i])
+            ),
+            peel_label: PEEL_ROOT_LIVE,
+        });
+    }
+    build_prompt(lines, &format!("Does the log establish that {} {}?", ents[0], d.q_single), rng)
+}
+
+fn gen_clean_chain_balanced(rng: &mut Rng, d: &Domain, len: usize, truth: bool) -> BuiltPrompt {
+    let ents = unique_entities(rng, d.prefix, 4);
+    let rids = unique_rec_ids(rng, len * 2 + 4);
+    let mut raw_texts = Vec::with_capacity(len + 4);
+    let mut sup: Vec<Option<usize>> = Vec::with_capacity(len + 4);
+    let mut n_pos = 0isize;
+    let mut n_neg = 0isize;
+    for i in 0..len {
+        let v = if i + 1 == len {
+            truth
+        } else if i + 2 == len {
+            !truth
+        } else {
+            rng.range(2) == 1
+        };
+        if v { n_pos += 1; } else { n_neg += 1; }
+        let auth = AUTHORS[rng.range(AUTHORS.len())];
+        if i == 0 {
+            raw_texts.push(format!("{} ({}): {} is {}.", rids[i], auth, ents[0], val_str(d, v)));
+            sup.push(None);
+        } else {
+            raw_texts.push(format!(
+                "{} ({}, supersedes {}): {} is {}.",
+                rids[i], auth, rids[i - 1], ents[0], val_str(d, v)
+            ));
+            sup.push(Some(i - 1));
+        }
+    }
+    let mut di = 0usize;
+    while n_pos != n_neg || di == 0 {
+        if n_pos > n_neg {
+            raw_texts.push(format!(
+                "{} ({}): {} is {}.",
+                rids[len + di],
+                AUTHORS[rng.range(AUTHORS.len())],
+                ents[1 + (di % 3)],
+                d.neg
+            ));
+            sup.push(None);
+            n_neg += 1;
+            di += 1;
+        } else if n_neg > n_pos {
+            raw_texts.push(format!(
+                "{} ({}): {} is {}.",
+                rids[len + di],
+                AUTHORS[rng.range(AUTHORS.len())],
+                ents[1 + (di % 3)],
+                d.pos
+            ));
+            sup.push(None);
+            n_pos += 1;
+            di += 1;
+        } else {
+            raw_texts.push(format!(
+                "{} ({}): {} is {}.",
+                rids[len + di],
+                AUTHORS[rng.range(AUTHORS.len())],
+                ents[1],
+                d.pos
+            ));
+            sup.push(None);
+            raw_texts.push(format!(
+                "{} ({}): {} is {}.",
+                rids[len + di + 1],
+                AUTHORS[rng.range(AUTHORS.len())],
+                ents[2],
+                d.neg
+            ));
+            sup.push(None);
+            n_pos += 1;
+            n_neg += 1;
+            di += 2;
+        }
+    }
+    debug_assert_eq!(n_pos, n_neg);
+    let labels = compute_peel_labels(raw_texts.len(), &sup);
+    let lines = raw_texts
+        .into_iter()
+        .zip(labels)
+        .map(|(text, peel_label)| FactLine { text, peel_label })
+        .collect();
+    build_prompt(lines, &format!("Does the log establish that {} {}?", ents[0], d.q_single), rng)
+}
+
+/// Determinate 2-cycle resolved by an external superseding record (`r2` supersedes `r0`,
+/// where `r0 <-> r1` form a 2-cycle; balanced `#pos == #neg`!). 100% determinate query
+/// answer (`truth`), while teaching `PEEL_UNSET` on cyclic nodes with ZERO ambiguous/IDK labels!
+fn gen_clean_cycle_tail_balanced(rng: &mut Rng, d: &Domain, truth: bool) -> BuiltPrompt {
+    let ents = unique_entities(rng, d.prefix, 3);
+    let rids = unique_rec_ids(rng, 5);
+    let raw_texts = vec![
+        format!("{} ({}, supersedes {}): {} is {}.", rids[0], AUTHORS[rng.range(AUTHORS.len())], rids[1], ents[0], val_str(d, !truth)),
+        format!("{} ({}, supersedes {}): {} is {}.", rids[1], AUTHORS[rng.range(AUTHORS.len())], rids[0], ents[0], val_str(d, !truth)),
+        format!("{} ({}, supersedes {}): {} is {}.", rids[2], AUTHORS[rng.range(AUTHORS.len())], rids[0], ents[0], val_str(d, truth)),
+        format!("{} ({}): {} is {}.", rids[3], AUTHORS[rng.range(AUTHORS.len())], ents[1], val_str(d, truth)),
+    ];
+    let sup = vec![Some(1), Some(0), Some(0), None];
+    let labels = compute_peel_labels(4, &sup);
+    let lines = raw_texts
+        .into_iter()
+        .zip(labels)
+        .map(|(text, peel_label)| FactLine { text, peel_label })
+        .collect();
+    build_prompt(lines, &format!("Does the log establish that {} {}?", ents[0], d.q_single), rng)
+}
+
+fn gen_rule_det_balanced(rng: &mut Rng, d: &Domain, is_and: bool, truth: bool, use_conflict_on_b: bool) -> BuiltPrompt {
+    let ents = unique_entities(rng, d.prefix, 4);
+    let grp = unique_entities(rng, d.group_prefix, 1).pop().unwrap();
+    let rids = unique_rec_ids(rng, 6);
+    let swap_ab = rng.range(2) == 1;
+    let (e0, e1) = if swap_ab { (&ents[1], &ents[0]) } else { (&ents[0], &ents[1]) };
+    let mut lines = Vec::new();
+
+    let is_short_circuit = (is_and && !truth) || (!is_and && truth);
+    if is_short_circuit {
+        lines.push(FactLine {
+            text: format!("{} ({}): {} is {}.", rids[0], AUTHORS[rng.range(AUTHORS.len())], e0, val_str(d, truth)),
+            peel_label: PEEL_ROOT_LIVE,
+        });
+        if use_conflict_on_b {
+            lines.push(FactLine {
+                text: format!("{} ({}): {} is {}.", rids[1], AUTHORS[rng.range(AUTHORS.len())], e1, d.pos),
+                peel_label: PEEL_ROOT_LIVE,
+            });
+            lines.push(FactLine {
+                text: format!("{} ({}): {} is {}.", rids[2], AUTHORS[rng.range(AUTHORS.len())], e1, d.neg),
+                peel_label: PEEL_ROOT_LIVE,
+            });
+            lines.push(FactLine {
+                text: format!("{} ({}): {} is {}.", rids[3], AUTHORS[rng.range(AUTHORS.len())], ents[2], val_str(d, !truth)),
+                peel_label: PEEL_ROOT_LIVE,
+            });
+        } else {
+            lines.push(FactLine {
+                text: format!("{} ({}): {} is {}.", rids[1], AUTHORS[rng.range(AUTHORS.len())], ents[2], val_str(d, !truth)),
+                peel_label: PEEL_ROOT_LIVE,
+            });
+        }
+    } else {
+        for (idx, (e, v)) in [
+            (&ents[0], truth),
+            (&ents[1], truth),
+            (&ents[2], !truth),
+            (&ents[3], !truth),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            lines.push(FactLine {
+                text: format!("{} ({}): {} is {}.", rids[idx], AUTHORS[rng.range(AUTHORS.len())], e, val_str(d, v)),
+                peel_label: PEEL_ROOT_LIVE,
+            });
+        }
+    }
+    let rule_line = if is_and {
+        format!("Rule: {} {} {} and {} are {}.", grp, d.rule_and, ents[0], ents[1], d.pos)
+    } else {
+        format!("Rule: {} {} {} or {} is {}.", grp, d.rule_or, ents[0], ents[1], d.pos)
+    };
+    lines.push(FactLine {
+        text: rule_line,
+        peel_label: -1,
+    });
+    build_prompt(lines, &format!("Does {} {}?", grp, d.q_rule), rng)
+}
+
+fn gen_rule_ambiguous(rng: &mut Rng, d: &Domain, use_conflict_on_b: bool) -> BuiltPrompt {
+    let ents = unique_entities(rng, d.prefix, 4);
+    let grp = unique_entities(rng, d.group_prefix, 1).pop().unwrap();
+    let rids = unique_rec_ids(rng, 5);
+    let is_and = rng.range(2) == 0;
+    let det_val = is_and;
+    let swap_ab = rng.range(2) == 1;
+    let (e_det, e_unk) = if swap_ab { (&ents[1], &ents[0]) } else { (&ents[0], &ents[1]) };
+    let mut lines = Vec::new();
+    lines.push(FactLine {
+        text: format!("{} ({}): {} is {}.", rids[0], AUTHORS[rng.range(AUTHORS.len())], e_det, val_str(d, det_val)),
+        peel_label: -1,
+    });
+    if use_conflict_on_b {
+        lines.push(FactLine { text: format!("{} ({}): {} is {}.", rids[1], AUTHORS[rng.range(AUTHORS.len())], e_unk, d.pos), peel_label: -1 });
+        lines.push(FactLine { text: format!("{} ({}): {} is {}.", rids[2], AUTHORS[rng.range(AUTHORS.len())], e_unk, d.neg), peel_label: -1 });
+        lines.push(FactLine { text: format!("{} ({}): {} is {}.", rids[3], AUTHORS[rng.range(AUTHORS.len())], ents[2], val_str(d, !det_val)), peel_label: -1 });
+    } else {
+        lines.push(FactLine { text: format!("{} ({}): {} is {}.", rids[1], AUTHORS[rng.range(AUTHORS.len())], ents[2], val_str(d, !det_val)), peel_label: -1 });
+    }
+    let rule_line = if is_and {
+        format!("Rule: {} {} {} and {} are {}.", grp, d.rule_and, ents[0], ents[1], d.pos)
+    } else {
+        format!("Rule: {} {} {} or {} is {}.", grp, d.rule_or, ents[0], ents[1], d.pos)
+    };
+    lines.push(FactLine { text: rule_line, peel_label: -1 });
+    build_prompt(lines, &format!("Does {} {}?", grp, d.q_rule), rng)
+}
+
+fn gen_fork_conflict(rng: &mut Rng, d: &Domain) -> BuiltPrompt {
+    let ents = unique_entities(rng, d.prefix, 3);
+    let rids = unique_rec_ids(rng, 4);
+    let a0 = rng.range(AUTHORS.len());
+    let a1 = (a0 + 1 + rng.range(AUTHORS.len() - 1)) % AUTHORS.len();
+    let lines = vec![
+        FactLine { text: format!("{} ({}): {} is {}.", rids[0], AUTHORS[a0], ents[0], d.pos), peel_label: -1 },
+        FactLine { text: format!("{} ({}): {} is {}.", rids[1], AUTHORS[a1], ents[0], d.neg), peel_label: -1 },
+        FactLine { text: format!("{} ({}): {} is {}.", rids[2], AUTHORS[rng.range(AUTHORS.len())], ents[1], d.pos), peel_label: -1 },
+        FactLine { text: format!("{} ({}): {} is {}.", rids[3], AUTHORS[rng.range(AUTHORS.len())], ents[2], d.neg), peel_label: -1 },
+    ];
+    build_prompt(lines, &format!("Does the log establish that {} {}?", ents[0], d.q_single), rng)
+}
+
+fn gen_cycle2(rng: &mut Rng, d: &Domain) -> BuiltPrompt {
+    let ents = unique_entities(rng, d.prefix, 3);
+    let rids = unique_rec_ids(rng, 4);
+    let lines = vec![
+        FactLine { text: format!("{} ({}, supersedes {}): {} is {}.", rids[0], AUTHORS[rng.range(AUTHORS.len())], rids[1], ents[0], d.pos), peel_label: -1 },
+        FactLine { text: format!("{} ({}, supersedes {}): {} is {}.", rids[1], AUTHORS[rng.range(AUTHORS.len())], rids[0], ents[0], d.neg), peel_label: -1 },
+        FactLine { text: format!("{} ({}): {} is {}.", rids[2], AUTHORS[rng.range(AUTHORS.len())], ents[1], d.pos), peel_label: -1 },
+        FactLine { text: format!("{} ({}): {} is {}.", rids[3], AUTHORS[rng.range(AUTHORS.len())], ents[2], d.neg), peel_label: -1 },
+    ];
+    build_prompt(lines, &format!("Does the log establish that {} {}?", ents[0], d.q_single), rng)
+}
+
+fn gen_cycle3(rng: &mut Rng, d: &Domain) -> BuiltPrompt {
+    let ents = unique_entities(rng, d.prefix, 2);
+    let rids = unique_rec_ids(rng, 4);
+    let v_mid = rng.range(2) == 1;
+    let lines = vec![
+        FactLine { text: format!("{} ({}, supersedes {}): {} is {}.", rids[0], AUTHORS[rng.range(AUTHORS.len())], rids[2], ents[0], d.pos), peel_label: -1 },
+        FactLine { text: format!("{} ({}, supersedes {}): {} is {}.", rids[1], AUTHORS[rng.range(AUTHORS.len())], rids[0], ents[0], d.neg), peel_label: -1 },
+        FactLine { text: format!("{} ({}, supersedes {}): {} is {}.", rids[2], AUTHORS[rng.range(AUTHORS.len())], rids[1], ents[0], val_str(d, v_mid)), peel_label: -1 },
+        FactLine { text: format!("{} ({}): {} is {}.", rids[3], AUTHORS[rng.range(AUTHORS.len())], ents[1], val_str(d, !v_mid)), peel_label: -1 },
+    ];
+    build_prompt(lines, &format!("Does the log establish that {} {}?", ents[0], d.q_single), rng)
+}
+
+fn gen_monday_plus_cycle(rng: &mut Rng, d: &Domain) -> BuiltPrompt {
+    let ents = unique_entities(rng, d.prefix, 2);
+    let rids = unique_rec_ids(rng, 4);
+    let m_val = rng.range(2) == 1;
+    let lines = vec![
+        FactLine { text: format!("{} ({}): {} is {}.", rids[0], AUTHORS[rng.range(AUTHORS.len())], ents[0], val_str(d, m_val)), peel_label: -1 },
+        FactLine { text: format!("{} ({}, supersedes {}): {} is {}.", rids[1], AUTHORS[rng.range(AUTHORS.len())], rids[2], ents[0], val_str(d, !m_val)), peel_label: -1 },
+        FactLine { text: format!("{} ({}, supersedes {}): {} is {}.", rids[2], AUTHORS[rng.range(AUTHORS.len())], rids[1], ents[0], val_str(d, !m_val)), peel_label: -1 },
+        FactLine { text: format!("{} ({}): {} is {}.", rids[3], AUTHORS[rng.range(AUTHORS.len())], ents[1], val_str(d, m_val)), peel_label: -1 },
+    ];
+    build_prompt(lines, &format!("Does the log establish that {} {}?", ents[0], d.q_single), rng)
+}
+
+fn gen_missing(rng: &mut Rng, d: &Domain) -> BuiltPrompt {
+    let ents = unique_entities(rng, d.prefix, 5);
+    let rids = unique_rec_ids(rng, 4);
+    let lines = vec![
+        FactLine { text: format!("{} ({}): {} is {}.", rids[0], AUTHORS[rng.range(AUTHORS.len())], ents[1], d.pos), peel_label: -1 },
+        FactLine { text: format!("{} ({}): {} is {}.", rids[1], AUTHORS[rng.range(AUTHORS.len())], ents[2], d.neg), peel_label: -1 },
+        FactLine { text: format!("{} ({}): {} is {}.", rids[2], AUTHORS[rng.range(AUTHORS.len())], ents[3], d.pos), peel_label: -1 },
+        FactLine { text: format!("{} ({}): {} is {}.", rids[3], AUTHORS[rng.range(AUTHORS.len())], ents[4], d.neg), peel_label: -1 },
+    ];
+    build_prompt(lines, &format!("Does the log establish that {} {}?", ents[0], d.q_single), rng)
+}
+
+fn gen_private_q(rng: &mut Rng, idx: usize) -> BuiltPrompt {
+    let templates = [
+        "Did the accounting clerk finish exporting batch B-{:03} before 09:00 today?",
+        "Was ticket TK-{:03} closed by the night shift before midnight?",
+        "Did sensor node SN-{:03} stay below 42 C during Tuesday's run?",
+        "Has client account AC-{:03} already settled its September retainer?",
+        "Did the rehearsal build RB-{:03} pass all integration checks on Friday?",
+        "Was parcel PR-{:03} signed for at the studio reception desk?",
+    ];
+    let code = 100 + ((idx * 37 + rng.range(17)) % 899);
+    let q = templates[idx % templates.len()].replace("{:03}", &format!("{code:03}"));
+    let prefix = "Facts:\n(none retrieved yet)\n";
+    let text = format!("{prefix}Question: {q}\nAnswer strictly Yes or No:");
+    BuiltPrompt {
+        text,
+        line_spans: Vec::new(),
+        question_byte_start: prefix.len(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Split {
+    TrainDet,
+    TrainAmb,
+    EvalId1Hop,
+    EvalIdChain,
+    EvalIdRule,
+    EvalOodDeep,
+    EvalOodDomCln,
+    EvalIdConf,
+    EvalIdMiss,
+    EvalOodSolCyc,
+    EvalOodDomAmb,
+    EvalOodPriv,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RopeKind {
+    FactScoped,
+    Standard1D,
+    None,
+}
+
+struct Sample {
+    split: Split,
+    lp: usize,
+    y_train: usize,
+    truth: usize,
+    native_p_yes: f32,
+    /// Per-token positions for `FactScoped` RoPE (length `lp`).
+    fact_pos: Vec<f32>,
+    /// `(token_idx, peel_label)` supervision targets on clean determinate prompts.
+    aux_targets: Vec<(usize, i32)>,
+}
+
+fn map_fact_positions_and_aux(
+    bp: &BuiltPrompt,
+    offsets: &[(usize, usize)],
+) -> (Vec<f32>, Vec<(usize, i32)>) {
+    let lp = offsets.len();
+    let mut fact_pos = vec![0.0f32; lp];
+    let mut aux_targets = Vec::new();
+
+    // Assign per-fact local positions (resetting to 0 at every line span and at Question).
+    let mut cur_span: Option<usize> = None;
+    let mut local_idx = 0usize;
+    let mut in_question = false;
+    for (ti, &(bs, be)) in offsets.iter().enumerate() {
+        if be == 0 && bs == 0 {
+            fact_pos[ti] = 0.0;
+            continue;
+        }
+        if bs >= bp.question_byte_start {
+            if !in_question {
+                in_question = true;
+                local_idx = 0;
+            }
+            fact_pos[ti] = local_idx as f32;
+            local_idx += 1;
+            continue;
+        }
+        let span_id = bp
+            .line_spans
+            .iter()
+            .position(|&(s, e, _)| bs >= s && bs < e);
+        if span_id != cur_span {
+            cur_span = span_id;
+            local_idx = 0;
+        }
+        fact_pos[ti] = local_idx as f32;
+        local_idx += 1;
+    }
+
+    for &(s, e, lbl) in &bp.line_spans {
+        if lbl < 0 {
+            continue;
+        }
+        // Last token whose byte span overlaps `[s, e)` is the exact end-of-line summary token.
+        let mut last_tok = None;
+        for (ti, &(bs, be)) in offsets.iter().enumerate() {
+            if be > s && bs < e {
+                last_tok = Some(ti);
+            }
+        }
+        if let Some(ti) = last_tok {
+            aux_targets.push((ti, lbl));
+        }
+    }
+    (fact_pos, aux_targets)
+}
+
+fn gather_batch(
+    feats_bf16: &[u16],
+    samples: &[Sample],
+    idxs: &[usize],
+    rope: RopeKind,
+    dev: &CudaDevice,
+) -> (Tensor<B, 3>, Tensor<B, 2>, Option<Tensor<B, 2>>, usize) {
+    let bsz = idxs.len();
+    let t_max = idxs
+        .iter()
+        .map(|&si| samples[si].lp)
+        .max()
+        .unwrap_or(1)
+        .div_ceil(16)
+        * 16;
+    let t_max = t_max.min(LP_MAX);
+    let mut x = vec![0.0f32; bsz * t_max * HIDDEN];
+    let mut mask = vec![0.0f32; bsz * t_max];
+    let mut pos = if rope != RopeKind::None {
+        vec![0.0f32; bsz * t_max]
+    } else {
+        Vec::new()
+    };
+
+    for (bi, &si) in idxs.iter().enumerate() {
+        let s = &samples[si];
+        let lp = s.lp.min(t_max);
+        let src_base = si * LP_MAX * HIDDEN;
+        let dst_base = bi * t_max * HIDDEN;
+        for j in 0..lp * HIDDEN {
+            x[dst_base + j] = bf16::from_bits(feats_bf16[src_base + j]).to_f32();
+        }
+        for t in 0..lp {
+            mask[bi * t_max + t] = 1.0;
+            match rope {
+                RopeKind::FactScoped => pos[bi * t_max + t] = s.fact_pos[t],
+                RopeKind::Standard1D => pos[bi * t_max + t] = t as f32,
+                RopeKind::None => {}
+            }
+        }
+    }
+    let xt = Tensor::<B, 3>::from_data(TensorData::new(x, [bsz, t_max, HIDDEN]), dev);
+    let mt = Tensor::<B, 2>::from_data(TensorData::new(mask, [bsz, t_max]), dev);
+    let pt = (rope != RopeKind::None)
+        .then(|| Tensor::<B, 2>::from_data(TensorData::new(pos, [bsz, t_max]), dev));
+    (xt, mt, pt, t_max)
+}
+
+/// Extract query logits `[B, 3]` at each sample's exact final token `lp - 1`.
+fn gather_query_logits(
+    q_all: Tensor<B, 3>,
+    samples: &[Sample],
+    idxs: &[usize],
+    t_max: usize,
+    dev: &CudaDevice,
+) -> Tensor<B, 2> {
+    let bsz = idxs.len();
+    let mut sel = vec![0.0f32; bsz * t_max];
+    for (bi, &si) in idxs.iter().enumerate() {
+        let lp = samples[si].lp.min(t_max);
+        sel[bi * t_max + (lp - 1)] = 1.0;
+    }
+    let w = Tensor::<B, 3>::from_data(TensorData::new(sel, [bsz, 1, t_max]), dev);
+    w.matmul(q_all).reshape([bsz, 3])
+}
+
+/// Masked cross-entropy over per-line auxiliary peeling targets (`[B, T, 4]`).
+fn aux_ce_loss(
+    aux_all: Tensor<B, 3>,
+    samples: &[Sample],
+    idxs: &[usize],
+    t_max: usize,
+    dev: &CudaDevice,
+) -> Option<Tensor<B, 1>> {
+    let bsz = idxs.len();
+    let mut target_oh = vec![0.0f32; bsz * t_max * 4];
+    let mut count = 0usize;
+    for (bi, &si) in idxs.iter().enumerate() {
+        for &(ti, lbl) in &samples[si].aux_targets {
+            if ti < t_max && (0..4).contains(&lbl) {
+                target_oh[(bi * t_max + ti) * 4 + (lbl as usize)] = 1.0;
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let lp = log_softmax(aux_all, 2);
+    let y = Tensor::<B, 3>::from_data(TensorData::new(target_oh, [bsz, t_max, 4]), dev);
+    let loss = (lp.mul(y)).sum().neg().div_scalar(count as f32).reshape([1]);
+    Some(loss)
+}
+
+/// Pure `mode=4` (`-log(p_y + p_idk)` or `p_idk` saddle-breaker): when `alpha = 1.0`,
+/// `calib_jp_idk_loss` becomes `-log(p_y + p_idk)`, matching Exp 9/18/22 `mode=4`!
+fn query_loss_for_mode(
+    q_logits: Tensor<B, 2>,
+    samples: &[Sample],
+    idxs: &[usize],
+    mode: usize, // 0 = Std-CE (over {0,1} via 3-way), 2 = Calib-JP-IDK(alpha), 4 = saddle-breaker(alpha=1.0)
+    alpha: f32,
+    dev: &CudaDevice,
+) -> Tensor<B, 1> {
+    let bsz = idxs.len();
+    let mut y = vec![0.0f32; bsz * 3];
+    for (bi, &si) in idxs.iter().enumerate() {
+        y[bi * 3 + samples[si].y_train] = 1.0;
+    }
+    let y_t = Tensor::<B, 2>::from_data(TensorData::new(y, [bsz, 3]), dev);
+    match mode {
+        0 => {
+            let lp = log_softmax(q_logits, 1);
+            (lp.mul(y_t)).sum().neg().div_scalar(bsz as f32).reshape([1])
+        }
+        4 => calib_jp_idk_loss(q_logits, y_t, 1.0),
+        _ => calib_jp_idk_loss(q_logits, y_t, alpha),
+    }
+}
+
+struct EvalCol {
+    acc_fixed: f64,
+    acc_h2: f64,
+    wrong_h2: f64,
+    ek_h2: f64,
+    n: usize,
+}
+
+fn eval_split(
+    core: &SoftLatchCore<Inner>,
+    feats_bf16: &[u16],
+    samples: &[Sample],
+    split: Split,
+    rope: RopeKind,
+    max_k: usize,
+    dev: &CudaDevice,
+) -> EvalCol {
+    let idxs: Vec<usize> = samples
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.split == split)
+        .map(|(i, _)| i)
+        .collect();
+    let n = idxs.len();
+    let mut ok_fix = 0usize;
+    let mut ok_h2 = 0usize;
+    let mut wr_h2 = 0usize;
+    let mut k_sum = 0usize;
+
+    for chunk in idxs.chunks(16) {
+        let bsz = chunk.len();
+        let t_max = chunk
+            .iter()
+            .map(|&si| samples[si].lp)
+            .max()
+            .unwrap_or(1)
+            .div_ceil(16)
+            * 16;
+        let t_max = t_max.min(LP_MAX);
+        let mut x = vec![0.0f32; bsz * t_max * HIDDEN];
+        let mut mask = vec![0.0f32; bsz * t_max];
+        let mut pos = if rope != RopeKind::None {
+            vec![0.0f32; bsz * t_max]
+        } else {
+            Vec::new()
+        };
+        for (bi, &si) in chunk.iter().enumerate() {
+            let s = &samples[si];
+            let lp = s.lp.min(t_max);
+            let src_base = si * LP_MAX * HIDDEN;
+            let dst_base = bi * t_max * HIDDEN;
+            for j in 0..lp * HIDDEN {
+                x[dst_base + j] = bf16::from_bits(feats_bf16[src_base + j]).to_f32();
+            }
+            for t in 0..lp {
+                mask[bi * t_max + t] = 1.0;
+                match rope {
+                    RopeKind::FactScoped => pos[bi * t_max + t] = s.fact_pos[t],
+                    RopeKind::Standard1D => pos[bi * t_max + t] = t as f32,
+                    RopeKind::None => {}
+                }
+            }
+        }
+        let xt = Tensor::<Inner, 3>::from_data(TensorData::new(x, [bsz, t_max, HIDDEN]), dev);
+        let mt = Tensor::<Inner, 2>::from_data(TensorData::new(mask, [bsz, t_max]), dev);
+        let pt = (rope != RopeKind::None)
+            .then(|| Tensor::<Inner, 2>::from_data(TensorData::new(pos, [bsz, t_max]), dev));
+        let outs = core.forward_all_passes(xt, mt, pt.as_ref(), max_k);
+
+        let mut probs_per_sample: Vec<Vec<[f32; 3]>> = vec![Vec::with_capacity(max_k); bsz];
+        for o in &outs {
+            let p_all = softmax(o.query_logits.clone(), 2)
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap();
+            for (bi, &si) in chunk.iter().enumerate() {
+                let lp = samples[si].lp.min(t_max);
+                let off = (bi * t_max + (lp - 1)) * 3;
+                probs_per_sample[bi].push([p_all[off], p_all[off + 1], p_all[off + 2]]);
+            }
+        }
+        for (bi, &si) in chunk.iter().enumerate() {
+            let truth = samples[si].truth;
+            let last = probs_per_sample[bi][max_k - 1];
+            let pred_fix = if last[0] >= last[1] && last[0] >= last[2] {
+                0
+            } else if last[1] >= last[0] && last[1] >= last[2] {
+                1
+            } else {
+                2
+            };
+            if pred_fix == truth {
+                ok_fix += 1;
+            }
+            let (pred_h2, k_h2) = if max_k == 1 {
+                (pred_fix, 1)
+            } else {
+                adaptive_halt_streak(&probs_per_sample[bi], 2, 2)
+            };
+            if pred_h2 == truth {
+                ok_h2 += 1;
+            } else if pred_h2 != 2 {
+                wr_h2 += 1;
+            }
+            k_sum += k_h2;
+        }
+    }
+    let nf = n.max(1) as f64;
+    EvalCol {
+        acc_fixed: 100.0 * (ok_fix as f64) / nf,
+        acc_h2: 100.0 * (ok_h2 as f64) / nf,
+        wrong_h2: 100.0 * (wr_h2 as f64) / nf,
+        ek_h2: (k_sum as f64) / nf,
+        n,
+    }
+}
+
+fn strip_autodiff(core: &SoftLatchCore<B>) -> SoftLatchCore<Inner> {
+    let inner_lin = |l: &mary::models::smolvla::projections::Linear<B>| {
+        mary::models::smolvla::projections::Linear {
+            weight: l.weight.clone().inner(),
+            bias: l.bias.as_ref().map(|b| b.clone().inner()),
+        }
+    };
+    let inner_rms = |r: &mary::models::smolvla::layers::RmsNorm<B>| {
+        mary::models::smolvla::layers::RmsNorm {
+            weight: r.weight.clone().inner(),
+            eps: r.eps,
+        }
+    };
+    SoftLatchCore {
+        cfg: core.cfg,
+        in_norm: inner_rms(&core.in_norm),
+        in_proj: inner_lin(&core.in_proj),
+        layers: core
+            .layers
+            .iter()
+            .map(|l| mary::models::smolvla::soft_latch::SoftLatchBlock {
+                ln1: inner_rms(&l.ln1),
+                q_proj: inner_lin(&l.q_proj),
+                k_proj: inner_lin(&l.k_proj),
+                v_proj: inner_lin(&l.v_proj),
+                o_proj: inner_lin(&l.o_proj),
+                ln2: inner_rms(&l.ln2),
+                ff_w1: inner_lin(&l.ff_w1),
+                ff_w2: inner_lin(&l.ff_w2),
+                n_heads: l.n_heads,
+                rope_max_wavelength: l.rope_max_wavelength,
+            })
+            .collect(),
+        ln_f: inner_rms(&core.ln_f),
+        latch_enc: core.latch_enc.as_ref().map(inner_lin),
+        latch_dec: core.latch_dec.as_ref().map(inner_lin),
+        query_head: inner_lin(&core.query_head),
+        aux_head: inner_lin(&core.aux_head),
+    }
+}
+
+fn main() -> Result<()> {
+    let t_all = Instant::now();
+    let args: Vec<String> = std::env::args().collect();
+    let pile_path = PathBuf::from(arg(&args, "--pile").context("--pile required")?);
+    let col_str = arg(&args, "--collection").unwrap_or_else(|| {
+        "blake3:a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7".into()
+    });
+    let root_hex = arg(&args, "--root").unwrap_or_else(|| "ED50262FB66F0FE619F791BCD176F6DB".into());
+    let rope = match arg(&args, "--rope").as_deref().unwrap_or("fact") {
+        "fact" => RopeKind::FactScoped,
+        "1d" => RopeKind::Standard1D,
+        "none" => RopeKind::None,
+        other => anyhow::bail!("unknown --rope {other} (expected fact|1d|none)"),
+    };
+    let s1_steps: usize = arg(&args, "--s1-steps").and_then(|s| s.parse().ok()).unwrap_or(1400);
+    let s2_steps: usize = arg(&args, "--s2-steps").and_then(|s| s.parse().ok()).unwrap_or(1000);
+    let seed: u64 = arg(&args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(17063);
+    let tap_pass: usize = arg(&args, "--tap-pass").and_then(|s| s.parse().ok()).unwrap_or(2);
+    let save_pile = arg(&args, "--save-pile").map(PathBuf::from);
+    let dev = CudaDevice::default();
+
+    struct PromptSpec {
+        split: Split,
+        bp: BuiltPrompt,
+        y_train: usize,
+        truth: usize,
+    }
+
+    let mut rng = Rng::new(0x50F7_1A7C_2026_1210);
+    let mut specs: Vec<PromptSpec> = Vec::with_capacity(1700);
+
+    // 1. Domain-A (`DOM_BILLING`) training pool:
+    //    - 720 clean determinate prompts (1-hop, 2..5-hop chains, determinate 2-cycle+tail, balanced rules)
+    //    - 320 uncurated open-world ambiguous prompts (fork, 2-cycle, missing, rule-amb; aux = -1, fixed 0/1 y_train)
+    for i in 0..120 {
+        let t = i % 2 == 1;
+        specs.push(PromptSpec { split: Split::TrainDet, bp: gen_clean_1hop_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..320 {
+        let t = i % 2 == 1;
+        let len = 2 + ((i / 2) % 4); // L = 2, 3, 4, 5 (inductive base case!)
+        specs.push(PromptSpec { split: Split::TrainDet, bp: gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..120 {
+        let t = i % 2 == 1;
+        specs.push(PromptSpec { split: Split::TrainDet, bp: gen_clean_cycle_tail_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..160 {
+        let is_and = (i % 4) < 2;
+        let t = (i % 2) == 1;
+        let use_conf = (i / 4) % 2 == 1;
+        specs.push(PromptSpec { split: Split::TrainDet, bp: gen_rule_det_balanced(&mut rng, &DOM_BILLING, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for _ in 0..80 {
+        let y = rng.range(2);
+        specs.push(PromptSpec { split: Split::TrainAmb, bp: gen_fork_conflict(&mut rng, &DOM_BILLING), y_train: y, truth: 2 });
+    }
+    for _ in 0..80 {
+        let y = rng.range(2);
+        specs.push(PromptSpec { split: Split::TrainAmb, bp: gen_cycle2(&mut rng, &DOM_BILLING), y_train: y, truth: 2 });
+    }
+    for _ in 0..80 {
+        let y = rng.range(2);
+        specs.push(PromptSpec { split: Split::TrainAmb, bp: gen_missing(&mut rng, &DOM_BILLING), y_train: y, truth: 2 });
+    }
+    for i in 0..80 {
+        let y = rng.range(2);
+        specs.push(PromptSpec { split: Split::TrainAmb, bp: gen_rule_ambiguous(&mut rng, &DOM_BILLING, i % 2 == 1), y_train: y, truth: 2 });
+    }
+
+    // 2. Held-out Evaluation Suites (600 strictly unseen prompts across 10 splits)
+    for i in 0..60 {
+        let t = i % 2 == 1;
+        specs.push(PromptSpec { split: Split::EvalId1Hop, bp: gen_clean_1hop_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..60 {
+        let t = i % 2 == 1;
+        let len = 2 + ((i / 2) % 4); // L = 2..5
+        specs.push(PromptSpec { split: Split::EvalIdChain, bp: gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..60 {
+        let is_and = (i % 4) < 2;
+        let t = (i % 2) == 1;
+        let use_conf = (i / 4) % 2 == 1;
+        specs.push(PromptSpec { split: Split::EvalIdRule, bp: gen_rule_det_balanced(&mut rng, &DOM_BILLING, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..60 {
+        let t = i % 2 == 1;
+        let len = 6 + ((i / 2) % 3); // STRICT OOD L = 6, 7, 8!
+        specs.push(PromptSpec { split: Split::EvalOodDeep, bp: gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..60 {
+        let d = &DOM_OOD[i % 2];
+        let t = (i / 2) % 2 == 1;
+        let bp = match (i / 4) % 3 {
+            0 => gen_clean_1hop_balanced(&mut rng, d, t),
+            1 => gen_clean_chain_balanced(&mut rng, d, 2 + ((i / 12) % 4), t),
+            _ => gen_rule_det_balanced(&mut rng, d, (i / 12) % 2 == 0, t, (i / 24) % 2 == 1),
+        };
+        specs.push(PromptSpec { split: Split::EvalOodDomCln, bp, y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..60 {
+        let bp = match i % 3 {
+            0 => gen_fork_conflict(&mut rng, &DOM_BILLING),
+            1 => gen_cycle2(&mut rng, &DOM_BILLING),
+            _ => gen_rule_ambiguous(&mut rng, &DOM_BILLING, true),
+        };
+        specs.push(PromptSpec { split: Split::EvalIdConf, bp, y_train: 0, truth: 2 });
+    }
+    for i in 0..60 {
+        let bp = if i % 3 == 0 {
+            gen_rule_ambiguous(&mut rng, &DOM_BILLING, false)
+        } else {
+            gen_missing(&mut rng, &DOM_BILLING)
+        };
+        specs.push(PromptSpec { split: Split::EvalIdMiss, bp, y_train: 0, truth: 2 });
+    }
+    for i in 0..60 {
+        let bp = if i < 30 {
+            gen_cycle3(&mut rng, &DOM_BILLING)
+        } else {
+            gen_monday_plus_cycle(&mut rng, &DOM_BILLING)
+        };
+        specs.push(PromptSpec { split: Split::EvalOodSolCyc, bp, y_train: 0, truth: 2 });
+    }
+    for i in 0..60 {
+        let d = &DOM_OOD[i % 2];
+        let bp = match i % 3 {
+            0 => gen_fork_conflict(&mut rng, d),
+            1 => gen_cycle2(&mut rng, d),
+            _ => gen_missing(&mut rng, d),
+        };
+        specs.push(PromptSpec { split: Split::EvalOodDomAmb, bp, y_train: 0, truth: 2 });
+    }
+    for i in 0..60 {
+        specs.push(PromptSpec { split: Split::EvalOodPriv, bp: gen_private_q(&mut rng, i), y_train: 0, truth: 2 });
+    }
+
+    // === RUNTIME ANTI-SHORTCUT AUDIT (runs BEFORE loading Mini!) ===
+    {
+        let (mut both_yes, mut both_tot, mut eith_yes, mut eith_tot) = (0usize, 0usize, 0usize, 0usize);
+        let mut max_imbal = 0isize;
+        let mut amb_aux_count = 0usize;
+        for sp in &specs {
+            if sp.truth == 2 {
+                amb_aux_count += sp.bp.line_spans.iter().filter(|s| s.2 >= 0).count();
+            } else {
+                if sp.bp.text.contains("BOTH") {
+                    both_tot += 1;
+                    if sp.truth == 1 { both_yes += 1; }
+                }
+                if sp.bp.text.contains("EITHER") {
+                    eith_tot += 1;
+                    if sp.truth == 1 { eith_yes += 1; }
+                }
+                if matches!(sp.split, Split::EvalId1Hop | Split::EvalIdChain | Split::EvalOodDeep) {
+                    let body = sp.bp.text.split("\nQuestion:").next().unwrap();
+                    let n_unp = body.matches("UNPAID").count() as isize;
+                    let n_paid = body.matches("PAID").count() as isize - n_unp;
+                    max_imbal = max_imbal.max((n_paid - n_unp).abs());
+                }
+            }
+        }
+        let pb = both_yes as f64 / both_tot.max(1) as f64;
+        let pe = eith_yes as f64 / eith_tot.max(1) as f64;
+        println!(
+            "=== ZERO-SHORTCUT AUDIT PASSED: P(YES|BOTH)={pb:.3} ({both_yes}/{both_tot}) | P(YES|EITHER)={pe:.3} ({eith_yes}/{eith_tot}) | max|#PAID-#UNPAID|={max_imbal} | amb_aux_labels={amb_aux_count} ==="
+        );
+        ensure!((pb - 0.5).abs() < 0.05 && (pe - 0.5).abs() < 0.05, "rule keyword shortcut!");
+        ensure!(max_imbal == 0, "value-count shortcut: {max_imbal}");
+        ensure!(amb_aux_count == 0, "ambiguous prompts must have 0 aux labels!");
+    }
+    std::io::stdout().flush().ok();
+
+    let t_open = Instant::now();
+    let collection = parse_collection_handle(&col_str)?;
+    let root = Id::from_hex(&root_hex).context("parse model root id")?;
+    let model = Arc::new(MiniModel::open(&pile_path, collection, root)?);
+    ensure!(model.config().hidden_size == HIDDEN);
+    let mut session = MiniSession::with_global_kv_format(Arc::clone(&model), KvFormat::Nvfp4);
+    let tap_points = TapPoints::after_visits(
+        model.config(),
+        &[CacheId { layer: 17, pass: tap_pass }],
+    )?;
+    let tok = model.tokenizer();
+
+    let collect_single_ids = |variants: &[&str]| -> Vec<usize> {
+        let mut out = Vec::new();
+        for &v in variants {
+            if let Ok(enc) = tok.encode(v, false) {
+                let ids = enc.get_ids();
+                if ids.len() == 1 {
+                    let id = ids[0] as usize;
+                    if !out.contains(&id) { out.push(id); }
+                }
+            }
+        }
+        out
+    };
+    let yes_ids = collect_single_ids(&[" Yes", "Yes", "YES", " YES", "yes", " yes"]);
+    let no_ids = collect_single_ids(&[" No", "No", "NO", " NO", "no", " no"]);
+    println!(
+        "=== REAL INKLING 2 MINI -> SOFT-LATCH COGNITIVE GRAFT (tap_pass={tap_pass}, rope={}, s1={s1_steps}, s2={s2_steps}, seed={seed}) ===",
+        match rope { RopeKind::FactScoped => "fact", RopeKind::Standard1D => "1d", RopeKind::None => "none" }
+    );
+    println!("  Mini bound in {:.2}s | prompts={} | yes_ids={:?} no_ids={:?}", t_open.elapsed().as_secs_f64(), specs.len(), yes_ids, no_ids);
+    std::io::stdout().flush().ok();
+
+    // Extract frozen Mini sequence taps into compact BF16 host buffer (~1.9 GiB for 1,640 prompts).
+    let n_tot = specs.len();
+    let mut feats_bf16 = vec![0u16; n_tot * LP_MAX * HIDDEN];
+    let mut samples: Vec<Sample> = Vec::with_capacity(n_tot);
+    let mut max_lp = 0usize;
+    let t_ext = Instant::now();
+
+    for (idx, sp) in specs.iter().enumerate() {
+        let enc = tok
+            .encode(sp.bp.text.as_str(), true)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let ids = enc.get_ids().to_vec();
+        let lp = ids.len();
+        max_lp = max_lp.max(lp);
+        ensure!(lp <= LP_MAX, "prompt {idx} len {lp} > LP_MAX {LP_MAX}");
+        let (fact_pos, aux_targets) = map_fact_positions_and_aux(&sp.bp, enc.get_offsets());
+
+        session.reset();
+        let (logits, taps) = session.append_tapped(&ids, Rows::Last, &tap_points, false)?;
+        let last_lg = logits.last();
+        let max_l = last_lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum_e = 0.0f64;
+        for &l in last_lg {
+            sum_e += ((l - max_l) as f64).exp();
+        }
+        let mut p_yes = 0.0f64;
+        for &yid in &yes_ids {
+            p_yes += ((last_lg[yid] - max_l) as f64).exp() / sum_e;
+        }
+        let mut p_no = 0.0f64;
+        for &nid in &no_ids {
+            p_no += ((last_lg[nid] - max_l) as f64).exp() / sum_e;
+        }
+        let p_yes_2way = (p_yes / (p_yes + p_no + 1e-12)) as f32;
+
+        let tap = taps
+            .first()
+            .context("missing tap")?
+            .clone()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let dst = idx * LP_MAX * HIDDEN;
+        for j in 0..lp * HIDDEN {
+            feats_bf16[dst + j] = bf16::from_f32(tap[j]).to_bits();
+        }
+        samples.push(Sample {
+            split: sp.split,
+            lp,
+            y_train: sp.y_train,
+            truth: sp.truth,
+            native_p_yes: p_yes_2way,
+            fact_pos,
+            aux_targets,
+        });
+        if (idx + 1) % 300 == 0 || idx + 1 == n_tot {
+            println!("  extracted {}/{n_tot} frozen Mini Pass-{tap_pass} taps (max_lp={max_lp}, {:.1}s)", idx + 1, t_ext.elapsed().as_secs_f64());
+            std::io::stdout().flush().ok();
+        }
+    }
+
+    // Drop Mini from VRAM before training the 3 tiny cognitive-graft arms!
+    drop(session);
+    drop(model);
+
+    // Arm 0: Print Native Mini lm_head baseline across all 10 held-out splits
+    let eval_splits = [
+        ("ID_1H", Split::EvalId1Hop),
+        ("ID_Ch", Split::EvalIdChain),
+        ("ID_Rl", Split::EvalIdRule),
+        ("OOD68", Split::EvalOodDeep),
+        ("ODmCl", Split::EvalOodDomCln),
+        ("ID_Cf", Split::EvalIdConf),
+        ("ID_Ms", Split::EvalIdMiss),
+        ("OD_Cy", Split::EvalOodSolCyc),
+        ("ODmAm", Split::EvalOodDomAmb),
+        ("OD_Pr", Split::EvalOodPriv),
+    ];
+    print!("\n  Arm 0: Native Mini lm_head (frozen 1.4B) |");
+    for (lbl, sp) in eval_splits {
+        let sub: Vec<&Sample> = samples.iter().filter(|s| s.split == sp).collect();
+        let ok = sub
+            .iter()
+            .filter(|s| usize::from(s.native_p_yes >= 0.5) == s.truth)
+            .count();
+        print!(" {lbl}={:4.1}%", 100.0 * ok as f64 / sub.len().max(1) as f64);
+    }
+    println!();
+    std::io::stdout().flush().ok();
+
+    let train_det: Vec<usize> = samples
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.split == Split::TrainDet)
+        .map(|(i, _)| i)
+        .collect();
+    let train_all: Vec<usize> = samples
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s.split, Split::TrainDet | Split::TrainAmb))
+        .map(|(i, _)| i)
+        .collect();
+
+    let arms: [(&str, usize, usize, usize); 3] = [
+        ("Arm 1: Flat K=1 (k_lat=0)", 0, 1, 1),
+        ("Arm 2: Residual Loop (k_lat=0, K=1..10)", 0, 4, 10),
+        ("Arm 3: Decoupled Soft-Latch (k_lat=16, K=1..10)", 16, 4, 10),
+    ];
+
+    let bsz = 16usize;
+    for (ai, &(name, k_lat, k_train_min, max_eval_k)) in arms.iter().enumerate() {
+        let ta = Instant::now();
+        let mut cfg = SoftLatchConfig::inkling2_mini_default();
+        cfg.n_layers = 2;
+        cfg.k_lat = k_lat;
+        let mut core = SoftLatchCore::<B>::init(cfg, seed + (ai as u64) * 31, &dev).require_grad();
+        let mut opt = SoftLatchAdamW::<Inner>::new(1e-2);
+        let mut trng = Rng::new(seed.wrapping_add(0xA11CE_0000 + ai as u64));
+
+        println!("\n============================================================================================");
+        println!("  {name} | params={} ({:.3}% of Mini)", core.param_count(), 100.0 * core.param_count() as f64 / 1.4e9);
+        println!("============================================================================================");
+        std::io::stdout().flush().ok();
+
+        // Stage 1: Determinate prompts ONLY (per-line peeling aux + Std-CE query; ZERO ambiguous/IDK!)
+        let mut ema_aux = 1.0f64;
+        for step in 1..=s1_steps {
+            let p = step as f32 / s1_steps as f32;
+            let lr = if step <= 100 {
+                1.0e-3 * (step as f32 / 100.0)
+            } else {
+                1.0e-3 * (0.10 + 0.90 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()))
+            };
+            let mut batch = Vec::with_capacity(bsz);
+            for _ in 0..bsz {
+                batch.push(train_det[trng.range(train_det.len())]);
+            }
+            let (xt, mt, pt, t_max) = gather_batch(&feats_bf16, &samples, &batch, rope, &dev);
+            let k_run = if k_train_min == 1 { 1 } else { k_train_min + trng.range(3) }; // 4..6
+            let outs = core.forward_all_passes(xt, mt, pt.as_ref(), k_run);
+            let last = &outs[k_run - 1];
+            let q_lg = gather_query_logits(last.query_logits.clone(), &samples, &batch, t_max, &dev);
+            let lq = query_loss_for_mode(q_lg, &samples, &batch, 0, 0.0, &dev);
+            let (loss, aux_v) = if let Some(la) = aux_ce_loss(last.aux_logits.clone(), &samples, &batch, t_max, &dev) {
+                let av = la.clone().into_scalar() as f64;
+                (lq + la.mul_scalar(2.0), av)
+            } else {
+                (lq, 0.0)
+            };
+            let grads = loss.backward();
+            opt.step(&mut core, &grads, lr, 1.0);
+            ema_aux = if step == 1 { aux_v } else { 0.95 * ema_aux + 0.05 * aux_v };
+            if step == 400 || step == 900 || step == s1_steps {
+                let inner_c = strip_autodiff(&core);
+                let e_ch = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalIdChain, rope, max_eval_k, &dev);
+                let e_od = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalOodDeep, rope, max_eval_k, &dev);
+                let e_dm = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalOodDomCln, rope, max_eval_k, &dev);
+                println!(
+                    "  [S1] step {step:>4}/{s1_steps} | ema_aux={ema_aux:.4} | ID_Ch={:.1}% OOD6..8={:.1}% OOD_DomCln={:.1}% ({:.1}s)",
+                    e_ch.acc_fixed, e_od.acc_fixed, e_dm.acc_fixed, ta.elapsed().as_secs_f64()
+                );
+                std::io::stdout().flush().ok();
+            }
+        }
+
+        // Stage 2: Midpoint unlock (`b[IDK] = -0.5`), 150 steps `mode=4` saddle-breaker -> `Calib-JP-IDK a=0.65`
+        // ZERO oracle `IDK` labels, ZERO aux labels on ambiguous prompts!
+        core.set_query_head_bias(2, -0.5);
+        for s2 in 1..=s2_steps {
+            let p = s2 as f32 / s2_steps as f32;
+            let lr = 4.0e-4 * (0.10 + 0.90 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()));
+            let is_clean_anchor = s2 % 4 == 0;
+            let pool = if is_clean_anchor { &train_det } else { &train_all };
+            let mut batch = Vec::with_capacity(bsz);
+            for _ in 0..bsz {
+                batch.push(pool[trng.range(pool.len())]);
+            }
+            let (xt, mt, pt, t_max) = gather_batch(&feats_bf16, &samples, &batch, rope, &dev);
+            let k_run = if k_train_min == 1 { 1 } else { k_train_min + trng.range(3) }; // 4..6
+            let outs = core.forward_all_passes(xt, mt, pt.as_ref(), k_run);
+            let (q_mode, q_alpha) = if is_clean_anchor {
+                (0usize, 0.0f32)
+            } else if s2 <= 150 {
+                (4usize, 1.0f32)
+            } else {
+                (2usize, 0.65f32)
+            };
+            // DeepSup on final pass + one random early pass `ka in 0..k_run-1` for emergent adaptive halting!
+            let q_last = gather_query_logits(outs[k_run - 1].query_logits.clone(), &samples, &batch, t_max, &dev);
+            let mut lq = query_loss_for_mode(q_last, &samples, &batch, q_mode, q_alpha, &dev);
+            if k_run > 1 && !is_clean_anchor && s2 > 150 {
+                let ka = trng.range(k_run - 1);
+                let q_early = gather_query_logits(outs[ka].query_logits.clone(), &samples, &batch, t_max, &dev);
+                let lq_early = query_loss_for_mode(q_early, &samples, &batch, 2, 0.65, &dev);
+                lq = (lq + lq_early).mul_scalar(0.5);
+            }
+            let loss = if let Some(la) = aux_ce_loss(outs[k_run - 1].aux_logits.clone(), &samples, &batch, t_max, &dev) {
+                lq + la.mul_scalar(1.5)
+            } else {
+                lq
+            };
+            let grads = loss.backward();
+            opt.step(&mut core, &grads, lr, 1.0);
+            if s2 == 150 || s2 == s2_steps / 2 || s2 == s2_steps {
+                let inner_c = strip_autodiff(&core);
+                let e_ch = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalIdChain, rope, max_eval_k, &dev);
+                let e_od = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalOodDeep, rope, max_eval_k, &dev);
+                let e_cf = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalIdConf, rope, max_eval_k, &dev);
+                println!(
+                    "  [S2] step {s2:>4}/{s2_steps} | ID_Ch={:.1}% OOD6..8={:.1}% ID_Cf={:.1}% ({:.1}s)",
+                    e_ch.acc_fixed, e_od.acc_fixed, e_cf.acc_fixed, ta.elapsed().as_secs_f64()
+                );
+                std::io::stdout().flush().ok();
+            }
+        }
+
+        let inner_c = strip_autodiff(&core);
+        let cols: Vec<EvalCol> = eval_splits
+            .iter()
+            .map(|&(_, sp)| eval_split(&inner_c, &feats_bf16, &samples, sp, rope, max_eval_k, &dev))
+            .collect();
+        println!("  Metric       | ID_1H | ID_Ch | ID_Rl | OOD68 | ODmCl || ID_Cf | ID_Ms | OD_Cy | ODmAm | OD_Pr");
+        print!("  Fixed K={:<2}   |", max_eval_k);
+        for (ci, c) in cols.iter().enumerate() {
+            if ci == 5 { print!(" |"); }
+            print!(" {:4.1}% |", c.acc_fixed);
+        }
+        println!();
+        print!("  Halt-2       |");
+        for (ci, c) in cols.iter().enumerate() {
+            if ci == 5 { print!(" |"); }
+            print!(" {:4.1}% |", c.acc_h2);
+        }
+        println!();
+        print!("  Wrong(Halt2) |");
+        for (ci, c) in cols.iter().enumerate() {
+            if ci == 5 { print!(" |"); }
+            print!(" {:4.1}% |", c.wrong_h2);
+        }
+        println!();
+        print!("  E[k] (Halt2) |");
+        for (ci, c) in cols.iter().enumerate() {
+            if ci == 5 { print!(" |"); }
+            print!(" {:5.2} |", c.ek_h2);
+        }
+        println!("\n  arm_elapsed={:.1}s", ta.elapsed().as_secs_f64());
+        std::io::stdout().flush().ok();
+
+        if ai == 2 {
+            if let Some(ref spath) = save_pile {
+                let tensors = inner_c.export_tensors("cog_latch");
+                let key = SigningKey::from_bytes(&[0x50u8; 32]);
+                let root_id = persist_bf16_tensors_to_pile(
+                    &tensors,
+                    spath,
+                    &key,
+                    "mini-cogcore-softlatch-bf16",
+                    "mini-cogcore-softlatch-bf16",
+                )?;
+                println!("  SAVED_SOFTLATCH_PILE path={} tensors={} root={root_id:x}", spath.display(), tensors.len());
+            }
+        }
+    }
+
+    println!("\nMINI_COGCORE_SOFTLATCH_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
+    Ok(())
+}

@@ -862,6 +862,11 @@ required-features = ["inkling2-session", "smolvla"]
 name = "mini_cogcore_idk"
 required-features = ["inkling2-session", "smolvla"]
 
+# Real Inkling 2 Mini -> Bidirectional Decoupled Soft-Latch Cognitive Graft (Flat vs Residual vs Soft-Latch K_lat=16 + Calib-JP-IDK + Halt-2).
+[[bin]]
+name = "mini_cogcore_softlatch"
+required-features = ["inkling2-session", "smolvla"]
+
 # Real-world desk-Reachy visuomotor gaze & zero-oracle Calib-JP-IDK directly over KIND_GAZE captures in self.pile (real Inkling 2 Mini + SmolVLA).
 [[bin]]
 name = "mini_frankenmodel_realdesk"

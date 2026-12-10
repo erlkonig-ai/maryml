@@ -31,6 +31,7 @@ pub mod pipeline;
 pub mod projections;
 pub mod rope;
 pub mod sampler;
+pub mod soft_latch;
 pub mod suffix;
 pub mod time;
 pub mod vision;
