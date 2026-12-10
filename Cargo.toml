@@ -867,6 +867,11 @@ required-features = ["inkling2-session", "smolvla"]
 name = "mini_cogcore_softlatch"
 required-features = ["inkling2-session", "smolvla"]
 
+# Unified Multimodal Vision + Open-World Multi-Hop TribleSpace Soft-Latch on Real Frozen Inkling 2 Mini (`open_pass0_only`).
+[[bin]]
+name = "mini_multimodal_softlatch"
+required-features = ["inkling2-session", "smolvla"]
+
 # Real-world desk-Reachy visuomotor gaze & zero-oracle Calib-JP-IDK directly over KIND_GAZE captures in self.pile (real Inkling 2 Mini + SmolVLA).
 [[bin]]
 name = "mini_frankenmodel_realdesk"
