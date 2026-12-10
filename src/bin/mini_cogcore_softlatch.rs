@@ -53,6 +53,7 @@ const PEEL_ROOT_LIVE: i32 = 0;
 const PEEL_SINK_SUPP: i32 = 1;
 const PEEL_ROOT_SUPP: i32 = 2;
 const PEEL_UNSET: i32 = 3;
+const PEEL_LIVE_OTHER: i32 = 4;
 
 fn arg(args: &[String], key: &str) -> Option<String> {
     args.iter().position(|s| s == key).map(|i| args[i + 1].clone())
@@ -761,7 +762,7 @@ fn gather_query_logits(
     w.matmul(q_all).reshape([bsz, 3])
 }
 
-/// Masked cross-entropy over per-line auxiliary peeling targets (`[B, T, 4]`).
+/// Masked cross-entropy over per-line auxiliary peeling targets (`[B, T, n_aux]`, `4` or `5`).
 fn aux_ce_loss(
     aux_all: Tensor<B, 3>,
     samples: &[Sample],
@@ -770,12 +771,13 @@ fn aux_ce_loss(
     dev: &CudaDevice,
 ) -> Option<Tensor<B, 1>> {
     let bsz = idxs.len();
-    let mut target_oh = vec![0.0f32; bsz * t_max * 4];
+    let [_, _, n_aux] = aux_all.dims();
+    let mut target_oh = vec![0.0f32; bsz * t_max * n_aux];
     let mut count = 0usize;
     for (bi, &si) in idxs.iter().enumerate() {
         for &(ti, lbl) in &samples[si].aux_targets {
-            if ti < t_max && (0..4).contains(&lbl) {
-                target_oh[(bi * t_max + ti) * 4 + (lbl as usize)] = 1.0;
+            if ti < t_max && lbl >= 0 && (lbl as usize) < n_aux {
+                target_oh[(bi * t_max + ti) * n_aux + (lbl as usize)] = 1.0;
                 count += 1;
             }
         }
@@ -784,7 +786,7 @@ fn aux_ce_loss(
         return None;
     }
     let lp = log_softmax(aux_all, 2);
-    let y = Tensor::<B, 3>::from_data(TensorData::new(target_oh, [bsz, t_max, 4]), dev);
+    let y = Tensor::<B, 3>::from_data(TensorData::new(target_oh, [bsz, t_max, n_aux]), dev);
     let loss = (lp.mul(y)).sum().neg().div_scalar(count as f32).reshape([1]);
     Some(loss)
 }
@@ -1062,6 +1064,8 @@ fn main() -> Result<()> {
     let wide_domains = args.iter().any(|s| s == "--wide-domains");
     let multi_domain = args.iter().any(|s| s == "--multi-domain");
     let peel_verify = args.iter().any(|s| s == "--peel-verify");
+    let relevant_peel = args.iter().any(|s| s == "--relevant-peel");
+    let n_aux_classes = if relevant_peel { 5usize } else { 4usize };
     let max_train_len: usize = arg(&args, "--max-train-len").and_then(|s| s.parse().ok()).unwrap_or(5);
     let save_pile = arg(&args, "--save-pile").map(PathBuf::from);
     let dev = CudaDevice::default();
@@ -1078,7 +1082,7 @@ fn main() -> Result<()> {
     let ood_min_len = max_train_len + 1;
     let ood_span = if max_train_len >= 6 { 4 } else { 3 };
     println!(
-        "  config: train_domains={} | ood_domains={} | train_L=2..{max_train_len} | OOD_L={ood_min_len}..{} | peel_verify={peel_verify}",
+        "  config: train_domains={} | ood_domains={} | train_L=2..{max_train_len} | OOD_L={ood_min_len}..{} | peel_verify={peel_verify} | relevant_peel={relevant_peel} (n_aux={n_aux_classes})",
         train_doms.len(),
         ood_doms.len(),
         ood_min_len + ood_span - 1
@@ -1239,6 +1243,37 @@ fn main() -> Result<()> {
     }
     for i in 0..60 {
         specs.push(PromptSpec { split: Split::EvalOodPriv, bp: gen_private_q(&mut rng, i), y_train: 0, truth: 2 });
+    }
+
+    // Under `--relevant-peel`, relabel irrelevant distractor `PEEL_ROOT_LIVE` records on determinate
+    // prompts to `PEEL_LIVE_OTHER (4)` so `SoftLatchCore` jointly peels `supersedes` AND prunes distractors!
+    if relevant_peel {
+        for sp in &mut specs {
+            if sp.truth == 2 { continue; }
+            let q_slice = &sp.bp.text[sp.bp.question_byte_start..];
+            let rule_ctx: String = sp
+                .bp
+                .line_spans
+                .iter()
+                .filter_map(|&(s, e, _)| {
+                    let ln = &sp.bp.text[s..e];
+                    ln.starts_with("- Rule:").then_some(ln)
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            for span in &mut sp.bp.line_spans {
+                if span.2 != PEEL_ROOT_LIVE { continue; }
+                let ln = &sp.bp.text[span.0..span.1];
+                // Line format: `- r123 (Alice): ENT-456 is ...` -> extract entity token after `): `.
+                if let Some(after) = ln.split("): ").nth(1) {
+                    if let Some(ent) = after.split_whitespace().next() {
+                        if !q_slice.contains(ent) && !rule_ctx.contains(ent) {
+                            span.2 = PEEL_LIVE_OTHER;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // === RUNTIME ANTI-SHORTCUT AUDIT (runs BEFORE loading Mini!) ===
@@ -1470,6 +1505,7 @@ fn main() -> Result<()> {
         let mut cfg = SoftLatchConfig::inkling2_mini_default();
         cfg.n_layers = 3;
         cfg.k_lat = k_lat;
+        cfg.n_aux_classes = n_aux_classes;
         let mut core = SoftLatchCore::<B>::init(cfg, seed + (ai as u64) * 31, &dev).require_grad();
         let mut opt = SoftLatchAdamW::<Inner>::new(3e-2);
         let mut trng = Rng::new(seed.wrapping_add(0xA11CE_0000 + ai as u64));
@@ -1942,9 +1978,9 @@ fn main() -> Result<()> {
                             for &(ti, bs, be) in &samples[si].all_lines {
                                 lines_in += 1;
                                 let line_str = &full_txt[bs..be];
-                                let off = (bi * t_max + ti) * 4;
+                                let off = (bi * t_max + ti) * n_aux_classes;
                                 let mut cls = 0usize;
-                                for c in 1..4 { if av[off + c] > av[off + cls] { cls = c; } }
+                                for c in 1..n_aux_classes { if av[off + c] > av[off + cls] { cls = c; } }
                                 if cls == (PEEL_ROOT_LIVE as usize) || line_str.starts_with("- Rule:") {
                                     peeled.push_str(line_str);
                                     lines_out += 1;
