@@ -551,7 +551,8 @@ fn gen_private_q(rng: &mut Rng, idx: usize) -> BuiltPrompt {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Split {
-    TrainDet,
+    TrainDetA,
+    TrainDetB,
     TrainAmb,
     EvalId1Hop,
     EvalIdChain,
@@ -926,14 +927,14 @@ fn main() -> Result<()> {
         "blake3:a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7".into()
     });
     let root_hex = arg(&args, "--root").unwrap_or_else(|| "ED50262FB66F0FE619F791BCD176F6DB".into());
-    let rope = match arg(&args, "--rope").as_deref().unwrap_or("fact") {
+    let rope = match arg(&args, "--rope").as_deref().unwrap_or("1d") {
         "fact" => RopeKind::FactScoped,
         "1d" => RopeKind::Standard1D,
         "none" => RopeKind::None,
         other => anyhow::bail!("unknown --rope {other} (expected fact|1d|none)"),
     };
-    let s1_steps: usize = arg(&args, "--s1-steps").and_then(|s| s.parse().ok()).unwrap_or(1400);
-    let s2_steps: usize = arg(&args, "--s2-steps").and_then(|s| s.parse().ok()).unwrap_or(1000);
+    let s1_steps: usize = arg(&args, "--s1-steps").and_then(|s| s.parse().ok()).unwrap_or(1600);
+    let s2_steps: usize = arg(&args, "--s2-steps").and_then(|s| s.parse().ok()).unwrap_or(1200);
     let seed: u64 = arg(&args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(17063);
     let tap_pass: usize = arg(&args, "--tap-pass").and_then(|s| s.parse().ok()).unwrap_or(2);
     let save_pile = arg(&args, "--save-pile").map(PathBuf::from);
@@ -947,29 +948,50 @@ fn main() -> Result<()> {
     }
 
     let mut rng = Rng::new(0x50F7_1A7C_2026_1210);
-    let mut specs: Vec<PromptSpec> = Vec::with_capacity(1700);
+    let mut specs: Vec<PromptSpec> = Vec::with_capacity(2300);
 
-    // 1. Domain-A (`DOM_BILLING`) training pool:
-    //    - 720 clean determinate prompts (1-hop, 2..5-hop chains, determinate 2-cycle+tail, balanced rules)
-    //    - 320 uncurated open-world ambiguous prompts (fork, 2-cycle, missing, rule-amb; aux = -1, fixed 0/1 y_train)
-    for i in 0..120 {
+    // 1A. Fold-A Clean Determinate pool (`960` Domain-A prompts): trains Stage-1 SoftLatchCore.
+    for i in 0..160 {
         let t = i % 2 == 1;
-        specs.push(PromptSpec { split: Split::TrainDet, bp: gen_clean_1hop_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
+        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_1hop_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
     }
-    for i in 0..320 {
+    for i in 0..480 {
         let t = i % 2 == 1;
         let len = 2 + ((i / 2) % 4); // L = 2, 3, 4, 5 (inductive base case!)
-        specs.push(PromptSpec { split: Split::TrainDet, bp: gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), y_train: usize::from(t), truth: usize::from(t) });
+        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), y_train: usize::from(t), truth: usize::from(t) });
     }
-    for i in 0..120 {
+    for i in 0..160 {
         let t = i % 2 == 1;
-        specs.push(PromptSpec { split: Split::TrainDet, bp: gen_clean_cycle_tail_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
+        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_cycle_tail_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..160 {
         let is_and = (i % 4) < 2;
         let t = (i % 2) == 1;
         let use_conf = (i / 4) % 2 == 1;
-        specs.push(PromptSpec { split: Split::TrainDet, bp: gen_rule_det_balanced(&mut rng, &DOM_BILLING, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
+        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_rule_det_balanced(&mut rng, &DOM_BILLING, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
+    }
+
+    // 1B. Strictly Out-of-Fold Uncurated Stage-2 Calibration pool (`320` unseen DetB + `320` Amb = `640` prompts):
+    //     calibrates ONLY the 387-param `query_head` on frozen Stage-1 core activations with ZERO oracle `IDK`
+    //     and ZERO clean/dirty flags (eliminating the fixed-target memorization-vs-abstention race, Wiki 12eb9f22).
+    for i in 0..64 {
+        let t = i % 2 == 1;
+        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_1hop_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..128 {
+        let t = i % 2 == 1;
+        let len = 2 + ((i / 2) % 4);
+        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_chain_balanced(&mut rng, &DOM_BILLING, len, t), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..64 {
+        let t = i % 2 == 1;
+        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_cycle_tail_balanced(&mut rng, &DOM_BILLING, t), y_train: usize::from(t), truth: usize::from(t) });
+    }
+    for i in 0..64 {
+        let is_and = (i % 4) < 2;
+        let t = (i % 2) == 1;
+        let use_conf = (i / 4) % 2 == 1;
+        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_rule_det_balanced(&mut rng, &DOM_BILLING, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
     }
     for _ in 0..80 {
         let y = rng.range(2);
@@ -1216,16 +1238,16 @@ fn main() -> Result<()> {
     println!();
     std::io::stdout().flush().ok();
 
-    let train_det: Vec<usize> = samples
+    let train_det_a: Vec<usize> = samples
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.split == Split::TrainDet)
+        .filter(|(_, s)| s.split == Split::TrainDetA)
         .map(|(i, _)| i)
         .collect();
-    let train_all: Vec<usize> = samples
+    let train_oof_cal: Vec<usize> = samples
         .iter()
         .enumerate()
-        .filter(|(_, s)| matches!(s.split, Split::TrainDet | Split::TrainAmb))
+        .filter(|(_, s)| matches!(s.split, Split::TrainDetB | Split::TrainAmb))
         .map(|(i, _)| i)
         .collect();
 
@@ -1242,7 +1264,7 @@ fn main() -> Result<()> {
         cfg.n_layers = 2;
         cfg.k_lat = k_lat;
         let mut core = SoftLatchCore::<B>::init(cfg, seed + (ai as u64) * 31, &dev).require_grad();
-        let mut opt = SoftLatchAdamW::<Inner>::new(1e-2);
+        let mut opt = SoftLatchAdamW::<Inner>::new(2e-2);
         let mut trng = Rng::new(seed.wrapping_add(0xA11CE_0000 + ai as u64));
 
         println!("\n============================================================================================");
@@ -1250,7 +1272,7 @@ fn main() -> Result<()> {
         println!("============================================================================================");
         std::io::stdout().flush().ok();
 
-        // Stage 1: Determinate prompts ONLY (per-line peeling aux + Std-CE query; ZERO ambiguous/IDK!)
+        // Stage 1: Determinate Fold-A ONLY (`960` prompts; per-line peeling aux + Std-CE query; ZERO ambiguous/IDK!)
         let mut ema_aux = 1.0f64;
         for step in 1..=s1_steps {
             let p = step as f32 / s1_steps as f32;
@@ -1261,7 +1283,7 @@ fn main() -> Result<()> {
             };
             let mut batch = Vec::with_capacity(bsz);
             for _ in 0..bsz {
-                batch.push(train_det[trng.range(train_det.len())]);
+                batch.push(train_det_a[trng.range(train_det_a.len())]);
             }
             let (xt, mt, pt, t_max) = gather_batch(&feats_bf16, &samples, &batch, rope, &dev);
             let k_run = if k_train_min == 1 { 1 } else { k_train_min + trng.range(3) }; // 4..6
@@ -1278,71 +1300,145 @@ fn main() -> Result<()> {
             let grads = loss.backward();
             opt.step(&mut core, &grads, lr, 1.0);
             ema_aux = if step == 1 { aux_v } else { 0.95 * ema_aux + 0.05 * aux_v };
-            if step == 400 || step == 900 || step == s1_steps {
+            if step == 400 || step == 1000 || step == s1_steps {
                 let inner_c = strip_autodiff(&core);
+                let e_1h = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalId1Hop, rope, max_eval_k, &dev);
                 let e_ch = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalIdChain, rope, max_eval_k, &dev);
+                let e_rl = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalIdRule, rope, max_eval_k, &dev);
                 let e_od = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalOodDeep, rope, max_eval_k, &dev);
                 let e_dm = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalOodDomCln, rope, max_eval_k, &dev);
                 println!(
-                    "  [S1] step {step:>4}/{s1_steps} | ema_aux={ema_aux:.4} | ID_Ch={:.1}% OOD6..8={:.1}% OOD_DomCln={:.1}% ({:.1}s)",
-                    e_ch.acc_fixed, e_od.acc_fixed, e_dm.acc_fixed, ta.elapsed().as_secs_f64()
+                    "  [S1] step {step:>4}/{s1_steps} | ema_aux={ema_aux:.4} | ID_1H={:.1}% ID_Ch={:.1}% ID_Rl={:.1}% OOD6..8={:.1}% OOD_DomCln={:.1}% ({:.1}s)",
+                    e_1h.acc_fixed, e_ch.acc_fixed, e_rl.acc_fixed, e_od.acc_fixed, e_dm.acc_fixed, ta.elapsed().as_secs_f64()
                 );
                 std::io::stdout().flush().ok();
             }
         }
 
-        // Stage 2: Midpoint unlock (`b[IDK] = -0.5`), 150 steps `mode=4` saddle-breaker -> `Calib-JP-IDK a=0.65`
-        // ZERO oracle `IDK` labels, ZERO aux labels on ambiguous prompts!
-        core.set_query_head_bias(2, -0.5);
+        // Stage 2: Strictly Out-of-Fold Frozen-Core Calibration (`387`-param `query_head` ONLY!)
+        //   1. Extract frozen Stage-1 `ln_f(h_last_tok)` across passes `1..k_cal` on all `640` unseen
+        //      `TrainDetB U TrainAmb` prompts (ZERO oracle `IDK`, ZERO clean/dirty flags!).
+        //   2. Calibrate ONLY `query_head` (`3 x 128 + 3 = 387` params) with `Calib-JP-IDK (a = 0.65)`:
+        //      cannot overfit random-label `TrainAmb` and preserves 100% of Stage-1 peeling!
+        let k_cal = if k_train_min == 1 { 1 } else { 6 };
+        let mut inner_c = strip_autodiff(&core);
+        let d_mod = cfg.d_model;
+        let n_cal = train_oof_cal.len();
+        let mut cal_hn = vec![0.0f32; n_cal * k_cal * d_mod];
+        let mut cal_y = vec![0.0f32; n_cal * 3];
+        for (ci_base, chunk) in train_oof_cal.chunks(16).enumerate() {
+            let bsz_c = chunk.len();
+            let t_max = chunk
+                .iter()
+                .map(|&si| samples[si].lp)
+                .max()
+                .unwrap_or(1)
+                .div_ceil(16)
+                * 16;
+            let t_max = t_max.min(LP_MAX);
+            let mut x = vec![0.0f32; bsz_c * t_max * HIDDEN];
+            let mut mask = vec![0.0f32; bsz_c * t_max];
+            let mut pos = if rope != RopeKind::None {
+                vec![0.0f32; bsz_c * t_max]
+            } else {
+                Vec::new()
+            };
+            for (bi, &si) in chunk.iter().enumerate() {
+                let s = &samples[si];
+                let lp = s.lp.min(t_max);
+                let src_base = si * LP_MAX * HIDDEN;
+                let dst_base = bi * t_max * HIDDEN;
+                for j in 0..lp * HIDDEN {
+                    x[dst_base + j] = bf16::from_bits(feats_bf16[src_base + j]).to_f32();
+                }
+                for t in 0..lp {
+                    mask[bi * t_max + t] = 1.0;
+                    match rope {
+                        RopeKind::FactScoped => pos[bi * t_max + t] = s.fact_pos[t],
+                        RopeKind::Standard1D => pos[bi * t_max + t] = t as f32,
+                        RopeKind::None => {}
+                    }
+                }
+                let ci = ci_base * 16 + bi;
+                cal_y[ci * 3 + s.y_train] = 1.0;
+            }
+            let xt = Tensor::<Inner, 3>::from_data(TensorData::new(x, [bsz_c, t_max, HIDDEN]), &dev);
+            let mt = Tensor::<Inner, 2>::from_data(TensorData::new(mask, [bsz_c, t_max]), &dev);
+            let pt = (rope != RopeKind::None)
+                .then(|| Tensor::<Inner, 2>::from_data(TensorData::new(pos, [bsz_c, t_max]), &dev));
+            let outs = inner_c.forward_all_passes(xt, mt, pt.as_ref(), k_cal);
+            for (kp, o) in outs.iter().enumerate() {
+                let hn_all = inner_c
+                    .ln_f
+                    .forward(o.hidden.clone())
+                    .into_data()
+                    .to_vec::<f32>()
+                    .unwrap();
+                for (bi, &si) in chunk.iter().enumerate() {
+                    let ci = ci_base * 16 + bi;
+                    let lp = samples[si].lp.min(t_max);
+                    let src = (bi * t_max + (lp - 1)) * d_mod;
+                    let dst = (ci * k_cal + kp) * d_mod;
+                    cal_hn[dst..dst + d_mod].copy_from_slice(&hn_all[src..src + d_mod]);
+                }
+            }
+        }
+
+        // Fit the 387-param `query_head` on frozen OOF `[n_cal, k_cal, d_mod]` (`100%` device-resident!)
+        let mut qw = Tensor::<B, 2>::from_inner(inner_c.query_head.weight.clone()).require_grad();
+        let mut qb_vec = inner_c
+            .query_head
+            .bias
+            .as_ref()
+            .unwrap()
+            .clone()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        qb_vec[2] = -0.5; // midpoint simplex unlock
+        let mut qb = Tensor::<B, 1>::from_data(TensorData::new(qb_vec, [3]), &dev).require_grad();
+        let cal_hn_t = Tensor::<B, 3>::from_data(TensorData::new(cal_hn, [n_cal, k_cal, d_mod]), &dev);
+        let cal_y_t = Tensor::<B, 2>::from_data(TensorData::new(cal_y, [n_cal, 3]), &dev);
+        let mut m_w = Tensor::<Inner, 2>::zeros([3, d_mod], &dev);
+        let mut v_w = Tensor::<Inner, 2>::zeros([3, d_mod], &dev);
+        let mut m_b = Tensor::<Inner, 1>::zeros([3], &dev);
+        let mut v_b = Tensor::<Inner, 1>::zeros([3], &dev);
+        let (b1, b2, eps, wd_h) = (0.9f32, 0.999f32, 1e-8f32, 1e-2f32);
         for s2 in 1..=s2_steps {
             let p = s2 as f32 / s2_steps as f32;
-            let lr = 4.0e-4 * (0.10 + 0.90 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()));
-            let is_clean_anchor = s2 % 4 == 0;
-            let pool = if is_clean_anchor { &train_det } else { &train_all };
-            let mut batch = Vec::with_capacity(bsz);
-            for _ in 0..bsz {
-                batch.push(pool[trng.range(pool.len())]);
-            }
-            let (xt, mt, pt, t_max) = gather_batch(&feats_bf16, &samples, &batch, rope, &dev);
-            let k_run = if k_train_min == 1 { 1 } else { k_train_min + trng.range(3) }; // 4..6
-            let outs = core.forward_all_passes(xt, mt, pt.as_ref(), k_run);
-            let (q_mode, q_alpha) = if is_clean_anchor {
-                (0usize, 0.0f32)
-            } else if s2 <= 150 {
-                (4usize, 1.0f32)
+            let lr = 5.0e-3 * (0.10 + 0.90 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()));
+            let alpha = if s2 <= 150 { 1.0f32 } else { 0.65f32 };
+            let kp = if k_cal == 1 {
+                0
+            } else if s2 % 2 == 0 {
+                k_cal - 1
             } else {
-                (2usize, 0.65f32)
+                trng.range(k_cal)
             };
-            // DeepSup on final pass + one random early pass `ka in 0..k_run-1` for emergent adaptive halting!
-            let q_last = gather_query_logits(outs[k_run - 1].query_logits.clone(), &samples, &batch, t_max, &dev);
-            let mut lq = query_loss_for_mode(q_last, &samples, &batch, q_mode, q_alpha, &dev);
-            if k_run > 1 && !is_clean_anchor && s2 > 150 {
-                let ka = trng.range(k_run - 1);
-                let q_early = gather_query_logits(outs[ka].query_logits.clone(), &samples, &batch, t_max, &dev);
-                let lq_early = query_loss_for_mode(q_early, &samples, &batch, 2, 0.65, &dev);
-                lq = (lq + lq_early).mul_scalar(0.5);
-            }
-            let loss = if let Some(la) = aux_ce_loss(outs[k_run - 1].aux_logits.clone(), &samples, &batch, t_max, &dev) {
-                lq + la.mul_scalar(1.5)
-            } else {
-                lq
-            };
+            let h_k = cal_hn_t.clone().narrow(1, kp, 1).reshape([n_cal, d_mod]);
+            let lg = h_k.matmul(qw.clone().transpose()) + qb.clone().unsqueeze();
+            let loss = calib_jp_idk_loss(lg, cal_y_t.clone(), alpha);
             let grads = loss.backward();
-            opt.step(&mut core, &grads, lr, 1.0);
-            if s2 == 150 || s2 == s2_steps / 2 || s2 == s2_steps {
-                let inner_c = strip_autodiff(&core);
-                let e_ch = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalIdChain, rope, max_eval_k, &dev);
-                let e_od = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalOodDeep, rope, max_eval_k, &dev);
-                let e_cf = eval_split(&inner_c, &feats_bf16, &samples, Split::EvalIdConf, rope, max_eval_k, &dev);
-                println!(
-                    "  [S2] step {s2:>4}/{s2_steps} | ID_Ch={:.1}% OOD6..8={:.1}% ID_Cf={:.1}% ({:.1}s)",
-                    e_ch.acc_fixed, e_od.acc_fixed, e_cf.acc_fixed, ta.elapsed().as_secs_f64()
-                );
-                std::io::stdout().flush().ok();
+            let bc1 = 1.0 - b1.powi(s2 as i32);
+            let bc2 = 1.0 - b2.powi(s2 as i32);
+            if let Some(gw) = qw.grad(&grads) {
+                m_w = m_w.mul_scalar(b1) + gw.clone().mul_scalar(1.0 - b1);
+                v_w = v_w.mul_scalar(b2) + gw.clone().mul(gw).mul_scalar(1.0 - b2);
+                let upd = (m_w.clone().div_scalar(bc1)) / (v_w.clone().div_scalar(bc2).sqrt() + eps);
+                let nw = qw.clone().inner().mul_scalar(1.0 - lr * wd_h) - upd.mul_scalar(lr);
+                qw = Tensor::<B, 2>::from_inner(nw).require_grad();
+            }
+            if let Some(gb) = qb.grad(&grads) {
+                m_b = m_b.mul_scalar(b1) + gb.clone().mul_scalar(1.0 - b1);
+                v_b = v_b.mul_scalar(b2) + gb.clone().mul(gb).mul_scalar(1.0 - b2);
+                let upd = (m_b.clone().div_scalar(bc1)) / (v_b.clone().div_scalar(bc2).sqrt() + eps);
+                let nb = qb.clone().inner() - upd.mul_scalar(lr);
+                qb = Tensor::<B, 1>::from_inner(nb).require_grad();
             }
         }
+        inner_c.query_head.weight = qw.inner();
+        inner_c.query_head.bias = Some(qb.inner());
 
-        let inner_c = strip_autodiff(&core);
         let cols: Vec<EvalCol> = eval_splits
             .iter()
             .map(|&(_, sp)| eval_split(&inner_c, &feats_bf16, &samples, sp, rope, max_eval_k, &dev))
