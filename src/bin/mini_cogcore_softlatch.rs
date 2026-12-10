@@ -47,7 +47,7 @@ use triblespace::prelude::Id;
 
 type B = Autodiff<Inner>;
 
-const LP_MAX: usize = 256;
+const LP_MAX: usize = 320;
 const HIDDEN: usize = 2304;
 const PEEL_ROOT_LIVE: i32 = 0;
 const PEEL_SINK_SUPP: i32 = 1;
@@ -766,7 +766,6 @@ struct EvalCol {
     acc_h2: f64,
     wrong_h2: f64,
     ek_h2: f64,
-    n: usize,
 }
 
 fn eval_split(
@@ -874,7 +873,6 @@ fn eval_split(
         acc_h2: 100.0 * (ok_h2 as f64) / nf,
         wrong_h2: 100.0 * (wr_h2 as f64) / nf,
         ek_h2: (k_sum as f64) / nf,
-        n,
     }
 }
 
@@ -1148,13 +1146,10 @@ fn main() -> Result<()> {
     println!("  Mini bound in {:.2}s | prompts={} | yes_ids={:?} no_ids={:?}", t_open.elapsed().as_secs_f64(), specs.len(), yes_ids, no_ids);
     std::io::stdout().flush().ok();
 
-    // Extract frozen Mini sequence taps into compact BF16 host buffer (~1.9 GiB for 1,640 prompts).
+    // Pre-tokenize all prompts once (fast CPU check!) to verify `max_lp <= LP_MAX` before GPU extraction.
     let n_tot = specs.len();
-    let mut feats_bf16 = vec![0u16; n_tot * LP_MAX * HIDDEN];
-    let mut samples: Vec<Sample> = Vec::with_capacity(n_tot);
+    let mut pre_encs: Vec<(Vec<u32>, Vec<f32>, Vec<(usize, i32)>)> = Vec::with_capacity(n_tot);
     let mut max_lp = 0usize;
-    let t_ext = Instant::now();
-
     for (idx, sp) in specs.iter().enumerate() {
         let enc = tok
             .encode(sp.bp.text.as_str(), true)
@@ -1164,6 +1159,18 @@ fn main() -> Result<()> {
         max_lp = max_lp.max(lp);
         ensure!(lp <= LP_MAX, "prompt {idx} len {lp} > LP_MAX {LP_MAX}");
         let (fact_pos, aux_targets) = map_fact_positions_and_aux(&sp.bp, enc.get_offsets());
+        pre_encs.push((ids, fact_pos, aux_targets));
+    }
+    println!("  pre-tokenized {n_tot} prompts OK | max_lp={max_lp} <= LP_MAX={LP_MAX}");
+    std::io::stdout().flush().ok();
+
+    // Extract frozen Mini sequence taps into compact BF16 host buffer.
+    let mut feats_bf16 = vec![0u16; n_tot * LP_MAX * HIDDEN];
+    let mut samples: Vec<Sample> = Vec::with_capacity(n_tot);
+    let t_ext = Instant::now();
+
+    for (idx, (sp, (ids, fact_pos, aux_targets))) in specs.iter().zip(pre_encs).enumerate() {
+        let lp = ids.len();
 
         session.reset();
         let (logits, taps) = session.append_tapped(&ids, Rows::Last, &tap_points, false)?;
