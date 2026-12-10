@@ -162,6 +162,9 @@ yunet = ["dep:image"]
 yunet-import = ["yunet", "import", "dep:prost", "dep:sha2"]
 yunet-profile = ["yunet-probe", "dep:nvtx"]
 yunet-probe = ["yunet", "dep:clap", "dep:reqwest", "dep:soma-client", "burn/cuda"]
+# Live closed-loop Inkling 2 Mini -> SmolVLA Frankenmodel reflex driven by Soma camera/state
+# and sparse TribleSpace `body intent` records (zero new crates; reuses existing deps).
+frankenmodel-reflex = ["inkling2-session", "smolvla", "dep:clap", "dep:reqwest", "dep:soma-client"]
 
 # Breeze-TTS-2 exact mixed-dtype native assets; runtime is explicitly opt-in.
 breeze = ["tokenizer", "dep:sha2"]
@@ -1436,3 +1439,7 @@ required-features = ["yunet-probe"]
 [[bin]]
 name = "gaze_reflex"
 required-features = ["yunet-probe"]
+
+[[bin]]
+name = "frankenmodel_reflex"
+required-features = ["frankenmodel-reflex"]
