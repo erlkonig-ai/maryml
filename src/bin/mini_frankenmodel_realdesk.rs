@@ -48,7 +48,7 @@ use mary::models::smolvla::denoiser::ExpertDenoiser;
 use mary::models::smolvla::graft::{
     CalibGateConfig, CalibUncertaintyGate, GRAFT_LORA_PROJS, GraftActionHead, GraftConfig,
     GraftLoraAdapter, calib_jp_idk_loss, flow_matching_smooth_loss, gaze_quadrant_index,
-    masked_denoise_masks, persist_f32_tensors_to_pile,
+    masked_denoise_masks, persist_bf16_tensors_to_pile, persist_f32_tensors_to_pile,
 };
 use mary::models::smolvla::layers::ExpertLayer;
 use mary::models::smolvla::projections::Linear;
@@ -1135,6 +1135,7 @@ fn main() -> Result<()> {
     });
     let root_hex = arg(&args, "--root").unwrap_or_else(|| "ED50262FB66F0FE619F791BCD176F6DB".into());
     let infer_pile = arg(&args, "--infer-pile").map(PathBuf::from);
+    let bundle_out = arg(&args, "--bundle-out").map(PathBuf::from);
     let save_pile = arg(&args, "--save-pile").map(PathBuf::from);
     let decoupled_cl = args.iter().any(|s| s == "--decoupled-cl");
     let real_bg_sim = args.iter().any(|s| s == "--real-bg-sim");
@@ -1356,6 +1357,60 @@ fn main() -> Result<()> {
     std::io::stdout().flush().ok();
 
     if let Some(ref apath) = infer_pile {
+        if let Some(ref bpath) = bundle_out {
+            println!("=== BUNDLING SELF-CONTAINED PURE-PILE FRANKENMODEL HEAD (BF16, ZERO MINI LOAD) ===");
+            let t_b = Instant::now();
+            let smol_loader = open_smolvla_loader(&smolvla_path)?;
+            let head_ev = GraftActionHead::<Inner>::load(&smol_loader, GraftConfig::inkling2_mini(), &dev);
+            let ad_loader = WeightLoader::from_pile(apath)?;
+            let gate_cfg = CalibGateConfig::inkling2_mini_quadrants();
+            let gate_a = CalibUncertaintyGate::<Inner>::load(&ad_loader, "gate_a", gate_cfg, &dev);
+            let gate_b = CalibUncertaintyGate::<Inner>::load(&ad_loader, "gate_b", gate_cfg, &dev);
+            let adapter = GraftLoraAdapter::<Inner>::load(&ad_loader, "graft", head_ev.denoiser.n_layers(), &dev);
+            let merged_layers = adapter.merge_into(&head_ev.denoiser);
+
+            let mut bundle_tensors = head_ev.export_merged_tensors(&merged_layers, &adapter.projector);
+            bundle_tensors.extend(gate_a.export_tensors("gate_a"));
+            bundle_tensors.extend(gate_b.export_tensors("gate_b"));
+            let mut key_bytes = [0u8; 32];
+            for (i, b) in key_bytes.iter_mut().enumerate() {
+                *b = (0xA5u8).wrapping_add(i as u8);
+            }
+            let sk = ed25519_dalek::SigningKey::from_bytes(&key_bytes);
+            if bpath.exists() {
+                std::fs::remove_file(bpath)?;
+            }
+            let root_id = persist_bf16_tensors_to_pile(
+                &bundle_tensors,
+                bpath,
+                &sk,
+                "mary/frankenmodel-realdesk-bundle",
+                bpath.file_name().and_then(|s| s.to_str()).unwrap_or("frankenmodel_bundle.pile"),
+            )?;
+            let sz_mb = std::fs::metadata(bpath)?.len() as f64 / (1024.0 * 1024.0);
+            let reload = WeightLoader::from_pile(bpath)?;
+            let head_r = GraftActionHead::<Inner>::load(&reload, GraftConfig::inkling2_mini(), &dev);
+            let proj_r = GraftActionHead::<Inner>::load_projector(&reload, &dev);
+            let ga_r = CalibUncertaintyGate::<Inner>::load(&reload, "gate_a", gate_cfg, &dev);
+            let _gb_r = CalibUncertaintyGate::<Inner>::load(&reload, "gate_b", gate_cfg, &dev);
+            let x_chk = Tensor::<Inner, 3>::from_data(TensorData::new(vec![0.125f32; LP_MAX * HIDDEN], [1, LP_MAX, HIDDEN]), &dev);
+            let st_chk = Tensor::<Inner, 3>::zeros([1, 1, ACT_DIM], &dev);
+            let n_chk = Tensor::<Inner, 3>::zeros([1, CHUNK, ACT_DIM], &dev);
+            let o1: Vec<f32> = head_ev.rollout_masked_with_layers(&merged_layers, &adapter.projector, x_chk.clone(), &[32], Some(st_chk.clone()), n_chk.clone(), 2, &dev).into_data().convert::<f32>().to_vec().unwrap();
+            let o2: Vec<f32> = head_r.rollout_masked_with_layers(head_r.denoiser.layers(), &proj_r, x_chk.clone(), &[32], Some(st_chk), n_chk, 2, &dev).into_data().convert::<f32>().to_vec().unwrap();
+            let fm_diff = o1.iter().zip(&o2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let hl_chk = x_chk.clone().slice([0..1, 0..1, 0..HIDDEN]).reshape([1, HIDDEN]);
+            let m_chk = Tensor::<Inner, 2>::zeros([1, LP_MAX], &dev);
+            let g1: Vec<f32> = gate_a.forward(x_chk.clone(), hl_chk.clone(), m_chk.clone()).into_data().convert::<f32>().to_vec().unwrap();
+            let g2: Vec<f32> = ga_r.forward(x_chk, hl_chk, m_chk).into_data().convert::<f32>().to_vec().unwrap();
+            let g_diff = g1.iter().zip(&g2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            println!(
+                "  Persisted self-contained BF16 bundle {} ({:.2} MiB, {} tensors, root {:x}) in {:.2}s | reload max_abs_diff: fm={:.4e} gate_a={:.4e}",
+                bpath.display(), sz_mb, bundle_tensors.len(), root_id, t_b.elapsed().as_secs_f64(), fm_diff, g_diff
+            );
+            println!("MINI_FRANKEN_BUNDLE_OK");
+            return Ok(());
+        }
         println!("=== STANDALONE PILE-BACKED FRANKENMODEL LIVE GATED GAZE INFERENCE (ZERO TRAINING, ZERO SAFETENSORS FOR ADAPTER) ===");
         let model_col = parse_collection_handle(&model_col_str)?;
         let root = Id::from_hex(&root_hex).context("parse model root id")?;

@@ -41,6 +41,10 @@ impl<B: Backend> ExpertDenoiser<B> {
         &self.layers[i]
     }
 
+    pub fn layers(&self) -> &[ExpertLayer<B>] {
+        &self.layers
+    }
+
     pub fn norm(&self) -> &RmsNorm<B> {
         &self.norm
     }

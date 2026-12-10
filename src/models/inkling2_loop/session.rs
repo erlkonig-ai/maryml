@@ -203,7 +203,7 @@ pub struct MiniModel {
     pre: Vec<Outer>,
     core: Core,
     post: Vec<Outer>,
-    head: DeviceHead,
+    head: Option<DeviceHead>,
     /// The vision tower, bound by the first [`Self::project_images`].
     vision: Mutex<Option<Arc<VisionTower>>>,
 }
@@ -325,6 +325,27 @@ impl MiniModel {
     /// on the default CUDA device. The weights are views over the pile
     /// mapping until bound; binding uploads them.
     pub fn open(path: &Path, collection: CollectionHandle, root: Id) -> Result<MiniModel> {
+        Self::open_inner(path, collection, root, false)
+    }
+
+    /// Open only the vision + embedding + pre-core + core weights needed by
+    /// [`MiniSession::pass0_tap_images`], skipping post-core outer layers (`18..23`)
+    /// and the `lm_head` unembedding (~2.5 GiB less VRAM and faster cold startup).
+    pub fn open_pass0_only(path: &Path, collection: CollectionHandle, root: Id) -> Result<MiniModel> {
+        Self::open_inner(path, collection, root, true)
+    }
+
+    /// Whether post-core outer layers and `lm_head` were bound (`false` for `open_pass0_only`).
+    pub fn has_head(&self) -> bool {
+        self.head.is_some()
+    }
+
+    fn open_inner(
+        path: &Path,
+        collection: CollectionHandle,
+        root: Id,
+        pass0_only: bool,
+    ) -> Result<MiniModel> {
         let root = MiniRoot::open(path, collection, root).context("open the Mini model root")?;
         let cfg =
             Inkling2LoopConfig::from_json(&root.config().context("config facts")?.to_string())
@@ -355,8 +376,14 @@ impl MiniModel {
         };
         let pre = outer(0..l.core_start)?;
         let core = Core::bind(&root, t, &dev).map_err(|e| anyhow!("bind the core: {e}"))?;
-        let post = outer(l.core_end..t.num_hidden_layers)?;
-        let head = DeviceHead::bind(t, &root, &dev)?;
+        let (post, head) = if pass0_only {
+            (Vec::new(), None)
+        } else {
+            (
+                outer(l.core_end..t.num_hidden_layers)?,
+                Some(DeviceHead::bind(t, &root, &dev)?),
+            )
+        };
         let vision = Mutex::new(None);
         Ok(MiniModel {
             root,
@@ -605,7 +632,11 @@ impl MiniModel {
     /// The bound BF16 unembedding matrix (`[vocab_size, hidden_size]`), shared
     /// cheaply by handle clone with [`super::drafter::Drafter`].
     pub(super) fn unembed(&self) -> Bf16W {
-        self.head.unembed.clone()
+        self.head
+            .as_ref()
+            .expect("MiniModel opened with open_pass0_only has no unembed head")
+            .unembed
+            .clone()
     }
 
     pub(super) fn device(&self) -> &Dev {
@@ -772,25 +803,27 @@ impl MiniModel {
                 v.slice([n - rows..n, 0..h])
             }
         };
+        let head = self
+            .head
+            .as_ref()
+            .expect("MiniModel opened with open_pass0_only cannot run full logits; use open()");
         let logits = match taps {
-            None => self
-                .head
-                .forward(blocks.into_iter().map(tail).collect(), tail(x)),
+            None => head.forward(blocks.into_iter().map(tail).collect(), tail(x)),
             Some((points, out)) => {
-                let y = self.head.normed(blocks, x);
+                let y = head.normed(blocks, x);
                 *out = points
                     .after
                     .iter()
                     .map(|id| seen.remove(id).expect("a tapped visit ran"))
                     .collect();
                 out.push(y.clone());
-                self.head.logits(tail(y))
+                head.logits(tail(y))
             }
         };
         let values = logits.into_data().convert::<f32>().to_vec().expect("f32");
         Logits {
             rows,
-            vocab: self.head.vocab,
+            vocab: head.vocab,
             values,
         }
     }
@@ -1390,13 +1423,17 @@ impl MiniSession {
                     .map(|v| v.slice([n - 1..n, 0..h]))
                     .collect();
                 let tail_x = px.slice([n - 1..n, 0..h]);
-                let lg = model.head.forward(tail_blocks, tail_x);
+                let head = model
+                    .head
+                    .as_ref()
+                    .expect("MiniModel opened with open_pass0_only cannot run probe_loop_passes");
+                let lg = head.forward(tail_blocks, tail_x);
                 let values = lg.into_data().convert::<f32>().to_vec().expect("f32");
                 out.push((
                     pass_hidden,
                     Logits {
                         rows: 1,
-                        vocab: model.head.vocab,
+                        vocab: head.vocab,
                         values,
                     },
                 ));
@@ -1522,7 +1559,11 @@ impl MiniSession {
                     .map(|v| v.slice([n - 1..n, 0..h]))
                     .collect();
                 let tail_x = px.slice([n - 1..n, 0..h]);
-                let lg = model.head.forward(tail_blocks, tail_x);
+                let head = model
+                    .head
+                    .as_ref()
+                    .expect("MiniModel opened with open_pass0_only cannot run probe_loop_mechanism");
+                let lg = head.forward(tail_blocks, tail_x);
                 let values = lg.into_data().convert::<f32>().to_vec().expect("f32");
                 out.push((
                     l12_last,
@@ -1531,7 +1572,7 @@ impl MiniSession {
                     std::mem::take(&mut msg_last[p]),
                     Logits {
                         rows: 1,
-                        vocab: model.head.vocab,
+                        vocab: head.vocab,
                         values,
                     },
                 ));

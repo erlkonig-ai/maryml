@@ -147,6 +147,73 @@ impl<B: Backend> GraftActionHead<B> {
         }
     }
 
+    /// Load the grafted backbone->VLM projector `[960, backbone_hidden]` from a
+    /// self-contained bundle `.pile` (`graft.projector.weight`).
+    pub fn load_projector(loader: &WeightLoader, device: &B::Device) -> Tensor<B, 2> {
+        loader.load_tensor("graft.projector.weight", device)
+    }
+
+    /// Export ALL action-head weights with `merged_layers` already baked in plus
+    /// `graft.projector.weight`, using the exact tensor names read by [`Self::load`]
+    /// and [`Self::load_projector`]. Combine with `gate_a` / `gate_b` via
+    /// [`persist_bf16_tensors_to_pile`] or [`persist_f32_tensors_to_pile`] to create
+    /// one self-contained pure-pile Frankenmodel bundle (zero safetensors at runtime).
+    pub fn export_merged_tensors(
+        &self,
+        merged_layers: &[ExpertLayer<B>],
+        projector: &Tensor<B, 2>,
+    ) -> Vec<(String, Vec<f32>, Vec<usize>)> {
+        let mut out = Vec::with_capacity(self.vlm_kv.layers.len() * 3 + merged_layers.len() * 9 + 12);
+        let push_1d = |out: &mut Vec<(String, Vec<f32>, Vec<usize>)>, name: String, t: &Tensor<B, 1>| {
+            let [d] = t.dims();
+            let v: Vec<f32> = t.clone().into_data().convert::<f32>().to_vec().unwrap();
+            out.push((name, v, vec![d]));
+        };
+        let push_2d = |out: &mut Vec<(String, Vec<f32>, Vec<usize>)>, name: String, t: &Tensor<B, 2>| {
+            let [r, c] = t.dims();
+            let v: Vec<f32> = t.clone().into_data().convert::<f32>().to_vec().unwrap();
+            out.push((name, v, vec![r, c]));
+        };
+        let push_lin = |out: &mut Vec<(String, Vec<f32>, Vec<usize>)>, prefix: &str, l: &Linear<B>| {
+            push_2d(out, format!("{prefix}.weight"), &l.weight);
+            if let Some(ref b) = l.bias {
+                push_1d(out, format!("{prefix}.bias"), b);
+            }
+        };
+
+        let vlm_p = "model.vlm_with_expert.vlm.model.text_model";
+        for (i, l) in self.vlm_kv.layers.iter().enumerate() {
+            let lp = format!("{vlm_p}.layers.{i}");
+            push_1d(&mut out, format!("{lp}.input_layernorm.weight"), &l.input_layernorm.weight);
+            push_lin(&mut out, &format!("{lp}.self_attn.k_proj"), &l.k_proj);
+            push_lin(&mut out, &format!("{lp}.self_attn.v_proj"), &l.v_proj);
+        }
+
+        let exp_p = "model.vlm_with_expert.lm_expert";
+        for (i, l) in merged_layers.iter().enumerate() {
+            let lp = format!("{exp_p}.layers.{i}");
+            push_1d(&mut out, format!("{lp}.input_layernorm.weight"), &l.input_layernorm.weight);
+            push_lin(&mut out, &format!("{lp}.self_attn.q_proj"), &l.q_proj);
+            push_lin(&mut out, &format!("{lp}.self_attn.k_proj"), &l.k_proj);
+            push_lin(&mut out, &format!("{lp}.self_attn.v_proj"), &l.v_proj);
+            push_lin(&mut out, &format!("{lp}.self_attn.o_proj"), &l.o_proj);
+            push_1d(&mut out, format!("{lp}.post_attention_layernorm.weight"), &l.post_attention_layernorm.weight);
+            push_lin(&mut out, &format!("{lp}.mlp.gate_proj"), &l.gate_proj);
+            push_lin(&mut out, &format!("{lp}.mlp.up_proj"), &l.up_proj);
+            push_lin(&mut out, &format!("{lp}.mlp.down_proj"), &l.down_proj);
+        }
+        push_1d(&mut out, format!("{exp_p}.norm.weight"), &self.denoiser.norm().weight);
+
+        push_lin(&mut out, "model.state_proj", &self.proj.state_proj);
+        push_lin(&mut out, "model.action_in_proj", &self.proj.action_in_proj);
+        push_lin(&mut out, "model.action_out_proj", &self.proj.action_out_proj);
+        push_lin(&mut out, "model.action_time_mlp_in", &self.proj.action_time_mlp_in);
+        push_lin(&mut out, "model.action_time_mlp_out", &self.proj.action_time_mlp_out);
+
+        push_2d(&mut out, "graft.projector.weight".to_owned(), projector);
+        out
+    }
+
     /// Project tapped backbone hidden states `[B, Lp, backbone_hidden]` through
     /// `projector: [960, backbone_hidden]`, optionally append `state_proj(s_0)`
     /// (`state_32: [B, 1, 32]`), and produce the 16-layer pseudo-prefix KV cache.
@@ -763,6 +830,74 @@ pub fn persist_f32_tensors_to_pile(
     Ok(root_id)
 }
 
+/// Persist named tensors as native BF16 TribleSpace leaves (`format::put_raw_bf16`)
+/// for compact self-contained runtime bundles (2x smaller than F32, reloads natively
+/// via [`WeightLoader::from_pile`] with zero `safetensors` / `import` dependency).
+pub fn persist_bf16_tensors_to_pile(
+    tensors: &[(String, Vec<f32>, Vec<usize>)],
+    pile_path: &Path,
+    signing_key: &SigningKey,
+    source: &str,
+    label: &str,
+) -> anyhow::Result<Id> {
+    if !pile_path.exists() {
+        std::fs::File::create(pile_path)
+            .map_err(|e| anyhow::anyhow!("create pile {}: {e}", pile_path.display()))?;
+    }
+    let mut pile = Pile::open(pile_path)
+        .map_err(|e| anyhow::anyhow!("open pile {}: {e:?}", pile_path.display()))?;
+    pile.refresh()
+        .map_err(|e| anyhow::anyhow!("refresh pile {}: {e:?}", pile_path.display()))?;
+    let _col = crate::model_collection::model_collection_or_create(&mut pile, signing_key)?;
+
+    let mut members: Vec<Id> = Vec::with_capacity(tensors.len());
+    let mut facts = Fragment::empty();
+    for (name, data, shape) in tensors {
+        let shp: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+        let mut raw_bytes = Vec::with_capacity(data.len() * 2);
+        for &v in data {
+            raw_bytes.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
+        }
+        let leaf = crate::format::put_raw_bf16(&mut pile, anybytes::Bytes::from(raw_bytes), &shp)
+            .map_err(|e| anyhow::anyhow!("put_raw_bf16 {name}: {e}"))?;
+        let leaf_id = leaf.root().expect("leaf root");
+        facts += leaf;
+        let kind = match shape.len() {
+            1 => "vector",
+            2 => "matrix",
+            3 => "conv",
+            _ => "tensor",
+        };
+        let name_h = pile
+            .put::<UTF8String, _>(name.clone())
+            .map_err(|e| anyhow::anyhow!("put name {name}: {e:?}"))?;
+        let kind_h = pile
+            .put::<UTF8String, _>(kind.to_owned())
+            .map_err(|e| anyhow::anyhow!("put kind {name}: {e:?}"))?;
+        let m = entity! { _ @
+            crate::format::attrs::kind: kind_h,
+            crate::format::attrs::safetensor_path: name_h,
+            crate::format::attrs::weight: leaf_id,
+        };
+        members.push(m.root().expect("member root"));
+        facts += m;
+    }
+    let root = crate::ingest::build_model_root(
+        &mut pile,
+        source,
+        "bf16",
+        members,
+        facts,
+        &[label.to_owned()],
+    )
+    .map_err(|e| anyhow::anyhow!("build_model_root: {e}"))?;
+    let root_id = root.root().expect("model root id");
+    crate::model_collection::publish_model_fragment(&mut pile, signing_key, root)?;
+    pile.close()
+        .map_err(|e| anyhow::anyhow!("close pile {}: {e:?}", pile_path.display()))?;
+    Ok(root_id)
+}
+
 /// Zero-oracle Bayes-proper `Calib-JP-IDK` loss (`-log(p_y + alpha * p_idk)`):
 /// - `logits`: `[B, n_actions + 1]`, with `IDK` in the final column (`n_actions`).
 /// - `target_onehot`: `[B, n_actions + 1]` strictly over real actions `0..n_actions`
@@ -1064,5 +1199,55 @@ mod tests {
             let d2: Vec<f32> = adapter2.layers[0][pi].1.clone().matmul(adapter2.layers[0][pi].0.clone()).into_data().to_vec().unwrap();
             assert_eq!(d1, d2, "lora delta {pi} pile roundtrip must be bit-exact");
         }
+    }
+
+    #[test]
+    fn graft_bf16_bundle_roundtrips_through_pile_within_bf16_ulp() {
+        let dev = Default::default();
+        let cfg = CalibGateConfig {
+            backbone_hidden: 12,
+            d_gate: 8,
+            n_heads: 2,
+            n_actions: 4,
+            init_idk_bias: -1.25,
+        };
+        let gate = CalibUncertaintyGate::<NdArray<f32>>::new(cfg, &dev);
+        let proj = Tensor::<NdArray<f32>, 2>::from_data(TensorData::new(vec![0.375f32; 6 * 12], [6, 12]), &dev);
+        let mut tensors = gate.export_tensors("gate_a");
+        let p_vec: Vec<f32> = proj.clone().into_data().to_vec().unwrap();
+        tensors.push(("graft.projector.weight".to_owned(), p_vec, vec![6, 12]));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mary-graft-bf16-roundtrip-{}.pile",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let key = SigningKey::from_bytes(&[0x43u8; 32]);
+        let root_id = persist_bf16_tensors_to_pile(
+            &tensors,
+            &tmp,
+            &key,
+            "mary/graft-bf16-test",
+            "graft-bf16-test.pile",
+        )
+        .expect("persist bf16 bundle to pile");
+        assert_eq!(format!("{root_id:x}").len(), 32);
+
+        let loader = WeightLoader::from_pile(&tmp).expect("reload bf16 pile");
+        let gate2 = CalibUncertaintyGate::<NdArray<f32>>::load(&loader, "gate_a", cfg, &dev);
+        let proj2 = GraftActionHead::<NdArray<f32>>::load_projector(&loader, &dev);
+        let _ = std::fs::remove_file(&tmp);
+
+        let x = Tensor::from_data(TensorData::new(vec![0.25f32; 2 * 4 * 12], [2, 4, 12]), &dev);
+        let hl = Tensor::from_data(TensorData::new(vec![0.5f32; 2 * 12], [2, 12]), &dev);
+        let mask = Tensor::zeros([2, 4], &dev);
+        let lg1: Vec<f32> = gate.forward(x.clone(), hl.clone(), mask.clone()).into_data().to_vec().unwrap();
+        let lg2: Vec<f32> = gate2.forward(x, hl, mask).into_data().to_vec().unwrap();
+        let gate_diff = lg1.iter().zip(&lg2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(gate_diff < 5e-2, "bf16 gate roundtrip diff {gate_diff} too large");
+
+        let p1: Vec<f32> = proj.into_data().to_vec().unwrap();
+        let p2: Vec<f32> = proj2.into_data().to_vec().unwrap();
+        assert_eq!(p1, p2, "0.375 is exact in bf16");
     }
 }

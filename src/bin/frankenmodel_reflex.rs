@@ -29,14 +29,14 @@ use mary::models::inkling2_loop::attend::KvFormat;
 use mary::models::inkling2_loop::session::{MiniModel, MiniSession};
 use mary::models::inkling2_loop::vision_input::{Pixels, Raster, preprocess};
 use mary::models::smolvla::graft::{
-    CalibGateConfig, CalibUncertaintyGate, GraftActionHead, GraftConfig, GraftLoraAdapter,
+    CalibGateConfig, CalibUncertaintyGate, GraftActionHead, GraftConfig,
 };
-use mary::nn::weight_loader::{SingleFileLoader, WeightLoader};
+use mary::nn::weight_loader::WeightLoader;
 use serde::Deserialize;
 use soma_client::camera::{CameraDecoder, CameraRecord};
 use soma_client::motion::{GotoBasis, Rejection};
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -62,12 +62,9 @@ struct Args {
     /// Inkling 2 Mini model root ID (32 hex chars).
     #[arg(long, default_value = "ED50262FB66F0FE619F791BCD176F6DB")]
     mini_root: String,
-    /// SmolVLA base weights (`.pile` or `.safetensors`).
+    /// Self-contained Frankenmodel head `.pile` (merged `GraftActionHead` + `graft.projector` + `gate_a` + `gate_b`).
     #[arg(long)]
-    smolvla: PathBuf,
-    /// Persisted Frankenmodel adapter `.pile` (`gate_a`, `gate_b`, `graft`).
-    #[arg(long)]
-    adapter_pile: PathBuf,
+    head_pile: PathBuf,
     /// Explicit Soma origin (`http://host:port`). No default robot, proxies, or redirects.
     #[arg(long)]
     soma: String,
@@ -131,14 +128,6 @@ fn now_unix_s() -> f64 {
 fn emit(a: &Args, v: serde_json::Value) {
     if a.trace {
         println!("{v}");
-    }
-}
-
-fn open_smolvla_loader(path: &Path) -> Result<WeightLoader> {
-    if path.extension().and_then(|s| s.to_str()) == Some("pile") {
-        WeightLoader::from_pile(path)
-    } else {
-        Ok(WeightLoader::SingleFile(SingleFileLoader::new(path)))
     }
 }
 
@@ -299,25 +288,23 @@ fn run(a: &Args) -> Result<()> {
         None => None,
     };
 
-    // 1. Load persistent models onto GPU (Mini + SmolVLA + Frankenmodel adapter pile)
+    // 1. Load persistent pure-pile models onto GPU (Pass-0-only Mini + self-contained head bundle pile)
     let dev = CudaDevice::default();
     let mini_col = parse_collection_handle(&a.mini_collection)?;
     let mini_root = Id::from_hex(&a.mini_root).context("parse --mini-root")?;
-    let mini = Arc::new(MiniModel::open(&a.mini_pile, mini_col, mini_root)?);
+    let mini = Arc::new(MiniModel::open_pass0_only(&a.mini_pile, mini_col, mini_root)?);
     let geom = mini.vision_geometry()?;
     let img_tok_id = mini.image_token_id();
     ensure!(mini.config().hidden_size == HIDDEN, "unexpected Mini hidden_size");
     let mut session = MiniSession::with_global_kv_format(Arc::clone(&mini), KvFormat::Nvfp4);
     let tok = mini.tokenizer();
 
-    let smol_loader = open_smolvla_loader(&a.smolvla)?;
-    let head = GraftActionHead::<Inner>::load(&smol_loader, GraftConfig::inkling2_mini(), &dev);
-    let ad_loader = WeightLoader::from_pile(&a.adapter_pile)?;
+    let head_loader = WeightLoader::from_pile(&a.head_pile)?;
+    let head = GraftActionHead::<Inner>::load(&head_loader, GraftConfig::inkling2_mini(), &dev);
+    let projector = GraftActionHead::<Inner>::load_projector(&head_loader, &dev);
     let gate_cfg = CalibGateConfig::inkling2_mini_quadrants();
-    let gate_a = CalibUncertaintyGate::<Inner>::load(&ad_loader, "gate_a", gate_cfg, &dev);
-    let gate_b = CalibUncertaintyGate::<Inner>::load(&ad_loader, "gate_b", gate_cfg, &dev);
-    let adapter = GraftLoraAdapter::<Inner>::load(&ad_loader, "graft", head.denoiser.n_layers(), &dev);
-    let merged_layers = adapter.merge_into(&head.denoiser);
+    let gate_a = CalibUncertaintyGate::<Inner>::load(&head_loader, "gate_a", gate_cfg, &dev);
+    let gate_b = CalibUncertaintyGate::<Inner>::load(&head_loader, "gate_b", gate_cfg, &dev);
 
     // Pre-allocate deterministic flow-matching initial noise tensor on device (reused every ACT tick)
     let mut nrng = Rng::new(0x1AFE_2026);
@@ -325,8 +312,8 @@ fn run(a: &Args) -> Result<()> {
     let noise_t = Tensor::<Inner, 3>::from_data(TensorData::new(noise_vec, [1, CHUNK, ACT_DIM]), &dev);
 
     eprintln!(
-        "frankenmodel_reflex loaded Mini + SmolVLA + adapter {} (dry_run={})",
-        a.adapter_pile.display(),
+        "frankenmodel_reflex loaded Pass-0-only Mini + pure-pile head bundle {} (dry_run={})",
+        a.head_pile.display(),
         a.dry_run
     );
 
@@ -485,8 +472,8 @@ fn run(a: &Args) -> Result<()> {
                 let _ = gate_b.forward(x_t.clone(), hl_t, m_t);
                 let st_t = Tensor::<Inner, 3>::zeros([1, 1, ACT_DIM], &dev);
                 let _ = head.rollout_masked_with_layers(
-                    &merged_layers,
-                    &adapter.projector,
+                    head.denoiser.layers(),
+                    &projector,
                     x_t,
                     &[lp],
                     Some(st_t),
@@ -736,8 +723,8 @@ fn run(a: &Args) -> Result<()> {
             st_b[8] = current.1.joints.antennas[1] as f32 / DEL_SCALE;
             let st_t = Tensor::<Inner, 3>::from_data(TensorData::new(st_b, [1, 1, ACT_DIM]), &dev);
             let out = head.rollout_masked_with_layers(
-                &merged_layers,
-                &adapter.projector,
+                head.denoiser.layers(),
+                &projector,
                 x_t,
                 &[lp],
                 Some(st_t),
