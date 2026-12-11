@@ -137,6 +137,15 @@ pub struct SteerSpec {
     pub last_token_only: bool,
 }
 
+#[derive(Clone)]
+struct DeviceSteer {
+    target: CacheId,
+    /// Pre-uploaded `[1, hidden]` additive steering vector on `model.dev`.
+    delta: Tensor<Bk, 2>,
+    last_token_only: bool,
+    spec: SteerSpec,
+}
+
 /// `[rows, vocab]` softcapped f32 logits. The last row predicts the token at
 /// [`MiniSession::position`].
 #[derive(Debug, Clone)]
@@ -736,6 +745,7 @@ impl MiniModel {
         caches: &mut Caches,
         rows: usize,
         taps: Option<(&TapPoints, &mut Vec<Tensor<Bk, 2>>)>,
+        steer: Option<&DeviceSteer>,
     ) -> Logits {
         prof::at(usize::MAX, 0);
         let x = prof::span("embed", &self.dev, || self.embed_merged(ids, image_rows));
@@ -745,7 +755,7 @@ impl MiniModel {
         } else {
             x
         };
-        self.layer_rows(x, Vec::new(), rows, &mut SingleCaches(caches), taps)
+        self.layer_rows(x, Vec::new(), rows, &mut SingleCaches(caches), taps, steer)
     }
 
     /// The same forward taking already-projected device image features.
@@ -756,6 +766,7 @@ impl MiniModel {
         caches: &mut Caches,
         rows: usize,
         taps: Option<(&TapPoints, &mut Vec<Tensor<Bk, 2>>)>,
+        steer: Option<&DeviceSteer>,
     ) -> Logits {
         prof::at(usize::MAX, 0);
         let x = prof::span("embed", &self.dev, || {
@@ -767,7 +778,7 @@ impl MiniModel {
         } else {
             x
         };
-        self.layer_rows(x, Vec::new(), rows, &mut SingleCaches(caches), taps)
+        self.layer_rows(x, Vec::new(), rows, &mut SingleCaches(caches), taps, steer)
     }
 
     fn layer_rows(
@@ -777,6 +788,7 @@ impl MiniModel {
         rows: usize,
         caches: &mut impl VisitCaches,
         taps: Option<(&TapPoints, &mut Vec<Tensor<Bk, 2>>)>,
+        steer: Option<&DeviceSteer>,
     ) -> Logits {
         let [n, h] = x.dims();
         let mut seen: BTreeMap<CacheId, Tensor<Bk, 2>> = BTreeMap::new();
@@ -795,7 +807,20 @@ impl MiniModel {
         let mut passes = self
             .core
             .forward_with(x, &blocks, None, |id, layer, x, bs, msgs| {
-                let out = caches.core(id, layer, x, bs, msgs);
+                let mut out = caches.core(id, layer, x, bs, msgs);
+                if let Some(s) = steer
+                    && id == s.target
+                {
+                    if s.last_token_only && n > 1 {
+                        let mut m = vec![0.0f32; n];
+                        m[n - 1] = 1.0;
+                        let mask =
+                            Tensor::<Bk, 2>::from_data(TensorData::new(m, [n, 1]), &out.device());
+                        out = out + mask * s.delta.clone();
+                    } else {
+                        out = out + s.delta.clone();
+                    }
+                }
                 if points.is_some_and(|p| p.after.contains(&id)) {
                     seen.insert(id, out.clone());
                 }
@@ -1063,6 +1088,8 @@ pub struct MiniSession {
     poisoned: bool,
     /// Tokens of the last call that [`MiniSession::retract`] may still take back.
     open: usize,
+    /// Optional on-device residual steering applied during ordinary `append`/`prefill`/`decode`.
+    steer: Option<DeviceSteer>,
 }
 
 impl MiniSession {
@@ -1084,7 +1111,68 @@ impl MiniSession {
             position: 0,
             poisoned: false,
             open: 0,
+            steer: None,
         }
+    }
+
+    /// Configure (or clear with `None`) an on-device core steering vector
+    /// applied during ordinary [`Self::append`], [`Self::prefill`],
+    /// [`Self::decode`], and image appends. Uploads `[1, hidden]` once to the
+    /// device; `None` has zero runtime cost and preserves bit-exact parity.
+    pub fn set_steer(&mut self, steer: Option<&SteerSpec>) -> Result<()> {
+        match steer {
+            None => {
+                self.steer = None;
+                Ok(())
+            }
+            Some(s) => {
+                let cfg = self.model.config();
+                let hidden = cfg.hidden_size;
+                let num_passes = cfg.loop_config.num_passes;
+                let core_start = cfg.loop_config.core_start;
+                let core_end = cfg.loop_config.core_end;
+                ensure!(
+                    s.delta.len() == hidden,
+                    "steer delta len {} != hidden_size {}",
+                    s.delta.len(),
+                    hidden
+                );
+                ensure!(
+                    s.delta.iter().all(|v| v.is_finite()),
+                    "steer delta contains non-finite value"
+                );
+                ensure!(
+                    s.target.pass < num_passes,
+                    "steer pass {} >= num_passes {}",
+                    s.target.pass,
+                    num_passes
+                );
+                ensure!(
+                    s.target.layer >= core_start && s.target.layer < core_end,
+                    "steer layer {} outside core {}..{}",
+                    s.target.layer,
+                    core_start,
+                    core_end
+                );
+                let delta = Tensor::<Bk, 1>::from_data(
+                    TensorData::new(s.delta.clone(), [hidden]),
+                    &self.model.dev,
+                )
+                .reshape([1, hidden]);
+                self.steer = Some(DeviceSteer {
+                    target: s.target,
+                    delta,
+                    last_token_only: s.last_token_only,
+                    spec: s.clone(),
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Active steering specification on this session, if any.
+    pub fn steer(&self) -> Option<&SteerSpec> {
+        self.steer.as_ref().map(|s| &s.spec)
     }
 
     /// Storage format configured for this session's global (full-attention) KV caches.
@@ -1883,11 +1971,19 @@ impl MiniSession {
         };
         let model = Arc::clone(&self.model);
         let caches = &mut self.caches;
+        let steer = self.steer.as_ref();
         self.open = 0;
         caches.states().for_each(|s| s.record(false));
         let mut taps = taps;
         let call = || {
-            let logits = model.forward_device_images(ids, device_images, caches, rows, taps.take());
+            let logits = model.forward_device_images(
+                ids,
+                device_images,
+                caches,
+                rows,
+                taps.take(),
+                steer,
+            );
             caches.check_router();
             logits
         };
@@ -1950,10 +2046,11 @@ impl MiniSession {
         };
         let model = Arc::clone(&self.model);
         let caches = &mut self.caches;
+        let steer = self.steer.as_ref();
         self.open = 0;
         caches.states().for_each(|s| s.record(revocable));
         let call = || {
-            let logits = model.forward(ids, image_rows, caches, rows, taps);
+            let logits = model.forward(ids, image_rows, caches, rows, taps, steer);
             caches.check_router();
             logits
         };
@@ -2185,6 +2282,7 @@ pub fn decode_grouped(
                     Vec::new(),
                     ids.len(),
                     &mut GroupedCaches(&mut sessions),
+                    None,
                     None,
                 );
                 assert_eq!(logits.rows, ids.len());

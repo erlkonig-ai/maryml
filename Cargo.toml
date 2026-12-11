@@ -877,6 +877,11 @@ required-features = ["inkling2-session", "smolvla"]
 name = "mini_self_behavior_probe"
 required-features = ["inkling2-session"]
 
+# Pass-1 Layer-17 steering Pareto curve & BF16 steering-vector pile export through ordinary KV-cached MiniSession::append (c80f2980).
+[[bin]]
+name = "mini_p1_steer_pareto"
+required-features = ["inkling2-session", "smolvla"]
+
 # Real-world desk-Reachy visuomotor gaze & zero-oracle Calib-JP-IDK directly over KIND_GAZE captures in self.pile (real Inkling 2 Mini + SmolVLA).
 [[bin]]
 name = "mini_frankenmodel_realdesk"
