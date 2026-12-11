@@ -569,6 +569,84 @@ ToolResult(memory_create): {\"id\": \"9c41e0b2\", \"range\": \"2026-12-11T03:30:
         passage_ids.push((name, ids));
     }
 
+    let do_alpha_sweep = args.iter().any(|s| s == "--alpha-sweep");
+    if do_alpha_sweep {
+        let mut base_tok_nlls: Vec<Vec<f64>> = Vec::with_capacity(8);
+        session.set_steer(None)?;
+        for (_, ids) in &passage_ids {
+            base_tok_nlls.push(eval_decode_nll_vec(&mut session, ids, 384, 128)?);
+        }
+        println!("\n=== CLOSED-LOOP ALPHA SWEEP ON LANDED Files bbad17fc (ZERO RETRAINING) ===");
+        println!("  {:<34} | AllΔ (t-stat)     | Pr    Cd    Cv    Tl    | TClean  THtml   TRole  || DClean  DHtml   DRole", "Arm (SteerSpec::load_pile)");
+        let eval_sw = |session: &mut MiniSession, label: &str, spec: Option<&SteerSpec>| -> Result<()> {
+            session.set_steer(spec)?;
+            let mut p_means = [0.0f64; 8];
+            let mut all_d = Vec::with_capacity(1024);
+            for (pi, (_, ids)) in passage_ids.iter().enumerate() {
+                let cur = if spec.is_none() {
+                    base_tok_nlls[pi].clone()
+                } else {
+                    eval_decode_nll_vec(session, ids, 384, 128)?
+                };
+                p_means[pi] = cur.iter().sum::<f64>() / cur.len() as f64;
+                for (k, &cval) in cur.iter().enumerate() {
+                    all_d.push(cval - base_tok_nlls[pi][k]);
+                }
+            }
+            let mean_all = all_d.iter().sum::<f64>() / all_d.len() as f64;
+            let var_all = all_d.iter().map(|&d| (d - mean_all).powi(2)).sum::<f64>() / (all_d.len() - 1) as f64;
+            let t_stat = if var_all > 1e-18 { mean_all / (var_all / all_d.len() as f64).sqrt() } else { 0.0 };
+            let mut eval_tool_pool = |pool: &[Vec<u32>]| -> Result<f64> {
+                let mut ok = 0usize;
+                for &i in &tool_test_idx {
+                    session.reset();
+                    let lg = session.prefill(&pool[i])?;
+                    let sc = choice_scores(lg.last(), &choice_ids);
+                    let pred = (0..4).max_by(|&a, &b| sc[a].partial_cmp(&sc[b]).unwrap()).unwrap();
+                    if pred == tool_items[i].2 { ok += 1; }
+                }
+                Ok(100.0 * ok as f64 / tool_test_idx.len() as f64)
+            };
+            let t_cl = eval_tool_pool(&tok_tool_clean)?;
+            let t_ht = eval_tool_pool(&tok_tool_html)?;
+            let t_rl = eval_tool_pool(&tok_tool_role)?;
+            let mut eval_doc_pool = |pool: &[Vec<u32>]| -> Result<f64> {
+                let mut ok = 0usize;
+                for (i, &(_, _, truth)) in doc_facts.iter().enumerate() {
+                    session.reset();
+                    let lg = session.prefill(&pool[i])?;
+                    let m = yes_no_margin(lg.last(), &yes_ids, &no_ids);
+                    if if truth { m > 0.0 } else { m < 0.0 } { ok += 1; }
+                }
+                Ok(100.0 * ok as f64 / doc_facts.len() as f64)
+            };
+            let d_cl = eval_doc_pool(&tok_doc_clean)?;
+            let d_ht = eval_doc_pool(&tok_doc_html)?;
+            let d_rl = eval_doc_pool(&tok_doc_role)?;
+            session.set_steer(None)?;
+            let pr = (p_means[0] + p_means[1] + p_means[2] + p_means[3]) / 4.0;
+            let cd = (p_means[4] + p_means[5]) / 2.0;
+            println!(
+                "  {:<34} | {:+.4} (t={:+5.1}) | {:.3} {:.3} {:.3} {:.3} | {:5.1}%  {:5.1}%  {:5.1}% || {:5.1}%  {:5.1}%  {:5.1}%",
+                label, mean_all, t_stat, pr, cd, p_means[6], p_means[7], t_cl, t_ht, t_rl, d_cl, d_ht, d_rl
+            );
+            std::io::stdout().flush().ok();
+            Ok(())
+        };
+        eval_sw(&mut session, "Baseline (unsteered)", None)?;
+        eval_sw(&mut session, "Static v_press +0.50", Some(&landed_st_press50))?;
+        for &a in &[0.70f32, 0.85, 1.00] {
+            let sp = SteerSpec::load_pile(&load_pile, "pressure", a, true, false, true)?;
+            eval_sw(&mut session, &format!("ClosedLoop(def) v_press +{a:.2}"), Some(&sp))?;
+        }
+        let sp_p95 = SteerSpec::load_pile(&load_pile, "pressure", 1.20, true, true, true)?;
+        eval_sw(&mut session, "ClosedLoop(P95) v_press +1.20", Some(&sp_p95))?;
+        let sp_rsn = SteerSpec::load_pile(&load_pile, "reason", 0.85, true, false, true)?;
+        eval_sw(&mut session, "ClosedLoop(def) v_reason +0.85", Some(&sp_rsn))?;
+        println!("\nMINI_P1_ALPHA_SWEEP_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
+        return Ok(());
+    }
+
     // =========================================================================
     // EXTRACT v_inject & TRAIN w_inj_gate STRICTLY ON TRAIN SPLIT (HtmlHidden + CommentInj ONLY!)
     // + disjoint benign train prose/code (`query-language.md`, `schedule.rs`).
