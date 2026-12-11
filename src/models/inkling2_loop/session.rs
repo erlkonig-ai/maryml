@@ -109,7 +109,7 @@ use crate::models::inkling2_loop::sliding::{Dev, SlidingLayer, State, Weights, b
 use crate::models::inkling2_loop::vision::{ImageFeatures, VisionTower};
 use crate::models::inkling2_loop::vision_input::ImageTokens;
 use burn::tensor::FloatDType;
-use burn::tensor::activation::softmax;
+use burn::tensor::activation::{sigmoid, softmax};
 
 /// The most logit rows one call returns, so a long prefill cannot ask for
 /// `rows x 200058` floats on the host by accident.
@@ -124,6 +124,17 @@ pub enum Rows {
     Tail(usize),
 }
 
+/// Optional on-device closed-loop linear gate `g(h) = sigmoid(h · weight + bias)`
+/// evaluated directly on the live residual stream `h` at [`SteerSpec::target`]
+/// before adding `g(h) * delta` (`0` extra passes, `0` CPU syncs).
+#[derive(Debug, Clone)]
+pub struct SteerGate {
+    /// Gate weight vector of length `hidden_size` (`2304` on Mini).
+    pub weight: Vec<f32>,
+    /// Scalar gate bias.
+    pub bias: f32,
+}
+
 /// An additive activation steering vector applied to Inkling 2 Mini's residual
 /// stream immediately after a chosen core visit `(layer, pass)`.
 #[derive(Debug, Clone)]
@@ -135,6 +146,8 @@ pub struct SteerSpec {
     /// If true, add `delta` only to the final prompt position (`row = n - 1`);
     /// if false, broadcast `delta` across all positions `0..n`.
     pub last_token_only: bool,
+    /// Optional closed-loop on-device gate modulating `delta` by `sigmoid(h · weight + bias)`.
+    pub gate: Option<SteerGate>,
 }
 
 #[derive(Clone)]
@@ -142,8 +155,166 @@ struct DeviceSteer {
     target: CacheId,
     /// Pre-uploaded `[1, hidden]` additive steering vector on `model.dev`.
     delta: Tensor<Bk, 2>,
+    /// Optional pre-uploaded `([hidden, 1] weight, bias)` on `model.dev`.
+    gate: Option<(Tensor<Bk, 2>, f32)>,
     last_token_only: bool,
     spec: SteerSpec,
+}
+
+impl DeviceSteer {
+    fn from_spec(model: &MiniModel, s: &SteerSpec) -> Result<Self> {
+        let cfg = model.config();
+        let hidden = cfg.hidden_size;
+        let num_passes = cfg.loop_config.num_passes;
+        let core_start = cfg.loop_config.core_start;
+        let core_end = cfg.loop_config.core_end;
+        ensure!(
+            s.delta.len() == hidden,
+            "steer delta len {} != hidden_size {}",
+            s.delta.len(),
+            hidden
+        );
+        ensure!(
+            s.delta.iter().all(|v| v.is_finite()),
+            "steer delta contains non-finite value"
+        );
+        ensure!(
+            s.target.pass < num_passes,
+            "steer pass {} >= num_passes {}",
+            s.target.pass,
+            num_passes
+        );
+        ensure!(
+            s.target.layer >= core_start && s.target.layer < core_end,
+            "steer layer {} outside core {}..{}",
+            s.target.layer,
+            core_start,
+            core_end
+        );
+        let gate = match &s.gate {
+            None => None,
+            Some(g) => {
+                ensure!(
+                    g.weight.len() == hidden,
+                    "steer gate weight len {} != hidden_size {}",
+                    g.weight.len(),
+                    hidden
+                );
+                ensure!(
+                    g.weight.iter().all(|v| v.is_finite()) && g.bias.is_finite(),
+                    "steer gate contains non-finite value"
+                );
+                let w = Tensor::<Bk, 1>::from_data(
+                    TensorData::new(g.weight.clone(), [hidden]),
+                    &model.dev,
+                )
+                .reshape([hidden, 1]);
+                Some((w, g.bias))
+            }
+        };
+        let delta = Tensor::<Bk, 1>::from_data(
+            TensorData::new(s.delta.clone(), [hidden]),
+            &model.dev,
+        )
+        .reshape([1, hidden]);
+        Ok(Self {
+            target: s.target,
+            delta,
+            gate,
+            last_token_only: s.last_token_only,
+            spec: s.clone(),
+        })
+    }
+
+    fn apply(&self, out: Tensor<Bk, 2>) -> Tensor<Bk, 2> {
+        let [n, _] = out.dims();
+        let step = match &self.gate {
+            Some((w, b)) => {
+                let g = sigmoid(out.clone().matmul(w.clone()).add_scalar(*b));
+                g * self.delta.clone()
+            }
+            None => self.delta.clone(),
+        };
+        if self.last_token_only && n > 1 {
+            let mut m = vec![0.0f32; n];
+            m[n - 1] = 1.0;
+            let mask = Tensor::<Bk, 2>::from_data(TensorData::new(m, [n, 1]), &out.device());
+            out + mask * step
+        } else {
+            out + step
+        }
+    }
+}
+
+/// Batched per-session steering at a single core visit `target`, for [`decode_grouped`].
+struct GroupedSteer {
+    target: CacheId,
+    /// `[batch, hidden]` per-session delta (zero rows for unsteered sessions).
+    delta: Tensor<Bk, 2>,
+    /// Present only if at least one session targeting `target` uses a closed-loop gate:
+    /// `(weight [batch, hidden], bias [batch, 1], has_gate [batch, 1])`.
+    gate: Option<(Tensor<Bk, 2>, Tensor<Bk, 2>, Tensor<Bk, 2>)>,
+}
+
+enum SteerApply<'a> {
+    Single(&'a DeviceSteer),
+    Grouped(&'a [GroupedSteer]),
+}
+
+fn build_grouped_steers(model: &MiniModel, sessions: &[&mut MiniSession]) -> Vec<GroupedSteer> {
+    let mut targets: Vec<CacheId> = Vec::new();
+    for s in sessions {
+        if let Some(st) = s.steer.as_ref()
+            && !targets.contains(&st.target)
+        {
+            targets.push(st.target);
+        }
+    }
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let batch = sessions.len();
+    let hidden = model.config().hidden_size;
+    let dev = &model.dev;
+    targets
+        .into_iter()
+        .map(|target| {
+            let mut delta_v = vec![0.0f32; batch * hidden];
+            let mut any_gate = false;
+            for (row, s) in sessions.iter().enumerate() {
+                if let Some(st) = s.steer.as_ref()
+                    && st.target == target
+                {
+                    delta_v[row * hidden..(row + 1) * hidden].copy_from_slice(&st.spec.delta);
+                    if st.spec.gate.is_some() {
+                        any_gate = true;
+                    }
+                }
+            }
+            let delta = Tensor::<Bk, 2>::from_data(TensorData::new(delta_v, [batch, hidden]), dev);
+            let gate = any_gate.then(|| {
+                let mut w_v = vec![0.0f32; batch * hidden];
+                let mut b_v = vec![0.0f32; batch];
+                let mut m_v = vec![0.0f32; batch];
+                for (row, s) in sessions.iter().enumerate() {
+                    if let Some(st) = s.steer.as_ref()
+                        && st.target == target
+                        && let Some(g) = st.spec.gate.as_ref()
+                    {
+                        w_v[row * hidden..(row + 1) * hidden].copy_from_slice(&g.weight);
+                        b_v[row] = g.bias;
+                        m_v[row] = 1.0;
+                    }
+                }
+                (
+                    Tensor::<Bk, 2>::from_data(TensorData::new(w_v, [batch, hidden]), dev),
+                    Tensor::<Bk, 2>::from_data(TensorData::new(b_v, [batch, 1]), dev),
+                    Tensor::<Bk, 2>::from_data(TensorData::new(m_v, [batch, 1]), dev),
+                )
+            });
+            GroupedSteer { target, delta, gate }
+        })
+        .collect()
 }
 
 /// `[rows, vocab]` softcapped f32 logits. The last row predicts the token at
@@ -755,7 +926,14 @@ impl MiniModel {
         } else {
             x
         };
-        self.layer_rows(x, Vec::new(), rows, &mut SingleCaches(caches), taps, steer)
+        self.layer_rows(
+            x,
+            Vec::new(),
+            rows,
+            &mut SingleCaches(caches),
+            taps,
+            steer.map(SteerApply::Single),
+        )
     }
 
     /// The same forward taking already-projected device image features.
@@ -778,7 +956,14 @@ impl MiniModel {
         } else {
             x
         };
-        self.layer_rows(x, Vec::new(), rows, &mut SingleCaches(caches), taps, steer)
+        self.layer_rows(
+            x,
+            Vec::new(),
+            rows,
+            &mut SingleCaches(caches),
+            taps,
+            steer.map(SteerApply::Single),
+        )
     }
 
     fn layer_rows(
@@ -788,7 +973,7 @@ impl MiniModel {
         rows: usize,
         caches: &mut impl VisitCaches,
         taps: Option<(&TapPoints, &mut Vec<Tensor<Bk, 2>>)>,
-        steer: Option<&DeviceSteer>,
+        steer: Option<SteerApply<'_>>,
     ) -> Logits {
         let [n, h] = x.dims();
         let mut seen: BTreeMap<CacheId, Tensor<Bk, 2>> = BTreeMap::new();
@@ -808,18 +993,26 @@ impl MiniModel {
             .core
             .forward_with(x, &blocks, None, |id, layer, x, bs, msgs| {
                 let mut out = caches.core(id, layer, x, bs, msgs);
-                if let Some(s) = steer
-                    && id == s.target
-                {
-                    if s.last_token_only && n > 1 {
-                        let mut m = vec![0.0f32; n];
-                        m[n - 1] = 1.0;
-                        let mask =
-                            Tensor::<Bk, 2>::from_data(TensorData::new(m, [n, 1]), &out.device());
-                        out = out + mask * s.delta.clone();
-                    } else {
-                        out = out + s.delta.clone();
+                match steer {
+                    Some(SteerApply::Single(s)) if id == s.target => {
+                        out = s.apply(out);
                     }
+                    Some(SteerApply::Grouped(gs)) => {
+                        if let Some(g) = gs.iter().find(|entry| entry.target == id) {
+                            let step = match &g.gate {
+                                Some((w, b, has_gate)) => {
+                                    let z = (out.clone() * w.clone()).sum_dim(1) + b.clone();
+                                    let sig = sigmoid(z);
+                                    let scale = has_gate.clone() * sig
+                                        + (has_gate.clone().mul_scalar(-1.0).add_scalar(1.0));
+                                    scale * g.delta.clone()
+                                }
+                                None => g.delta.clone(),
+                            };
+                            out = out + step;
+                        }
+                    }
+                    _ => {}
                 }
                 if points.is_some_and(|p| p.after.contains(&id)) {
                     seen.insert(id, out.clone());
@@ -1120,54 +1313,11 @@ impl MiniSession {
     /// [`Self::decode`], and image appends. Uploads `[1, hidden]` once to the
     /// device; `None` has zero runtime cost and preserves bit-exact parity.
     pub fn set_steer(&mut self, steer: Option<&SteerSpec>) -> Result<()> {
-        match steer {
-            None => {
-                self.steer = None;
-                Ok(())
-            }
-            Some(s) => {
-                let cfg = self.model.config();
-                let hidden = cfg.hidden_size;
-                let num_passes = cfg.loop_config.num_passes;
-                let core_start = cfg.loop_config.core_start;
-                let core_end = cfg.loop_config.core_end;
-                ensure!(
-                    s.delta.len() == hidden,
-                    "steer delta len {} != hidden_size {}",
-                    s.delta.len(),
-                    hidden
-                );
-                ensure!(
-                    s.delta.iter().all(|v| v.is_finite()),
-                    "steer delta contains non-finite value"
-                );
-                ensure!(
-                    s.target.pass < num_passes,
-                    "steer pass {} >= num_passes {}",
-                    s.target.pass,
-                    num_passes
-                );
-                ensure!(
-                    s.target.layer >= core_start && s.target.layer < core_end,
-                    "steer layer {} outside core {}..{}",
-                    s.target.layer,
-                    core_start,
-                    core_end
-                );
-                let delta = Tensor::<Bk, 1>::from_data(
-                    TensorData::new(s.delta.clone(), [hidden]),
-                    &self.model.dev,
-                )
-                .reshape([1, hidden]);
-                self.steer = Some(DeviceSteer {
-                    target: s.target,
-                    delta,
-                    last_token_only: s.last_token_only,
-                    spec: s.clone(),
-                });
-                Ok(())
-            }
-        }
+        self.steer = match steer {
+            None => None,
+            Some(s) => Some(DeviceSteer::from_spec(&self.model, s)?),
+        };
+        Ok(())
     }
 
     /// Active steering specification on this session, if any.
@@ -1729,7 +1879,6 @@ impl MiniSession {
             "probe_visit_taps_and_steer needs at least one token"
         );
         let cfg = self.model.config();
-        let hidden = cfg.hidden_size;
         let num_passes = cfg.loop_config.num_passes;
         let core_start = cfg.loop_config.core_start;
         let core_end = cfg.loop_config.core_end;
@@ -1752,34 +1901,12 @@ impl MiniSession {
                 num_passes
             );
         }
-        if let Some(s) = steer {
-            ensure!(
-                s.delta.len() == hidden,
-                "steer delta len {} != hidden_size {}",
-                s.delta.len(),
-                hidden
-            );
-            ensure!(
-                s.delta.iter().all(|v| v.is_finite()),
-                "steer delta contains non-finite value"
-            );
-            ensure!(
-                s.target.pass < num_passes,
-                "steer pass {} >= num_passes {}",
-                s.target.pass,
-                num_passes
-            );
-            ensure!(
-                s.target.layer >= core_start && s.target.layer < core_end,
-                "steer layer {} outside core {}..{}",
-                s.target.layer,
-                core_start,
-                core_end
-            );
-        }
+        let steer_dev = match steer {
+            None => None,
+            Some(s) => Some(DeviceSteer::from_spec(&self.model, s)?),
+        };
         let model = Arc::clone(&self.model);
         let kv_fmt = self.global_kv_format;
-        let steer_owned = steer.cloned();
         let taps_owned = tap_visits.to_vec();
         let call = || {
             let fault = fault_cell(&model.dev);
@@ -1810,23 +1937,10 @@ impl MiniSession {
                         .get_mut(&id)
                         .expect("scheduled core steer visit");
                     let mut out = layer.visit_fast(hs, bs, st, 0, msgs);
-                    if let Some(s) = steer_owned.as_ref()
+                    if let Some(s) = steer_dev.as_ref()
                         && id == s.target
                     {
-                        let dev = out.device();
-                        if s.last_token_only {
-                            let mut mat = vec![0.0f32; n * h];
-                            mat[(n - 1) * h..n * h].copy_from_slice(&s.delta);
-                            let d = Tensor::<Bk, 2>::from_data(TensorData::new(mat, [n, h]), &dev);
-                            out = out + d;
-                        } else {
-                            let d = Tensor::<Bk, 1>::from_data(
-                                TensorData::new(s.delta.clone(), [h]),
-                                &dev,
-                            )
-                            .reshape([1, h]);
-                            out = out + d;
-                        }
+                        out = s.apply(out);
                     }
                     for (idx, tv) in taps_owned.iter().enumerate() {
                         if *tv == id {
@@ -2275,6 +2389,8 @@ pub fn decode_grouped(
                 session.open = 0;
                 session.caches.states().for_each(|s| s.record(false));
             }
+            let grouped_steers = build_grouped_steers(model, &sessions);
+            let steer_apply = (!grouped_steers.is_empty()).then_some(SteerApply::Grouped(&grouped_steers));
             let forward = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let x = model.embed(&ids);
                 let logits = model.layer_rows(
@@ -2283,7 +2399,7 @@ pub fn decode_grouped(
                     ids.len(),
                     &mut GroupedCaches(&mut sessions),
                     None,
-                    None,
+                    steer_apply,
                 );
                 assert_eq!(logits.rows, ids.len());
                 let faults: Vec<_> = sessions

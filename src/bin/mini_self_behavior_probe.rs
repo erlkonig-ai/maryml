@@ -679,8 +679,8 @@ fn run_exp2(
         let c_rp = cosine(&vr, &vp);
 
         let scale = (0.35 * rms_p1[li]) as f32;
-        let sr = SteerSpec { target: CacheId { layer, pass: 1 }, delta: vr.iter().map(|&v| v * scale).collect(), last_token_only: true };
-        let sp = SteerSpec { target: CacheId { layer, pass: 1 }, delta: vp.iter().map(|&v| v * scale).collect(), last_token_only: true };
+        let sr = SteerSpec { target: CacheId { layer, pass: 1 }, delta: vr.iter().map(|&v| v * scale).collect(), last_token_only: true, gate: None };
+        let sp = SteerSpec { target: CacheId { layer, pass: 1 }, delta: vp.iter().map(|&v| v * scale).collect(), last_token_only: true, gate: None };
         let (rw, rwm, rn_, rr) = eval_fact_steer(Some(&sr))?;
         let (pw, pwm, pn_, pr) = eval_fact_steer(Some(&sp))?;
         let kind = if layer == 11 || layer == 17 { "GLOBAL" } else { "slide " };
@@ -740,7 +740,7 @@ fn run_exp2(
         let delta: Vec<f32> = (0..HIDDEN)
             .map(|j| ((a_r * vr1[j] as f64 + a_p * vp1[j] as f64) * rms1) as f32)
             .collect();
-        let spec = SteerSpec { target: CacheId { layer: 17, pass: 1 }, delta, last_token_only: true };
+        let spec = SteerSpec { target: CacheId { layer: 17, pass: 1 }, delta, last_token_only: true, gate: None };
         let (fw, fwm, fn_, fr) = eval_fact_steer(Some(&spec))?;
         let (ha, hm) = eval_hop_steer(Some(&spec))?;
         println!(
@@ -782,12 +782,12 @@ fn run_exp2(
         let mut line = format!("    v_reason @ P{p}:L17 |");
         for &alpha in &[-0.35, 0.15, 0.35, 0.55] {
             let sc = (alpha * rms_hop[p]) as f32;
-            let sp = SteerSpec { target: CacheId { layer: 17, pass: p }, delta: vr.iter().map(|&v| v * sc).collect(), last_token_only: true };
+            let sp = SteerSpec { target: CacheId { layer: 17, pass: p }, delta: vr.iter().map(|&v| v * sc).collect(), last_token_only: true, gate: None };
             let (ha, hm) = eval_hop_steer(Some(&sp))?;
             line.push_str(&format!(" α={:+.2}:{:5.1}%({:+.2})", alpha, ha, hm));
         }
         let sc_r = (0.35 * rms_hop[p]) as f32;
-        let sp_r = SteerSpec { target: CacheId { layer: 17, pass: p }, delta: vrand.iter().map(|&v| v * sc_r).collect(), last_token_only: true };
+        let sp_r = SteerSpec { target: CacheId { layer: 17, pass: p }, delta: vrand.iter().map(|&v| v * sc_r).collect(), last_token_only: true, gate: None };
         let (rha, rhm) = eval_hop_steer(Some(&sp_r))?;
         line.push_str(&format!(" || v_rand(+0.35):{:5.1}%({:+.2})", rha, rhm));
         println!("{line}");
@@ -868,7 +868,7 @@ fn run_exp2(
         ("v_rand1  @ P1", rand_dirs[7].as_slice(), 1usize, 0.55f64),
     ] {
         let sc = (alpha * rms1) as f32;
-        let sp = SteerSpec { target: CacheId { layer: 17, pass }, delta: dir.iter().map(|&v| v * sc).collect(), last_token_only: true };
+        let sp = SteerSpec { target: CacheId { layer: 17, pass }, delta: dir.iter().map(|&v| v * sc).collect(), last_token_only: true, gate: None };
         let (iy, im) = eval_intro_verbal(&intro_ids, Some(&sp))?;
         let (cy, cm) = eval_intro_verbal(ctrl_ids, Some(&sp))?;
         println!(
@@ -894,7 +894,7 @@ fn run_exp2(
 
         let rdir = &rand_dirs[k % 6];
         let sc = (0.35 * rms1) as f32;
-        let sp = SteerSpec { target: CacheId { layer: 17, pass: 1 }, delta: rdir.iter().map(|&v| v * sc).collect(), last_token_only: true };
+        let sp = SteerSpec { target: CacheId { layer: 17, pass: 1 }, delta: rdir.iter().map(|&v| v * sc).collect(), last_token_only: true, gate: None };
         let (t_prt, _) = session.probe_visit_taps_and_steer(&ids, &tap_p2, Some(&sp))?;
         det_x_tr.push(t_prt[0].clone());
         det_y_tr.push(1.0);
@@ -928,7 +928,7 @@ fn run_exp2(
                 1 | 3 => vr1,
                 _ => vp1,
             };
-            let sp = SteerSpec { target: CacheId { layer: 17, pass }, delta: dir.iter().map(|&v| v * sc).collect(), last_token_only: true };
+            let sp = SteerSpec { target: CacheId { layer: 17, pass }, delta: dir.iter().map(|&v| v * sc).collect(), last_token_only: true, gate: None };
             let (t, _) = session.probe_visit_taps_and_steer(&tok_neut_ood[k], &tap_p2, Some(&sp))?;
             te_x.push(t[0].clone());
             te_b.push(true);
@@ -1969,6 +1969,7 @@ fn main() -> Result<()> {
                 },
                 delta: dir.iter().map(|&v| v * scale).collect(),
                 last_token_only: last_only,
+                gate: None,
             })
         };
         let n = ood_eval.len() as f64;
