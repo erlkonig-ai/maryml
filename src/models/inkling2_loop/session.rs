@@ -143,8 +143,9 @@ pub struct SteerSpec {
     pub target: CacheId,
     /// Additive perturbation of length `hidden_size` (`2304` on Mini).
     pub delta: Vec<f32>,
-    /// If true, add `delta` only to the final prompt position (`row = n - 1`);
-    /// if false, broadcast `delta` across all positions `0..n`.
+    /// If true, add `delta` only to the final row (`row = n - 1`) of every `append` / `prefill`
+    /// call (including single-token `decode` calls, where `n = 1`); if false, broadcast `delta`
+    /// across all positions `0..n`.
     pub last_token_only: bool,
     /// Optional closed-loop on-device gate modulating `delta` by `sigmoid(h · weight + bias)`.
     pub gate: Option<SteerGate>,

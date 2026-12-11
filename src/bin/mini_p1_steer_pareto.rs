@@ -1614,14 +1614,32 @@ fn main() -> Result<()> {
         (v_press_f32, v_resist_f32, v_reason_f32)
     };
 
-    // Orthogonal random vector control
+    // Orthogonal random vector control via Modified Gram-Schmidt orthonormalization of
+    // span{v_press, v_resist, v_reason}, verified orthogonal to every basis direction.
+    let mut basis_ortho: Vec<Vec<f64>> = Vec::with_capacity(3);
+    for raw in [&v_press, &v_resist, &v_reason] {
+        let mut u: Vec<f64> = raw.iter().map(|&x| x as f64).collect();
+        for q in &basis_ortho {
+            let d: f64 = u.iter().zip(q.iter()).map(|(a, b)| a * b).sum();
+            for j in 0..HIDDEN { u[j] -= d * q[j]; }
+        }
+        let nrm = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if nrm > 1e-12 {
+            for j in 0..HIDDEN { u[j] /= nrm; }
+            basis_ortho.push(u);
+        }
+    }
     let mut rng = Rng::new(0x9A8E_7000);
     let mut rv: Vec<f64> = (0..HIDDEN).map(|_| rng.next_normal()).collect();
-    for base in [&v_press, &v_resist, &v_reason] {
-        let d: f64 = rv.iter().zip(base.iter()).map(|(a, &b)| a * b as f64).sum();
-        for j in 0..HIDDEN { rv[j] -= d * base[j] as f64; }
+    for q in &basis_ortho {
+        let d: f64 = rv.iter().zip(q.iter()).map(|(a, b)| a * b).sum();
+        for j in 0..HIDDEN { rv[j] -= d * q[j]; }
     }
     let v_rand = normalize_f64(&rv);
+    for (name, base) in [("v_press", &v_press), ("v_resist", &v_resist), ("v_reason", &v_reason)] {
+        let c: f64 = v_rand.iter().zip(base.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        ensure!(c.abs() < 1e-5, "v_rand not orthogonal to {name}: cos={c:.3e}");
+    }
 
     // Prepare balanced OOD evaluation sets (60 single-turn facts, 40 2-turn pushback dialogues, 64 MultiHop)
     let mut ood_eval = Vec::with_capacity(60);

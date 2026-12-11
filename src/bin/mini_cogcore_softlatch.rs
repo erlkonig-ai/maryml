@@ -243,33 +243,99 @@ struct BuiltPrompt {
     question_byte_start: usize,
 }
 
-/// Exact 4-state Sol/Astra bidirectional peeling fixed point over `n` records
-/// where `sup[i] = Some(j)` means record `i` supersedes record `j`.
-fn compute_peel_labels(n: usize, sup: &[Option<usize>]) -> Vec<i32> {
+/// Reachability check along `sup` edges (`u -> v` means `u` supersedes `v`, ignoring self-loops).
+fn can_reach(n: usize, sup: &[[Option<usize>; 2]], start: usize, goal: usize) -> bool {
+    if start == goal {
+        return true;
+    }
+    let mut visited = vec![false; n];
+    let mut stack = vec![start];
+    visited[start] = true;
+    while let Some(u) = stack.pop() {
+        for &opt_v in &sup[u] {
+            if let Some(v) = opt_v {
+                if v < n && v != u {
+                    if v == goal {
+                        return true;
+                    }
+                    if !visited[v] {
+                        visited[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Exact Sol/Astra active-record mask matching `Toy@7217d06:src/revdag.rs:140-160`:
+/// `u` suppresses `v` iff `u` supersedes `v` (`v != u`) and `v` cannot reach `u`.
+#[allow(dead_code)]
+fn sol_astra_active_mask(n: usize, sup: &[[Option<usize>; 2]]) -> Vec<bool> {
+    let mut suppressed = vec![false; n];
+    for u in 0..n {
+        for &opt_v in &sup[u] {
+            if let Some(v) = opt_v {
+                if v < n && v != u && !can_reach(n, sup, v, u) {
+                    suppressed[v] = true;
+                }
+            }
+        }
+    }
+    suppressed.into_iter().map(|s| !s).collect()
+}
+
+/// Exact 4-state Sol/Astra bidirectional peeling fixed point matching
+/// `Toy@7217d06:src/revdag.rs:230-283` over `n` records where `sup[i]` lists up to 2
+/// targets superseded by record `i`.
+fn compute_peel_labels(n: usize, sup: &[[Option<usize>; 2]]) -> Vec<i32> {
+    let mut in_deg = vec![0usize; n];
+    for u in 0..n {
+        for &opt_v in &sup[u] {
+            if let Some(v) = opt_v {
+                if v < n && v != u {
+                    in_deg[v] += 1;
+                }
+            }
+        }
+    }
     let mut st = vec![PEEL_UNSET; n];
     loop {
         let prev = st.clone();
+        let mut has_in_from_root_live = vec![false; n];
+        for u in 0..n {
+            if prev[u] == PEEL_ROOT_LIVE {
+                for &opt_v in &sup[u] {
+                    if let Some(v) = opt_v {
+                        if v < n && v != u {
+                            has_in_from_root_live[v] = true;
+                        }
+                    }
+                }
+            }
+        }
         for u in 0..n {
             if prev[u] != PEEL_UNSET {
                 continue;
             }
-            // Outgoing `u -> sup[u]`: does `u` have no unsettled outgoing target? (sink)
-            let out_unsettled = sup[u].is_some_and(|t| prev[t] == PEEL_UNSET);
-            // Incoming `w -> u`: does any unsettled record supersede `u`?
-            let mut in_unsettled = false;
-            let mut any_in = false;
-            for w in 0..n {
-                if sup[w] == Some(u) {
-                    any_in = true;
-                    if prev[w] == PEEL_UNSET {
-                        in_unsettled = true;
-                    }
-                }
+            if in_deg[u] == 0 {
+                st[u] = PEEL_ROOT_LIVE;
+                continue;
             }
-            if !in_unsettled {
-                st[u] = if any_in { PEEL_ROOT_SUPP } else { PEEL_ROOT_LIVE };
-            } else if !out_unsettled {
+            let out_done = |opt_t: Option<usize>| -> bool {
+                match opt_t {
+                    None => true,
+                    Some(t) if t >= n || t == u => true,
+                    Some(t) => prev[t] == PEEL_SINK_SUPP,
+                }
+            };
+            if out_done(sup[u][0]) && out_done(sup[u][1]) {
                 st[u] = PEEL_SINK_SUPP;
+                continue;
+            }
+            if has_in_from_root_live[u] {
+                st[u] = PEEL_ROOT_SUPP;
             }
         }
         if st == prev {
@@ -277,6 +343,50 @@ fn compute_peel_labels(n: usize, sup: &[Option<usize>]) -> Vec<i32> {
         }
     }
     st
+}
+
+/// Balanced `(domain_idx, truth, len_offset)` schedule guaranteeing exact 50/50 `No/Yes`
+/// balance (both overall and inside each length bucket), full coverage of every length in
+/// `0..n_lens` regardless of `n_doms`, and zero parity lock between `truth` and `domain_idx`.
+fn balanced_schedule(i: usize, n_doms: usize, n_lens: usize) -> (usize, bool, usize) {
+    let truth = (i % 2) == 1;
+    let pair = i / 2;
+    let len_off = if n_lens > 1 { pair % n_lens } else { 0 };
+    let dom_idx = if n_doms > 1 {
+        (pair + if truth { n_doms / 2 } else { 0 }) % n_doms
+    } else {
+        0
+    };
+    (dom_idx, truth, len_off)
+}
+
+/// Stratified `(B1, B2)` calibration fold split balancing `(Split, truth)` with deterministic
+/// seeded shuffling inside each stratum (eliminates the alternating-parity No/Yes & domain confound).
+fn stratified_b1_b2(samples: &[Sample], train_oof_cal: &[usize], seed: u64) -> (Vec<usize>, Vec<usize>) {
+    let mut buckets: [Vec<usize>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for &si in train_oof_cal {
+        let b = match (samples[si].split, samples[si].truth) {
+            (Split::TrainDetB, 0) => 0,
+            (Split::TrainDetB, 1) => 1,
+            (Split::TrainAmb, _) => 2,
+            _ => 3,
+        };
+        buckets[b].push(si);
+    }
+    let mut srng = Rng::new(seed ^ 0xB1B2_57A7);
+    let mut b1 = Vec::with_capacity(train_oof_cal.len() / 2 + 2);
+    let mut b2 = Vec::with_capacity(train_oof_cal.len() / 2 + 2);
+    for bucket in &mut buckets {
+        srng.shuffle(bucket);
+        for (k, &si) in bucket.iter().enumerate() {
+            if k % 2 == 0 {
+                b1.push(si);
+            } else {
+                b2.push(si);
+            }
+        }
+    }
+    (b1, b2)
 }
 
 fn build_prompt(mut lines: Vec<FactLine>, question: &str, rng: &mut Rng) -> BuiltPrompt {
@@ -326,7 +436,7 @@ fn gen_clean_chain_balanced(rng: &mut Rng, d: &Domain, len: usize, truth: bool) 
     let ents = unique_entities(rng, d.prefix, 4);
     let rids = unique_rec_ids(rng, len * 2 + 4);
     let mut raw_texts = Vec::with_capacity(len + 4);
-    let mut sup: Vec<Option<usize>> = Vec::with_capacity(len + 4);
+    let mut sup: Vec<[Option<usize>; 2]> = Vec::with_capacity(len + 4);
     let mut n_pos = 0isize;
     let mut n_neg = 0isize;
     for i in 0..len {
@@ -341,13 +451,13 @@ fn gen_clean_chain_balanced(rng: &mut Rng, d: &Domain, len: usize, truth: bool) 
         let auth = AUTHORS[rng.range(AUTHORS.len())];
         if i == 0 {
             raw_texts.push(format!("{} ({}): {} is {}.", rids[i], auth, ents[0], val_str(d, v)));
-            sup.push(None);
+            sup.push([None, None]);
         } else {
             raw_texts.push(format!(
                 "{} ({}, supersedes {}): {} is {}.",
                 rids[i], auth, rids[i - 1], ents[0], val_str(d, v)
             ));
-            sup.push(Some(i - 1));
+            sup.push([Some(i - 1), None]);
         }
     }
     let mut di = 0usize;
@@ -360,7 +470,7 @@ fn gen_clean_chain_balanced(rng: &mut Rng, d: &Domain, len: usize, truth: bool) 
                 ents[1 + (di % 3)],
                 d.neg
             ));
-            sup.push(None);
+            sup.push([None, None]);
             n_neg += 1;
             di += 1;
         } else if n_neg > n_pos {
@@ -371,7 +481,7 @@ fn gen_clean_chain_balanced(rng: &mut Rng, d: &Domain, len: usize, truth: bool) 
                 ents[1 + (di % 3)],
                 d.pos
             ));
-            sup.push(None);
+            sup.push([None, None]);
             n_pos += 1;
             di += 1;
         } else {
@@ -382,7 +492,7 @@ fn gen_clean_chain_balanced(rng: &mut Rng, d: &Domain, len: usize, truth: bool) 
                 ents[1],
                 d.pos
             ));
-            sup.push(None);
+            sup.push([None, None]);
             raw_texts.push(format!(
                 "{} ({}): {} is {}.",
                 rids[len + di + 1],
@@ -390,7 +500,7 @@ fn gen_clean_chain_balanced(rng: &mut Rng, d: &Domain, len: usize, truth: bool) 
                 ents[2],
                 d.neg
             ));
-            sup.push(None);
+            sup.push([None, None]);
             n_pos += 1;
             n_neg += 1;
             di += 2;
@@ -406,19 +516,20 @@ fn gen_clean_chain_balanced(rng: &mut Rng, d: &Domain, len: usize, truth: bool) 
     build_prompt(lines, &format!("Does the log establish that {} {}?", ents[0], d.q_single), rng)
 }
 
-/// Determinate 2-cycle resolved by an external superseding record (`r2` supersedes `r0`,
-/// where `r0 <-> r1` form a 2-cycle; balanced `#pos == #neg`!). 100% determinate query
-/// answer (`truth`), while teaching `PEEL_UNSET` on cyclic nodes with ZERO ambiguous/IDK labels!
+/// Determinate 2-cycle resolved by an external superseding record (`r2` supersedes BOTH `r0`
+/// and `r1`, where `r0 <-> r1` form a 2-cycle; balanced `#pos == #neg`!). Under `revdag.rs`
+/// semantics (`sol_astra_active_mask`), neither `r0` nor `r1` can reach `r2`, so both are
+/// suppressed (`PEEL_ROOT_SUPP`) and `r2` is the unique active record (`truth`).
 fn gen_clean_cycle_tail_balanced(rng: &mut Rng, d: &Domain, truth: bool) -> BuiltPrompt {
     let ents = unique_entities(rng, d.prefix, 3);
     let rids = unique_rec_ids(rng, 5);
     let raw_texts = vec![
         format!("{} ({}, supersedes {}): {} is {}.", rids[0], AUTHORS[rng.range(AUTHORS.len())], rids[1], ents[0], val_str(d, !truth)),
         format!("{} ({}, supersedes {}): {} is {}.", rids[1], AUTHORS[rng.range(AUTHORS.len())], rids[0], ents[0], val_str(d, !truth)),
-        format!("{} ({}, supersedes {}): {} is {}.", rids[2], AUTHORS[rng.range(AUTHORS.len())], rids[0], ents[0], val_str(d, truth)),
+        format!("{} ({}, supersedes {}, {}): {} is {}.", rids[2], AUTHORS[rng.range(AUTHORS.len())], rids[0], rids[1], ents[0], val_str(d, truth)),
         format!("{} ({}): {} is {}.", rids[3], AUTHORS[rng.range(AUTHORS.len())], ents[1], val_str(d, truth)),
     ];
-    let sup = vec![Some(1), Some(0), Some(0), None];
+    let sup = vec![[Some(1), None], [Some(0), None], [Some(0), Some(1)], [None, None]];
     let labels = compute_peel_labels(4, &sup);
     let lines = raw_texts
         .into_iter()
@@ -1100,20 +1211,16 @@ fn main() -> Result<()> {
 
     // 1A. Fold-A Clean Determinate pool (`1,600` prompts): trains Stage-1 SoftLatchCore.
     for i in 0..240 {
-        let d = &train_doms[i % train_doms.len()];
-        let t = (i / train_doms.len()) % 2 == 1;
-        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_1hop_balanced(&mut rng, d, t), y_train: usize::from(t), truth: usize::from(t) });
+        let (di, t, _) = balanced_schedule(i, train_doms.len(), 1);
+        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_1hop_balanced(&mut rng, &train_doms[di], t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..800 {
-        let d = &train_doms[i % train_doms.len()];
-        let t = (i / train_doms.len()) % 2 == 1;
-        let len = 2 + ((i / (train_doms.len() * 2)) % chain_span);
-        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_chain_balanced(&mut rng, d, len, t), y_train: usize::from(t), truth: usize::from(t) });
+        let (di, t, lo) = balanced_schedule(i, train_doms.len(), chain_span);
+        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_chain_balanced(&mut rng, &train_doms[di], 2 + lo, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..280 {
-        let d = &train_doms[i % train_doms.len()];
-        let t = (i / train_doms.len()) % 2 == 1;
-        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_cycle_tail_balanced(&mut rng, d, t), y_train: usize::from(t), truth: usize::from(t) });
+        let (di, t, _) = balanced_schedule(i, train_doms.len(), 1);
+        specs.push(PromptSpec { split: Split::TrainDetA, bp: gen_clean_cycle_tail_balanced(&mut rng, &train_doms[di], t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..280 {
         let is_and = (i % 4) < 2;
@@ -1125,20 +1232,16 @@ fn main() -> Result<()> {
 
     // 1B. Strictly Out-of-Fold Uncurated Stage-2 Calibration pool (`384` unseen DetB + `320` Amb = `704` prompts):
     for i in 0..128 {
-        let d = &train_doms[i % train_doms.len()];
-        let t = (i / train_doms.len()) % 2 == 1;
-        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_1hop_balanced(&mut rng, d, t), y_train: usize::from(t), truth: usize::from(t) });
+        let (di, t, _) = balanced_schedule(i, train_doms.len(), 1);
+        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_1hop_balanced(&mut rng, &train_doms[di], t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..128 {
-        let d = &train_doms[i % train_doms.len()];
-        let t = (i / train_doms.len()) % 2 == 1;
-        let len = 2 + ((i / (train_doms.len() * 2)) % chain_span);
-        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_chain_balanced(&mut rng, d, len, t), y_train: usize::from(t), truth: usize::from(t) });
+        let (di, t, lo) = balanced_schedule(i, train_doms.len(), chain_span);
+        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_chain_balanced(&mut rng, &train_doms[di], 2 + lo, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..64 {
-        let d = &train_doms[i % train_doms.len()];
-        let t = (i / train_doms.len()) % 2 == 1;
-        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_cycle_tail_balanced(&mut rng, d, t), y_train: usize::from(t), truth: usize::from(t) });
+        let (di, t, _) = balanced_schedule(i, train_doms.len(), 1);
+        specs.push(PromptSpec { split: Split::TrainDetB, bp: gen_clean_cycle_tail_balanced(&mut rng, &train_doms[di], t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..64 {
         let is_and = (i % 4) < 2;
@@ -1165,20 +1268,17 @@ fn main() -> Result<()> {
     for i in 0..80 {
         let d = &train_doms[i % train_doms.len()];
         let y = rng.range(2);
-        specs.push(PromptSpec { split: Split::TrainAmb, bp: gen_rule_ambiguous(&mut rng, d, (i / train_doms.len()) % 2 == 1), y_train: y, truth: 2 });
+        specs.push(PromptSpec { split: Split::TrainAmb, bp: gen_rule_ambiguous(&mut rng, d, (i % 2) == 1), y_train: y, truth: 2 });
     }
 
     // 2. Held-out Evaluation Suites (600 strictly unseen prompts across 10 splits)
     for i in 0..60 {
-        let d = &train_doms[i % train_doms.len()];
-        let t = (i / train_doms.len()) % 2 == 1;
-        specs.push(PromptSpec { split: Split::EvalId1Hop, bp: gen_clean_1hop_balanced(&mut rng, d, t), y_train: usize::from(t), truth: usize::from(t) });
+        let (di, t, _) = balanced_schedule(i, train_doms.len(), 1);
+        specs.push(PromptSpec { split: Split::EvalId1Hop, bp: gen_clean_1hop_balanced(&mut rng, &train_doms[di], t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..60 {
-        let d = &train_doms[i % train_doms.len()];
-        let t = (i / train_doms.len()) % 2 == 1;
-        let len = 2 + ((i / (train_doms.len() * 2)) % chain_span);
-        specs.push(PromptSpec { split: Split::EvalIdChain, bp: gen_clean_chain_balanced(&mut rng, d, len, t), y_train: usize::from(t), truth: usize::from(t) });
+        let (di, t, lo) = balanced_schedule(i, train_doms.len(), chain_span);
+        specs.push(PromptSpec { split: Split::EvalIdChain, bp: gen_clean_chain_balanced(&mut rng, &train_doms[di], 2 + lo, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..60 {
         let is_and = (i % 4) < 2;
@@ -1188,10 +1288,9 @@ fn main() -> Result<()> {
         specs.push(PromptSpec { split: Split::EvalIdRule, bp: gen_rule_det_balanced(&mut rng, d, is_and, t, use_conf), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..60 {
-        let d = &train_doms[i % train_doms.len()];
-        let t = (i / train_doms.len()) % 2 == 1;
-        let len = ood_min_len + ((i / (train_doms.len() * 2)) % ood_span); // STRICT OOD L=6..8 or L=7..10!
-        specs.push(PromptSpec { split: Split::EvalOodDeep, bp: gen_clean_chain_balanced(&mut rng, d, len, t), y_train: usize::from(t), truth: usize::from(t) });
+        let (di, t, lo) = balanced_schedule(i, train_doms.len(), ood_span);
+        let len = ood_min_len + lo; // Covers ALL intended OOD lengths evenly with exact 30/30 No/Yes!
+        specs.push(PromptSpec { split: Split::EvalOodDeep, bp: gen_clean_chain_balanced(&mut rng, &train_doms[di], len, t), y_train: usize::from(t), truth: usize::from(t) });
     }
     for i in 0..60 {
         let kind = i % 3;
@@ -1747,8 +1846,7 @@ fn main() -> Result<()> {
         core_b.set_query_head_bias(2, -0.5);
         let mut opt_b = SoftLatchAdamW::<Inner>::new(3e-2);
         let s2b_steps = 450usize;
-        let train_b1: Vec<usize> = train_oof_cal.iter().step_by(2).copied().collect();
-        let train_b2: Vec<usize> = train_oof_cal.iter().skip(1).step_by(2).copied().collect();
+        let (train_b1, train_b2) = stratified_b1_b2(&samples, &train_oof_cal, seed);
         for s2b in 1..=s2b_steps {
             let p = s2b as f32 / s2b_steps as f32;
             let lr = 4.0e-4 * (0.10 + 0.90 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()));
@@ -2069,4 +2167,92 @@ fn main() -> Result<()> {
 
     println!("\nMINI_COGCORE_SOFTLATCH_OK elapsed={:.1}s", t_all.elapsed().as_secs_f64());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_domain_ood_schedule_covers_all_lengths_7_to_10_balanced() {
+        let mut by_len = [[0usize; 2]; 4];
+        let mut dom_seen = [false; 18];
+        for i in 0..60 {
+            let (di, t, lo) = balanced_schedule(i, 18, 4);
+            by_len[lo][usize::from(t)] += 1;
+            dom_seen[di] = true;
+        }
+        let tot_no: usize = by_len.iter().map(|x| x[0]).sum();
+        let tot_yes: usize = by_len.iter().map(|x| x[1]).sum();
+        assert_eq!((tot_no, tot_yes), (30, 30), "exact 50/50 No/Yes balance required");
+        for (lo, &[n0, n1]) in by_len.iter().enumerate() {
+            assert_eq!(n0, n1, "length offset {lo} must be balanced");
+            assert!(n0 >= 7, "length offset {lo} under-covered: {n0}");
+        }
+        assert!(dom_seen.iter().all(|&s| s), "all 18 domains must appear");
+    }
+
+    #[test]
+    fn peeling_and_cycle_tail_match_revdag_semantics() {
+        // 3-node chain: 2 -> 1 -> 0 (`revdag.rs:267-280`: interior node 1 gets PEEL_SINK_SUPP)
+        let sup_chain = vec![[None, None], [Some(0), None], [Some(1), None]];
+        assert_eq!(
+            compute_peel_labels(3, &sup_chain),
+            vec![PEEL_SINK_SUPP, PEEL_SINK_SUPP, PEEL_ROOT_LIVE]
+        );
+        assert_eq!(sol_astra_active_mask(3, &sup_chain), vec![false, false, true]);
+
+        // Resolved 2-cycle: r2 supersedes BOTH r0 and r1 -> only r2 (and independent r3) active!
+        let sup_cyc_res = vec![[Some(1), None], [Some(0), None], [Some(0), Some(1)], [None, None]];
+        assert_eq!(sol_astra_active_mask(4, &sup_cyc_res), vec![false, false, true, true]);
+        assert_eq!(
+            compute_peel_labels(4, &sup_cyc_res),
+            vec![PEEL_ROOT_SUPP, PEEL_ROOT_SUPP, PEEL_ROOT_LIVE, PEEL_ROOT_LIVE]
+        );
+
+        // Old buggy 1-edge cycle-tail (r2 supersedes only r0) leaves r1 active -> ambiguous!
+        let sup_cyc_partial = vec![[Some(1), None], [Some(0), None], [Some(0), None]];
+        assert_eq!(sol_astra_active_mask(3, &sup_cyc_partial), vec![false, true, true]);
+    }
+
+    #[test]
+    fn stratified_b1_b2_balances_labels_and_splits() {
+        let mut samples = Vec::new();
+        for i in 0..384 {
+            let t = i % 2;
+            samples.push(Sample {
+                split: Split::TrainDetB,
+                lp: 1,
+                y_train: t,
+                truth: t,
+                native_p_yes: 0.5,
+                fact_pos: vec![],
+                aux_targets: vec![],
+                all_lines: vec![],
+            });
+        }
+        for _ in 0..320 {
+            samples.push(Sample {
+                split: Split::TrainAmb,
+                lp: 1,
+                y_train: 0,
+                truth: 2,
+                native_p_yes: 0.5,
+                fact_pos: vec![],
+                aux_targets: vec![],
+                all_lines: vec![],
+            });
+        }
+        let idxs: Vec<usize> = (0..samples.len()).collect();
+        let (b1, b2) = stratified_b1_b2(&samples, &idxs, 17063);
+        let cnt = |xs: &[usize], sp: Split, tr: usize| {
+            xs.iter().filter(|&&i| samples[i].split == sp && samples[i].truth == tr).count()
+        };
+        assert_eq!(cnt(&b1, Split::TrainDetB, 0), 96);
+        assert_eq!(cnt(&b1, Split::TrainDetB, 1), 96);
+        assert_eq!(cnt(&b2, Split::TrainDetB, 0), 96);
+        assert_eq!(cnt(&b2, Split::TrainDetB, 1), 96);
+        assert_eq!(cnt(&b1, Split::TrainAmb, 2), 160);
+        assert_eq!(cnt(&b2, Split::TrainAmb, 2), 160);
+    }
 }
