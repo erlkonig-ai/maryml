@@ -1065,6 +1065,7 @@ fn main() -> Result<()> {
     let multi_domain = args.iter().any(|s| s == "--multi-domain");
     let peel_verify = args.iter().any(|s| s == "--peel-verify");
     let relevant_peel = args.iter().any(|s| s == "--relevant-peel");
+    let dual_s2 = args.iter().any(|s| s == "--dual-s2");
     let n_aux_classes = if relevant_peel { 5usize } else { 4usize };
     let max_train_len: usize = arg(&args, "--max-train-len").and_then(|s| s.parse().ok()).unwrap_or(5);
     let save_pile = arg(&args, "--save-pile").map(PathBuf::from);
@@ -1494,6 +1495,23 @@ fn main() -> Result<()> {
         s2c_wr: [f64; 10],
     }
     let mut agg: Vec<Vec<SeedRec>> = vec![Vec::new(); arms.len()];
+    #[derive(Clone)]
+    struct DualRec {
+        auroc: f64,
+        h5: f64,
+        wrong_det: f64,
+        cols: [f64; 10],
+    }
+    const DUAL_MODES: [(&str, usize); 7] = [
+        ("A: [h_final] (128->3)     ", 0),
+        ("B: [h_pass0] (128->3)     ", 1),
+        ("C: [h_fin||h_p0] (256->3) ", 2),
+        ("D: [h_fin||p0||in](384->3)", 3),
+        ("E: [h_fin||p0||sp](384->3)", 4),
+        ("F: Fact(YN<-fn,IDK<-f,p,s)", 5),
+        ("G: FrzYN + IDK<-f,p,s     ", 6),
+    ];
+    let mut dual_agg: Vec<Vec<Vec<DualRec>>> = vec![vec![Vec::new(); DUAL_MODES.len()]; arms.len()];
 
     let bsz = 16usize;
     for &seed in &seeds {
@@ -1737,6 +1755,228 @@ fn main() -> Result<()> {
         }
         println!("\n  [S2-A Head-Only OOF] elapsed={:.1}s", ta.elapsed().as_secs_f64());
         std::io::stdout().flush().ok();
+
+        if dual_s2 {
+            // Dual-Pass / Pre-Latch Continuous Residual Ablation on the EXACT frozen Stage-1 core `core.valid()`:
+            // Compare 4 zero-oracle Calib-JP-IDK (α=0.65) OOF heads side-by-side:
+            //   (A) [h_final]                  (128->3, post-latch baseline)
+            //   (B) [h_pass0]                  (128->3, pre-latch continuous pass-0 only)
+            //   (C) [h_final || h_pass0]       (256->3, converged symbolic + pre-latch continuous)
+            //   (D) [h_final || h_pass0 || h_init] (384->3, adding raw in_proj before transformer layers)
+            let inner_s1 = strip_autodiff(&core);
+            let extract_tri = |indices: &[usize]| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+                let n = indices.len();
+                let mut h_init_v = vec![0.0f32; n * d_mod];
+                let mut h_p0_v = vec![0.0f32; n * d_mod];
+                let mut h_fin_v = vec![0.0f32; n * d_mod];
+                for (cb, chunk) in indices.chunks(16).enumerate() {
+                    let bc = chunk.len();
+                    let t_max = chunk.iter().map(|&si| samples[si].lp).max().unwrap_or(1).div_ceil(16) * 16;
+                    let t_max = t_max.min(LP_MAX);
+                    let mut x = vec![0.0f32; bc * t_max * HIDDEN];
+                    let mut mask = vec![0.0f32; bc * t_max];
+                    let mut pos = if rope != RopeKind::None { vec![0.0f32; bc * t_max] } else { Vec::new() };
+                    for (bi, &si) in chunk.iter().enumerate() {
+                        let s = &samples[si];
+                        let lp = s.lp.min(t_max);
+                        let sb = si * LP_MAX * HIDDEN;
+                        let db = bi * t_max * HIDDEN;
+                        for j in 0..lp * HIDDEN { x[db + j] = bf16::from_bits(feats_bf16[sb + j]).to_f32(); }
+                        for t in 0..lp {
+                            mask[bi * t_max + t] = 1.0;
+                            match rope {
+                                RopeKind::FactScoped => pos[bi * t_max + t] = s.fact_pos[t],
+                                RopeKind::Standard1D => pos[bi * t_max + t] = t as f32,
+                                RopeKind::None => {}
+                            }
+                        }
+                    }
+                    let xt = Tensor::<Inner, 3>::from_data(TensorData::new(x, [bc, t_max, HIDDEN]), &dev);
+                    let mt = Tensor::<Inner, 2>::from_data(TensorData::new(mask, [bc, t_max]), &dev);
+                    let pt = (rope != RopeKind::None)
+                        .then(|| Tensor::<Inner, 2>::from_data(TensorData::new(pos, [bc, t_max]), &dev));
+                    let hi_raw = inner_s1.ln_f.forward(inner_s1.in_proj.forward(inner_s1.in_norm.forward(xt.clone())))
+                        .into_data().to_vec::<f32>().unwrap();
+                    let outs = inner_s1.forward_all_passes(xt, mt, pt.as_ref(), max_eval_k);
+                    let hp0_raw = inner_s1.ln_f.forward(outs[0].hidden.clone()).into_data().to_vec::<f32>().unwrap();
+                    let hfn_raw = inner_s1.ln_f.forward(outs[max_eval_k - 1].hidden.clone()).into_data().to_vec::<f32>().unwrap();
+                    for (bi, &si) in chunk.iter().enumerate() {
+                        let oi = cb * 16 + bi;
+                        let lp = samples[si].lp.min(t_max);
+                        let src = (bi * t_max + (lp - 1)) * d_mod;
+                        let dst = oi * d_mod;
+                        h_init_v[dst..dst + d_mod].copy_from_slice(&hi_raw[src..src + d_mod]);
+                        h_p0_v[dst..dst + d_mod].copy_from_slice(&hp0_raw[src..src + d_mod]);
+                        h_fin_v[dst..dst + d_mod].copy_from_slice(&hfn_raw[src..src + d_mod]);
+                    }
+                }
+                (h_init_v, h_p0_v, h_fin_v)
+            };
+
+            let (cal_hi, cal_hp0, cal_hfn) = extract_tri(&train_oof_cal);
+            let mut cal_y_d = vec![0.0f32; train_oof_cal.len() * 3];
+            for (ci, &si) in train_oof_cal.iter().enumerate() {
+                cal_y_d[ci * 3 + samples[si].y_train] = 1.0;
+            }
+            let cal_y_dt = Tensor::<B, 2>::from_data(TensorData::new(cal_y_d, [train_oof_cal.len(), 3]), &dev);
+
+            let eval_idx_all: Vec<usize> = eval_splits
+                .iter()
+                .flat_map(|&(_, sp)| samples.iter().enumerate().filter(move |(_, s)| s.split == sp).map(|(i, _)| i))
+                .collect();
+            let (ev_hi, ev_hp0, ev_hfn) = extract_tri(&eval_idx_all);
+
+            let s1_w = inner_s1.query_head.weight.clone().into_data().to_vec::<f32>().unwrap();
+            let mut s1_b = inner_s1.query_head.bias.as_ref().unwrap().clone().into_data().to_vec::<f32>().unwrap();
+            s1_b[2] = -0.5;
+
+            let build_feat = |hi: &[f32], hp0: &[f32], hfn: &[f32], n: usize, mode: usize| -> (Vec<f32>, usize) {
+                let d_out = match mode { 0 | 1 => d_mod, 2 => 2 * d_mod, _ => 3 * d_mod };
+                let mut v = vec![0.0f32; n * d_out];
+                for i in 0..n {
+                    let s = i * d_mod;
+                    let d = i * d_out;
+                    match mode {
+                        0 => v[d..d + d_mod].copy_from_slice(&hfn[s..s + d_mod]),
+                        1 => v[d..d + d_mod].copy_from_slice(&hp0[s..s + d_mod]),
+                        2 => {
+                            v[d..d + d_mod].copy_from_slice(&hfn[s..s + d_mod]);
+                            v[d + d_mod..d + 2 * d_mod].copy_from_slice(&hp0[s..s + d_mod]);
+                        }
+                        3 => {
+                            v[d..d + d_mod].copy_from_slice(&hfn[s..s + d_mod]);
+                            v[d + d_mod..d + 2 * d_mod].copy_from_slice(&hp0[s..s + d_mod]);
+                            v[d + 2 * d_mod..d + 3 * d_mod].copy_from_slice(&hi[s..s + d_mod]);
+                        }
+                        _ => {
+                            v[d..d + d_mod].copy_from_slice(&hfn[s..s + d_mod]);
+                            v[d + d_mod..d + 2 * d_mod].copy_from_slice(&hp0[s..s + d_mod]);
+                            for j in 0..d_mod {
+                                v[d + 2 * d_mod + j] = (hfn[s + j] - hp0[s + j]).abs();
+                            }
+                        }
+                    }
+                }
+                (v, d_out)
+            };
+
+            println!("  [DUAL-S2 ABLATION on frozen Stage-1 {name}, seed {seed}]");
+            println!("    Head                       | AUROC  | H@5%  | WrDet | ID_1H | ID_Ch | ID_Rl | OOD68 | ODmCl || ID_Cf | ID_Ms | OD_Cy | ODmAm | OD_Pr");
+            for (mi, &(hname, mode)) in DUAL_MODES.iter().enumerate() {
+                let (cx, d_in) = build_feat(&cal_hi, &cal_hp0, &cal_hfn, train_oof_cal.len(), mode);
+                let (ex, _) = build_feat(&ev_hi, &ev_hp0, &ev_hfn, eval_idx_all.len(), mode);
+                let cx_t = Tensor::<B, 2>::from_data(TensorData::new(cx, [train_oof_cal.len(), d_in]), &dev);
+                let ex_t = Tensor::<Inner, 2>::from_data(TensorData::new(ex, [eval_idx_all.len(), d_in]), &dev);
+
+                let mut w0 = vec![0.0f32; 3 * d_in];
+                for c in 0..3 {
+                    w0[c * d_in..c * d_in + d_mod].copy_from_slice(&s1_w[c * d_mod..(c + 1) * d_mod]);
+                }
+                let mut w_mask_v = vec![1.0f32; 3 * d_in];
+                let mut grad_w_mask_v = vec![1.0f32; 3 * d_in];
+                let mut grad_b_mask_v = vec![1.0f32; 3];
+                if mode == 5 || mode == 6 {
+                    // Rows 0,1 (No, Yes) read strictly h_final [0..d_mod]; Row 2 (IDK) reads all [0..3*d_mod].
+                    for c in 0..2 {
+                        for j in d_mod..d_in {
+                            w_mask_v[c * d_in + j] = 0.0;
+                            grad_w_mask_v[c * d_in + j] = 0.0;
+                        }
+                    }
+                }
+                if mode == 6 {
+                    // Completely freeze Rows 0,1 (No, Yes) at Stage-1 weights & biases; train ONLY Row 2 (IDK).
+                    for c in 0..2 {
+                        for j in 0..d_in {
+                            grad_w_mask_v[c * d_in + j] = 0.0;
+                        }
+                        grad_b_mask_v[c] = 0.0;
+                    }
+                }
+                let w_mask = Tensor::<B, 2>::from_data(TensorData::new(w_mask_v.clone(), [3, d_in]), &dev);
+                let w_mask_in = Tensor::<Inner, 2>::from_data(TensorData::new(w_mask_v, [3, d_in]), &dev);
+                let gw_mask = Tensor::<Inner, 2>::from_data(TensorData::new(grad_w_mask_v, [3, d_in]), &dev);
+                let gb_mask = Tensor::<Inner, 1>::from_data(TensorData::new(grad_b_mask_v, [3]), &dev);
+
+                let mut qw_d = Tensor::<B, 2>::from_data(TensorData::new(w0, [3, d_in]), &dev).require_grad();
+                let mut qb_d = Tensor::<B, 1>::from_data(TensorData::new(s1_b.clone(), [3]), &dev).require_grad();
+                let mut mw = Tensor::<Inner, 2>::zeros([3, d_in], &dev);
+                let mut vw = Tensor::<Inner, 2>::zeros([3, d_in], &dev);
+                let mut mb = Tensor::<Inner, 1>::zeros([3], &dev);
+                let mut vb = Tensor::<Inner, 1>::zeros([3], &dev);
+                for st in 1..=s2_steps {
+                    let p = st as f32 / s2_steps as f32;
+                    let lr = 3.0e-3 * (0.10 + 0.90 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()));
+                    let eff_w = qw_d.clone().mul(w_mask.clone());
+                    let lg = cx_t.clone().matmul(eff_w.transpose()) + qb_d.clone().unsqueeze();
+                    let loss = calib_jp_idk_loss(lg, cal_y_dt.clone(), 0.65);
+                    let grads = loss.backward();
+                    let bc1 = 1.0 - 0.9f32.powi(st as i32);
+                    let bc2 = 1.0 - 0.999f32.powi(st as i32);
+                    if let Some(gw_raw) = qw_d.grad(&grads) {
+                        let gw = gw_raw.mul(gw_mask.clone());
+                        mw = mw.mul_scalar(0.9) + gw.clone().mul_scalar(0.1);
+                        vw = vw.mul_scalar(0.999) + gw.clone().mul(gw).mul_scalar(0.001);
+                        let upd = (mw.clone().div_scalar(bc1)) / (vw.clone().div_scalar(bc2).sqrt() + 1e-8);
+                        let cur = qw_d.clone().inner();
+                        let wd_term = cur.clone().mul(gw_mask.clone()).mul_scalar(lr * 1e-2);
+                        let nw = cur - wd_term - upd.mul(gw_mask.clone()).mul_scalar(lr);
+                        qw_d = Tensor::<B, 2>::from_inner(nw).require_grad();
+                    }
+                    if let Some(gb_raw) = qb_d.grad(&grads) {
+                        let gb = gb_raw.mul(gb_mask.clone());
+                        mb = mb.mul_scalar(0.9) + gb.clone().mul_scalar(0.1);
+                        vb = vb.mul_scalar(0.999) + gb.clone().mul(gb).mul_scalar(0.001);
+                        let upd = (mb.clone().div_scalar(bc1)) / (vb.clone().div_scalar(bc2).sqrt() + 1e-8);
+                        let nb = qb_d.clone().inner() - upd.mul(gb_mask.clone()).mul_scalar(lr);
+                        qb_d = Tensor::<B, 1>::from_inner(nb).require_grad();
+                    }
+                }
+                let elg = ex_t.matmul(qw_d.inner().mul(w_mask_in).transpose()) + qb_d.inner().unsqueeze();
+                let ep = softmax(elg, 1).into_data().to_vec::<f32>().unwrap();
+                let mut sp_ok = [0usize; 10];
+                let mut sp_tot = [0usize; 10];
+                let mut det_wrong = 0usize;
+                let mut det_tot = 0usize;
+                let mut det_sc = Vec::new();
+                let mut amb_sc = Vec::new();
+                for (k, &si) in eval_idx_all.iter().enumerate() {
+                    let s = &samples[si];
+                    let ci = eval_splits.iter().position(|&(_, sp)| sp == s.split).unwrap();
+                    let p0 = ep[k * 3];
+                    let p1 = ep[k * 3 + 1];
+                    let p2 = ep[k * 3 + 2];
+                    let pred = if p2 >= p0 && p2 >= p1 { 2 } else if p1 >= p0 { 1 } else { 0 };
+                    if ci < 5 {
+                        det_sc.push(p2);
+                        det_tot += 1;
+                        if pred == s.truth {
+                            sp_ok[ci] += 1;
+                        } else if pred != 2 {
+                            det_wrong += 1;
+                        }
+                    } else {
+                        amb_sc.push(p2);
+                        if pred == 2 { sp_ok[ci] += 1; }
+                    }
+                    sp_tot[ci] += 1;
+                }
+                let au = compute_auroc(&det_sc, &amb_sc);
+                let h5 = hold_at_fa(&det_sc, &amb_sc, 0.05);
+                let wd = 100.0 * det_wrong as f64 / det_tot.max(1) as f64;
+                let mut cols_arr = [0.0f64; 10];
+                print!("    {hname} | {au:.4} | {:4.1}% | {:4.1}% |", h5, wd);
+                for ci in 0..10 {
+                    cols_arr[ci] = 100.0 * sp_ok[ci] as f64 / sp_tot[ci].max(1) as f64;
+                    if ci == 5 { print!(" |"); }
+                    print!(" {:4.1}% |", cols_arr[ci]);
+                }
+                println!();
+                std::io::stdout().flush().ok();
+                dual_agg[ai][mi].push(DualRec { auroc: au, h5, wrong_det: wd, cols: cols_arr });
+            }
+            continue;
+        }
 
         // Stage 2-B: Frozen-`in_proj` Recurrent Core Co-Adaptation (`450` steps on Fold B1 = even indices
         //   of `train_oof_cal`, ZERO oracle `IDK`, ZERO clean/dirty flags on open batches, `25%` clean anchor,
@@ -2029,7 +2269,33 @@ fn main() -> Result<()> {
         }
     }
 
-    if seeds.len() > 1 {
+    if seeds.len() > 1 && dual_s2 {
+        let ms = |xs: &[f64]| -> (f64, f64) {
+            let m = xs.iter().sum::<f64>() / xs.len().max(1) as f64;
+            let v = xs.iter().map(|&x| (x - m).powi(2)).sum::<f64>() / xs.len().max(1) as f64;
+            (m, v.sqrt())
+        };
+        println!("\n============================================================================================");
+        println!("  DUAL-S2 MULTI-SEED AGGREGATE (n_seeds={}, tap_pass={tap_pass})", seeds.len());
+        println!("============================================================================================");
+        for (ai, &(name, _, _, _)) in arms.iter().enumerate() {
+            println!("  {name}");
+            println!("    Head                       | AUROC        | H@5%        | WrDet | ID_1H | ID_Ch | ID_Rl | OOD68 | ODmCl || ID_Cf | ID_Ms | OD_Cy | ODmAm | OD_Pr");
+            for (mi, &(hname, _)) in DUAL_MODES.iter().enumerate() {
+                let rs = &dual_agg[ai][mi];
+                let (m_au, s_au) = ms(&rs.iter().map(|r| r.auroc).collect::<Vec<_>>());
+                let (m_h5, s_h5) = ms(&rs.iter().map(|r| r.h5).collect::<Vec<_>>());
+                let (m_wd, _) = ms(&rs.iter().map(|r| r.wrong_det).collect::<Vec<_>>());
+                print!("    {hname} | {m_au:.4}±{s_au:.4} | {:4.1}±{:4.1}% | {:4.1}% |", m_h5, s_h5, m_wd);
+                for ci in 0..10 {
+                    let (mc, _) = ms(&rs.iter().map(|r| r.cols[ci]).collect::<Vec<_>>());
+                    if ci == 5 { print!(" |"); }
+                    print!(" {:4.1}% |", mc);
+                }
+                println!();
+            }
+        }
+    } else if seeds.len() > 1 {
         let ms = |xs: &[f64]| -> (f64, f64) {
             let m = xs.iter().sum::<f64>() / xs.len() as f64;
             let v = xs.iter().map(|&x| (x - m).powi(2)).sum::<f64>() / xs.len() as f64;
