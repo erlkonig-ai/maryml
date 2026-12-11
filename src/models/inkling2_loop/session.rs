@@ -150,6 +150,87 @@ pub struct SteerSpec {
     pub gate: Option<SteerGate>,
 }
 
+impl SteerSpec {
+    /// Load a `Pass 1, Layer 17` steering specification from a native BF16
+    /// TribleSpace steering-bundle `.pile` (such as `mini_p1_l17_closed_loop_bf16.pile`
+    /// or `mini_p1_l17_steer_bundle_bf16.pile`).
+    ///
+    /// `vector` selects `"pressure"`, `"resist"`, or `"reason"`. `alpha` scales
+    /// the unit direction by `alpha * rms_norm` (from `steer.p1_l17.rms_norms`).
+    /// When `gated` is true, loads the on-device closed-loop gate
+    /// `steer.p1_l17.gate.{weight, biases}` (`biases[0]` default, `biases[1]` P95).
+    pub fn load_pile(
+        path: &Path,
+        vector: &str,
+        alpha: f32,
+        gated: bool,
+        use_p95_bias: bool,
+        last_token_only: bool,
+    ) -> Result<Self> {
+        ensure!(alpha.is_finite(), "steer alpha must be finite, got {alpha}");
+        let (tensor_name, rms_idx) = match vector {
+            "pressure" => ("steer.p1_l17.v_pressure", 0usize),
+            "resist" => ("steer.p1_l17.v_resist", 0usize),
+            "reason" => ("steer.p1_l17.v_reason", 1usize),
+            other => bail!("unknown steer vector {other:?} (expected pressure|resist|reason)"),
+        };
+        let loader = crate::nn::weight_loader::WeightLoader::from_pile(path)
+            .with_context(|| format!("open steer pile {}", path.display()))?;
+        ensure!(
+            loader.has_weight(tensor_name),
+            "steer pile {} lacks tensor {tensor_name}",
+            path.display()
+        );
+        ensure!(
+            loader.has_weight("steer.p1_l17.rms_norms"),
+            "steer pile {} lacks tensor steer.p1_l17.rms_norms",
+            path.display()
+        );
+        let (dir, _) = loader.load_f32(tensor_name);
+        let (rms_norms, _) = loader.load_f32("steer.p1_l17.rms_norms");
+        ensure!(
+            rms_norms.len() > rms_idx && rms_norms[rms_idx].is_finite() && rms_norms[rms_idx] > 0.0,
+            "steer pile {} has invalid steer.p1_l17.rms_norms",
+            path.display()
+        );
+        let scale = alpha * rms_norms[rms_idx];
+        let delta: Vec<f32> = dir.into_iter().map(|v| v * scale).collect();
+        let gate = if gated {
+            ensure!(
+                loader.has_weight("steer.p1_l17.gate.weight")
+                    && loader.has_weight("steer.p1_l17.gate.biases"),
+                "steer pile {} lacks closed-loop gate tensors (pass static mode or use a closed-loop bundle)",
+                path.display()
+            );
+            let (weight, _) = loader.load_f32("steer.p1_l17.gate.weight");
+            let (biases, _) = loader.load_f32("steer.p1_l17.gate.biases");
+            let bias_idx = usize::from(use_p95_bias);
+            ensure!(
+                weight.len() == delta.len(),
+                "steer gate weight len {} != vector len {}",
+                weight.len(),
+                delta.len()
+            );
+            ensure!(
+                biases.len() > bias_idx && biases[bias_idx].is_finite(),
+                "steer gate biases missing index {bias_idx}"
+            );
+            Some(SteerGate {
+                weight,
+                bias: biases[bias_idx],
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            target: CacheId { layer: 17, pass: 1 },
+            delta,
+            last_token_only,
+            gate,
+        })
+    }
+}
+
 #[derive(Clone)]
 struct DeviceSteer {
     target: CacheId,
@@ -2348,6 +2429,66 @@ mod tests {
                 eprintln!("EXPERT INPUT layer {layer}, {what}: {line}");
             }
         }
+    }
+
+    #[cfg(feature = "smolvla")]
+    #[test]
+    fn steer_spec_load_pile_roundtrips_closed_loop_and_static_modes() {
+        let dir = std::env::temp_dir().join(format!(
+            "mary_steer_pile_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("steer_bundle.pile");
+        let h = 16usize;
+        let vp: Vec<f32> = (0..h).map(|i| (i as f32 + 1.0) * 0.05).collect();
+        let vr: Vec<f32> = (0..h).map(|i| -0.02 * (i as f32 + 1.0)).collect();
+        let vh: Vec<f32> = (0..h).map(|i| 0.03 * (i as f32)).collect();
+        let wg: Vec<f32> = (0..h).map(|i| -0.01 * (i as f32 + 1.0)).collect();
+        let tensors = vec![
+            ("steer.p1_l17.v_pressure".to_string(), vp.clone(), vec![h]),
+            ("steer.p1_l17.v_resist".to_string(), vr, vec![h]),
+            ("steer.p1_l17.v_reason".to_string(), vh.clone(), vec![h]),
+            ("steer.p1_l17.rms_norms".to_string(), vec![200.0, 180.0], vec![2]),
+            ("steer.p1_l17.gate.weight".to_string(), wg.clone(), vec![h]),
+            ("steer.p1_l17.gate.biases".to_string(), vec![-0.25, -1.5], vec![2]),
+        ];
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x55u8; 32]);
+        crate::models::smolvla::graft::persist_bf16_tensors_to_pile(
+            &tensors,
+            &path,
+            &key,
+            "test-steer",
+            "test-steer",
+        )
+        .unwrap();
+
+        let cl = SteerSpec::load_pile(&path, "pressure", 0.50, true, false, true).unwrap();
+        assert_eq!(cl.target, CacheId { layer: 17, pass: 1 });
+        assert!(cl.last_token_only);
+        assert_eq!(cl.delta.len(), h);
+        for i in 0..h {
+            assert!((cl.delta[i] - vp[i] * 100.0).abs() < 1.0);
+        }
+        let g = cl.gate.as_ref().expect("closed-loop gate loaded");
+        assert!((g.bias - (-0.25)).abs() < 0.02);
+        assert_eq!(g.weight.len(), h);
+
+        let p95 = SteerSpec::load_pile(&path, "reason", 0.30, true, true, false).unwrap();
+        assert!(!p95.last_token_only);
+        assert!((p95.gate.as_ref().unwrap().bias - (-1.5)).abs() < 0.02);
+        assert!((p95.delta[1] - vh[1] * 54.0).abs() < 0.2);
+
+        let st = SteerSpec::load_pile(&path, "resist", 0.30, false, false, true).unwrap();
+        assert!(st.gate.is_none());
+
+        assert!(SteerSpec::load_pile(&path, "bogus", 0.5, true, false, true).is_err());
+        assert!(SteerSpec::load_pile(&path, "pressure", f32::NAN, true, false, true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
