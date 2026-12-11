@@ -1463,3 +1463,7 @@ required-features = ["yunet-probe"]
 [[bin]]
 name = "frankenmodel_reflex"
 required-features = ["frankenmodel-reflex"]
+
+[[bin]]
+name = "mini_p1_prompt_inject"
+required-features = ["inkling2-session", "smolvla"]
