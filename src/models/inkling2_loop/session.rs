@@ -1614,7 +1614,32 @@ impl MiniSession {
         ids: &[u32],
         steer: Option<&SteerSpec>,
     ) -> Result<(Vec<Vec<f32>>, Logits)> {
-        ensure!(!ids.is_empty(), "probe_passes_and_steer needs at least one token");
+        let cfg = self.model.config();
+        let last_core = cfg.loop_config.core_end - 1;
+        let visits: Vec<CacheId> = (0..cfg.loop_config.num_passes)
+            .map(|pass| CacheId {
+                layer: last_core,
+                pass,
+            })
+            .collect();
+        self.probe_visit_taps_and_steer(ids, &visits, steer)
+    }
+
+    /// Stateless 3-pass forward capturing the last-token hidden state after
+    /// each requested core visit `tap_visits` (`core_start..core_end`,
+    /// `pass < num_passes`), with optional causal steering `steer`.
+    /// Taps at `steer.target` are captured AFTER the steering perturbation is
+    /// added. Leaves this session's KV caches untouched.
+    pub fn probe_visit_taps_and_steer(
+        &self,
+        ids: &[u32],
+        tap_visits: &[CacheId],
+        steer: Option<&SteerSpec>,
+    ) -> Result<(Vec<Vec<f32>>, Logits)> {
+        ensure!(
+            !ids.is_empty(),
+            "probe_visit_taps_and_steer needs at least one token"
+        );
         let cfg = self.model.config();
         let hidden = cfg.hidden_size;
         let num_passes = cfg.loop_config.num_passes;
@@ -1627,6 +1652,17 @@ impl MiniSession {
             .find(|(_, id)| **id as usize >= limit)
         {
             bail!("token {i} is id {id}, the embedding has {limit} rows");
+        }
+        for v in tap_visits {
+            ensure!(
+                v.pass < num_passes && v.layer >= core_start && v.layer < core_end,
+                "tap visit (layer={}, pass={}) outside core {}..{} x 0..{}",
+                v.layer,
+                v.pass,
+                core_start,
+                core_end,
+                num_passes
+            );
         }
         if let Some(s) = steer {
             ensure!(
@@ -1656,6 +1692,7 @@ impl MiniSession {
         let model = Arc::clone(&self.model);
         let kv_fmt = self.global_kv_format;
         let steer_owned = steer.cloned();
+        let taps_owned = tap_visits.to_vec();
         let call = || {
             let fault = fault_cell(&model.dev);
             let mut pre_st: Vec<_> = model
@@ -1673,6 +1710,7 @@ impl MiniSession {
             for (i, layer) in model.pre.iter().enumerate() {
                 x = layer.forward(x, &mut blocks, &mut pre_st[i]);
             }
+            let mut captured: Vec<Option<Vec<f32>>> = vec![None; taps_owned.len()];
             let passes = model.core.forward_with_passes(
                 num_passes,
                 x,
@@ -1702,21 +1740,25 @@ impl MiniSession {
                             out = out + d;
                         }
                     }
+                    for (idx, tv) in taps_owned.iter().enumerate() {
+                        if *tv == id {
+                            let row = out
+                                .clone()
+                                .slice([n - 1..n, 0..h])
+                                .into_data()
+                                .convert::<f32>()
+                                .to_vec()
+                                .expect("f32");
+                            captured[idx] = Some(row);
+                        }
+                    }
                     out
                 },
             );
-            let mut pass_hiddens = Vec::with_capacity(num_passes);
-            for p in &passes {
-                let row = p
-                    .hidden
-                    .clone()
-                    .slice([n - 1..n, 0..h])
-                    .into_data()
-                    .convert::<f32>()
-                    .to_vec()
-                    .expect("f32");
-                pass_hiddens.push(row);
-            }
+            let tap_hiddens: Vec<Vec<f32>> = captured
+                .into_iter()
+                .map(|o| o.expect("requested core visit was visited"))
+                .collect();
             let last_pass = passes.into_iter().last().expect("at least one core pass");
             let mut px = last_pass.hidden;
             let mut pblocks = last_pass.blocks;
@@ -1733,17 +1775,16 @@ impl MiniSession {
                 .map(|v| v.slice([n - 1..n, 0..h]))
                 .collect();
             let tail_x = px.slice([n - 1..n, 0..h]);
-            let head = model
-                .head
-                .as_ref()
-                .expect("MiniModel opened with open_pass0_only cannot run probe_passes_and_steer");
+            let head = model.head.as_ref().expect(
+                "MiniModel opened with open_pass0_only cannot run probe_visit_taps_and_steer",
+            );
             let lg = head.forward(tail_blocks, tail_x);
             let values = lg.into_data().convert::<f32>().to_vec().expect("f32");
             if let Some(flag) = read_fault(&fault) {
                 panic!("router logit is non-finite, logit {}", flag - 1);
             }
             (
-                pass_hiddens,
+                tap_hiddens,
                 Logits {
                     rows: 1,
                     vocab: head.vocab,
@@ -1755,7 +1796,7 @@ impl MiniSession {
             Ok(res) => Ok(res),
             Err(cause) => {
                 let why = panic_text(&*cause);
-                Err(anyhow!("probe_passes_and_steer failed: {why}"))
+                Err(anyhow!("probe_visit_taps_and_steer failed: {why}"))
             }
         }
     }
