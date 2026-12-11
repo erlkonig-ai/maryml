@@ -3,7 +3,9 @@
 //!
 //!   model_collection_migrate <model.pile> <signing-key>
 //!   model_collection_migrate <target.pile> <signing-key> --from <source.pile>
-//!       --archive <64-hex fact archive> --assets <dir> [--root <32-hex root>]
+//!       (--archive <64-hex> ... | --archives-file <path>) --assets <dir>
+//!       [--root <32-hex>] [--batch-mib <N>] [--source-label <text>]
+//!       [--quantization <text>] [--include-sidecars]
 //!
 //! The second form is described under [`carry`]. The rest of this text is the
 //! first form.
@@ -438,15 +440,98 @@ fn migrate_open(pile: &mut Pile, key: &SigningKey) -> Result<(Outcome, TribleSet
 struct Carry {
     /// The pile the model lives in now. Opened read-only, never written.
     source: std::path::PathBuf,
-    /// The model's fact archive in `source`, named by handle. The source's
-    /// own COMMIT need not be readable: the dedicated WeMM pile's is in a
-    /// retired framing current readers skip, while the archive it names is an
-    /// ordinary resident blob.
-    archive: Archive,
+    /// The model's fact archive(s) in `source`, named by handle (unioned).
+    /// The source's own COMMIT need not be readable: dedicated piles in retired
+    /// framings are skipped by current readers while their archives remain
+    /// ordinary resident blobs.
+    archives: Vec<Archive>,
     /// `tokenizer.json`, `config.json` and `chat_template.jinja` of the model.
     assets: std::path::PathBuf,
     /// The member-only root to complete; by default the archive's only root.
     root: Option<Id>,
+    /// Optional per-lock byte ceiling for copying blobs in short batches so a
+    /// live target pile stays responsive to concurrent writers.
+    batch_bytes: Option<u64>,
+    /// Optional `attrs::source` annotation attached when absent on the old root.
+    source_label: Option<String>,
+    /// Optional `attrs::quantization` annotation attached when absent on the old root.
+    quantization: Option<String>,
+    /// Also store present companion UTF-8 checkpoint files from `assets`
+    /// (`hf_quant_config.json`, `processor_config.json`, `special_tokens_map.json`,
+    /// `tokenizer_config.json`, `model.safetensors.index.json`, `README.md`,
+    /// `tiktoken/tokenizer.model`) linked to the new root.
+    include_sidecars: bool,
+}
+
+const SIDECAR_FILES: &[&str] = &[
+    "hf_quant_config.json",
+    "processor_config.json",
+    "special_tokens_map.json",
+    "tokenizer_config.json",
+    "model.safetensors.index.json",
+    "README.md",
+    "tiktoken/tokenizer.model",
+];
+
+/// Anchored native Inkling weight attribute family (`models::inkling::pile::attrs::WEIGHT_ANCHOR`).
+fn inkling_weight_attr<
+    T: triblespace::core::blob::encodings::tensor::TensorElement,
+    const RANK: usize,
+>() -> triblespace::core::attribute::Attribute<
+    inlineencodings::Handle<triblespace::core::blob::encodings::tensor::Tensor<T, RANK>>,
+> {
+    triblespace::core::attribute::Attribute::anchored(triblespace::core::id_hex!(
+        "0B51DA3E67216213871743E045590DBC"
+    ))
+}
+
+/// Count native Inkling tensor leaves attached to `root` whose blobs are
+/// resident in `blobs`. Returns `Ok(0)` when `root` does not use the native
+/// Inkling weight attribute family, and errors if a native Inkling leaf names
+/// a blob absent from `blobs`.
+fn count_native_inkling_tensors(
+    facts: &TribleSet,
+    blobs: &impl StoreRead,
+    root: Id,
+) -> Result<usize> {
+    use triblespace::core::blob::encodings::tensor::Tensor;
+    use triblespace::core::blob::encodings::tensor::elements::{BF16, F32, NVFP4};
+    let mut matched_members = BTreeSet::new();
+    macro_rules! sweep {
+        ($elem:ty, $rank:literal) => {{
+            let attr = inkling_weight_attr::<$elem, $rank>();
+            for (member, handle) in find!(
+                (m: Id, h: Inline<inlineencodings::Handle<Tensor<$elem, $rank>>>),
+                pattern!(facts, [
+                    { root @ attrs::member: ?m },
+                    { ?m @ (attr): ?h },
+                ])
+            ) {
+                ensure!(
+                    blobs
+                        .contains_blob(handle)
+                        .map_err(|e| anyhow::anyhow!("check inkling leaf residency: {e}"))?,
+                    "native inkling member {member:X} names missing blob {}",
+                    hex(&handle.raw)
+                );
+                matched_members.insert(member);
+            }
+        }};
+    }
+    sweep!(NVFP4, 2);
+    sweep!(BF16, 0);
+    sweep!(BF16, 1);
+    sweep!(BF16, 2);
+    sweep!(BF16, 3);
+    sweep!(BF16, 4);
+    sweep!(BF16, 5);
+    sweep!(F32, 0);
+    sweep!(F32, 1);
+    sweep!(F32, 2);
+    sweep!(F32, 3);
+    sweep!(F32, 4);
+    sweep!(F32, 5);
+    Ok(matched_members.len())
 }
 
 #[derive(Debug, PartialEq)]
@@ -464,12 +549,31 @@ struct Carried {
     tensors: usize,
     projected_aliases: usize,
     carried_annotations: usize,
+    sidecars_stored: usize,
 }
 
 fn parse_archive(text: &str) -> Result<Archive> {
     let handle = model_collection::parse_collection_handle(text)
         .with_context(|| format!("--archive {text:?}"))?;
     Ok(Inline::new(handle.raw))
+}
+
+fn parse_archives_file(path: &Path) -> Result<Vec<Archive>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read --archives-file {path:?}"))?;
+    let mut out = Vec::new();
+    for (line_no, raw) in text.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        out.push(
+            parse_archive(trimmed)
+                .with_context(|| format!("{path:?}: line {}", line_no + 1))?,
+        );
+    }
+    ensure!(!out.is_empty(), "{path:?} lists no archive handles");
+    Ok(out)
 }
 
 /// Carry one model from a dedicated model pile into `target`'s existing
@@ -508,9 +612,16 @@ fn parse_archive(text: &str) -> Result<Archive> {
 /// unadmitted signer, a missing asset, an ambiguous root, the old root
 /// already being a root in `models`) happens before anything is written.
 fn carry(target: &Path, key: &SigningKey, request: &Carry) -> Result<Carried> {
+    ensure!(
+        !request.archives.is_empty(),
+        "at least one --archive is required"
+    );
     let source = mary::persist::read_model_pile_snapshot_read_only(&request.source)
         .with_context(|| format!("open the source pile {:?} read-only", request.source))?;
-    let stored = archive_facts(&source, request.archive, "source archive")?;
+    let mut stored = TribleSet::new();
+    for &archive in &request.archives {
+        stored += archive_facts(&source, archive, "source archive")?;
+    }
     // A pile written before the anchored-attribute epoch states historical
     // attribute ids. The new archive is written in canonical spellings only.
     let projection = model_collection::project_legacy_model_attributes(&stored);
@@ -521,11 +632,15 @@ fn carry(target: &Path, key: &SigningKey, request: &Carry) -> Result<Carried> {
         mary::persist::strip_projected_legacy_attributes(&projection.facts)?.0
     };
     let old_root = match request.root {
-        Some(root) => mary::selection::select_model_root(
+        Some(root) => match mary::selection::select_model_root(
             &facts,
             &source,
             mary::selection::ModelSelector::Root(root),
-        )?,
+        ) {
+            Ok(selected) => selected,
+            Err(_) if count_native_inkling_tensors(&facts, &source, root)? > 0 => root,
+            Err(error) => return Err(error),
+        },
         None => mary::selection::select_model_root(
             &facts,
             &source,
@@ -539,8 +654,9 @@ fn carry(target: &Path, key: &SigningKey, request: &Carry) -> Result<Carried> {
     )
     .map(|(m,)| m)
     .collect();
-    // The label the tokenizer is saved under: the old root's `source`, when
-    // it has exactly one (it is an annotation of the tokenizer, not identity).
+    ensure!(!members.is_empty(), "selected root {old_root:X} has no members");
+    // The label the tokenizer is saved under: explicit --source-label, or the
+    // old root's sole `source` (an annotation of the tokenizer, not identity).
     let sources: Vec<String> = find!((h,), pattern!(&facts, [{ old_root @ attrs::source: ?h }]))
         .filter_map(|(h,)| {
             source
@@ -549,8 +665,9 @@ fn carry(target: &Path, key: &SigningKey, request: &Carry) -> Result<Carried> {
                 .map(|v| v.to_string())
         })
         .collect();
-    let source_label = match sources.as_slice() {
-        [one] => one.clone(),
+    let source_label = match (&request.source_label, sources.as_slice()) {
+        (Some(explicit), _) => explicit.clone(),
+        (None, [one]) => one.clone(),
         _ => "tokenizer.json".to_owned(),
     };
     let read = |name: &str| {
@@ -562,6 +679,17 @@ fn carry(target: &Path, key: &SigningKey, request: &Carry) -> Result<Carried> {
         serde_json::from_slice(&read("config.json")?).context("parse config.json")?;
     let template = String::from_utf8(read("chat_template.jinja")?)
         .context("chat_template.jinja is not UTF-8")?;
+    let mut sidecars: Vec<(String, String)> = Vec::new();
+    if request.include_sidecars {
+        for &rel in SIDECAR_FILES {
+            let path = request.assets.join(rel);
+            if path.is_file() {
+                let text = std::fs::read_to_string(&path)
+                    .with_context(|| format!("read UTF-8 sidecar {path:?}"))?;
+                sidecars.push((rel.to_owned(), text));
+            }
+        }
+    }
     // Parse the tokenizer before writing anything: an unsupported one refuses here.
     mary::tokenizer::save_tokenizer_json(
         &tokenizer_json,
@@ -571,6 +699,17 @@ fn carry(target: &Path, key: &SigningKey, request: &Carry) -> Result<Carried> {
     .map_err(|e| anyhow::anyhow!("tokenizer.json: {e}"))?;
 
     let before_len = std::fs::metadata(target)?.len();
+
+    // Pre-flight check on target BEFORE copying any blobs in batched mode,
+    // preserving the "refusals write nothing" guarantee.
+    let (pre_copied, pre_bytes) = if let Some(batch_bytes) = request.batch_bytes {
+        ensure!(batch_bytes > 0, "--batch-mib must be positive");
+        preflight_target(target, key, old_root)?;
+        copy_blobs_batched(target, &source, batch_bytes)?
+    } else {
+        (0, 0)
+    };
+
     let mut pile =
         Pile::open(target).map_err(|error| anyhow::anyhow!("open {target:?}: {error}"))?;
     let result = carry_open(
@@ -581,10 +720,15 @@ fn carry(target: &Path, key: &SigningKey, request: &Carry) -> Result<Carried> {
         old_root,
         members,
         &source_label,
+        request.source_label.as_deref(),
+        request.quantization.as_deref(),
         &tokenizer_json,
         &config,
         template,
-        request.archive,
+        &sidecars,
+        &request.archives,
+        pre_copied,
+        pre_bytes,
     );
     let close = pile
         .close()
@@ -599,6 +743,119 @@ fn carry(target: &Path, key: &SigningKey, request: &Carry) -> Result<Carried> {
     Ok(outcome)
 }
 
+fn preflight_target(target: &Path, key: &SigningKey, old_root: Id) -> Result<()> {
+    let before = mary::persist::read_model_pile_snapshot_read_only(target)
+        .with_context(|| format!("open target {target:?} read-only for preflight"))?;
+    let collection = sole(&before, model_collection::model_collection_name())?.with_context(
+        || "the target has no models collection; carry joins an existing one and never founds it",
+    )?;
+    let signer = key.verifying_key();
+    ensure!(
+        collection
+            .writer_is_admitted(&before, signer)
+            .map_err(|error| anyhow::anyhow!("check WRITE admission: {error:?}"))?,
+        "signer {} is not admitted by the WRITE policy of the models collection {}; nothing written",
+        hex(&signer.to_bytes()),
+        hex(&collection.handle().raw)
+    );
+    let held = model_collection::snapshot_model_collection_for(&before, collection)?;
+    let facts_before = held.into_facts();
+    ensure!(
+        !exists!(pattern!(&facts_before, [{ old_root @ attrs::member: _?m }])),
+        "the old member-only root {old_root:X} is already a root in the models collection {}; \
+         adding its complete root would leave two roots for one model. Nothing written",
+        hex(&collection.handle().raw)
+    );
+    Ok(())
+}
+
+/// Copy missing resident blobs from `source` to `target` in bounded lock
+/// windows of at most `batch_bytes` each so concurrent writers on `target`
+/// stay responsive.
+fn copy_blobs_batched(
+    target: &Path,
+    source: &triblespace::core::repo::pile::PileSnapshot,
+    batch_bytes: u64,
+) -> Result<(usize, u64)> {
+    use triblespace::core::blob::Blob;
+    use triblespace::core::blob::encodings::UnknownBlob;
+    use triblespace::core::repo::{BlobStoreList, BlobStorePut};
+
+    let initial = mary::persist::read_model_pile_snapshot_read_only(target)
+        .with_context(|| format!("open target {target:?} read-only for blob diff"))?;
+    let mut missing = Vec::new();
+    for info in source.blobs() {
+        let info = info.map_err(|e| anyhow::anyhow!("list source blobs: {e}"))?;
+        if !initial
+            .contains_blob(info.handle)
+            .map_err(|e| anyhow::anyhow!("check target residency: {e}"))?
+        {
+            missing.push(info.handle);
+        }
+    }
+    drop(initial);
+    if missing.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let total_missing = missing.len();
+    let mut copied = 0usize;
+    let mut total_bytes = 0u64;
+    let mut batch_idx = 0usize;
+    let mut idx = 0usize;
+    while idx < total_missing {
+        batch_idx += 1;
+        let mut pile =
+            Pile::open(target).map_err(|error| anyhow::anyhow!("open {target:?}: {error}"))?;
+        pile.refresh().context("refresh target for blob batch")?;
+        let snap = pile.snapshot().context("snapshot target for blob batch")?;
+        let mut this_bytes = 0u64;
+        let mut this_count = 0usize;
+        while idx < total_missing {
+            let handle = missing[idx];
+            idx += 1;
+            if snap
+                .contains_blob(handle)
+                .map_err(|e| anyhow::anyhow!("check target residency: {e}"))?
+            {
+                continue;
+            }
+            let blob: Blob<UnknownBlob> = source
+                .get(handle)
+                .map_err(|e| anyhow::anyhow!("read source blob {}: {e}", hex(&handle.raw)))?;
+            let length = blob.bytes.len() as u64;
+            let put: Inline<inlineencodings::Handle<UnknownBlob>> = pile
+                .put(blob)
+                .map_err(|e| anyhow::anyhow!("copy blob {}: {e}", hex(&handle.raw)))?;
+            ensure!(
+                put == handle,
+                "blob {} changed handle when copied",
+                hex(&handle.raw)
+            );
+            copied += 1;
+            this_count += 1;
+            this_bytes += length;
+            total_bytes += length;
+            if this_bytes >= batch_bytes {
+                break;
+            }
+        }
+        drop(snap);
+        pile.close()
+            .map_err(|error| anyhow::anyhow!("close {target:?} after batch {batch_idx}: {error}"))?;
+        if batch_idx % 20 == 0 || idx == total_missing {
+            eprintln!(
+                "[carry] batch {batch_idx}: +{this_count} blobs ({:.2} GiB total, {idx}/{total_missing} checked)",
+                total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+        }
+        if idx < total_missing {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    Ok((copied, total_bytes))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn carry_open(
     pile: &mut Pile,
@@ -607,11 +864,16 @@ fn carry_open(
     facts: TribleSet,
     old_root: Id,
     members: Vec<Id>,
-    source_label: &str,
+    tokenizer_source_label: &str,
+    explicit_source_label: Option<&str>,
+    explicit_quantization: Option<&str>,
     tokenizer_json: &[u8],
     config: &serde_json::Value,
     template: String,
-    source_archive: Archive,
+    sidecars: &[(String, String)],
+    source_archives: &[Archive],
+    pre_copied: usize,
+    pre_bytes: u64,
 ) -> Result<Carried> {
     use triblespace::core::blob::Blob;
     use triblespace::core::blob::encodings::UnknownBlob;
@@ -638,12 +900,7 @@ fn carry_open(
     // one model once the complete one joins (the collection is append-only);
     // refuse before writing anything.
     ensure!(
-        mary::selection::select_model_root(
-            &facts_before,
-            &before,
-            mary::selection::ModelSelector::Root(old_root),
-        )
-        .is_err(),
+        !exists!(pattern!(&facts_before, [{ old_root @ attrs::member: _?m }])),
         "the old member-only root {old_root:X} is already a root in the models collection {}; \
          adding its complete root would leave two roots for one model. Nothing written",
         hex(&collection.handle().raw)
@@ -651,8 +908,8 @@ fn carry_open(
 
     // 1. Every resident source blob.
     let mut source_blobs = 0usize;
-    let mut blobs_copied = 0usize;
-    let mut bytes_copied = 0u64;
+    let mut blobs_copied = pre_copied;
+    let mut bytes_copied = pre_bytes;
     let mut blobs_already = 0usize;
     for info in source.blobs() {
         let info = info.map_err(|e| anyhow::anyhow!("list source blobs: {e}"))?;
@@ -679,6 +936,7 @@ fn carry_open(
         blobs_copied += 1;
         bytes_copied += length;
     }
+    blobs_already = blobs_already.saturating_sub(pre_copied);
     drop(before);
 
     // 2. The complete root: the old root's members and the three parts in
@@ -689,8 +947,9 @@ fn carry_open(
         .copied()
         .partition(|trible| trible.e() == &old_root);
     let mut facts: TribleSet = facts.drain(..).collect();
-    let tokenizer = mary::tokenizer::save_tokenizer_json(tokenizer_json, source_label, pile)
-        .map_err(|e| anyhow::anyhow!("store the tokenizer: {e}"))?;
+    let tokenizer =
+        mary::tokenizer::save_tokenizer_json(tokenizer_json, tokenizer_source_label, pile)
+            .map_err(|e| anyhow::anyhow!("store the tokenizer: {e}"))?;
     let tokenizer_id = tokenizer.root();
     facts += tokenizer.into_facts();
     // `carry` signs its own COMMIT with the empty metadata archive, and its
@@ -713,9 +972,17 @@ fn carry_open(
     let new_root = core.root().expect("model root");
     facts += core.into_facts();
     let mut carried_annotations = 0usize;
+    let mut has_source = false;
+    let mut has_quant = false;
     for trible in &annotations {
         if trible.a() == &attrs::member.id() {
             continue;
+        }
+        if trible.a() == &attrs::source.id() {
+            has_source = true;
+        }
+        if trible.a() == &attrs::quantization.id() {
+            has_quant = true;
         }
         let value: &Inline<triblespace::core::inline::encodings::UnknownInline> = trible.v();
         facts.insert(&triblespace::core::trible::Trible::force(
@@ -724,6 +991,43 @@ fn carry_open(
             value,
         ));
         carried_annotations += 1;
+    }
+    if let Some(label) = explicit_source_label
+        && !has_source
+    {
+        let h = pile
+            .put::<blobencodings::UTF8String, _>(label.to_owned())
+            .map_err(|e| anyhow::anyhow!("store source label: {e}"))?;
+        facts += entity! { ExclusiveId::force_ref(&new_root) @ attrs::source: h }.into_facts();
+        carried_annotations += 1;
+    }
+    if let Some(quant) = explicit_quantization
+        && !has_quant
+    {
+        let h = pile
+            .put::<blobencodings::UTF8String, _>(quant.to_owned())
+            .map_err(|e| anyhow::anyhow!("store quantization label: {e}"))?;
+        facts +=
+            entity! { ExclusiveId::force_ref(&new_root) @ attrs::quantization: h }.into_facts();
+        carried_annotations += 1;
+    }
+    let mut sidecars_stored = 0usize;
+    for (rel, text) in sidecars {
+        let text_h = pile
+            .put::<blobencodings::UTF8String, _>(text.clone())
+            .map_err(|e| anyhow::anyhow!("store sidecar {rel}: {e}"))?;
+        let name_h = pile
+            .put::<blobencodings::UTF8String, _>(rel.clone())
+            .map_err(|e| anyhow::anyhow!("store sidecar name {rel}: {e}"))?;
+        let doc = entity! { _ @ mary::dataset::text: text_h };
+        let doc_id = doc.root().expect("document root");
+        facts += doc.into_facts();
+        facts += entity! { ExclusiveId::force_ref(&doc_id) @
+            metadata::name: name_h,
+            attrs::model_root: new_root,
+        }
+        .into_facts();
+        sidecars_stored += 1;
     }
 
     // 3. One COMMIT of the archive, unless an admitted one is present.
@@ -759,12 +1063,15 @@ fn carry_open(
             hex(&info.handle.raw)
         );
     }
-    ensure!(
-        after
-            .contains_blob(source_archive)
-            .map_err(|e| anyhow::anyhow!("{e}"))?,
-        "the source archive is not resident in the target"
-    );
+    for &source_archive in source_archives {
+        ensure!(
+            after
+                .contains_blob(source_archive)
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            "the source archive {} is not resident in the target",
+            hex(&source_archive.raw)
+        );
+    }
     ensure!(
         model_collection::collections_named_in(&after, model_collection::model_collection_name())?
             == vec![collection],
@@ -784,17 +1091,20 @@ fn carry_open(
         parts.tokenizer.is_some() && parts.config.is_some() && parts.chat_template.is_some(),
         "the new root does not state all three parts"
     );
-    let index = mary::selection::index_keymap_for_root(new.facts(), &after, new_root)
-        .context("index the new root's tensors")?;
-    let tensors = index.len();
-    ensure!(tensors > 0, "the new root indexes no tensors");
-    let old = mary::selection::select_model_root(
-        new.facts(),
-        &after,
-        mary::selection::ModelSelector::Root(old_root),
-    );
+    let tensors = match mary::selection::index_keymap_for_root(new.facts(), &after, new_root) {
+        Ok(index) if !index.is_empty() => index.len(),
+        _ => {
+            let native = count_native_inkling_tensors(new.facts(), &after, new_root)?;
+            ensure!(
+                native == members.len() && native > 0,
+                "the new root resolves {native} native inkling tensors, expected {}",
+                members.len()
+            );
+            native
+        }
+    };
     ensure!(
-        old.is_err(),
+        !exists!(pattern!(new.facts(), [{ old_root @ attrs::member: _?m }])),
         "the old member-only root {old_root:X} is still a root in models"
     );
     Ok(Carried {
@@ -811,13 +1121,16 @@ fn carry_open(
         tensors,
         projected_aliases: 0,
         carried_annotations,
+        sidecars_stored,
     })
 }
 
 fn main() -> Result<()> {
     let usage = "usage: model_collection_migrate <model.pile> <signing-key>\n       \
         model_collection_migrate <target.pile> <signing-key> --from <source.pile> \
-        --archive <64-hex> --assets <dir> [--root <32-hex>]";
+        (--archive <64-hex> ... | --archives-file <path>) --assets <dir> \
+        [--root <32-hex>] [--batch-mib <N>] [--source-label <text>] \
+        [--quantization <text>] [--include-sidecars]";
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (pile, key, rest) = match args.as_slice() {
         [pile, key, rest @ ..] => (pile, key, rest),
@@ -827,35 +1140,61 @@ fn main() -> Result<()> {
         .with_context(|| format!("load existing signing key {key:?}"))?;
     if !rest.is_empty() {
         let mut from = None;
-        let mut archive = None;
+        let mut archives = Vec::new();
         let mut assets = None;
         let mut root = None;
+        let mut batch_bytes = None;
+        let mut source_label = None;
+        let mut quantization = None;
+        let mut include_sidecars = false;
         let mut flags = rest.iter();
         while let Some(flag) = flags.next() {
+            if flag == "--include-sidecars" {
+                include_sidecars = true;
+                continue;
+            }
             let value = flags
                 .next()
                 .with_context(|| format!("{flag} needs a value\n{usage}"))?;
             match flag.as_str() {
                 "--from" => from = Some(Path::new(value).to_path_buf()),
-                "--archive" => archive = Some(parse_archive(value)?),
+                "--archive" => archives.push(parse_archive(value)?),
+                "--archives-file" => archives.extend(parse_archives_file(Path::new(value))?),
                 "--assets" => assets = Some(Path::new(value).to_path_buf()),
                 "--root" => {
                     root = Some(Id::from_hex(value).with_context(|| format!("--root {value:?}"))?)
                 }
+                "--batch-mib" => {
+                    let mib: u64 = value
+                        .parse()
+                        .with_context(|| format!("--batch-mib {value:?}"))?;
+                    ensure!(mib > 0, "--batch-mib must be positive");
+                    batch_bytes = Some(mib * 1024 * 1024);
+                }
+                "--source-label" => source_label = Some(value.clone()),
+                "--quantization" => quantization = Some(value.clone()),
                 other => bail!("unknown flag {other}\n{usage}"),
             }
         }
+        ensure!(
+            !archives.is_empty(),
+            "at least one --archive or --archives-file is required\n{usage}"
+        );
         let request = Carry {
             source: from.with_context(|| format!("--from is required\n{usage}"))?,
-            archive: archive.with_context(|| format!("--archive is required\n{usage}"))?,
+            archives,
             assets: assets.with_context(|| format!("--assets is required\n{usage}"))?,
             root,
+            batch_bytes,
+            source_label,
+            quantization,
+            include_sidecars,
         };
         let outcome = carry(Path::new(pile), &key, &request)?;
         println!(
             "models {} source_blobs {} blobs_copied {} bytes_copied {} blobs_already_resident {} \
              commits_appended {} old_root {:X} new_root {:X} archive {} facts {} tensors {} \
-             projected_aliases {} carried_annotations {}",
+             projected_aliases {} carried_annotations {} sidecars_stored {}",
             hex(&outcome.collection.handle().raw),
             outcome.source_blobs,
             outcome.blobs_copied,
@@ -869,6 +1208,7 @@ fn main() -> Result<()> {
             outcome.tensors,
             outcome.projected_aliases,
             outcome.carried_annotations,
+            outcome.sidecars_stored,
         );
         println!(
             "proof: every source blob resident in the target; models (one descriptor) facts == \
@@ -1374,9 +1714,13 @@ mod tests {
         let assets = carry_assets("ok");
         let request = Carry {
             source: source.0.clone(),
-            archive,
+            archives: vec![archive],
             assets: assets.clone(),
             root: None,
+            batch_bytes: None,
+            source_label: None,
+            quantization: None,
+            include_sidecars: false,
         };
         let source_bytes = std::fs::read(&source.0).unwrap();
 
@@ -1446,6 +1790,121 @@ mod tests {
         let bare = TempPile::new("carry-bare");
         assert!(carry(&bare.0, &operator, &request).is_err());
         assert_eq!(std::fs::metadata(&bare.0).unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(assets);
+    }
+
+    #[test]
+    fn carry_multi_archive_native_inkling_batched_with_sidecars_and_idempotent_rerun() {
+        use triblespace::core::blob::encodings::tensor::{
+            elements::{BF16, NVFP4},
+            tensor_blob,
+        };
+
+        let source = TempPile::new("carry-inkling-src");
+        let target = TempPile::new("carry-inkling-dst");
+        let operator = SigningKey::from_bytes(&[0x71; 32]);
+
+        // Build a synthetic native Inkling source split across two SimpleArchive blobs:
+        // archive 1 holds a dense BF16 leaf + an NVFP4 expert leaf; archive 2 holds the root.
+        let mut sp = Pile::open(&source.0).unwrap();
+        let dense_blob =
+            tensor_blob::<BF16, 1>([4], anybytes::Bytes::from_source(vec![0u8; 8])).unwrap();
+        let dense_h = sp.put(dense_blob).unwrap();
+        let dense_name = sp
+            .put::<blobencodings::UTF8String, _>("model.llm.norm.weight".to_owned())
+            .unwrap();
+        let w_bf16_1 = inkling_weight_attr::<BF16, 1>();
+        let dense_ent = entity! { _ @ (w_bf16_1): dense_h, metadata::name: dense_name };
+        let dense_id = dense_ent.root().unwrap();
+
+        // NVFP4 rank-2 [16, 16]: 256 elems -> 128 code bytes + 16 scale bytes + 4 global scale bytes = 148 bytes.
+        let exp_blob =
+            tensor_blob::<NVFP4, 2>([16, 16], anybytes::Bytes::from_source(vec![0u8; 148]))
+                .unwrap();
+        let exp_h = sp.put(exp_blob).unwrap();
+        let exp_name = sp
+            .put::<blobencodings::UTF8String, _>("model.llm.layers.1.mlp.w13_dn.weight".to_owned())
+            .unwrap();
+        let w_nvfp4_2 = inkling_weight_attr::<NVFP4, 2>();
+        let exp_ent = entity! { _ @ (w_nvfp4_2): exp_h, metadata::name: exp_name };
+        let exp_id = exp_ent.root().unwrap();
+
+        let mut leaf_facts = TribleSet::new();
+        leaf_facts += dense_ent.into_facts();
+        leaf_facts += exp_ent.into_facts();
+        let arch1: Archive = sp.put::<SimpleArchive, _>(leaf_facts.to_blob()).unwrap();
+
+        let model_name_h = sp
+            .put::<blobencodings::UTF8String, _>("inkling-small".to_owned())
+            .unwrap();
+        let members = vec![dense_id, exp_id];
+        let root_frag = entity! { _ @ attrs::member*: &members, attrs::model_name: model_name_h };
+        let old_root = root_frag.root().unwrap();
+        let arch2: Archive = sp
+            .put::<SimpleArchive, _>(root_frag.into_facts().to_blob())
+            .unwrap();
+        sp.close().unwrap();
+
+        // Target has an existing `models` collection.
+        let mut tp = Pile::open(&target.0).unwrap();
+        let models = tp.collection("models", policy(&operator)).unwrap();
+        tp.commit(models, &operator, model("resident-mini")).unwrap();
+        tp.close().unwrap();
+
+        // Assets dir with sidecars including tiktoken/tokenizer.model.
+        let assets = carry_assets("inkling");
+        std::fs::write(assets.join("hf_quant_config.json"), r#"{"group_size": 16}"#).unwrap();
+        std::fs::create_dir_all(assets.join("tiktoken")).unwrap();
+        std::fs::write(assets.join("tiktoken/tokenizer.model"), "IQ== 0\n").unwrap();
+
+        let request = Carry {
+            source: source.0.clone(),
+            archives: vec![arch1, arch2],
+            assets: assets.clone(),
+            root: Some(old_root),
+            batch_bytes: Some(64), // force multiple lock-yielding batches
+            source_label: Some("thinkingmachines/inkling-small-nvfp4".to_owned()),
+            quantization: Some("nvfp4".to_owned()),
+            include_sidecars: true,
+        };
+
+        let outcome = carry(&target.0, &operator, &request).unwrap();
+        assert_eq!(outcome.collection, models);
+        assert_eq!(outcome.commits_appended, 1);
+        assert_eq!(outcome.tensors, 2);
+        assert_eq!(outcome.sidecars_stored, 2);
+        assert_ne!(outcome.new_root, old_root);
+
+        // Verify readback: config, tokenizer, chat_template, source/quant labels, and sidecars.
+        let loaded = mary::persist::read_model_pile(&target.0).unwrap();
+        let parts = mary::selection::model_root_parts(&loaded.facts, outcome.new_root).unwrap();
+        assert!(
+            parts.tokenizer.is_some() && parts.config.is_some() && parts.chat_template.is_some()
+        );
+        let sidecar_names: BTreeSet<String> = find!(
+            (doc: Id, nh: Inline<inlineencodings::Handle<blobencodings::UTF8String>>),
+            pattern!(&loaded.facts, [{ ?doc @
+                attrs::model_root: outcome.new_root,
+                metadata::name: ?nh,
+                mary::dataset::text: _?th,
+            }])
+        )
+        .map(|(_, nh)| loaded.store.get::<anybytes::View<str>, _>(nh).unwrap().to_string())
+        .collect();
+        assert_eq!(
+            sidecar_names,
+            BTreeSet::from([
+                "hf_quant_config.json".to_owned(),
+                "tiktoken/tokenizer.model".to_owned(),
+            ])
+        );
+
+        // Idempotent rerun writes zero blobs and zero commits.
+        let before_rerun = std::fs::read(&target.0).unwrap();
+        let again = carry(&target.0, &operator, &request).unwrap();
+        assert_eq!((again.blobs_copied, again.commits_appended), (0, 0));
+        assert_eq!(again.new_root, outcome.new_root);
+        assert_eq!(std::fs::read(&target.0).unwrap(), before_rerun);
         let _ = std::fs::remove_dir_all(assets);
     }
 }
