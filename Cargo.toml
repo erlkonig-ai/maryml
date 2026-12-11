@@ -877,6 +877,11 @@ required-features = ["inkling2-session", "smolvla"]
 name = "mini_self_behavior_probe"
 required-features = ["inkling2-session"]
 
+# Single-pass latent cross-pass bus gating: Pass 0 SoftLatchCore -> Pass 1/2 bus gating -> Frozen Native Mini lm_head (52ec2309 x c80f2980).
+[[bin]]
+name = "mini_latent_peel_bus"
+required-features = ["inkling2-session", "smolvla"]
+
 # Real-world desk-Reachy visuomotor gaze & zero-oracle Calib-JP-IDK directly over KIND_GAZE captures in self.pile (real Inkling 2 Mini + SmolVLA).
 [[bin]]
 name = "mini_frankenmodel_realdesk"

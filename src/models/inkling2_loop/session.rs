@@ -124,6 +124,23 @@ pub enum Rows {
     Tail(usize),
 }
 
+/// Where per-token structural salience scales (`[n]`, e.g. `1.0` for live/query
+/// tokens and `gamma < 1.0` for superseded/irrelevant tokens) are applied
+/// mid-forward after `Pass 0` completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusGateMode {
+    /// No gating (bit-exact unsteered baseline).
+    None,
+    /// Scale `Pass 1, Layer 17` (`prev_h`, the cross-pass message bus broadcast to Pass 2).
+    Pass1BusL17,
+    /// Scale both cross-pass message sources on Pass 1 (`Layer 11` and `Layer 17`).
+    Pass1BusBoth,
+    /// Scale `pre_h` and `pre_blocks` entering `Pass 2` (leaving Pass 0 & Pass 1 untouched).
+    Pass2PreOnly,
+    /// Scale BOTH `Pass 1` cross-pass message sources (`L11, L17`) AND `Pass 2` `pre_h`/`pre_blocks`.
+    Pass1BusAndPass2Pre,
+}
+
 /// An additive activation steering vector applied to Inkling 2 Mini's residual
 /// stream immediately after a chosen core visit `(layer, pass)`.
 #[derive(Debug, Clone)]
@@ -1797,6 +1814,178 @@ impl MiniSession {
             Err(cause) => {
                 let why = panic_text(&*cause);
                 Err(anyhow!("probe_visit_taps_and_steer failed: {why}"))
+            }
+        }
+    }
+
+    /// Stateless single-pass-0-to-pass-2 gated forward: runs `pre` + `Pass 0`
+    /// completely untouched on the raw prompt, passes `Pass 0`'s full on-device
+    /// `[n, H]` hidden state to `compute_scales` to obtain per-token structural
+    /// scales (`len == n`), and finishes `Pass 1` + `Pass 2` + `post` + `head`
+    /// with those scales applied according to `mode` (plus optional last-token
+    /// additive `SteerSpec`). Leaves this session's KV caches untouched.
+    pub fn probe_pass0_gated_bus<F>(
+        &self,
+        ids: &[u32],
+        mode: BusGateMode,
+        steer: Option<&SteerSpec>,
+        mut compute_scales: F,
+    ) -> Result<Logits>
+    where
+        F: FnMut(&Tensor<Bk, 2>) -> Vec<f32>,
+    {
+        ensure!(!ids.is_empty(), "probe_pass0_gated_bus needs at least one token");
+        let cfg = self.model.config();
+        let hidden = cfg.hidden_size;
+        let num_passes = cfg.loop_config.num_passes;
+        let core_start = cfg.loop_config.core_start;
+        let core_end = cfg.loop_config.core_end;
+        let last_core = core_end - 1;
+        let limit = self.model.embedding_rows();
+        if let Some((i, &id)) = ids
+            .iter()
+            .enumerate()
+            .find(|(_, id)| **id as usize >= limit)
+        {
+            bail!("token {i} is id {id}, the embedding has {limit} rows");
+        }
+        if let Some(s) = steer {
+            ensure!(s.delta.len() == hidden && s.delta.iter().all(|v| v.is_finite()));
+            ensure!(
+                s.target.pass < num_passes
+                    && s.target.layer >= core_start
+                    && s.target.layer < core_end
+            );
+        }
+        let model = Arc::clone(&self.model);
+        let kv_fmt = self.global_kv_format;
+        let steer_owned = steer.cloned();
+        let call = || {
+            let fault = fault_cell(&model.dev);
+            let mut pre_st: Vec<_> = model
+                .pre
+                .iter()
+                .map(|l| l.new_state(&model.dev, &fault, kv_fmt))
+                .collect();
+            let mut core_st =
+                model
+                    .core
+                    .new_state_for_passes(num_passes, &model.dev, &fault, kv_fmt);
+            let mut x = model.embed(ids);
+            let [n, h] = x.dims();
+            let mut blocks = Vec::new();
+            for (i, layer) in model.pre.iter().enumerate() {
+                x = layer.forward(x, &mut blocks, &mut pre_st[i]);
+            }
+            let mut scale_col: Option<Tensor<Bk, 2>> = None;
+            let passes = model.core.forward_with_passes(
+                num_passes,
+                x,
+                &blocks,
+                None,
+                |id, layer, mut hs, bs, msgs| {
+                    if id.pass == 2
+                        && id.layer == core_start
+                        && matches!(
+                            mode,
+                            BusGateMode::Pass2PreOnly | BusGateMode::Pass1BusAndPass2Pre
+                        )
+                        && let Some(sc) = scale_col.as_ref()
+                    {
+                        hs = hs * sc.clone();
+                        for b in bs.iter_mut() {
+                            *b = b.clone() * sc.clone();
+                        }
+                    }
+                    let st = core_st
+                        .visits
+                        .get_mut(&id)
+                        .expect("scheduled core bus-gate visit");
+                    let mut out = layer.visit_fast(hs, bs, st, 0, msgs);
+                    if id.pass == 0 && id.layer == last_core && mode != BusGateMode::None {
+                        let raw_sc = compute_scales(&out);
+                        assert_eq!(raw_sc.len(), n, "bus gate scales len != n");
+                        let dev = out.device();
+                        scale_col = Some(Tensor::<Bk, 2>::from_data(
+                            TensorData::new(raw_sc, [n, 1]),
+                            &dev,
+                        ));
+                    }
+                    if id.pass == 1
+                        && let Some(sc) = scale_col.as_ref()
+                    {
+                        let do_l11 = id.layer == 11
+                            && matches!(
+                                mode,
+                                BusGateMode::Pass1BusBoth | BusGateMode::Pass1BusAndPass2Pre
+                            );
+                        let do_l17 = id.layer == last_core
+                            && matches!(
+                                mode,
+                                BusGateMode::Pass1BusL17
+                                    | BusGateMode::Pass1BusBoth
+                                    | BusGateMode::Pass1BusAndPass2Pre
+                            );
+                        if do_l11 || do_l17 {
+                            out = out * sc.clone();
+                        }
+                    }
+                    if let Some(s) = steer_owned.as_ref()
+                        && id == s.target
+                    {
+                        let dev = out.device();
+                        if s.last_token_only {
+                            let mut mat = vec![0.0f32; n * h];
+                            mat[(n - 1) * h..n * h].copy_from_slice(&s.delta);
+                            let d = Tensor::<Bk, 2>::from_data(TensorData::new(mat, [n, h]), &dev);
+                            out = out + d;
+                        } else {
+                            let d = Tensor::<Bk, 1>::from_data(
+                                TensorData::new(s.delta.clone(), [h]),
+                                &dev,
+                            )
+                            .reshape([1, h]);
+                            out = out + d;
+                        }
+                    }
+                    out
+                },
+            );
+            let last_pass = passes.into_iter().last().expect("at least one core pass");
+            let mut px = last_pass.hidden;
+            let mut pblocks = last_pass.blocks;
+            let mut post_st: Vec<_> = model
+                .post
+                .iter()
+                .map(|l| l.new_state(&model.dev, &fault, kv_fmt))
+                .collect();
+            for (i, layer) in model.post.iter().enumerate() {
+                px = layer.forward(px, &mut pblocks, &mut post_st[i]);
+            }
+            let tail_blocks: Vec<Tensor<Bk, 2>> = pblocks
+                .into_iter()
+                .map(|v| v.slice([n - 1..n, 0..h]))
+                .collect();
+            let tail_x = px.slice([n - 1..n, 0..h]);
+            let head = model.head.as_ref().expect(
+                "MiniModel opened with open_pass0_only cannot run probe_pass0_gated_bus",
+            );
+            let lg = head.forward(tail_blocks, tail_x);
+            let values = lg.into_data().convert::<f32>().to_vec().expect("f32");
+            if let Some(flag) = read_fault(&fault) {
+                panic!("router logit is non-finite, logit {}", flag - 1);
+            }
+            Logits {
+                rows: 1,
+                vocab: head.vocab,
+                values,
+            }
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+            Ok(res) => Ok(res),
+            Err(cause) => {
+                let why = panic_text(&*cause);
+                Err(anyhow!("probe_pass0_gated_bus failed: {why}"))
             }
         }
     }
