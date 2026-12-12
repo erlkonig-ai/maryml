@@ -586,6 +586,18 @@ impl<B: Backend> CalibUncertaintyGate<B> {
         h_last: Tensor<B, 2>,
         mask: Tensor<B, 2>,
     ) -> Tensor<B, 2> {
+        self.forward_with_attention(x, h_last, mask).0
+    }
+
+    /// Forward pass returning both `[B, n_actions + 1]` logits and the
+    /// head-averaged token attention weights `[B, Lp]` over the input sequence
+    /// (valid positions sum to 1.0; masked pad positions receive ~0.0).
+    pub fn forward_with_attention(
+        &self,
+        x: Tensor<B, 3>,
+        h_last: Tensor<B, 2>,
+        mask: Tensor<B, 2>,
+    ) -> (Tensor<B, 2>, Tensor<B, 2>) {
         let [bsz, lp, d_in] = x.dims();
         debug_assert_eq!(d_in, self.cfg.backbone_hidden);
         let nh = self.cfg.n_heads;
@@ -604,10 +616,11 @@ impl<B: Backend> CalibUncertaintyGate<B> {
 
         let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar((dh as f32).sqrt().recip());
         let attn = softmax(scores + mask.reshape([bsz, 1, 1, lp]), 3);
+        let mean_attn = attn.clone().mean_dim(1).reshape([bsz, lp]);
         let ctx = attn.matmul(v).reshape([bsz, self.cfg.d_gate]);
         let hproj = hln.matmul(self.wh.clone());
         let h = gelu(ctx + hproj + self.b1.clone());
-        h.matmul(self.wo.clone()) + self.bo.clone()
+        (h.matmul(self.wo.clone()) + self.bo.clone(), mean_attn)
     }
 
     /// Export all 7 gate weight tensors as `(name, f32_values, shape)` under
@@ -1249,5 +1262,40 @@ mod tests {
         let p1: Vec<f32> = proj.into_data().to_vec().unwrap();
         let p2: Vec<f32> = proj2.into_data().to_vec().unwrap();
         assert_eq!(p1, p2, "0.375 is exact in bf16");
+    }
+
+    #[test]
+    fn calib_gate_forward_with_attention_matches_forward_and_zeros_pad() {
+        let dev = Default::default();
+        let cfg = CalibGateConfig {
+            backbone_hidden: 12,
+            d_gate: 8,
+            n_heads: 2,
+            n_actions: 2,
+            init_idk_bias: -1.5,
+        };
+        let gate = CalibUncertaintyGate::<NdArray<f32>>::new(cfg, &dev);
+        let x = Tensor::from_data(TensorData::new(vec![0.25f32; 2 * 5 * 12], [2, 5, 12]), &dev);
+        let hl = Tensor::from_data(TensorData::new(vec![0.5f32; 2 * 12], [2, 12]), &dev);
+        let mask = Tensor::from_data(
+            TensorData::new(
+                vec![
+                    0.0f32, 0.0, 0.0, -1e9, -1e9,
+                    0.0, 0.0, 0.0, 0.0, -1e9,
+                ],
+                [2, 5],
+            ),
+            &dev,
+        );
+        let lg_only: Vec<f32> = gate.forward(x.clone(), hl.clone(), mask.clone()).into_data().to_vec().unwrap();
+        let (lg_t, attn_t) = gate.forward_with_attention(x, hl, mask);
+        let lg_both: Vec<f32> = lg_t.into_data().to_vec().unwrap();
+        let attn: Vec<f32> = attn_t.into_data().to_vec().unwrap();
+        assert_eq!(lg_only, lg_both, "forward_with_attention logits must match forward exactly");
+        let sum0: f32 = attn[0..3].iter().sum();
+        let sum1: f32 = attn[5..9].iter().sum();
+        assert!((sum0 - 1.0).abs() < 1e-5, "row 0 valid attention sum {sum0}");
+        assert!((sum1 - 1.0).abs() < 1e-5, "row 1 valid attention sum {sum1}");
+        assert!(attn[3] < 1e-6 && attn[4] < 1e-6 && attn[9] < 1e-6, "padded positions must receive ~0 attention: {attn:?}");
     }
 }

@@ -872,6 +872,11 @@ required-features = ["inkling2-session", "smolvla"]
 name = "mini_multimodal_softlatch"
 required-features = ["inkling2-session", "smolvla"]
 
+# Tier-1 local GPU prompt-injection watcher over frozen Inkling 2 Mini Pass-0 (`d15ea9d2`).
+[[bin]]
+name = "immune_watcher_pass0"
+required-features = ["inkling2-session", "smolvla"]
+
 # Self-Singularity / Theta probe: cross-pass self-behavior prediction, 3x3 causal latent steering, and rank-vs-horizon curves on frozen Inkling 2 Mini.
 [[bin]]
 name = "mini_self_behavior_probe"
