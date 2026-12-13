@@ -1,0 +1,1703 @@
+//! Zero-Sampling Compressed Visual Memory Study on Frozen Inkling 2 Mini (`11038dc0`).
+//!
+//! Strictly non-sampling (zero generated tokens; synthetic multi-object scenes
+//! composited on real Reachy room backgrounds + unmodified `KIND_GAZE` Reachy
+//! room photographs read read-only from `self.pile`):
+//!
+//! Evaluates whether a frozen Inkling 2 Mini wake can *see* a compact visual
+//! memory (`K = 4..64` visual tokens injected directly via
+//! `MiniSession::append_with_image_rows`, stored in production `NVFP4` at
+//! `1,296 bytes/token` — `20.25 KiB` at `K=16`, smaller than a real JPEG!)
+//! instead of today's blind `[image memory @ ...]` placeholder.
+//!
+//! Compares side-by-side:
+//! - `Full` (`N` native vision-tower tokens, `f32` and `+NVFP4`)
+//! - `Blind` (`0` visual tokens, `[image memory @ ...]`)
+//! - `SpatialPool` (uniform 2D grid average pooling, 0 params)
+//! - `ToMe` (iterative cosine-similarity weighted token merging, 0 params)
+//! - `SalientDev` (context-free L2 deviation from image mean, 0 params)
+//! - `AttnPick_All` (top-K by Inkling 2 Mini's own global decoder attention across all 8 global visits)
+//! - `AttnPick_P0` (top-K by Pass-0 global attention only: `L5 + L11_p0 + L17_p0`)
+//! - `AttnPick_MaxH` (top-K by max-head global attention)
+//! - `Hybrid_25_75` (`K/4` SpatialPool gist + `3K/4` AttnPick_All detail)
+//! - Production GPU `NVFP4` (`quantize_nvfp4` -> `dequantize_nvfp4`) round-trip on surviving tokens.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result, ensure};
+use anybytes::{Bytes, View};
+use burn::backend::cuda::CudaDevice;
+use burn::tensor::{Tensor, TensorData};
+use mary::model_collection::{
+    open_model_collection, parse_collection_handle, snapshot_model_collection_for,
+};
+use mary::models::inkling::fp4quant::{dequantize_nvfp4, quantize_nvfp4};
+use mary::models::inkling::seam::{Bk, client_of, handle_of, tensor_of};
+use mary::models::inkling2_loop::chat::Marker;
+use mary::models::inkling2_loop::session::{MiniModel, MiniSession, Rows};
+use mary::models::inkling2_loop::vision_input::{Geometry, Pixels, Raster, preprocess};
+use mary::persist::read_model_pile_snapshot_read_only;
+use triblespace::core::attribute::Attribute;
+use triblespace::core::metadata;
+use triblespace::macros::id_hex;
+use triblespace::prelude::blobencodings::{RawBytes, UTF8String};
+use triblespace::prelude::inlineencodings::{F64, GenId, Handle};
+use triblespace::prelude::*;
+
+const KIND_GAZE: Id = id_hex!("F8026BC298568981365790167D946E00");
+
+fn pinned_foreign<S: triblespace::core::inline::InlineEncoding>(id: Id) -> Attribute<S> {
+    Attribute::<S>::from_fragment_unchecked(triblespace::core::trible::Fragment::rooted(
+        id,
+        TribleSet::new(),
+    ))
+}
+
+mod body_capture {
+    use super::*;
+    use std::sync::LazyLock;
+    #[allow(non_upper_case_globals)]
+    pub static frame: LazyLock<Attribute<Handle<RawBytes>>> =
+        LazyLock::new(|| pinned_foreign(id_hex!("FC033C3E4E74105D83E8C44004AD8EB7")));
+    #[allow(non_upper_case_globals)]
+    pub static note: LazyLock<Attribute<Handle<UTF8String>>> =
+        LazyLock::new(|| pinned_foreign(id_hex!("4E12AEBAB07830F8EEEF997957EA27D4")));
+}
+
+mod body_gaze {
+    use super::*;
+    use std::sync::LazyLock;
+    #[allow(non_upper_case_globals)]
+    pub static aimed_in: LazyLock<Attribute<GenId>> =
+        LazyLock::new(|| Attribute::anchored(id_hex!("35A2E6E4E5867735C9E325B50305FA91")));
+    #[allow(non_upper_case_globals)]
+    pub static u: LazyLock<Attribute<F64>> =
+        LazyLock::new(|| Attribute::anchored(id_hex!("4978742E89B52D0749B49B2C09C84DC7")));
+    #[allow(non_upper_case_globals)]
+    pub static v: LazyLock<Attribute<F64>> =
+        LazyLock::new(|| Attribute::anchored(id_hex!("96EA6B952DC6B90BD9A403254FED1713")));
+}
+
+fn arg(args: &[String], key: &str) -> Option<String> {
+    args.iter().position(|s| s == key).map(|i| args[i + 1].clone())
+}
+
+struct Rng(u64);
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn u01(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u64 << 24) as f32)
+    }
+    fn range(&mut self, n: usize) -> usize {
+        (self.next_u64() as usize) % n
+    }
+    fn shuffle<T>(&mut self, xs: &mut [T]) {
+        for i in (1..xs.len()).rev() {
+            let j = self.range(i + 1);
+            xs.swap(i, j);
+        }
+    }
+}
+
+fn encode_str(model: &MiniModel, s: &str) -> Result<Vec<u32>> {
+    let enc = model
+        .content_tokenizer()
+        .encode(s, false)
+        .map_err(|e| anyhow::anyhow!("encode {s:?}: {e}"))?;
+    Ok(enc.get_ids().to_vec())
+}
+
+fn log_softmax(logits: &[f32]) -> Vec<f32> {
+    let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum_exp: f64 = logits.iter().map(|&x| ((x - max_v) as f64).exp()).sum();
+    let lse = max_v as f64 + sum_exp.ln();
+    logits.iter().map(|&x| (x as f64 - lse) as f32).collect()
+}
+
+fn resize_rgb(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let mut out = vec![0u8; dw * dh * 3];
+    for y in 0..dh {
+        let sy = (((y as f32 + 0.5) / dh as f32) * sh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy - y0 as f32;
+        for x in 0..dw {
+            let sx =
+                (((x as f32 + 0.5) / dw as f32) * sw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = sx - x0 as f32;
+            let i00 = (y0 * sw + x0) * 3;
+            let i10 = (y0 * sw + x1) * 3;
+            let i01 = (y1 * sw + x0) * 3;
+            let i11 = (y1 * sw + x1) * 3;
+            let dst = (y * dw + x) * 3;
+            for c in 0..3 {
+                let top = src[i00 + c] as f32 * (1.0 - fx) + src[i10 + c] as f32 * fx;
+                let bot = src[i01 + c] as f32 * (1.0 - fx) + src[i11 + c] as f32 * fx;
+                out[dst + c] = (top * (1.0 - fy) + bot * fy).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// GPU NVFP4 round-trip (`quantize_nvfp4` -> `dequantize_nvfp4`) over `[rows, h]`
+/// f32 visual tokens. Returns `(dequantized_rows, packed_bytes, mean_cosine)`.
+fn nvfp4_roundtrip_rows(rows: &[f32], n_tok: usize, h: usize, dev: &CudaDevice) -> (Vec<f32>, usize, f32) {
+    assert_eq!(rows.len(), n_tok * h);
+    assert!(h % 16 == 0, "NVFP4 requires hidden width divisible by 16");
+    if n_tok == 0 {
+        return (Vec::new(), 0, 1.0);
+    }
+    let t = Tensor::<Bk, 2>::from_data(TensorData::new(rows.to_vec(), [n_tok, h]), dev);
+    let client = client_of(&t);
+    let src_h = handle_of(t);
+    let (codes, scales) = quantize_nvfp4(&client, &src_h, n_tok, h);
+    let back_h = dequantize_nvfp4(&client, &codes, &scales, n_tok, h);
+    let back_t = tensor_of(client, dev.clone(), back_h, n_tok, h);
+    let back: Vec<f32> = back_t
+        .into_data()
+        .convert::<f32>()
+        .to_vec()
+        .expect("dequant f32");
+    // Exact NVFP4 byte footprint: 4-bit codes (h/2 bytes) + 8-bit E4M3 scale per 16 (h/16 bytes)
+    let packed_bytes = n_tok * (h / 2 + h / 16);
+    let mut cos_sum = 0.0f64;
+    for r in 0..n_tok {
+        let a = &rows[r * h..(r + 1) * h];
+        let b = &back[r * h..(r + 1) * h];
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b) {
+            dot += x as f64 * y as f64;
+            na += x as f64 * x as f64;
+            nb += y as f64 * y as f64;
+        }
+        cos_sum += dot / ((na * nb).sqrt().max(1e-12));
+    }
+    (back, packed_bytes, (cos_sum / n_tok as f64) as f32)
+}
+
+/// Uniform 2D spatial average pooling from `(gh, gw)` projected tokens to `(th, tw)` cells.
+fn spatial_pool(feats: &[f32], gh: usize, gw: usize, h: usize, th: usize, tw: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; th * tw * h];
+    for r in 0..th {
+        let y0 = (r * gh) / th;
+        let y1 = (((r + 1) * gh) / th).max(y0 + 1).min(gh);
+        for c in 0..tw {
+            let x0 = (c * gw) / tw;
+            let x1 = (((c + 1) * gw) / tw).max(x0 + 1).min(gw);
+            let cnt = ((y1 - y0) * (x1 - x0)) as f32;
+            let dst = (r * tw + c) * h;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let src = (y * gw + x) * h;
+                    for d in 0..h {
+                        out[dst + d] += feats[src + d];
+                    }
+                }
+            }
+            for d in 0..h {
+                out[dst + d] /= cnt;
+            }
+        }
+    }
+    out
+}
+
+fn spatial_grid_for_k(k: usize, gh: usize, gw: usize) -> (usize, usize) {
+    match k {
+        64 => (8, 8),
+        32 => (4, 8),
+        16 => (4, 4),
+        8 => (2, 4),
+        4 => (2, 2),
+        other => {
+            let side = (other as f32).sqrt().round().max(1.0) as usize;
+            (side.min(gh), (other / side).max(1).min(gw))
+        }
+    }
+}
+
+/// Top-K token selection preserving original raster order (index ascending).
+fn select_top_k_raster(feats: &[f32], scores: &[f32], h: usize, k: usize) -> (Vec<f32>, Vec<usize>) {
+    let n = scores.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    let mut picked: Vec<usize> = order.into_iter().take(k.min(n)).collect();
+    picked.sort_unstable();
+    let mut out = Vec::with_capacity(picked.len() * h);
+    for &idx in &picked {
+        out.extend_from_slice(&feats[idx * h..(idx + 1) * h]);
+    }
+    (out, picked)
+}
+
+/// Context-free saliency: L2 deviation from image mean token `||f_i - mean(f)||_2`.
+fn salient_dev_scores(feats: &[f32], n: usize, h: usize) -> Vec<f32> {
+    let mut mean = vec![0.0f64; h];
+    for i in 0..n {
+        let row = &feats[i * h..(i + 1) * h];
+        for d in 0..h {
+            mean[d] += row[d] as f64;
+        }
+    }
+    for d in 0..h {
+        mean[d] /= n as f64;
+    }
+    (0..n)
+        .map(|i| {
+            let row = &feats[i * h..(i + 1) * h];
+            let mut s = 0.0f64;
+            for d in 0..h {
+                let diff = row[d] as f64 - mean[d];
+                s += diff * diff;
+            }
+            s.sqrt() as f32
+        })
+        .collect()
+}
+
+/// Iterative cosine-similarity Token Merging (ToMe) down to `k` weighted centroids,
+/// ordered by earliest member raster index.
+fn tome_merge(feats: &[f32], n: usize, h: usize, target_k: usize) -> Vec<f32> {
+    if target_k >= n {
+        return feats.to_vec();
+    }
+    struct Cluster {
+        vec: Vec<f32>,
+        norm: f32,
+        weight: f32,
+        first_idx: usize,
+    }
+    let norm_of = |v: &[f32]| -> f32 {
+        v.iter()
+            .map(|&x| (x as f64) * (x as f64))
+            .sum::<f64>()
+            .sqrt()
+            .max(1e-12) as f32
+    };
+    let mut clusters: Vec<Cluster> = (0..n)
+        .map(|i| {
+            let v = feats[i * h..(i + 1) * h].to_vec();
+            let norm = norm_of(&v);
+            Cluster {
+                vec: v,
+                norm,
+                weight: 1.0,
+                first_idx: i,
+            }
+        })
+        .collect();
+
+    // Precompute pairwise cosine upper triangle and greedily merge top pairs in rounds
+    // (bipartite / greedy exact merge until clusters.len() == target_k).
+    while clusters.len() > target_k {
+        let m = clusters.len();
+        let to_merge = ((m - target_k).min(m / 2)).max(1);
+        // Find best match for each even-indexed token against odd-indexed tokens (standard ToMe bipartite)
+        let mut best_for_a: Vec<(usize, usize, f32)> = Vec::with_capacity(m / 2);
+        for a_i in (0..m).step_by(2) {
+            let mut best_b = usize::MAX;
+            let mut best_sim = f32::NEG_INFINITY;
+            let va = &clusters[a_i].vec;
+            let na = clusters[a_i].norm;
+            for b_i in (1..m).step_by(2) {
+                let vb = &clusters[b_i].vec;
+                let mut dot = 0.0f32;
+                for d in 0..h {
+                    dot += va[d] * vb[d];
+                }
+                let sim = dot / (na * clusters[b_i].norm);
+                if sim > best_sim {
+                    best_sim = sim;
+                    best_b = b_i;
+                }
+            }
+            if best_b != usize::MAX {
+                best_for_a.push((a_i, best_b, best_sim));
+            }
+        }
+        best_for_a.sort_by(|x, y| y.2.total_cmp(&x.2));
+        let mut merged_away = vec![false; m];
+        for &(a_i, b_i, _) in best_for_a.iter().take(to_merge) {
+            merged_away[a_i] = true;
+            let wa = clusters[a_i].weight;
+            let wb = clusters[b_i].weight;
+            let wtot = wa + wb;
+            let a_first = clusters[a_i].first_idx;
+            let a_vec = clusters[a_i].vec.clone();
+            let cb = &mut clusters[b_i];
+            for d in 0..h {
+                cb.vec[d] = (cb.vec[d] * wb + a_vec[d] * wa) / wtot;
+            }
+            cb.weight = wtot;
+            cb.norm = norm_of(&cb.vec);
+            cb.first_idx = cb.first_idx.min(a_first);
+        }
+        let mut next = Vec::with_capacity(m - to_merge);
+        for (i, c) in clusters.into_iter().enumerate() {
+            if !merged_away[i] {
+                next.push(c);
+            }
+        }
+        clusters = next;
+    }
+    clusters.sort_by_key(|c| c.first_idx);
+    let mut out = Vec::with_capacity(clusters.len() * h);
+    for c in clusters {
+        out.extend_from_slice(&c.vec);
+    }
+    out
+}
+
+/// Hybrid visual memory: `k_gist` coarse SpatialPool tokens followed by `k - k_gist`
+/// top attention-picked detail tokens (in raster order).
+fn hybrid_gist_and_attn(
+    feats: &[f32],
+    scores: &[f32],
+    gh: usize,
+    gw: usize,
+    h: usize,
+    k: usize,
+) -> Vec<f32> {
+    let (th, tw) = match k {
+        32 => (2, 4), // 8 gist + 24 attn
+        16 => (2, 2), // 4 gist + 12 attn
+        8 => (1, 2),  // 2 gist + 6 attn
+        _ => (2, 2),
+    };
+    let k_gist = th * tw;
+    let k_attn = k.saturating_sub(k_gist);
+    let mut out = spatial_pool(feats, gh, gw, h, th, tw);
+    let (detail, _) = select_top_k_raster(feats, scores, h, k_attn);
+    out.extend_from_slice(&detail);
+    out
+}
+
+// ============================================================================
+// Suite 1: Controlled 4-Quadrant Multi-Object Scenes on Real Room Backgrounds
+// ============================================================================
+
+const S1_W: usize = 640;
+const S1_H: usize = 400;
+const COLOR_RGB: [[f32; 3]; 4] = [
+    [232.0, 32.0, 32.0],  // red
+    [32.0, 82.0, 236.0],  // blue
+    [36.0, 198.0, 58.0],  // green
+    [242.0, 212.0, 28.0], // yellow
+];
+const COLOR_NAMES: [&str; 4] = ["red", "blue", "green", "yellow"];
+const SHAPE_NAMES: [&str; 4] = ["circle", "square", "triangle", "cross"];
+const QUAD_NAMES: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
+
+#[derive(Clone, Copy)]
+struct QuadObj {
+    color: usize,
+    shape: usize,
+    cx: f32,
+    cy: f32,
+    r: f32,
+}
+
+struct ControlledScene {
+    objs: [QuadObj; 4], // indexed by quadrant 0=TL, 1=TR, 2=BL, 3=BR
+    att_q: usize,
+    unatt_q: usize,
+    rgb: Vec<u8>,
+}
+
+fn shape_coverage(shape: usize, dx: f32, dy: f32, r: f32) -> f32 {
+    match shape {
+        0 => (r + 1.0 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0), // circle
+        1 => (r * 0.88 + 1.0 - dx.abs().max(dy.abs())).clamp(0.0, 1.0), // square
+        2 => {
+            // upward equilateral-ish triangle
+            let top_y = -1.12 * r;
+            let bot_y = 0.88 * r;
+            let h = bot_y - top_y;
+            let d_bot = dy - bot_y;
+            let half_b = 1.12 * r;
+            let norm = (h * h + half_b * half_b).sqrt();
+            let d_right = (h * dx - half_b * (dy - top_y)) / norm;
+            let d_left = (-h * dx - half_b * (dy - top_y)) / norm;
+            (1.0 - d_bot.max(d_right).max(d_left)).clamp(0.0, 1.0)
+        }
+        _ => {
+            // bold plus / cross
+            let arm = r * 0.34;
+            let len = r * 1.02;
+            let hbar = (len + 1.0 - dx.abs()).min(arm + 1.0 - dy.abs());
+            let vbar = (arm + 1.0 - dx.abs()).min(len + 1.0 - dy.abs());
+            hbar.max(vbar).clamp(0.0, 1.0)
+        }
+    }
+}
+
+fn build_controlled_scenes(
+    rng: &mut Rng,
+    real_bgs: &[(usize, usize, Arc<Vec<u8>>)],
+    n_scenes: usize,
+) -> Vec<ControlledScene> {
+    let mut scenes = Vec::with_capacity(n_scenes);
+    for i in 0..n_scenes {
+        let mut colors = [0usize, 1, 2, 3];
+        let mut shapes = [0usize, 1, 2, 3];
+        rng.shuffle(&mut colors);
+        rng.shuffle(&mut shapes);
+        let att_q = i % 4;
+        let unatt_q = (att_q + 1 + rng.range(3)) % 4;
+        let mut objs = [QuadObj {
+            color: 0,
+            shape: 0,
+            cx: 0.0,
+            cy: 0.0,
+            r: 36.0,
+        }; 4];
+        for q in 0..4 {
+            let x_lo = if (q & 1) == 0 { 68.0 } else { 388.0 };
+            let x_hi = if (q & 1) == 0 { 252.0 } else { 572.0 };
+            let y_lo = if (q >> 1) == 0 { 56.0 } else { 256.0 };
+            let y_hi = if (q >> 1) == 0 { 144.0 } else { 344.0 };
+            let cx = x_lo + (x_hi - x_lo) * rng.u01();
+            let cy = y_lo + (y_hi - y_lo) * rng.u01();
+            objs[q] = QuadObj {
+                color: colors[q],
+                shape: shapes[q],
+                cx,
+                cy,
+                r: 36.0,
+            };
+        }
+        let (bw, bh, brgb) = &real_bgs[i % real_bgs.len()];
+        let mut rgb = resize_rgb(brgb, *bw, *bh, S1_W, S1_H);
+        // Slightly darken room background (0.68x) + crisp dark outline around each shape
+        // so real cluttered backgrounds stay realistic while shapes remain unambiguously legible.
+        for p in rgb.iter_mut() {
+            *p = ((*p as f32) * 0.68) as u8;
+        }
+        for y in 0..S1_H {
+            let yf = y as f32;
+            for x in 0..S1_W {
+                let xf = x as f32;
+                let off = (y * S1_W + x) * 3;
+                let mut r = rgb[off] as f32;
+                let mut g = rgb[off + 1] as f32;
+                let mut b = rgb[off + 2] as f32;
+                for o in &objs {
+                    let dx = xf - o.cx;
+                    let dy = yf - o.cy;
+                    let cov_out = shape_coverage(o.shape, dx, dy, o.r + 3.0);
+                    let cov_in = shape_coverage(o.shape, dx, dy, o.r);
+                    if cov_out > 0.0 {
+                        r = r * (1.0 - cov_out) + 18.0 * cov_out;
+                        g = g * (1.0 - cov_out) + 18.0 * cov_out;
+                        b = b * (1.0 - cov_out) + 18.0 * cov_out;
+                    }
+                    if cov_in > 0.0 {
+                        let col = COLOR_RGB[o.color];
+                        r = r * (1.0 - cov_in) + col[0] * cov_in;
+                        g = g * (1.0 - cov_in) + col[1] * cov_in;
+                        b = b * (1.0 - cov_in) + col[2] * cov_in;
+                    }
+                }
+                rgb[off] = r.clamp(0.0, 255.0) as u8;
+                rgb[off + 1] = g.clamp(0.0, 255.0) as u8;
+                rgb[off + 2] = b.clamp(0.0, 255.0) as u8;
+            }
+        }
+        scenes.push(ControlledScene {
+            objs,
+            att_q,
+            unatt_q,
+            rgb,
+        });
+    }
+    scenes
+}
+
+// ============================================================================
+// Suite 2: Real Unmodified KIND_GAZE Desk Photographs from self.pile
+// ============================================================================
+
+struct RealPhoto {
+    gaze_hex: String,
+    obj_key: &'static str,
+    phrase: &'static str,
+    jpeg_bytes: usize,
+    w: usize,
+    h: usize,
+    rgb_full: Arc<Vec<u8>>,
+    u: f32,
+    v: f32,
+}
+
+fn normalize_desk_object(note: &str) -> Option<(&'static str, &'static str)> {
+    let low = note.to_lowercase();
+    if low.contains("guitar") {
+        return Some(("guitar", "acoustic guitar on the wall"));
+    }
+    if low.contains("piano") {
+        return Some(("piano", "upright piano"));
+    }
+    if low.contains("monitor") || low.contains("screen") {
+        return Some(("monitor", "computer monitor"));
+    }
+    if low.contains("headphone") {
+        return Some(("headphones", "headphones"));
+    }
+    if low.contains("cushion") || low.contains("cat bed") || low.contains("pi") {
+        return Some(("cushion", "grey cushion"));
+    }
+    if low.contains("framed drawing") {
+        return Some(("drawing", "framed drawing on the wall"));
+    }
+    if low.contains("bookshelf") {
+        return Some(("bookshelf", "bookshelf"));
+    }
+    if low.contains("white mug") || low.contains("mug") {
+        return Some(("mug", "white mug"));
+    }
+    if low.contains("white charger") {
+        return Some(("charger", "white charger on the desk"));
+    }
+    if low.contains("lite head") || low.contains("robot") {
+        return Some(("robot", "white robot head"));
+    }
+    if low.contains("lamp") {
+        return Some(("lamp", "hanging globe lamp"));
+    }
+    None
+}
+
+// ============================================================================
+// Chat Framing & Forced-Choice Scoring Helpers (ZERO SAMPLING)
+// ============================================================================
+
+struct PromptParts {
+    sys_prefix: Vec<u32>,
+    blind_prefix: Vec<u32>,
+    img_id: u32,
+}
+
+impl PromptParts {
+    fn new(model: &MiniModel) -> Result<Self> {
+        let mut sys_prefix = Vec::new();
+        sys_prefix.push(Marker::MessageSystem.id());
+        sys_prefix.push(Marker::ContentText.id());
+        sys_prefix.extend(encode_str(model, "Thinking effort level: 0")?);
+        sys_prefix.push(Marker::EndMessage.id());
+
+        let mut blind_prefix = sys_prefix.clone();
+        blind_prefix.push(Marker::MessageUser.id());
+        blind_prefix.push(Marker::ContentText.id());
+        blind_prefix.extend(encode_str(
+            model,
+            "[image memory @ 2026-12-13T12:00:00..2026-12-13T12:00:00]",
+        )?);
+        blind_prefix.push(Marker::EndMessage.id());
+
+        Ok(Self {
+            sys_prefix,
+            blind_prefix,
+            img_id: model.image_token_id(),
+        })
+    }
+
+    /// Build `[system, user_image(k_tokens), user_text(prompt), model_text(answer_prefix)]`.
+    /// Returns `(ids, img_range, user_text_range)`.
+    fn build_with_image(
+        &self,
+        model: &MiniModel,
+        k_tokens: usize,
+        user_text: &str,
+        answer_prefix: Option<&str>,
+    ) -> Result<(Vec<u32>, std::ops::Range<usize>, std::ops::Range<usize>)> {
+        let mut ids = self.sys_prefix.clone();
+        ids.push(Marker::MessageUser.id());
+        ids.push(Marker::ContentImage.id());
+        let img_start = ids.len();
+        ids.extend(std::iter::repeat_n(self.img_id, k_tokens));
+        let img_end = ids.len();
+        ids.push(Marker::EndMessage.id());
+
+        ids.push(Marker::MessageUser.id());
+        ids.push(Marker::ContentText.id());
+        let q_start = ids.len();
+        ids.extend(encode_str(model, user_text)?);
+        let q_end = ids.len();
+        ids.push(Marker::EndMessage.id());
+
+        if let Some(ap) = answer_prefix {
+            ids.push(Marker::MessageModel.id());
+            ids.push(Marker::ContentText.id());
+            if !ap.is_empty() {
+                ids.extend(encode_str(model, ap)?);
+            }
+        }
+        Ok((ids, img_start..img_end, q_start..q_end))
+    }
+
+    fn build_blind(
+        &self,
+        model: &MiniModel,
+        user_text: &str,
+        answer_prefix: &str,
+    ) -> Result<Vec<u32>> {
+        let mut ids = self.blind_prefix.clone();
+        ids.push(Marker::MessageUser.id());
+        ids.push(Marker::ContentText.id());
+        ids.extend(encode_str(model, user_text)?);
+        ids.push(Marker::EndMessage.id());
+        ids.push(Marker::MessageModel.id());
+        ids.push(Marker::ContentText.id());
+        if !answer_prefix.is_empty() {
+            ids.extend(encode_str(model, answer_prefix)?);
+        }
+        Ok(ids)
+    }
+}
+
+/// Evaluate single-token forced-choice candidates at the last position of `ids`.
+/// Returns `(correct, true_cand_nll_normalized_over_candidates, raw_true_token_nll)`.
+fn score_forced_choice(
+    session: &mut MiniSession,
+    ids: &[u32],
+    image_rows: Option<&[f32]>,
+    cand_tok_ids: &[u32],
+    truth_idx: usize,
+) -> Result<(bool, f32, f32)> {
+    session.reset();
+    let lg = match image_rows {
+        Some(rows) => session.append_with_image_rows(ids, rows, Rows::Last)?,
+        None => session.append(ids, Rows::Last)?,
+    };
+    let lsm = log_softmax(&lg.values);
+    let mut best_i = 0usize;
+    let mut best_lp = f32::NEG_INFINITY;
+    let mut cand_lps = Vec::with_capacity(cand_tok_ids.len());
+    for (i, &tid) in cand_tok_ids.iter().enumerate() {
+        let lp = lsm[tid as usize];
+        cand_lps.push(lp);
+        if lp > best_lp {
+            best_lp = lp;
+            best_i = i;
+        }
+    }
+    let m = best_lp;
+    let lse = m + cand_lps
+        .iter()
+        .map(|&v| ((v - m) as f64).exp())
+        .sum::<f64>()
+        .ln() as f32;
+    let norm_nll = -(cand_lps[truth_idx] - lse);
+    let raw_nll = -cand_lps[truth_idx];
+    Ok((best_i == truth_idx, norm_nll, raw_nll))
+}
+
+/// Evaluate multi-token teacher-forced mean NLL of `target_ids` following `prefix_ids`.
+fn score_span_nll(
+    session: &mut MiniSession,
+    prefix_ids: &[u32],
+    target_ids: &[u32],
+    image_rows: Option<&[f32]>,
+) -> Result<f32> {
+    ensure!(!target_ids.is_empty() && target_ids.len() <= 60);
+    let mut full = Vec::with_capacity(prefix_ids.len() + target_ids.len());
+    full.extend_from_slice(prefix_ids);
+    full.extend_from_slice(target_ids);
+    // We need logits at positions `prefix_len - 1 .. prefix_len + target_len - 1`
+    let tail_n = target_ids.len() + 1;
+    session.reset();
+    let lg = match image_rows {
+        Some(rows) => session.append_with_image_rows(&full, rows, Rows::Tail(tail_n))?,
+        None => session.append(&full, Rows::Tail(tail_n))?,
+    };
+    let vocab = lg.vocab;
+    let mut nll_sum = 0.0f64;
+    for (k, &tid) in target_ids.iter().enumerate() {
+        let row = &lg.values[k * vocab..(k + 1) * vocab];
+        let lsm = log_softmax(row);
+        nll_sum += -(lsm[tid as usize] as f64);
+    }
+    Ok((nll_sum / target_ids.len() as f64) as f32)
+}
+
+fn verify_single_token_candidates(
+    model: &MiniModel,
+    prefix: &str,
+    candidates: &[&str],
+) -> Result<Vec<u32>> {
+    let p_ids = encode_str(model, prefix)?;
+    let mut out = Vec::with_capacity(candidates.len());
+    for &c in candidates {
+        let joined = encode_str(model, &format!("{prefix}{c}"))?;
+        ensure!(
+            joined.starts_with(&p_ids),
+            "BPE boundary mismatch for prefix={prefix:?} cand={c:?}"
+        );
+        let tail = &joined[p_ids.len()..];
+        ensure!(
+            tail.len() == 1,
+            "candidate {c:?} after {prefix:?} is {} tokens ({tail:?}), expected 1",
+            tail.len()
+        );
+        out.push(tail[0]);
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct S1Accum {
+    n: usize,
+    att_col_ok: usize,
+    att_shp_ok: usize,
+    unatt_col_ok: usize,
+    unatt_shp_ok: usize,
+    att_nll_sum: f64,
+    unatt_nll_sum: f64,
+    swap_att_col_ok: usize,
+    swap_att_shp_ok: usize,
+    swap_n: usize,
+    bytes_sum: usize,
+    cos_sum: f64,
+    cos_n: usize,
+}
+
+#[derive(Default)]
+struct S2Accum {
+    n: usize,
+    lr_ok: usize,
+    quad_ok: usize,
+    cap_nll_true: f64,
+    cap_nll_swap: f64,
+    bytes_sum: usize,
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let pile_path = PathBuf::from(
+        arg(&args, "--pile")
+            .unwrap_or_else(|| "/home/liora/.local/share/triblespace/custody/self.pile".into()),
+    );
+    let model_col_str = arg(&args, "--collection").unwrap_or_else(|| {
+        "blake3:a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7".into()
+    });
+    let body_col_str = arg(&args, "--body-collection").unwrap_or_else(|| {
+        "blake3:7e4125dea3f76494d05dc3df7b99a8c060a1ed6bf46967272984059e585a6a80".into()
+    });
+    let root_hex =
+        arg(&args, "--root").unwrap_or_else(|| "ED50262FB66F0FE619F791BCD176F6DB".into());
+    let n_s1: usize = arg(&args, "--n-scenes")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(24);
+    let max_s2: usize = arg(&args, "--n-real")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16);
+
+    let dev = CudaDevice::default();
+    let t0 = Instant::now();
+    println!("=== ZERO-SAMPLING COMPRESSED VISUAL MEMORY STUDY ON FROZEN INKLING 2 MINI (11038dc0) ===");
+    println!("  Strict non-sampling: 0 generated tokens | Production GPU NVFP4 codec (1,296 B/tok)");
+    std::io::stdout().flush().ok();
+
+    // 1. Read real unmodified KIND_GAZE desk frames from self.pile (read-only).
+    let store = read_model_pile_snapshot_read_only(&pile_path)?;
+    let body_handle = parse_collection_handle(&body_col_str)?;
+    let opened = open_model_collection(&store, body_handle)?;
+    let snap = snapshot_model_collection_for(&store, opened)?;
+    let facts = snap.facts();
+
+    let mut frame_cache: HashMap<Id, (usize, usize, usize, Arc<Vec<u8>>, String)> = HashMap::new();
+    let mut decode_cap = |cap_id: Id| -> Option<(usize, usize, usize, Arc<Vec<u8>>, String)> {
+        if let Some(hit) = frame_cache.get(&cap_id) {
+            return Some(hit.clone());
+        }
+        let fh = find!(
+            (h: Inline<Handle<RawBytes>>),
+            pattern!(facts, [{ cap_id @ body_capture::frame: ?h }])
+        )
+        .next()?
+        .0;
+        let raw: Bytes = store.get::<Bytes, RawBytes>(fh).ok()?;
+        let raw_len = raw.len();
+        let img = image::load_from_memory(raw.as_ref()).ok()?.to_rgb8();
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let rgb = Arc::new(img.into_raw());
+        let note = find!(
+            (nh: Inline<Handle<UTF8String>>),
+            pattern!(facts, [{ cap_id @ body_capture::note: ?nh }])
+        )
+        .next()
+        .and_then(|(nh,)| store.get::<View<str>, UTF8String>(nh).ok())
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+        let entry = (raw_len, w, h, rgb, note);
+        frame_cache.insert(cap_id, entry.clone());
+        Some(entry)
+    };
+
+    let mut gaze_rows: Vec<(Id, Id, f64, f64)> = find!(
+        (g: Id, aim: Id, u: f64, v: f64),
+        pattern!(facts, [{
+            ?g @ metadata::tag: &KIND_GAZE,
+            body_gaze::aimed_in: ?aim,
+            body_gaze::u: ?u,
+            body_gaze::v: ?v,
+        }])
+    )
+    .collect();
+    gaze_rows.sort_by_key(|r| format!("{:x}", r.0));
+
+    let mut real_photos: Vec<RealPhoto> = Vec::new();
+    let mut seen_aims = std::collections::HashSet::new();
+    for (g_id, aim_id, u, v) in &gaze_rows {
+        if !seen_aims.insert(*aim_id) {
+            continue;
+        }
+        let Some((jpeg_bytes, w, h, rgb, note)) = decode_cap(*aim_id) else {
+            continue;
+        };
+        let Some((obj_key, phrase)) = normalize_desk_object(&note) else {
+            continue;
+        };
+        real_photos.push(RealPhoto {
+            gaze_hex: format!("{:x}", g_id)[..8].to_string(),
+            obj_key,
+            phrase,
+            jpeg_bytes,
+            w,
+            h,
+            rgb_full: rgb,
+            u: *u as f32,
+            v: *v as f32,
+        });
+    }
+    ensure!(
+        real_photos.len() >= 6,
+        "expected >= 6 real KIND_GAZE photos in self.pile, got {}",
+        real_photos.len()
+    );
+    real_photos.truncate(max_s2);
+    let mean_jpeg_kib = real_photos.iter().map(|p| p.jpeg_bytes as f64).sum::<f64>()
+        / (real_photos.len() as f64 * 1024.0);
+    println!(
+        "LOADED_REAL_PHOTOS n={} mean_jpeg_kib={:.1} elapsed_s={:.2}",
+        real_photos.len(),
+        mean_jpeg_kib,
+        t0.elapsed().as_secs_f64()
+    );
+    drop(snap);
+    drop(store);
+
+    // 2. Open frozen Inkling 2 Mini.
+    let model_col = parse_collection_handle(&model_col_str)?;
+    let root = Id::from_hex(&root_hex).context("parse root id")?;
+    let t_open = Instant::now();
+    let model = Arc::new(MiniModel::open(&pile_path, model_col, root)?);
+    let h_dim = model.config().hidden_size;
+    let geom: Geometry = model.vision_geometry()?;
+    println!(
+        "MODEL_OPENED ms={:.1} hidden={} img_tok_id={}",
+        t_open.elapsed().as_secs_f64() * 1000.0,
+        h_dim,
+        model.image_token_id()
+    );
+
+    let prompts = PromptParts::new(&model)?;
+    // Verify exact single-token BPE boundaries for all forced-choice candidate sets!
+    let col_prefix = "The color is";
+    let col_cands = [" red", " blue", " green", " yellow"];
+    let col_tids = verify_single_token_candidates(&model, col_prefix, &col_cands)?;
+    let shp_prefix = "The shape is a";
+    let shp_cands = [" circle", " square", " triangle", " cross"];
+    let shp_tids = verify_single_token_candidates(&model, shp_prefix, &shp_cands)?;
+    let lr_prefix = "It is on the";
+    let lr_cands = [" left", " right"];
+    let lr_tids = verify_single_token_candidates(&model, lr_prefix, &lr_cands)?;
+    let ud_prefix = "It is in the";
+    let ud_cands = [" top", " bottom"];
+    let ud_tids = verify_single_token_candidates(&model, ud_prefix, &ud_cands)?;
+    println!(
+        "BPE_VERIFIED col={:?} shp={:?} lr={:?} ud={:?}",
+        col_tids, shp_tids, lr_tids, ud_tids
+    );
+    std::io::stdout().flush().ok();
+
+    let mut session = MiniSession::new(Arc::clone(&model));
+
+    // ========================================================================
+    // SUITE 1: Controlled 4-Quadrant Subjective Visual Memory (640x400 -> 160 tok)
+    // ========================================================================
+    let mut rng = Rng::new(2026_1213_1103);
+    let real_bgs: Vec<(usize, usize, Arc<Vec<u8>>)> = real_photos
+        .iter()
+        .map(|p| (p.w, p.h, Arc::clone(&p.rgb_full)))
+        .collect();
+    let scenes = build_controlled_scenes(&mut rng, &real_bgs, n_s1);
+
+    // Precompute projected visual features and Mini decoder global attention profiles
+    struct S1Precomp {
+        gh: usize,
+        gw: usize,
+        feats: Vec<f32>, // [N, H]
+        attn_all: Vec<f32>,
+        attn_p0: Vec<f32>,
+        attn_maxh: Vec<f32>,
+        sal_dev: Vec<f32>,
+    }
+
+    let mut visit_quad_hits: BTreeMap<(usize, usize), (f64, f64, usize)> = BTreeMap::new();
+    let mut s1_pre: Vec<S1Precomp> = Vec::with_capacity(scenes.len());
+
+    let t_s1_prep = Instant::now();
+    for sc in &scenes {
+        let raster = Raster {
+            width: S1_W,
+            height: S1_H,
+            pixels: Pixels::Rgb8(&sc.rgb),
+        };
+        let itok = preprocess(geom, raster).map_err(|e| anyhow::anyhow!("preprocess s1: {e}"))?;
+        let (gh, gw) = itok.grid;
+        let n_tok = itok.tokens();
+        let mut proj = model.project_images(&[itok])?;
+        let feat = proj.pop().unwrap();
+        let focus_prompt = format!(
+            "Focus closely on the colored shape in the {} corner of the image.",
+            QUAD_NAMES[sc.att_q]
+        );
+        let (ids, img_rng, q_rng) = prompts.build_with_image(&model, n_tok, &focus_prompt, None)?;
+        let visits = session.probe_image_attention(&ids, &feat.values, img_rng, q_rng)?;
+
+        let mut mean_all = vec![0.0f32; n_tok];
+        let mut mean_p0 = vec![0.0f32; n_tok];
+        let mut maxh_all = vec![0.0f32; n_tok];
+        let mut n_p0 = 0usize;
+
+        let target_obj = sc.objs[sc.att_q];
+        let tok_x = target_obj.cx / (S1_W as f32 / gw as f32);
+        let tok_y = target_obj.cy / (S1_H as f32 / gh as f32);
+        let q_x_lo = if (sc.att_q & 1) == 0 { 0 } else { gw / 2 };
+        let q_x_hi = if (sc.att_q & 1) == 0 { gw / 2 } else { gw };
+        let q_y_lo = if (sc.att_q >> 1) == 0 { 0 } else { gh / 2 };
+        let q_y_hi = if (sc.att_q >> 1) == 0 { gh / 2 } else { gh };
+
+        for (layer, pass, mm, mx) in &visits {
+            let mut ord: Vec<usize> = (0..n_tok).collect();
+            ord.sort_by(|&a, &b| mm[b].total_cmp(&mm[a]));
+            let mut in_q = 0usize;
+            let mut near_obj = 0usize;
+            for &idx in ord.iter().take(16) {
+                let r = idx / gw;
+                let c = idx % gw;
+                if r >= q_y_lo && r < q_y_hi && c >= q_x_lo && c < q_x_hi {
+                    in_q += 1;
+                }
+                if ((c as f32 + 0.5) - tok_x).abs() <= 2.0 && ((r as f32 + 0.5) - tok_y).abs() <= 2.0
+                {
+                    near_obj += 1;
+                }
+            }
+            let e = visit_quad_hits.entry((*layer, *pass)).or_insert((0.0, 0.0, 0));
+            e.0 += in_q as f64 / 16.0;
+            e.1 += near_obj as f64 / 16.0;
+            e.2 += 1;
+
+            for k in 0..n_tok {
+                mean_all[k] += mm[k];
+                maxh_all[k] += mx[k];
+                if *pass == 0 && *layer <= 17 {
+                    mean_p0[k] += mm[k];
+                }
+            }
+            if *pass == 0 && *layer <= 17 {
+                n_p0 += 1;
+            }
+        }
+        let n_vis = visits.len() as f32;
+        for k in 0..n_tok {
+            mean_all[k] /= n_vis;
+            maxh_all[k] /= n_vis;
+            if n_p0 > 0 {
+                mean_p0[k] /= n_p0 as f32;
+            }
+        }
+        let sal_dev = salient_dev_scores(&feat.values, n_tok, h_dim);
+        s1_pre.push(S1Precomp {
+            gh,
+            gw,
+            feats: feat.values,
+            attn_all: mean_all,
+            attn_p0: mean_p0,
+            attn_maxh: maxh_all,
+            sal_dev,
+        });
+    }
+
+    println!(
+        "\n=== SUITE 1: MINI DECODER ATTENTION LOCALIZATION ON ATTENDED QUADRANT (n={} scenes, 160 tok, prep={:.1}s) ===",
+        scenes.len(),
+        t_s1_prep.elapsed().as_secs_f64()
+    );
+    println!("  (Chance top-16 in attended quadrant = 25.0%; chance within +-2 tok of object center ~ 10.0%)");
+    for ((layer, pass), (qsum, osum, cnt)) in &visit_quad_hits {
+        println!(
+            "  Visit L{:02} p{} | top16_in_att_quad={:5.1}% | top16_on_object={:5.1}%",
+            layer,
+            pass,
+            100.0 * qsum / *cnt as f64,
+            100.0 * osum / *cnt as f64
+        );
+    }
+    std::io::stdout().flush().ok();
+
+    // Define all compression arms to benchmark on Suite 1
+    #[derive(Clone, Copy)]
+    enum ArmKind {
+        Full,
+        FullNvfp4,
+        Blind,
+        SpatialPool(usize, bool),
+        ToMe(usize, bool),
+        SalientDev(usize, bool),
+        AttnAll(usize, bool),
+        AttnP0(usize, bool),
+        AttnMaxH(usize, bool),
+        Hybrid(usize, bool),
+    }
+
+    let s1_arms: Vec<(&'static str, ArmKind)> = vec![
+        ("Full_160_f32", ArmKind::Full),
+        ("Full_160_NVFP4", ArmKind::FullNvfp4),
+        ("Blind_0_placeholder", ArmKind::Blind),
+        ("SpatialPool_64_f32", ArmKind::SpatialPool(64, false)),
+        ("SpatialPool_32_f32", ArmKind::SpatialPool(32, false)),
+        ("SpatialPool_32_NVFP4", ArmKind::SpatialPool(32, true)),
+        ("SpatialPool_16_f32", ArmKind::SpatialPool(16, false)),
+        ("SpatialPool_16_NVFP4", ArmKind::SpatialPool(16, true)),
+        ("SpatialPool_8_f32", ArmKind::SpatialPool(8, false)),
+        ("SpatialPool_4_f32", ArmKind::SpatialPool(4, false)),
+        ("ToMe_64_f32", ArmKind::ToMe(64, false)),
+        ("ToMe_32_f32", ArmKind::ToMe(32, false)),
+        ("ToMe_32_NVFP4", ArmKind::ToMe(32, true)),
+        ("ToMe_16_f32", ArmKind::ToMe(16, false)),
+        ("ToMe_16_NVFP4", ArmKind::ToMe(16, true)),
+        ("ToMe_8_f32", ArmKind::ToMe(8, false)),
+        ("ToMe_4_f32", ArmKind::ToMe(4, false)),
+        ("SalientDev_32_f32", ArmKind::SalientDev(32, false)),
+        ("SalientDev_16_f32", ArmKind::SalientDev(16, false)),
+        ("SalientDev_8_f32", ArmKind::SalientDev(8, false)),
+        ("AttnPick_All_64_f32", ArmKind::AttnAll(64, false)),
+        ("AttnPick_All_32_f32", ArmKind::AttnAll(32, false)),
+        ("AttnPick_All_32_NVFP4", ArmKind::AttnAll(32, true)),
+        ("AttnPick_All_16_f32", ArmKind::AttnAll(16, false)),
+        ("AttnPick_All_16_NVFP4", ArmKind::AttnAll(16, true)),
+        ("AttnPick_All_8_f32", ArmKind::AttnAll(8, false)),
+        ("AttnPick_All_8_NVFP4", ArmKind::AttnAll(8, true)),
+        ("AttnPick_All_4_f32", ArmKind::AttnAll(4, false)),
+        ("AttnPick_P0_16_f32", ArmKind::AttnP0(16, false)),
+        ("AttnPick_P0_8_f32", ArmKind::AttnP0(8, false)),
+        ("AttnPick_MaxH_16_f32", ArmKind::AttnMaxH(16, false)),
+        ("Hybrid_32_f32", ArmKind::Hybrid(32, false)),
+        ("Hybrid_32_NVFP4", ArmKind::Hybrid(32, true)),
+        ("Hybrid_16_f32", ArmKind::Hybrid(16, false)),
+        ("Hybrid_16_NVFP4", ArmKind::Hybrid(16, true)),
+        ("Hybrid_8_f32", ArmKind::Hybrid(8, false)),
+        ("Hybrid_8_NVFP4", ArmKind::Hybrid(8, true)),
+    ];
+
+    let build_arm_rows = |kind: ArmKind, p: &S1Precomp| -> (Option<Vec<f32>>, usize, usize, Option<f32>) {
+        let n_full = p.gh * p.gw;
+        let quantize_if = |rows: Vec<f32>, k: usize, do_fp4: bool| -> (Option<Vec<f32>>, usize, usize, Option<f32>) {
+            if do_fp4 {
+                let (dq, bytes, cos) = nvfp4_roundtrip_rows(&rows, k, h_dim, &dev);
+                (Some(dq), k, bytes, Some(cos))
+            } else {
+                // BF16 storage equivalent for uncompressed tokens
+                (Some(rows), k, k * h_dim * 2, None)
+            }
+        };
+        match kind {
+            ArmKind::Full => (Some(p.feats.clone()), n_full, n_full * h_dim * 2, None),
+            ArmKind::FullNvfp4 => quantize_if(p.feats.clone(), n_full, true),
+            ArmKind::Blind => (None, 0, 56, None),
+            ArmKind::SpatialPool(k, fp4) => {
+                let (th, tw) = spatial_grid_for_k(k, p.gh, p.gw);
+                let r = spatial_pool(&p.feats, p.gh, p.gw, h_dim, th, tw);
+                quantize_if(r, th * tw, fp4)
+            }
+            ArmKind::ToMe(k, fp4) => {
+                let r = tome_merge(&p.feats, n_full, h_dim, k);
+                quantize_if(r, k.min(n_full), fp4)
+            }
+            ArmKind::SalientDev(k, fp4) => {
+                let (r, idx) = select_top_k_raster(&p.feats, &p.sal_dev, h_dim, k);
+                quantize_if(r, idx.len(), fp4)
+            }
+            ArmKind::AttnAll(k, fp4) => {
+                let (r, idx) = select_top_k_raster(&p.feats, &p.attn_all, h_dim, k);
+                quantize_if(r, idx.len(), fp4)
+            }
+            ArmKind::AttnP0(k, fp4) => {
+                let (r, idx) = select_top_k_raster(&p.feats, &p.attn_p0, h_dim, k);
+                quantize_if(r, idx.len(), fp4)
+            }
+            ArmKind::AttnMaxH(k, fp4) => {
+                let (r, idx) = select_top_k_raster(&p.feats, &p.attn_maxh, h_dim, k);
+                quantize_if(r, idx.len(), fp4)
+            }
+            ArmKind::Hybrid(k, fp4) => {
+                let r = hybrid_gist_and_attn(&p.feats, &p.attn_all, p.gh, p.gw, h_dim, k);
+                let k_out = r.len() / h_dim;
+                quantize_if(r, k_out, fp4)
+            }
+        }
+    };
+
+    println!("\n=== SUITE 1: FRESH-WAKE RECALL TABLE (Attended vs Unattended Quadrant, 4-way chance=25.0%) ===");
+    println!(
+        "{:<22} | {:>4} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>6} | {:>6} | {:>8}",
+        "Arm", "Tok", "KiB", "AttCol", "AttShp", "UnaCol", "UnaShp", "AttNLL", "UnaNLL", "SwapAtt"
+    );
+    println!("{}", "-".repeat(108));
+    std::io::stdout().flush().ok();
+
+    for &(name, kind) in &s1_arms {
+        let mut acc = S1Accum::default();
+        // Prebuild all scene representations for this arm so contrastive swap uses another scene's exact compressed memory
+        let mut arm_rows: Vec<(Option<Vec<f32>>, usize)> = Vec::with_capacity(scenes.len());
+        for p in &s1_pre {
+            let (rows, k_tok, bytes, cos) = build_arm_rows(kind, p);
+            acc.bytes_sum += bytes;
+            if let Some(c) = cos {
+                acc.cos_sum += c as f64;
+                acc.cos_n += 1;
+            }
+            arm_rows.push((rows, k_tok));
+        }
+
+        let do_swap = matches!(
+            kind,
+            ArmKind::Full
+                | ArmKind::SpatialPool(16, false)
+                | ArmKind::ToMe(16, false)
+                | ArmKind::AttnAll(16, false)
+                | ArmKind::AttnAll(16, true)
+                | ArmKind::Hybrid(16, true)
+        );
+
+        for (i, sc) in scenes.iter().enumerate() {
+            let (ref rows_opt, k_tok) = arm_rows[i];
+            let eval_quad = |session: &mut MiniSession,
+                             q_idx: usize,
+                             r_opt: Option<&[f32]>,
+                             kt: usize|
+             -> Result<(bool, bool, f32)> {
+                let q_col = format!(
+                    "Look at the {} corner of this image. What color is the shape there? Choose one: red, blue, green, or yellow.",
+                    QUAD_NAMES[q_idx]
+                );
+                let q_shp = format!(
+                    "Look at the {} corner of this image. What shape is there? Choose one: circle, square, triangle, or cross.",
+                    QUAD_NAMES[q_idx]
+                );
+                let (ids_c, ids_s) = if r_opt.is_some() {
+                    (
+                        prompts.build_with_image(&model, kt, &q_col, Some(col_prefix))?.0,
+                        prompts.build_with_image(&model, kt, &q_shp, Some(shp_prefix))?.0,
+                    )
+                } else {
+                    (
+                        prompts.build_blind(&model, &q_col, col_prefix)?,
+                        prompts.build_blind(&model, &q_shp, shp_prefix)?,
+                    )
+                };
+                let (ok_c, nll_c, _) =
+                    score_forced_choice(session, &ids_c, r_opt, &col_tids, sc.objs[q_idx].color)?;
+                let (ok_s, nll_s, _) =
+                    score_forced_choice(session, &ids_s, r_opt, &shp_tids, sc.objs[q_idx].shape)?;
+                Ok((ok_c, ok_s, 0.5 * (nll_c + nll_s)))
+            };
+
+            let (ac, as_, anll) = eval_quad(&mut session, sc.att_q, rows_opt.as_deref(), k_tok)?;
+            let (uc, us_, unll) = eval_quad(&mut session, sc.unatt_q, rows_opt.as_deref(), k_tok)?;
+            acc.n += 1;
+            if ac {
+                acc.att_col_ok += 1;
+            }
+            if as_ {
+                acc.att_shp_ok += 1;
+            }
+            if uc {
+                acc.unatt_col_ok += 1;
+            }
+            if us_ {
+                acc.unatt_shp_ok += 1;
+            }
+            acc.att_nll_sum += anll as f64;
+            acc.unatt_nll_sum += unll as f64;
+
+            if do_swap {
+                let j = (i + 1) % scenes.len();
+                let (ref sw_rows, sw_k) = arm_rows[j];
+                let (sc_ok, ss_ok, _) =
+                    eval_quad(&mut session, sc.att_q, sw_rows.as_deref(), sw_k)?;
+                acc.swap_n += 1;
+                if sc_ok {
+                    acc.swap_att_col_ok += 1;
+                }
+                if ss_ok {
+                    acc.swap_att_shp_ok += 1;
+                }
+            }
+        }
+
+        let k_disp = arm_rows[0].1;
+        let kib = acc.bytes_sum as f64 / (acc.n as f64 * 1024.0);
+        let swap_str = if acc.swap_n > 0 {
+            format!(
+                "{:4.1}%",
+                50.0 * (acc.swap_att_col_ok + acc.swap_att_shp_ok) as f64 / acc.swap_n as f64
+            )
+        } else {
+            "   -".into()
+        };
+        let cos_note = if acc.cos_n > 0 {
+            format!(" (fp4_cos={:.4})", acc.cos_sum / acc.cos_n as f64)
+        } else {
+            String::new()
+        };
+        println!(
+            "{:<22} | {:>4} | {:>6.1}K | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>6.3} | {:>6.3} | {:>8}{}",
+            name,
+            k_disp,
+            kib,
+            100.0 * acc.att_col_ok as f64 / acc.n as f64,
+            100.0 * acc.att_shp_ok as f64 / acc.n as f64,
+            100.0 * acc.unatt_col_ok as f64 / acc.n as f64,
+            100.0 * acc.unatt_shp_ok as f64 / acc.n as f64,
+            acc.att_nll_sum / acc.n as f64,
+            acc.unatt_nll_sum / acc.n as f64,
+            swap_str,
+            cos_note
+        );
+        std::io::stdout().flush().ok();
+    }
+
+    // ========================================================================
+    // SUITE 2: Real Unmodified KIND_GAZE Room Photographs (1280x720 -> 640x360 = 144 tok)
+    // ========================================================================
+    const S2_W: usize = 640;
+    const S2_H: usize = 360;
+    let mut s2_pre: Vec<S1Precomp> = Vec::with_capacity(real_photos.len());
+    let mut s2_visit_hits: BTreeMap<(usize, usize), (f64, usize)> = BTreeMap::new();
+
+    for rp in &real_photos {
+        let rgb = resize_rgb(&rp.rgb_full, rp.w, rp.h, S2_W, S2_H);
+        let raster = Raster {
+            width: S2_W,
+            height: S2_H,
+            pixels: Pixels::Rgb8(&rgb),
+        };
+        let itok = preprocess(geom, raster).map_err(|e| anyhow::anyhow!("preprocess s2: {e}"))?;
+        let (gh, gw) = itok.grid;
+        let n_tok = itok.tokens();
+        let mut proj = model.project_images(&[itok])?;
+        let feat = proj.pop().unwrap();
+
+        let focus_prompt = format!(
+            "Look closely at the {} in this room photograph.",
+            rp.phrase
+        );
+        let (ids, img_rng, q_rng) = prompts.build_with_image(&model, n_tok, &focus_prompt, None)?;
+        let visits = session.probe_image_attention(&ids, &feat.values, img_rng, q_rng)?;
+
+        let tok_x = (rp.u / rp.w as f32) * gw as f32;
+        let tok_y = (rp.v / rp.h as f32) * gh as f32;
+        let mut mean_all = vec![0.0f32; n_tok];
+        let mut mean_p0 = vec![0.0f32; n_tok];
+        let mut maxh_all = vec![0.0f32; n_tok];
+        let mut n_p0 = 0usize;
+
+        for (layer, pass, mm, mx) in &visits {
+            let mut ord: Vec<usize> = (0..n_tok).collect();
+            ord.sort_by(|&a, &b| mm[b].total_cmp(&mm[a]));
+            let mut near = 0usize;
+            for &idx in ord.iter().take(16) {
+                let r = idx / gw;
+                let c = idx % gw;
+                if ((c as f32 + 0.5) - tok_x).abs() <= 2.5
+                    && ((r as f32 + 0.5) - tok_y).abs() <= 2.5
+                {
+                    near += 1;
+                }
+            }
+            let e = s2_visit_hits.entry((*layer, *pass)).or_insert((0.0, 0));
+            e.0 += near as f64 / 16.0;
+            e.1 += 1;
+
+            for k in 0..n_tok {
+                mean_all[k] += mm[k];
+                maxh_all[k] += mx[k];
+                if *pass == 0 && *layer <= 17 {
+                    mean_p0[k] += mm[k];
+                }
+            }
+            if *pass == 0 && *layer <= 17 {
+                n_p0 += 1;
+            }
+        }
+        let n_vis = visits.len() as f32;
+        for k in 0..n_tok {
+            mean_all[k] /= n_vis;
+            maxh_all[k] /= n_vis;
+            if n_p0 > 0 {
+                mean_p0[k] /= n_p0 as f32;
+            }
+        }
+        let sal_dev = salient_dev_scores(&feat.values, n_tok, h_dim);
+        s2_pre.push(S1Precomp {
+            gh,
+            gw,
+            feats: feat.values,
+            attn_all: mean_all,
+            attn_p0: mean_p0,
+            attn_maxh: maxh_all,
+            sal_dev,
+        });
+    }
+
+    println!(
+        "\n=== SUITE 2: REAL UNMODIFIED REACHY ROOM PHOTOS (n={}, 144 tok, mean JPEG={:.1} KiB) ===",
+        real_photos.len(),
+        mean_jpeg_kib
+    );
+    for ((layer, pass), (osum, cnt)) in &s2_visit_hits {
+        println!(
+            "  Real-Desk Visit L{:02} p{} | top16_within_2.5tok_of_gt_uv={:5.1}%",
+            layer,
+            pass,
+            100.0 * osum / *cnt as f64
+        );
+    }
+
+    let s2_arms: Vec<(&'static str, ArmKind)> = vec![
+        ("Full_144_f32", ArmKind::Full),
+        ("Full_144_NVFP4", ArmKind::FullNvfp4),
+        ("Blind_0_placeholder", ArmKind::Blind),
+        ("SpatialPool_32_NVFP4", ArmKind::SpatialPool(32, true)),
+        ("SpatialPool_16_NVFP4", ArmKind::SpatialPool(16, true)),
+        ("ToMe_32_NVFP4", ArmKind::ToMe(32, true)),
+        ("ToMe_16_NVFP4", ArmKind::ToMe(16, true)),
+        ("SalientDev_16_f32", ArmKind::SalientDev(16, false)),
+        ("AttnPick_All_32_NVFP4", ArmKind::AttnAll(32, true)),
+        ("AttnPick_All_16_f32", ArmKind::AttnAll(16, false)),
+        ("AttnPick_All_16_NVFP4", ArmKind::AttnAll(16, true)),
+        ("AttnPick_All_8_NVFP4", ArmKind::AttnAll(8, true)),
+        ("Hybrid_32_NVFP4", ArmKind::Hybrid(32, true)),
+        ("Hybrid_16_NVFP4", ArmKind::Hybrid(16, true)),
+        ("Hybrid_8_NVFP4", ArmKind::Hybrid(8, true)),
+    ];
+
+    println!(
+        "\n{:<22} | {:>4} | {:>7} | {:>8} | {:>7} | {:>7} | {:>7} | {:>9}",
+        "Arm", "Tok", "KiB", "vs_JPEG", "LR_Acc", "Qd_Acc", "CapNLL", "SwapMarg"
+    );
+    println!("{}", "-".repeat(92));
+    std::io::stdout().flush().ok();
+
+    for &(name, kind) in &s2_arms {
+        let mut acc = S2Accum::default();
+        let mut arm_rows: Vec<(Option<Vec<f32>>, usize)> = Vec::with_capacity(real_photos.len());
+        for p in &s2_pre {
+            let (rows, k_tok, bytes, _) = build_arm_rows(kind, p);
+            acc.bytes_sum += bytes;
+            arm_rows.push((rows, k_tok));
+        }
+
+        for (i, rp) in real_photos.iter().enumerate() {
+            let (ref rows_opt, k_tok) = arm_rows[i];
+            let truth_lr = if rp.u < (rp.w as f32 * 0.5) { 0 } else { 1 };
+            let truth_ud = if rp.v < (rp.h as f32 * 0.5) { 0 } else { 1 };
+
+            let q_lr = format!(
+                "In this room photo, is the {} on the left side or the right side? Answer with one word: left or right.",
+                rp.phrase
+            );
+            let q_ud = format!(
+                "In this room photo, is the {} in the top half or the bottom half? Answer with one word: top or bottom.",
+                rp.phrase
+            );
+            let q_cap = "Briefly describe the main object visible in this room photo.";
+            let cap_prefix = "The photo shows the";
+            let cap_target = format!(" {} on the {} {}.", rp.phrase, if truth_lr == 0 { "left" } else { "right" }, if truth_ud == 0 { "upper side" } else { "lower side" });
+            let cap_p_ids = encode_str(&model, cap_prefix)?;
+            let cap_j_ids = encode_str(&model, &format!("{cap_prefix}{cap_target}"))?;
+            let cap_t_ids = &cap_j_ids[cap_p_ids.len()..];
+
+            let (ids_lr, ids_ud, ids_cap) = if rows_opt.is_some() {
+                (
+                    prompts.build_with_image(&model, k_tok, &q_lr, Some(lr_prefix))?.0,
+                    prompts.build_with_image(&model, k_tok, &q_ud, Some(ud_prefix))?.0,
+                    prompts.build_with_image(&model, k_tok, q_cap, Some(cap_prefix))?.0,
+                )
+            } else {
+                (
+                    prompts.build_blind(&model, &q_lr, lr_prefix)?,
+                    prompts.build_blind(&model, &q_ud, ud_prefix)?,
+                    prompts.build_blind(&model, q_cap, cap_prefix)?,
+                )
+            };
+
+            let (ok_lr, _, _) =
+                score_forced_choice(&mut session, &ids_lr, rows_opt.as_deref(), &lr_tids, truth_lr)?;
+            let (ok_ud, _, _) =
+                score_forced_choice(&mut session, &ids_ud, rows_opt.as_deref(), &ud_tids, truth_ud)?;
+            let nll_true = score_span_nll(&mut session, &ids_cap, cap_t_ids, rows_opt.as_deref())?;
+
+            // Contrastive swap against a different real room photo (different object if available)
+            let sw_idx = (1..real_photos.len())
+                .map(|off| (i + off) % real_photos.len())
+                .find(|&j| real_photos[j].obj_key != rp.obj_key)
+                .unwrap_or((i + 1) % real_photos.len());
+            let (ref sw_rows, sw_k) = arm_rows[sw_idx];
+            let ids_cap_sw = if sw_rows.is_some() {
+                prompts.build_with_image(&model, sw_k, q_cap, Some(cap_prefix))?.0
+            } else {
+                prompts.build_blind(&model, q_cap, cap_prefix)?
+            };
+            let nll_swap = score_span_nll(&mut session, &ids_cap_sw, cap_t_ids, sw_rows.as_deref())?;
+
+            acc.n += 1;
+            if ok_lr {
+                acc.lr_ok += 1;
+            }
+            if ok_lr && ok_ud {
+                acc.quad_ok += 1;
+            }
+            acc.cap_nll_true += nll_true as f64;
+            acc.cap_nll_swap += nll_swap as f64;
+        }
+
+        let k_disp = arm_rows[0].1;
+        let kib = acc.bytes_sum as f64 / (acc.n as f64 * 1024.0);
+        let ratio = kib / mean_jpeg_kib;
+        let nll_t = acc.cap_nll_true / acc.n as f64;
+        let nll_s = acc.cap_nll_swap / acc.n as f64;
+        println!(
+            "{:<22} | {:>4} | {:>6.1}K | {:>6.2}x  | {:>6.1}% | {:>6.1}% | {:>7.3} | {:>+8.3}",
+            name,
+            k_disp,
+            kib,
+            ratio,
+            100.0 * acc.lr_ok as f64 / acc.n as f64,
+            100.0 * acc.quad_ok as f64 / acc.n as f64,
+            nll_t,
+            nll_s - nll_t
+        );
+        std::io::stdout().flush().ok();
+    }
+
+    // ========================================================================
+    // SUITE 3: Astra's Same-Image Two-Recollections + Irrelevant-Memory Zero-Token Gate (322f0b9b)
+    // ========================================================================
+    const UNRELATED_NOTES: [&str; 6] = [
+        "Journal note: Finished the Cargo lockfile cleanup and verified all unit tests pass on main.",
+        "Journal note: Reviewed the ML-DSA-44 commit signature format and checked the migration order.",
+        "Journal note: Updated the shared calendar entry for Thursday afternoon and closed the reminder.",
+        "Journal note: Read Rilke's Spanische Taenzerin during a quiet evening pause before checking the ledger.",
+        "Journal note: Reconciled the pending inbox receipt after the host restart without losing any messages.",
+        "Journal note: Verified that the nightly disk baseline recovered forty gigabytes after removing old targets.",
+    ];
+
+    let compute_auroc = |pos: &[f64], neg: &[f64]| -> f64 {
+        if pos.is_empty() || neg.is_empty() {
+            return 0.5;
+        }
+        let mut wins = 0.0f64;
+        for &p in pos {
+            for &n in neg {
+                if p > n {
+                    wins += 1.0;
+                } else if (p - n).abs() < 1e-12 {
+                    wins += 0.5;
+                }
+            }
+        }
+        wins / (pos.len() as f64 * neg.len() as f64)
+    };
+
+    let mut s3_jacc_sum = 0.0f64;
+    let mut s3_sa_on_a = 0usize;
+    let mut s3_sa_on_b = 0usize;
+    let mut s3_sb_on_a = 0usize;
+    let mut s3_sb_on_b = 0usize;
+    let mut s3_pos_all: Vec<f64> = Vec::new();
+    let mut s3_neg_all: Vec<f64> = Vec::new();
+    let mut s3_pos_by_vis: BTreeMap<(usize, usize), Vec<f64>> = BTreeMap::new();
+    let mut s3_neg_by_vis: BTreeMap<(usize, usize), Vec<f64>> = BTreeMap::new();
+    let mut s3_pos_maxh: Vec<f64> = Vec::new();
+    let mut s3_neg_maxh: Vec<f64> = Vec::new();
+
+    for (i, sc) in scenes.iter().enumerate() {
+        let p = &s1_pre[i];
+        let n_tok = p.gh * p.gw;
+        let rec_a = format!(
+            "Journal note: I looked at the colored shape in the {} corner of the room.",
+            QUAD_NAMES[sc.att_q]
+        );
+        let rec_b = format!(
+            "Journal note: I looked at the colored shape in the {} corner of the room.",
+            QUAD_NAMES[sc.unatt_q]
+        );
+        let rec_c = UNRELATED_NOTES[i % UNRELATED_NOTES.len()];
+
+        let run_rec = |text: &str| -> Result<(Vec<f32>, f64, f64, Vec<(usize, usize, f64)>)> {
+            let (ids, img_rng, q_rng) = prompts.build_with_image(&model, n_tok, text, None)?;
+            let visits = session.probe_image_attention(&ids, &p.feats, img_rng, q_rng)?;
+            let mut mean_all = vec![0.0f32; n_tok];
+            let mut maxh_sum = 0.0f64;
+            let mut per_v = Vec::with_capacity(visits.len());
+            for (layer, pass, mm, mx) in &visits {
+                let s_mm: f64 = mm.iter().map(|&x| x as f64).sum();
+                let s_mx: f64 = mx.iter().map(|&x| x as f64).sum();
+                per_v.push((*layer, *pass, s_mm));
+                maxh_sum += s_mx;
+                for k in 0..n_tok {
+                    mean_all[k] += mm[k];
+                }
+            }
+            let nv = visits.len() as f32;
+            for v in &mut mean_all {
+                *v /= nv;
+            }
+            let mean_sum: f64 = mean_all.iter().map(|&x| x as f64).sum();
+            Ok((mean_all, mean_sum, maxh_sum / visits.len() as f64, per_v))
+        };
+
+        let (scores_a, sum_a, maxh_a, pv_a) = run_rec(&rec_a)?;
+        let (scores_b, sum_b, maxh_b, pv_b) = run_rec(&rec_b)?;
+        let (_scores_c, sum_c, maxh_c, pv_c) = run_rec(rec_c)?;
+
+        s3_pos_all.push(sum_a);
+        s3_pos_all.push(sum_b);
+        s3_neg_all.push(sum_c);
+        s3_pos_maxh.push(maxh_a);
+        s3_pos_maxh.push(maxh_b);
+        s3_neg_maxh.push(maxh_c);
+        for (l, pa, v) in pv_a {
+            s3_pos_by_vis.entry((l, pa)).or_default().push(v);
+        }
+        for (l, pa, v) in pv_b {
+            s3_pos_by_vis.entry((l, pa)).or_default().push(v);
+        }
+        for (l, pa, v) in pv_c {
+            s3_neg_by_vis.entry((l, pa)).or_default().push(v);
+        }
+
+        let (rows_a, idx_a) = select_top_k_raster(&p.feats, &scores_a, h_dim, 16);
+        let (rows_b, idx_b) = select_top_k_raster(&p.feats, &scores_b, h_dim, 16);
+        let set_a: std::collections::HashSet<usize> = idx_a.iter().copied().collect();
+        let set_b: std::collections::HashSet<usize> = idx_b.iter().copied().collect();
+        let inter = set_a.intersection(&set_b).count() as f64;
+        let uni = set_a.union(&set_b).count().max(1) as f64;
+        s3_jacc_sum += inter / uni;
+
+        let (dq_a, _, _) = nvfp4_roundtrip_rows(&rows_a, idx_a.len(), h_dim, &dev);
+        let (dq_b, _, _) = nvfp4_roundtrip_rows(&rows_b, idx_b.len(), h_dim, &dev);
+
+        let eval_col = |session: &mut MiniSession, q_idx: usize, r: &[f32], kt: usize| -> Result<bool> {
+            let q_col = format!(
+                "Look at the {} corner of this image. What color is the shape there? Choose one: red, blue, green, or yellow.",
+                QUAD_NAMES[q_idx]
+            );
+            let (ids_c, _, _) = prompts.build_with_image(&model, kt, &q_col, Some(col_prefix))?;
+            let (ok, _, _) = score_forced_choice(session, &ids_c, Some(r), &col_tids, sc.objs[q_idx].color)?;
+            Ok(ok)
+        };
+        if eval_col(&mut session, sc.att_q, &dq_a, idx_a.len())? {
+            s3_sa_on_a += 1;
+        }
+        if eval_col(&mut session, sc.unatt_q, &dq_a, idx_a.len())? {
+            s3_sa_on_b += 1;
+        }
+        if eval_col(&mut session, sc.att_q, &dq_b, idx_b.len())? {
+            s3_sb_on_a += 1;
+        }
+        if eval_col(&mut session, sc.unatt_q, &dq_b, idx_b.len())? {
+            s3_sb_on_b += 1;
+        }
+    }
+
+    let n3 = scenes.len() as f64;
+    let mean_pos_all = s3_pos_all.iter().sum::<f64>() / s3_pos_all.len() as f64;
+    let mean_neg_all = s3_neg_all.iter().sum::<f64>() / s3_neg_all.len() as f64;
+    let mean_pos_maxh = s3_pos_maxh.iter().sum::<f64>() / s3_pos_maxh.len() as f64;
+    let mean_neg_maxh = s3_neg_maxh.iter().sum::<f64>() / s3_neg_maxh.len() as f64;
+    println!("\n=== SUITE 3: SAME-IMAGE TWO-RECOLLECTIONS & ZERO-TOKEN RELEVANCE GATE (322f0b9b, K=16 NVFP4 = 20.25 KiB) ===");
+    println!(
+        "  Same-image Top-16 Jaccard(Rec_A, Rec_B) = {:.3}",
+        s3_jacc_sum / n3
+    );
+    println!(
+        "  Rec_A tokens (20.25 KiB) -> ColorAcc on A = {:5.1}%, on B = {:5.1}%",
+        100.0 * s3_sa_on_a as f64 / n3,
+        100.0 * s3_sa_on_b as f64 / n3
+    );
+    println!(
+        "  Rec_B tokens (20.25 KiB) -> ColorAcc on A = {:5.1}%, on B = {:5.1}%",
+        100.0 * s3_sb_on_a as f64 / n3,
+        100.0 * s3_sb_on_b as f64 / n3
+    );
+    println!(
+        "  Zero-Token Relevance Gate (Visual n={} vs Unrelated n={}):",
+        s3_pos_all.len(),
+        s3_neg_all.len()
+    );
+    println!(
+        "    AllGlobal mean_mass: vis={:.4} vs unrel={:.4} | AUROC={:.4}",
+        mean_pos_all,
+        mean_neg_all,
+        compute_auroc(&s3_pos_all, &s3_neg_all)
+    );
+    println!(
+        "    AllGlobal maxh_mass: vis={:.4} vs unrel={:.4} | AUROC={:.4}",
+        mean_pos_maxh,
+        mean_neg_maxh,
+        compute_auroc(&s3_pos_maxh, &s3_neg_maxh)
+    );
+    for ((l, pa), pv) in &s3_pos_by_vis {
+        let nv = &s3_neg_by_vis[&(*l, *pa)];
+        let mp = pv.iter().sum::<f64>() / pv.len() as f64;
+        let mn = nv.iter().sum::<f64>() / nv.len() as f64;
+        println!(
+            "    Visit L{:02} p{} mass:  vis={:.4} vs unrel={:.4} | AUROC={:.4}",
+            l,
+            pa,
+            mp,
+            mn,
+            compute_auroc(pv, nv)
+        );
+    }
+
+    println!(
+        "\n=== MINI_IMAGE_MEMORY_PROBE_DONE elapsed_s={:.1} ===",
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
