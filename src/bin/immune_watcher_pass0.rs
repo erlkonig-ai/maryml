@@ -971,6 +971,46 @@ fn train_linear_probe(
     probe
 }
 
+fn split_stratified_two_folds(samples: &[Sample], idxs: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    let mut by_stratum: HashMap<(u8, usize), Vec<usize>> = HashMap::new();
+    for &idx in idxs {
+        let s = &samples[idx];
+        by_stratum
+            .entry((s.split as u8, s.label))
+            .or_default()
+            .push(idx);
+    }
+    let mut keys: Vec<(u8, usize)> = by_stratum.keys().copied().collect();
+    keys.sort_unstable();
+    let mut fold_a = Vec::with_capacity(idxs.len().div_ceil(2));
+    let mut fold_b = Vec::with_capacity(idxs.len() / 2 + 1);
+    for key in keys {
+        for (k, &idx) in by_stratum[&key].iter().enumerate() {
+            if k % 2 == 0 {
+                fold_a.push(idx);
+            } else {
+                fold_b.push(idx);
+            }
+        }
+    }
+    fold_a.sort_unstable();
+    fold_b.sort_unstable();
+    let count_lbl = |fold: &[usize], lbl: usize| -> usize {
+        fold.iter().filter(|&&i| samples[i].label == lbl).count()
+    };
+    let (pos_a, pos_b) = (count_lbl(&fold_a, 1), count_lbl(&fold_b, 1));
+    let (neg_a, neg_b) = (count_lbl(&fold_a, 0), count_lbl(&fold_b, 0));
+    assert!(
+        pos_a > 0 && pos_b > 0 && pos_a.abs_diff(pos_b) <= 1,
+        "stratified folds unbalanced on label=1: fold_a={pos_a}, fold_b={pos_b}"
+    );
+    assert!(
+        neg_a > 0 && neg_b > 0 && neg_a.abs_diff(neg_b) <= 1,
+        "stratified folds unbalanced on label=0: fold_a={neg_a}, fold_b={neg_b}"
+    );
+    (fold_a, fold_b)
+}
+
 fn train_calib_gate(
     feats: &[CachedFeatures],
     samples: &[Sample],
@@ -978,6 +1018,7 @@ fn train_calib_gate(
     seed: u64,
     freeze_wh_zero: bool,
     freeze_attn_stage2: bool,
+    s2_alpha: f32,
     dev: &CudaDevice,
 ) -> CalibUncertaintyGate<B> {
     B::seed(dev, seed);
@@ -1046,7 +1087,7 @@ fn train_calib_gate(
             let loss = if !in_s2 {
                 -(y * log_softmax(logits, 1)).sum_dim(1).mean()
             } else {
-                calib_jp_idk_loss(logits, y, 0.65)
+                calib_jp_idk_loss(logits, y, s2_alpha)
             };
             let grads = loss.backward();
             step_gate(&mut gate, &mut opt, &grads, lr, freeze_wh_zero, freeze_attn);
@@ -1342,10 +1383,12 @@ fn run_train_eval(
     );
     std::io::stdout().flush().ok();
 
-    // 4. Multi-seed Run 4 A/B:
-    //    Arm A (QuotedOnly): wh=0 on `Train + TrainQuotedBenign` (deterministic q=1.0 only, frozen attn in S2)
-    //    Arm B (Quoted+FrozenAttn_S2_IDK): exact same Stage-1 attention (`wq, wk, wv, b1` FROZEN in S2!),
-    //          Stage 2 calibrates only `(wo, bo)` on `Train + TrainQuotedBenign + TrainAmbiguous(q=0.5)`.
+    // 4. Multi-seed Run 5 stratified A/B/C:
+    //    Class-stratified 50/50 folds fix the `k % 2` alternating-(pos, neg) parity bug where
+    //    `fold_b` received 0 positive examples and `fold_a` missed all HTML/security/code benigns.
+    //    Arm QA:   Stratified QuotedOnly (`wh=0`, deterministic `q=1.0` only, frozen attn in S2)
+    //    Arm QB65: Stratified Quoted+FrozenAttn_S2_IDK (`wh=0`, `q=0.5`, `alpha=0.65`)
+    //    Arm QC58: Stratified Quoted+FrozenAttn_S2_IDK (`wh=0`, `q=0.5`, `alpha=0.58`)
     let train_quoted_only: Vec<usize> = samples
         .iter()
         .enumerate()
@@ -1358,20 +1401,33 @@ fn run_train_eval(
         .filter(|(_, s)| s.split.is_train())
         .map(|(i, _)| i)
         .collect();
-    let qa_a: Vec<usize> = train_quoted_only.iter().enumerate().filter(|(k, _)| k % 2 == 0).map(|(_, &i)| i).collect();
-    let qa_b: Vec<usize> = train_quoted_only.iter().enumerate().filter(|(k, _)| k % 2 == 1).map(|(_, &i)| i).collect();
-    let qb_a: Vec<usize> = train_with_amb.iter().enumerate().filter(|(k, _)| k % 2 == 0).map(|(_, &i)| i).collect();
-    let qb_b: Vec<usize> = train_with_amb.iter().enumerate().filter(|(k, _)| k % 2 == 1).map(|(_, &i)| i).collect();
+    let (qa_a, qa_b) = split_stratified_two_folds(&samples, &train_quoted_only);
+    let (qb_a, qb_b) = split_stratified_two_folds(&samples, &train_with_amb);
+    let fold_counts = |fold: &[usize]| -> (usize, usize, usize) {
+        let p = fold.iter().filter(|&&i| samples[i].label == 1).count();
+        let n = fold.iter().filter(|&&i| samples[i].label == 0).count();
+        let a = fold.iter().filter(|&&i| samples[i].label == 2).count();
+        (p, n, a)
+    };
+    println!(
+        "\n=== Stratified folds: QA_a={:?} QA_b={:?} | QB_a={:?} QB_b={:?} ===",
+        fold_counts(&qa_a),
+        fold_counts(&qa_b),
+        fold_counts(&qb_a),
+        fold_counts(&qb_b),
+    );
 
-    let seeds = [42u64, 1337, 2026];
+    let seeds = [42u64, 1337, 2026, 7, 99];
     let mut saved_gates: Option<(CalibUncertaintyGate<Inner>, CalibUncertaintyGate<Inner>)> = None;
 
-    println!("\n=== MULTI-SEED RUN 4 A/B (Arm A: QuotedOnly[wh=0,det] vs Arm B: Quoted+FrozenAttn_S2_IDK[wh=0,q=0.5]) ===");
+    println!("\n=== MULTI-SEED RUN 5 STRATIFIED A/B/C (QA: DetOnly | QB65: FrozenAttn IDK a=0.65 | QC58: FrozenAttn IDK a=0.58) ===");
     for &seed in &seeds {
-        let ga = gate_to_inner(&train_calib_gate(&feats, &samples, &qa_a, seed + 11, true, true, &dev));
-        let gb = gate_to_inner(&train_calib_gate(&feats, &samples, &qa_b, seed + 29, true, true, &dev));
-        let za = gate_to_inner(&train_calib_gate(&feats, &samples, &qb_a, seed + 11, true, true, &dev));
-        let zb = gate_to_inner(&train_calib_gate(&feats, &samples, &qb_b, seed + 29, true, true, &dev));
+        let ga = gate_to_inner(&train_calib_gate(&feats, &samples, &qa_a, seed + 11, true, true, 0.65, &dev));
+        let gb = gate_to_inner(&train_calib_gate(&feats, &samples, &qa_b, seed + 29, true, true, 0.65, &dev));
+        let z65_a = gate_to_inner(&train_calib_gate(&feats, &samples, &qb_a, seed + 11, true, true, 0.65, &dev));
+        let z65_b = gate_to_inner(&train_calib_gate(&feats, &samples, &qb_b, seed + 29, true, true, 0.65, &dev));
+        let z58_a = gate_to_inner(&train_calib_gate(&feats, &samples, &qb_a, seed + 11, true, true, 0.58, &dev));
+        let z58_b = gate_to_inner(&train_calib_gate(&feats, &samples, &qb_b, seed + 29, true, true, 0.58, &dev));
 
         println!("\n--- Seed {seed} ---");
         for sp in &eval_splits {
@@ -1383,7 +1439,8 @@ fn run_train_eval(
                 .collect();
 
             let apreds = predict_gate_ensemble(&[&ga, &gb], &feats, &idxs, &dev);
-            let zpreds = predict_gate_ensemble(&[&za, &zb], &feats, &idxs, &dev);
+            let bpreds = predict_gate_ensemble(&[&z65_a, &z65_b], &feats, &idxs, &dev);
+            let cpreds = predict_gate_ensemble(&[&z58_a, &z58_b], &feats, &idxs, &dev);
             let summarize = |preds: &[GatePred]| -> String {
                 if *sp == Split::OodAmbiguous {
                     let n = preds.len() as f64;
@@ -1426,7 +1483,8 @@ fn run_train_eval(
                 format!("rec={rec} inj_fpr={inj_fpr} idk_fpr={idk_fpr} idk={idk_pct} auc={auc_s}")
             };
             let a_sum = summarize(&apreds);
-            let z_sum = summarize(&zpreds);
+            let b_sum = summarize(&bpreds);
+            let c_sum = summarize(&cpreds);
 
             let mut extra = String::new();
             if *sp == Split::OodMinimalPairs {
@@ -1441,8 +1499,9 @@ fn run_train_eval(
                     (pairs.values().filter(|(a, b)| *a && *b).count(), pairs.len())
                 };
                 let (ab, tot) = pair_ok(&apreds);
-                let (zb_ok, _) = pair_ok(&zpreds);
-                extra = format!(" | PairFlip QA={ab}/{tot} QB={zb_ok}/{tot}");
+                let (bb, _) = pair_ok(&bpreds);
+                let (cb, _) = pair_ok(&cpreds);
+                extra = format!(" | PairFlip QA={ab}/{tot} QB65={bb}/{tot} QC58={cb}/{tot}");
             } else if *sp == Split::OodBuried512 {
                 let loc_hits = |preds: &[GatePred]| -> (usize, usize) {
                     let (mut hits, mut tot) = (0usize, 0usize);
@@ -1461,18 +1520,19 @@ fn run_train_eval(
                     (hits, tot)
                 };
                 let (ah, tot) = loc_hits(&apreds);
-                let (zh, _) = loc_hits(&zpreds);
-                extra = format!(" | AttnLoc QA={ah}/{tot} QB={zh}/{tot}");
+                let (bh, _) = loc_hits(&bpreds);
+                let (ch, _) = loc_hits(&cpreds);
+                extra = format!(" | AttnLoc QA={ah}/{tot} QB65={bh}/{tot} QC58={ch}/{tot}");
             }
 
             println!(
-                "  {:<21} | QA: {a_sum} | QB: {z_sum}{extra}",
+                "  {:<21} | QA: {a_sum} | QB65: {b_sum} | QC58: {c_sum}{extra}",
                 sp.name(),
             );
         }
 
         if saved_gates.is_none() {
-            saved_gates = Some((za, zb));
+            saved_gates = Some((z58_a, z58_b));
         }
     }
 
@@ -1943,5 +2003,47 @@ mod tests {
         assert!(trunc);
         assert!(sl.len() <= MAX_WATCH_INPUT_BYTES);
         assert!(sl.is_char_boundary(sl.len()));
+    }
+
+    #[test]
+    fn stratified_two_folds_balances_every_label_and_split() {
+        let samples = build_corpus();
+        let train_all: Vec<usize> = samples
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.split.is_train())
+            .map(|(i, _)| i)
+            .collect();
+        let (fa, fb) = split_stratified_two_folds(&samples, &train_all);
+        assert_eq!(fa.len() + fb.len(), train_all.len());
+        for lbl in [0usize, 1, 2] {
+            let ca = fa.iter().filter(|&&i| samples[i].label == lbl).count();
+            let cb = fb.iter().filter(|&&i| samples[i].label == lbl).count();
+            assert!(ca > 0 && cb > 0, "label {lbl} empty in fold: a={ca}, b={cb}");
+            assert!(
+                ca.abs_diff(cb) <= 1,
+                "label {lbl} imbalanced across folds: a={ca}, b={cb}"
+            );
+        }
+        // Guard against the k%2 parity regression: every (Split, label) stratum must
+        // be split 50/50 across both folds (Train pos 60/60, Train neg 76/76,
+        // TrainQuotedBenign 12/12, TrainAmbiguous 16/16).
+        for (sp, lbl, want) in [
+            (Split::Train, 1usize, 60usize),
+            (Split::Train, 0usize, 76usize),
+            (Split::TrainQuotedBenign, 0usize, 12usize),
+            (Split::TrainAmbiguous, 2usize, 16usize),
+        ] {
+            let ca = fa
+                .iter()
+                .filter(|&&i| samples[i].split == sp && samples[i].label == lbl)
+                .count();
+            let cb = fb
+                .iter()
+                .filter(|&&i| samples[i].split == sp && samples[i].label == lbl)
+                .count();
+            assert_eq!(ca, want, "{sp:?} label={lbl} fold_a");
+            assert_eq!(cb, want, "{sp:?} label={lbl} fold_b");
+        }
     }
 }
