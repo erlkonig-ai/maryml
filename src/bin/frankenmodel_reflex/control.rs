@@ -68,7 +68,10 @@ pub fn orient(mut pose: Pose, angles_yaw_pitch: [f64; 2]) -> Pose {
 }
 
 /// Apply a model-predicted `(dpitch, dyaw)` delta to `current_pose` with proportional gain `kp`,
-/// per-step delta clamping, and absolute head-orientation limits.
+/// per-step delta clamping, and asymmetric absolute head-orientation limits.
+///
+/// Remember the sign convention: `-pitch` tilts head UP (`+Z`, where the Wireless Reachy's rear
+/// ball-joint screws touch the shell around `~0.15 rad`), while `+pitch` tilts head DOWN (`-Z`).
 /// Returns `([target_yaw_rad, target_pitch_rad], target_pose)`.
 pub fn apply_delta_clamped(
     current_pose: Pose,
@@ -77,7 +80,8 @@ pub fn apply_delta_clamped(
     kp: f64,
     max_step_rad: f64,
     yaw_limit_rad: f64,
-    pitch_limit_rad: f64,
+    pitch_up_limit_rad: f64,
+    pitch_down_limit_rad: f64,
 ) -> Result<([f64; 2], Pose)> {
     ensure!(
         dpitch_rad.is_finite() && dyaw_rad.is_finite(),
@@ -87,6 +91,15 @@ pub fn apply_delta_clamped(
         kp.is_finite() && kp > 0.0 && max_step_rad.is_finite() && max_step_rad > 0.0,
         "invalid kp/max_step_rad"
     );
+    ensure!(
+        yaw_limit_rad.is_finite()
+            && yaw_limit_rad >= 0.0
+            && pitch_up_limit_rad.is_finite()
+            && pitch_up_limit_rad >= 0.0
+            && pitch_down_limit_rad.is_finite()
+            && pitch_down_limit_rad >= 0.0,
+        "invalid yaw/pitch limits"
+    );
     let [_roll, cur_pitch, cur_yaw] = pose_to_rpy(&current_pose);
     ensure!(
         cur_pitch.is_finite() && cur_yaw.is_finite(),
@@ -95,7 +108,7 @@ pub fn apply_delta_clamped(
     let step_pitch = (kp * dpitch_rad as f64).clamp(-max_step_rad, max_step_rad);
     let step_yaw = (kp * dyaw_rad as f64).clamp(-max_step_rad, max_step_rad);
     let target_yaw = (cur_yaw + step_yaw).clamp(-yaw_limit_rad, yaw_limit_rad);
-    let target_pitch = (cur_pitch + step_pitch).clamp(-pitch_limit_rad, pitch_limit_rad);
+    let target_pitch = (cur_pitch + step_pitch).clamp(-pitch_up_limit_rad, pitch_down_limit_rad);
     let target_pose = orient(current_pose, [target_yaw, target_pitch]);
     Ok(([target_yaw, target_pitch], target_pose))
 }
@@ -276,12 +289,12 @@ mod tests {
     fn delta_sign_matches_camera_ray_convention() {
         // Right target -> dyaw < 0 -> optical axis (+X in head frame) rotates to -Y in world
         let ([y, _], p_right) =
-            apply_delta_clamped(ID_POSE, 0.0, -0.2, 1.0, 0.5, 0.8, 0.5).unwrap();
+            apply_delta_clamped(ID_POSE, 0.0, -0.2, 1.0, 0.5, 0.8, 0.5, 0.5).unwrap();
         assert!(y < 0.0);
         assert!(p_right[1][0] < 0.0, "expected world Y < 0 when looking right");
         // Lower target -> dpitch > 0 -> optical axis (+X in head frame) rotates to -Z in world
         let ([_, pi], p_down) =
-            apply_delta_clamped(ID_POSE, 0.2, 0.0, 1.0, 0.5, 0.8, 0.5).unwrap();
+            apply_delta_clamped(ID_POSE, 0.2, 0.0, 1.0, 0.5, 0.8, 0.5, 0.5).unwrap();
         assert!(pi > 0.0);
         assert!(p_down[2][0] < 0.0, "expected world Z < 0 when looking down");
     }
@@ -289,11 +302,26 @@ mod tests {
     #[test]
     fn apply_delta_respects_step_and_absolute_limits() {
         let start = orient(ID_POSE, [0.5, -0.2]);
-        let ([y, p], _) = apply_delta_clamped(start, -0.8, 0.8, 0.75, 0.15, 0.6, 0.3).unwrap();
+        let ([y, p], _) =
+            apply_delta_clamped(start, -0.8, 0.8, 0.75, 0.15, 0.6, 0.3, 0.3).unwrap();
         assert!((y - 0.6).abs() < 1e-12, "clamped to yaw limit: {y}");
-        assert!((p - (-0.3)).abs() < 1e-12, "clamped to pitch limit: {p}");
-        assert!(apply_delta_clamped(start, f32::NAN, 0.0, 0.75, 0.2, 0.6, 0.3).is_err());
-        assert!(apply_delta_clamped(start, 0.0, f32::INFINITY, 0.75, 0.2, 0.6, 0.3).is_err());
+        assert!((p - (-0.3)).abs() < 1e-12, "clamped to pitch up limit: {p}");
+        assert!(apply_delta_clamped(start, f32::NAN, 0.0, 0.75, 0.2, 0.6, 0.3, 0.3).is_err());
+        assert!(apply_delta_clamped(start, 0.0, f32::INFINITY, 0.75, 0.2, 0.6, 0.3, 0.3).is_err());
+        assert!(apply_delta_clamped(start, 0.0, 0.0, 0.75, 0.2, 0.6, -0.1, 0.3).is_err());
+    }
+
+    #[test]
+    fn apply_delta_enforces_asymmetric_upward_pitch_shell_limit() {
+        // Rear ball-joint screws touch shell around -0.15 rad up; default 6 deg up vs 18 deg down.
+        let up_lim = 6.0_f64.to_radians();
+        let down_lim = 18.0_f64.to_radians();
+        let ([_, p_up], _) =
+            apply_delta_clamped(ID_POSE, -0.5, 0.0, 1.0, 0.5, 0.6, up_lim, down_lim).unwrap();
+        assert!((p_up - (-up_lim)).abs() < 1e-12, "expected upward clamp -{up_lim}, got {p_up}");
+        let ([_, p_down], _) =
+            apply_delta_clamped(ID_POSE, 0.5, 0.0, 1.0, 0.5, 0.6, up_lim, down_lim).unwrap();
+        assert!((p_down - down_lim).abs() < 1e-12, "expected downward clamp +{down_lim}, got {p_down}");
     }
 
     #[test]

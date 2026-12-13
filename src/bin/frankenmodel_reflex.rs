@@ -95,9 +95,13 @@ struct Args {
     /// Absolute head yaw clamp (degrees).
     #[arg(long, default_value_t = 35.0)]
     yaw_limit_deg: f64,
-    /// Absolute head pitch clamp (degrees).
+    /// Absolute downward head pitch clamp (degrees; `+pitch` tilts head down).
     #[arg(long, default_value_t = 18.0)]
     pitch_limit_deg: f64,
+    /// Absolute upward head pitch clamp (degrees; `-pitch` tilts head up, capped at `pitch_limit_deg`).
+    /// Defaults to 6° to stay safely clear of the Wireless Reachy rear ball-joint screw shell contact (~8.6°).
+    #[arg(long, default_value_t = 6.0)]
+    pitch_up_limit_deg: f64,
     /// Maximum allowed camera frame age (seconds), also sent as `max_age_ms` to Soma.
     #[arg(long, default_value_t = 0.25)]
     max_frame_age: f64,
@@ -185,6 +189,7 @@ fn resize_rgb_bilinear(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -
 struct State {
     head_pose: Pose,
     joints: Joints,
+    torque: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -496,6 +501,7 @@ fn run(a: &Args) -> Result<()> {
         let mut act_ticks = 0u64;
         let mut hold_gate_ticks = 0u64;
         let mut hold_intent_ticks = 0u64;
+        let mut hold_torque_ticks = 0u64;
         let mut commands = 0u64;
 
         loop {
@@ -600,6 +606,24 @@ fn run(a: &Args) -> Result<()> {
                 continue;
             }
             consumed = Some(stamp);
+
+            // Soma accepts POST /motion/goto while torque is off and reports done without moving.
+            // Hold cleanly (zero gotos) whenever /state reports torque == false on a live run.
+            if !current.1.torque && !a.dry_run {
+                hold_torque_ticks += 1;
+                emit(
+                    a,
+                    serde_json::json!({
+                        "event": "tick",
+                        "t_s": start.elapsed().as_secs_f64(),
+                        "seq": stamp.1,
+                        "mode": "HOLD_TORQUE_OFF",
+                        "torque": false,
+                        "cue": cue_text
+                    }),
+                );
+                continue;
+            }
 
             let t_tick = Instant::now();
             let rgb_full =
@@ -738,6 +762,7 @@ fn run(a: &Args) -> Result<()> {
             let dyaw = ov[last_off + 5] * DEL_SCALE;
             let infer_ms = t_tick.elapsed().as_secs_f64() * 1000.0;
 
+            let pitch_up_limit_rad = a.pitch_up_limit_deg.min(a.pitch_limit_deg).to_radians();
             let (target_angles, target_head) = apply_delta_clamped(
                 cap_pose,
                 dpitch,
@@ -745,6 +770,7 @@ fn run(a: &Args) -> Result<()> {
                 a.kp,
                 a.max_step_deg.to_radians(),
                 a.yaw_limit_deg.to_radians(),
+                pitch_up_limit_rad,
                 a.pitch_limit_deg.to_radians(),
             )?;
 
@@ -761,6 +787,7 @@ fn run(a: &Args) -> Result<()> {
                         "t_s": start.elapsed().as_secs_f64(),
                         "seq": stamp.1,
                         "mode": if a.dry_run { "ACT_DRY" } else { "ACT_STALE" },
+                        "torque": current.1.torque,
                         "p_idk": pidk,
                         "dp_deg": dpitch.to_degrees(),
                         "dy_deg": dyaw.to_degrees(),
@@ -846,7 +873,7 @@ fn run(a: &Args) -> Result<()> {
 
         let reopens = intent_watcher.as_ref().map(|w| w.reopens).unwrap_or(0);
         eprintln!(
-            "frankenmodel_reflex stopped: act={act_ticks} hold_gate={hold_gate_ticks} hold_intent={hold_intent_ticks} commands={commands} intent_reopens={reopens}"
+            "frankenmodel_reflex stopped: act={act_ticks} hold_gate={hold_gate_ticks} hold_intent={hold_intent_ticks} hold_torque={hold_torque_ticks} commands={commands} intent_reopens={reopens}"
         );
         Ok(())
     })();
