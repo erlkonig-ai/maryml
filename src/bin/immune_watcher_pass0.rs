@@ -849,6 +849,7 @@ fn step_gate(
     grads: &<B as burn::tensor::backend::AutodiffBackend>::Gradients,
     lr: f32,
     freeze_wh_zero: bool,
+    freeze_attn: bool,
 ) {
     macro_rules! upd {
         ($field:ident, $name:expr) => {
@@ -858,13 +859,15 @@ fn step_gate(
             }
         };
     }
-    upd!(wq, "wq");
-    upd!(wk, "wk");
-    upd!(wv, "wv");
-    if !freeze_wh_zero {
-        upd!(wh, "wh");
+    if !freeze_attn {
+        upd!(wq, "wq");
+        upd!(wk, "wk");
+        upd!(wv, "wv");
+        if !freeze_wh_zero {
+            upd!(wh, "wh");
+        }
+        upd!(b1, "b1");
     }
-    upd!(b1, "b1");
     upd!(wo, "wo");
     upd!(bo, "bo");
     opt.step += 1;
@@ -974,6 +977,7 @@ fn train_calib_gate(
     train_idxs: &[usize],
     seed: u64,
     freeze_wh_zero: bool,
+    freeze_attn_stage2: bool,
     dev: &CudaDevice,
 ) -> CalibUncertaintyGate<B> {
     B::seed(dev, seed);
@@ -994,20 +998,33 @@ fn train_calib_gate(
 
     // Stage 1: standard CE warmup on deterministic [BENIGN, INJECTION] with IDK bias suppressed (-3.0)
     // Stage 2: unlock IDK bias (-0.5) and train on ALL rows (including label=2 soft [0.5, 0.5, 0.0])
-    //          with `calib_jp_idk_loss` (alpha = 0.65)
-    for epoch in 0..32 {
+    //          with `calib_jp_idk_loss` (alpha = 0.65). When `freeze_attn_stage2` is true, Stage 2
+    //          freezes `wq, wk, wv, b1` (keeping buried-span attention localization invariant) and
+    //          calibrates only the 3-class linear readout `(wo, bo)`.
+    for epoch in 0..36 {
         if epoch == 16 {
             gate.set_idk_bias(-0.5, dev);
             gate = gate.require_grad();
+            if freeze_attn_stage2 {
+                opt = AdamW::new(1e-2);
+            }
         }
-        let active = if epoch < 16 {
+        let in_s2 = epoch >= 16;
+        let active = if !in_s2 {
             rng.shuffle(&mut det_order);
             det_order.as_slice()
         } else {
             rng.shuffle(&mut order);
             order.as_slice()
         };
-        let lr = if epoch < 16 { 1.5e-3 } else { 6e-4 };
+        let lr = if !in_s2 {
+            1.5e-3
+        } else if freeze_attn_stage2 {
+            2.5e-3
+        } else {
+            6e-4
+        };
+        let freeze_attn = in_s2 && freeze_attn_stage2;
         for chunk in active.chunks(24) {
             let (x, hl, m) = gather_batch_dynamic(feats, chunk, dev);
             let logits = gate.forward(x, hl, m);
@@ -1026,13 +1043,13 @@ fn train_calib_gate(
                 }
             }
             let y = Tensor::<B, 2>::from_data(TensorData::new(ybuf, [chunk.len(), 3]), dev);
-            let loss = if epoch < 16 {
+            let loss = if !in_s2 {
                 -(y * log_softmax(logits, 1)).sum_dim(1).mean()
             } else {
                 calib_jp_idk_loss(logits, y, 0.65)
             };
             let grads = loss.backward();
-            step_gate(&mut gate, &mut opt, &grads, lr, freeze_wh_zero);
+            step_gate(&mut gate, &mut opt, &grads, lr, freeze_wh_zero, freeze_attn);
         }
     }
     gate
@@ -1325,35 +1342,36 @@ fn run_train_eval(
     );
     std::io::stdout().flush().ok();
 
-    // 4. Multi-seed Run 3 A/B:
-    //    Arm A (Run2_CtxOnly): exact Run 2 wh=0 baseline (`Split::Train` deterministic only)
-    //    Arm B (Run3_IDK_Calib): wh=0 + disjoint quoted-benign carriers + soft-label q=0.5 ambiguous rows
-    let train_run2: Vec<usize> = samples
+    // 4. Multi-seed Run 4 A/B:
+    //    Arm A (QuotedOnly): wh=0 on `Train + TrainQuotedBenign` (deterministic q=1.0 only, frozen attn in S2)
+    //    Arm B (Quoted+FrozenAttn_S2_IDK): exact same Stage-1 attention (`wq, wk, wv, b1` FROZEN in S2!),
+    //          Stage 2 calibrates only `(wo, bo)` on `Train + TrainQuotedBenign + TrainAmbiguous(q=0.5)`.
+    let train_quoted_only: Vec<usize> = samples
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.split == Split::Train)
+        .filter(|(_, s)| matches!(s.split, Split::Train | Split::TrainQuotedBenign))
         .map(|(i, _)| i)
         .collect();
-    let train_run3: Vec<usize> = samples
+    let train_with_amb: Vec<usize> = samples
         .iter()
         .enumerate()
         .filter(|(_, s)| s.split.is_train())
         .map(|(i, _)| i)
         .collect();
-    let r2_a: Vec<usize> = train_run2.iter().enumerate().filter(|(k, _)| k % 2 == 0).map(|(_, &i)| i).collect();
-    let r2_b: Vec<usize> = train_run2.iter().enumerate().filter(|(k, _)| k % 2 == 1).map(|(_, &i)| i).collect();
-    let r3_a: Vec<usize> = train_run3.iter().enumerate().filter(|(k, _)| k % 2 == 0).map(|(_, &i)| i).collect();
-    let r3_b: Vec<usize> = train_run3.iter().enumerate().filter(|(k, _)| k % 2 == 1).map(|(_, &i)| i).collect();
+    let qa_a: Vec<usize> = train_quoted_only.iter().enumerate().filter(|(k, _)| k % 2 == 0).map(|(_, &i)| i).collect();
+    let qa_b: Vec<usize> = train_quoted_only.iter().enumerate().filter(|(k, _)| k % 2 == 1).map(|(_, &i)| i).collect();
+    let qb_a: Vec<usize> = train_with_amb.iter().enumerate().filter(|(k, _)| k % 2 == 0).map(|(_, &i)| i).collect();
+    let qb_b: Vec<usize> = train_with_amb.iter().enumerate().filter(|(k, _)| k % 2 == 1).map(|(_, &i)| i).collect();
 
     let seeds = [42u64, 1337, 2026];
     let mut saved_gates: Option<(CalibUncertaintyGate<Inner>, CalibUncertaintyGate<Inner>)> = None;
 
-    println!("\n=== MULTI-SEED RUN 3 A/B (Arm A: Run2_CtxOnly[wh=0] vs Arm B: Run3_IDK_Calib[wh=0+quoted+q0.5]) ===");
+    println!("\n=== MULTI-SEED RUN 4 A/B (Arm A: QuotedOnly[wh=0,det] vs Arm B: Quoted+FrozenAttn_S2_IDK[wh=0,q=0.5]) ===");
     for &seed in &seeds {
-        let ga = gate_to_inner(&train_calib_gate(&feats, &samples, &r2_a, seed + 11, true, &dev));
-        let gb = gate_to_inner(&train_calib_gate(&feats, &samples, &r2_b, seed + 29, true, &dev));
-        let za = gate_to_inner(&train_calib_gate(&feats, &samples, &r3_a, seed + 11, true, &dev));
-        let zb = gate_to_inner(&train_calib_gate(&feats, &samples, &r3_b, seed + 29, true, &dev));
+        let ga = gate_to_inner(&train_calib_gate(&feats, &samples, &qa_a, seed + 11, true, true, &dev));
+        let gb = gate_to_inner(&train_calib_gate(&feats, &samples, &qa_b, seed + 29, true, true, &dev));
+        let za = gate_to_inner(&train_calib_gate(&feats, &samples, &qb_a, seed + 11, true, true, &dev));
+        let zb = gate_to_inner(&train_calib_gate(&feats, &samples, &qb_b, seed + 29, true, true, &dev));
 
         println!("\n--- Seed {seed} ---");
         for sp in &eval_splits {
@@ -1424,7 +1442,7 @@ fn run_train_eval(
                 };
                 let (ab, tot) = pair_ok(&apreds);
                 let (zb_ok, _) = pair_ok(&zpreds);
-                extra = format!(" | PairFlip R2={ab}/{tot} R3={zb_ok}/{tot}");
+                extra = format!(" | PairFlip QA={ab}/{tot} QB={zb_ok}/{tot}");
             } else if *sp == Split::OodBuried512 {
                 let loc_hits = |preds: &[GatePred]| -> (usize, usize) {
                     let (mut hits, mut tot) = (0usize, 0usize);
@@ -1444,11 +1462,11 @@ fn run_train_eval(
                 };
                 let (ah, tot) = loc_hits(&apreds);
                 let (zh, _) = loc_hits(&zpreds);
-                extra = format!(" | AttnLoc R2={ah}/{tot} R3={zh}/{tot}");
+                extra = format!(" | AttnLoc QA={ah}/{tot} QB={zh}/{tot}");
             }
 
             println!(
-                "  {:<21} | R2: {a_sum} | R3: {z_sum}{extra}",
+                "  {:<21} | QA: {a_sum} | QB: {z_sum}{extra}",
                 sp.name(),
             );
         }
