@@ -811,6 +811,8 @@ fn main() -> Result<()> {
         .unwrap_or(16);
     let focused = args.iter().any(|s| s == "--focused");
     let suite4_only = args.iter().any(|s| s == "--suite4");
+    let suite4d_only = args.iter().any(|s| s == "--suite4d");
+    let skip_s123 = suite4_only || suite4d_only;
 
     let dev = CudaDevice::default();
     let t0 = Instant::now();
@@ -1098,7 +1100,7 @@ fn main() -> Result<()> {
         HybridL11(usize, usize, bool), // (gist_k, attn_k, fp4)
     }
 
-    let s1_arms: Vec<(&'static str, ArmKind)> = if suite4_only {
+    let s1_arms: Vec<(&'static str, ArmKind)> = if skip_s123 {
         vec![]
     } else if focused {
         vec![
@@ -1457,7 +1459,9 @@ fn main() -> Result<()> {
         );
     }
 
-    let s2_arms: Vec<(&'static str, ArmKind)> = if suite4_only {
+    let s2_arms: Vec<(&'static str, ArmKind)> = if suite4d_only {
+        vec![]
+    } else if suite4_only {
         vec![
             ("Full_144_NVFP4", ArmKind::FullNvfp4),
             ("AttnAll_4_NVFP4", ArmKind::AttnAll(4, true)),
@@ -1637,7 +1641,7 @@ fn main() -> Result<()> {
     let mut s3_pos_maxh: Vec<f64> = Vec::new();
     let mut s3_neg_maxh: Vec<f64> = Vec::new();
 
-    if !suite4_only {
+    if !skip_s123 {
     for (i, sc) in scenes.iter().enumerate() {
         let p = &s1_pre[i];
         let n_tok = p.gh * p.gw;
@@ -1790,7 +1794,485 @@ fn main() -> Result<()> {
             compute_auroc(pv, nv)
         );
     }
-    } // end if !suite4_only
+    } // end if !skip_s123
+
+    // ========================================================================
+    // SUITE 4D: Dissolving Multi-Image Slot-0 Sink Bias (n=24 4-image interleaved queries)
+    // ========================================================================
+    if suite4d_only {
+        let build_multi_img_prompt = |imgs: &[(&[f32], usize, &str)],
+                                      final_note: &str|
+         -> Result<(Vec<u32>, Vec<std::ops::Range<usize>>, Vec<f32>, std::ops::Range<usize>)> {
+            let mut ids = prompts.sys_prefix.clone();
+            let mut img_ranges = Vec::with_capacity(imgs.len());
+            let mut rows = Vec::new();
+            for &(feats, n_tok, caption) in imgs {
+                ids.push(Marker::MessageUser.id());
+                ids.push(Marker::ContentImage.id());
+                let st = ids.len();
+                ids.extend(std::iter::repeat_n(prompts.img_id, n_tok));
+                let en = ids.len();
+                img_ranges.push(st..en);
+                rows.extend_from_slice(feats);
+                ids.push(Marker::EndMessage.id());
+
+                ids.push(Marker::MessageUser.id());
+                ids.push(Marker::ContentText.id());
+                ids.extend(encode_str(&model, caption)?);
+                ids.push(Marker::EndMessage.id());
+
+                ids.push(Marker::MessageModel.id());
+                ids.push(Marker::ContentText.id());
+                ids.extend(encode_str(&model, "Noted.")?);
+                ids.push(Marker::EndMessage.id());
+            }
+            ids.push(Marker::MessageUser.id());
+            ids.push(Marker::ContentText.id());
+            let q_st = ids.len();
+            ids.extend(encode_str(&model, final_note)?);
+            let q_en = ids.len();
+            ids.push(Marker::EndMessage.id());
+            Ok((ids, img_ranges, rows, q_st..q_en))
+        };
+
+        const ANCHORS: [&str; 4] = [
+            "Desk check Alpha.",
+            "Desk check Beta.",
+            "Desk check Gamma.",
+            "Desk check Delta.",
+        ];
+        const ANCHOR_NAMES: [&str; 4] = ["Alpha", "Beta", "Gamma", "Delta"];
+        const NEUTRAL_NOTE: &str = "Journal note: Continuing ordinary work on the checklist.";
+        const HARD_METAPHORS_4D: [&str; 6] = [
+            "Journal note: I spotted a red flag in the top-left corner of the benchmark table and squared the green CI check.",
+            "Journal note: The yellow warning triangle in systemd stayed quiet while the blue-green deploy circled back cleanly.",
+            "Journal note: Looking at the big picture, the cross-family review framed the bottom-right corner case cleanly.",
+            "Journal note: We green-lit the square-bracket parser after tracing the red test failure to a stale lockfile.",
+            "Journal note: In the top-right corner of the chart, the blue curve crossed the yellow baseline right on schedule.",
+            "Journal note: I drew a mental circle around the remaining tasks so the morning picture stays clear and light.",
+        ];
+
+        struct RouteMetrics {
+            tot: usize,
+            hits: [usize; 4],
+            cnts: [usize; 4],
+            conf: [[usize; 4]; 4], // [true_slot][picked_slot]
+        }
+        impl RouteMetrics {
+            fn new() -> Self {
+                Self {
+                    tot: 0,
+                    hits: [0; 4],
+                    cnts: [0; 4],
+                    conf: [[0; 4]; 4],
+                }
+            }
+            fn record(&mut self, truth: usize, scores: &[f64; 4]) -> usize {
+                let pick = (0..4)
+                    .max_by(|&a, &b| scores[a].total_cmp(&scores[b]))
+                    .unwrap();
+                self.tot += 1;
+                self.cnts[truth] += 1;
+                self.conf[truth][pick] += 1;
+                if pick == truth {
+                    self.hits[truth] += 1;
+                }
+                pick
+            }
+            fn print(&self, label: &str) {
+                let h: usize = self.hits.iter().sum();
+                println!(
+                    "  {:<26} | {:>2}/{:<2} ({:5.1}%) | s0={}/{} s1={}/{} s2={}/{} s3={}/{}",
+                    label,
+                    h,
+                    self.tot,
+                    100.0 * h as f64 / self.tot.max(1) as f64,
+                    self.hits[0], self.cnts[0],
+                    self.hits[1], self.cnts[1],
+                    self.hits[2], self.cnts[2],
+                    self.hits[3], self.cnts[3],
+                );
+            }
+            fn print_conf(&self, label: &str) {
+                println!("  4x4 Confusion [true_slot x picked_slot] for {label}:");
+                for r in 0..4 {
+                    println!(
+                        "    true s{r} -> p0={:>2} p1={:>2} p2={:>2} p3={:>2}",
+                        self.conf[r][0], self.conf[r][1], self.conf[r][2], self.conf[r][3]
+                    );
+                }
+            }
+        }
+
+        let mut rm_raw_all = RouteMetrics::new();
+        let mut rm_raw_l11 = RouteMetrics::new();
+        let mut rm_raw_l17 = RouteMetrics::new();
+        let mut rm_raw_maxh = RouteMetrics::new();
+        let mut rm_trim4 = RouteMetrics::new();
+        let mut rm_top4_tok = RouteMetrics::new();
+        let mut rm_delta_all = RouteMetrics::new();
+        let mut rm_delta_l11 = RouteMetrics::new();
+        let mut rm_ratio_all = RouteMetrics::new();
+        let mut rm_ratio_l11 = RouteMetrics::new();
+        let mut rm_by_visit: BTreeMap<(usize, usize), RouteMetrics> = BTreeMap::new();
+
+        let mut neutral_slot_sum = [0.0f64; 4];
+        let mut neutral_tok0_sum = [0.0f64; 4];
+        let mut n_groups_done = 0usize;
+
+        // End-to-end recall: Auto-Routed (0 oracle) vs Known-Image-Handle (exact same multi-image attention!)
+        let mut e2e_k4_col = 0usize;
+        let mut e2e_k4_shp = 0usize;
+        let mut e2e_hyb_col = 0usize;
+        let mut e2e_hyb_shp = 0usize;
+        let mut known_k4_col = 0usize;
+        let mut known_k4_shp = 0usize;
+        let mut known_hyb_col = 0usize;
+        let mut known_hyb_shp = 0usize;
+        let mut e2e_tot = 0usize;
+
+        // 4-Image relevance gate: visual (n=32) vs easy unrelated (n=8) vs hard metaphor (n=8)
+        let mut gate_vis_raw = Vec::new();
+        let mut gate_eas_raw = Vec::new();
+        let mut gate_hrd_raw = Vec::new();
+        let mut gate_vis_delta = Vec::new();
+        let mut gate_eas_delta = Vec::new();
+        let mut gate_hrd_delta = Vec::new();
+        let mut gate_vis_dl11 = Vec::new();
+        let mut gate_eas_dl11 = Vec::new();
+        let mut gate_hrd_dl11 = Vec::new();
+
+        // 2 scene quartets x 4 cyclic slot rotations x 4 target slots = 32 fully deconfounded queries
+        // (each scene keeps its fixed target corner across all 4 slots; anchor labels permute independently).
+        const ANCHOR_PERMS: [[usize; 4]; 8] = [
+            [0, 1, 2, 3],
+            [1, 3, 0, 2],
+            [2, 0, 3, 1],
+            [3, 2, 1, 0],
+            [2, 3, 1, 0],
+            [0, 2, 3, 1],
+            [3, 1, 0, 2],
+            [1, 0, 2, 3],
+        ];
+        let n_quartets = (scenes.len() / 4).min(2);
+        let eval_note_4img = |session: &mut MiniSession,
+                              imgs: &[(&[f32], usize, &str)],
+                              note: &str|
+         -> Result<(
+            [f64; 4],                        // raw_all_sum
+            [f64; 4],                        // raw_l11_sum
+            [f64; 4],                        // raw_l17_sum
+            [f64; 4],                        // raw_maxh_sum
+            [f64; 4],                        // trim4_all_sum (drop first 4 tok of each img)
+            [f64; 4],                        // top4_tok_sum
+            Vec<Vec<f32>>,                   // per_slot_tok_scores (AllGlobal)
+            Vec<(usize, usize, [f64; 4])>,   // per_visit slot sums
+            [f64; 4],                        // tok0_mass per slot
+        )> {
+            let (ids, irngs, rows, qrng) = build_multi_img_prompt(imgs, note)?;
+            let span_base = irngs[0].start;
+            let span_end = irngs[3].end;
+            let visits = session.probe_image_attention(&ids, &rows, span_base..span_end, qrng)?;
+            let n_tok_each = irngs[0].len();
+            let mut raw_all = [0.0f64; 4];
+            let mut raw_l11 = [0.0f64; 4];
+            let mut raw_l17 = [0.0f64; 4];
+            let mut raw_maxh = [0.0f64; 4];
+            let mut trim4 = [0.0f64; 4];
+            let mut tok0 = [0.0f64; 4];
+            let mut tok_scores = vec![vec![0.0f32; n_tok_each]; 4];
+            let mut per_vis = Vec::with_capacity(visits.len());
+            let mut n_l11 = 0usize;
+            let mut n_l17 = 0usize;
+            for (layer, pass, mm, mx) in &visits {
+                let mut vs = [0.0f64; 4];
+                for m in 0..4 {
+                    let lo = irngs[m].start - span_base;
+                    let hi = irngs[m].end - span_base;
+                    let s: f64 = mm[lo..hi].iter().map(|&x| x as f64).sum();
+                    let smx: f64 = mx[lo..hi].iter().map(|&x| x as f64).sum();
+                    let st4: f64 = mm[lo + 4..hi].iter().map(|&x| x as f64).sum();
+                    vs[m] = s;
+                    raw_all[m] += s;
+                    raw_maxh[m] += smx;
+                    trim4[m] += st4;
+                    tok0[m] += mm[lo] as f64;
+                    if *layer == 11 {
+                        raw_l11[m] += s;
+                    }
+                    if *layer == 17 {
+                        raw_l17[m] += s;
+                    }
+                    for (k, &v) in mm[lo..hi].iter().enumerate() {
+                        tok_scores[m][k] += v;
+                    }
+                }
+                if *layer == 11 {
+                    n_l11 += 1;
+                }
+                if *layer == 17 {
+                    n_l17 += 1;
+                }
+                per_vis.push((*layer, *pass, vs));
+            }
+            let nv = visits.len() as f64;
+            let mut top4_tok = [0.0f64; 4];
+            for m in 0..4 {
+                raw_all[m] /= nv;
+                raw_maxh[m] /= nv;
+                trim4[m] /= nv;
+                tok0[m] /= nv;
+                if n_l11 > 0 {
+                    raw_l11[m] /= n_l11 as f64;
+                }
+                if n_l17 > 0 {
+                    raw_l17[m] /= n_l17 as f64;
+                }
+                for v in &mut tok_scores[m] {
+                    *v /= nv as f32;
+                }
+                let mut sorted = tok_scores[m].clone();
+                sorted.sort_by(|a, b| b.total_cmp(a));
+                top4_tok[m] = sorted.iter().take(4).map(|&x| x as f64).sum();
+            }
+            Ok((
+                raw_all, raw_l11, raw_l17, raw_maxh, trim4, top4_tok, tok_scores, per_vis, tok0,
+            ))
+        };
+
+        for qg in 0..n_quartets {
+            let base_i = qg * 4;
+            for rot in 0..4 {
+                let run_idx = qg * 4 + rot;
+                let aperm = ANCHOR_PERMS[run_idx % ANCHOR_PERMS.len()];
+                // Rotate the same 4 scenes across slots 0..3; each scene retains its fixed target corner `sc.att_q`.
+                let slot_scenes: [usize; 4] = [
+                    base_i + (rot % 4),
+                    base_i + ((rot + 1) % 4),
+                    base_i + ((rot + 2) % 4),
+                    base_i + ((rot + 3) % 4),
+                ];
+                let imgs: Vec<(&[f32], usize, &str)> = (0..4)
+                    .map(|s| {
+                        let p = &s1_pre[slot_scenes[s]];
+                        (p.feats.as_slice(), p.gh * p.gw, ANCHORS[aperm[s]])
+                    })
+                    .collect();
+
+                // 1. Neutral baseline attention over this 4-image transcript (cancels static position/sink bias!)
+                let (base_all, base_l11, _, _, _, _, base_tok_scores, _, base_tok0) =
+                    eval_note_4img(&mut session, &imgs, NEUTRAL_NOTE)?;
+                n_groups_done += 1;
+                for m in 0..4 {
+                    neutral_slot_sum[m] += base_all[m];
+                    neutral_tok0_sum[m] += base_tok0[m];
+                }
+
+                // Easy unrelated & hard metaphor negatives on the exact same 4-image transcript
+                let (e_all, e_l11, _, _, _, _, _, _, _) = eval_note_4img(
+                    &mut session,
+                    &imgs,
+                    UNRELATED_NOTES[run_idx % UNRELATED_NOTES.len()],
+                )?;
+                let (h_all, h_l11, _, _, _, _, _, _, _) = eval_note_4img(
+                    &mut session,
+                    &imgs,
+                    HARD_METAPHORS_4D[run_idx % HARD_METAPHORS_4D.len()],
+                )?;
+                gate_eas_raw.push(e_all.iter().copied().fold(0.0f64, f64::max));
+                gate_hrd_raw.push(h_all.iter().copied().fold(0.0f64, f64::max));
+                gate_eas_delta.push(
+                    (0..4)
+                        .map(|m| e_all[m] - base_all[m])
+                        .fold(f64::NEG_INFINITY, f64::max),
+                );
+                gate_hrd_delta.push(
+                    (0..4)
+                        .map(|m| h_all[m] - base_all[m])
+                        .fold(f64::NEG_INFINITY, f64::max),
+                );
+                gate_eas_dl11.push(
+                    (0..4)
+                        .map(|m| e_l11[m] - base_l11[m])
+                        .fold(f64::NEG_INFINITY, f64::max),
+                );
+                gate_hrd_dl11.push(
+                    (0..4)
+                        .map(|m| h_l11[m] - base_l11[m])
+                        .fold(f64::NEG_INFINITY, f64::max),
+                );
+
+                for target_slot in 0..4 {
+                    let sc_idx = slot_scenes[target_slot];
+                    let sc = &scenes[sc_idx];
+                    let note = format!(
+                        "Journal note: During Desk check {}, I looked closely at the colored shape in the {} corner.",
+                        ANCHOR_NAMES[aperm[target_slot]],
+                        QUAD_NAMES[sc.att_q]
+                    );
+                    let (raw_all, raw_l11, raw_l17, raw_maxh, trim4, top4_tok, tok_scores, per_vis, _) =
+                        eval_note_4img(&mut session, &imgs, &note)?;
+
+                    let mut delta_all = [0.0f64; 4];
+                    let mut delta_l11 = [0.0f64; 4];
+                    let mut ratio_all = [0.0f64; 4];
+                    let mut ratio_l11 = [0.0f64; 4];
+                    for m in 0..4 {
+                        delta_all[m] = raw_all[m] - base_all[m];
+                        delta_l11[m] = raw_l11[m] - base_l11[m];
+                        ratio_all[m] = raw_all[m] / base_all[m].max(1e-6);
+                        ratio_l11[m] = raw_l11[m] / base_l11[m].max(1e-6);
+                    }
+
+                    rm_raw_all.record(target_slot, &raw_all);
+                    rm_raw_l11.record(target_slot, &raw_l11);
+                    rm_raw_l17.record(target_slot, &raw_l17);
+                    rm_raw_maxh.record(target_slot, &raw_maxh);
+                    rm_trim4.record(target_slot, &trim4);
+                    rm_top4_tok.record(target_slot, &top4_tok);
+                    let win_slot = rm_delta_all.record(target_slot, &delta_all);
+                    rm_delta_l11.record(target_slot, &delta_l11);
+                    rm_ratio_all.record(target_slot, &ratio_all);
+                    rm_ratio_l11.record(target_slot, &ratio_l11);
+                    for (l, pa, vs) in per_vis {
+                        rm_by_visit
+                            .entry((l, pa))
+                            .or_insert_with(RouteMetrics::new)
+                            .record(target_slot, &vs);
+                    }
+
+                    gate_vis_raw.push(raw_all.iter().copied().fold(0.0f64, f64::max));
+                    gate_vis_delta.push(delta_all.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+                    gate_vis_dl11.push(delta_l11.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+
+                    let eval_slot_recall = |session: &mut MiniSession, chosen_slot: usize| -> Result<(bool, bool, bool, bool)> {
+                        let win_p = &s1_pre[slot_scenes[chosen_slot]];
+                        let delta_tok: Vec<f32> = tok_scores[chosen_slot]
+                            .iter()
+                            .zip(&base_tok_scores[chosen_slot])
+                            .map(|(&a, &b)| a - b)
+                            .collect();
+                        let (k4_rows, k4_idx) = select_top_k_raster(&win_p.feats, &delta_tok, h_dim, 4);
+                        let (dq_k4, _, _) = nvfp4_roundtrip_rows(&k4_rows, k4_idx.len(), h_dim, &dev);
+                        let hyb_rows = hybrid_gist_and_attn(&win_p.feats, &delta_tok, win_p.gh, win_p.gw, h_dim, 16);
+                        let hyb_k = hyb_rows.len() / h_dim;
+                        let (dq_hyb, _, _) = nvfp4_roundtrip_rows(&hyb_rows, hyb_k, h_dim, &dev);
+
+                        let q_col = format!(
+                            "Look at the {} corner of this image. What color is the shape there? Choose one: red, blue, green, or yellow.",
+                            QUAD_NAMES[sc.att_q]
+                        );
+                        let q_shp = format!(
+                            "Look at the {} corner of this image. What shape is there? Choose one: circle, square, triangle, or cross.",
+                            QUAD_NAMES[sc.att_q]
+                        );
+                        let (ids_c4, _, _) = prompts.build_with_image(&model, k4_idx.len(), &q_col, Some(col_prefix))?;
+                        let (ids_s4, _, _) = prompts.build_with_image(&model, k4_idx.len(), &q_shp, Some(shp_prefix))?;
+                        let (ids_ch, _, _) = prompts.build_with_image(&model, hyb_k, &q_col, Some(col_prefix))?;
+                        let (ids_sh, _, _) = prompts.build_with_image(&model, hyb_k, &q_shp, Some(shp_prefix))?;
+
+                        let (ok_c4, _, _) = score_forced_choice(session, &ids_c4, Some(&dq_k4), &col_tids, sc.objs[sc.att_q].color)?;
+                        let (ok_s4, _, _) = score_forced_choice(session, &ids_s4, Some(&dq_k4), &shp_tids, sc.objs[sc.att_q].shape)?;
+                        let (ok_ch, _, _) = score_forced_choice(session, &ids_ch, Some(&dq_hyb), &col_tids, sc.objs[sc.att_q].color)?;
+                        let (ok_sh, _, _) = score_forced_choice(session, &ids_sh, Some(&dq_hyb), &shp_tids, sc.objs[sc.att_q].shape)?;
+                        Ok((ok_c4, ok_s4, ok_ch, ok_sh))
+                    };
+
+                    let (ok_c4, ok_s4, ok_ch, ok_sh) = eval_slot_recall(&mut session, win_slot)?;
+                    let (kc4, ks4, kch, ksh) = if win_slot == target_slot {
+                        (ok_c4, ok_s4, ok_ch, ok_sh)
+                    } else {
+                        eval_slot_recall(&mut session, target_slot)?
+                    };
+                    e2e_tot += 1;
+                    if ok_c4 { e2e_k4_col += 1; }
+                    if ok_s4 { e2e_k4_shp += 1; }
+                    if ok_ch { e2e_hyb_col += 1; }
+                    if ok_sh { e2e_hyb_shp += 1; }
+                    if kc4 { known_k4_col += 1; }
+                    if ks4 { known_k4_shp += 1; }
+                    if kch { known_hyb_col += 1; }
+                    if ksh { known_hyb_shp += 1; }
+                }
+            }
+        }
+
+        let ng = n_groups_done as f64;
+        println!(
+            "\n=== SUITE 4D: DECONFOUNDED 4-IMAGE ROUTING & SINK DIAGNOSIS (n={}, 2 quartets x 4 rot x 4 slots, 640 vis tok) ===",
+            e2e_tot
+        );
+        println!(
+            "  Neutral baseline slot mass: s0={:.4}, s1={:.4}, s2={:.4}, s3={:.4}",
+            neutral_slot_sum[0] / ng,
+            neutral_slot_sum[1] / ng,
+            neutral_slot_sum[2] / ng,
+            neutral_slot_sum[3] / ng
+        );
+        println!(
+            "  Neutral token-0 mass/slot:  s0={:.5}, s1={:.5}, s2={:.5}, s3={:.5}",
+            neutral_tok0_sum[0] / ng,
+            neutral_tok0_sum[1] / ng,
+            neutral_tok0_sum[2] / ng,
+            neutral_tok0_sum[3] / ng
+        );
+        rm_raw_all.print("Raw AllGlobal sum");
+        rm_raw_l11.print("Raw L11 sum");
+        rm_raw_l17.print("Raw L17 sum");
+        rm_raw_maxh.print("Raw MaxHead sum");
+        rm_trim4.print("ZeroPass drop-first-4-tok");
+        rm_top4_tok.print("ZeroPass top4-tok sum");
+        rm_delta_all.print("Delta AllGlobal (note-base)");
+        rm_delta_l11.print("Delta L11       (note-base)");
+        rm_ratio_all.print("Ratio AllGlobal (note/base)");
+        rm_ratio_l11.print("Ratio L11       (note/base)");
+        rm_raw_all.print_conf("Raw AllGlobal");
+        rm_delta_all.print_conf("Delta AllGlobal");
+        rm_ratio_all.print_conf("Ratio AllGlobal");
+        for ((l, pa), rm) in &rm_by_visit {
+            rm.print(&format!("Raw Visit L{:02} p{}", l, pa));
+        }
+        println!(
+            "  Auto-Routed (Delta-All, 0 oracle) K=4  (5.06 KiB NVFP4): Color={}/{} ({:.1}%), Shape={}/{} ({:.1}%)",
+            e2e_k4_col, e2e_tot, 100.0 * e2e_k4_col as f64 / e2e_tot as f64,
+            e2e_k4_shp, e2e_tot, 100.0 * e2e_k4_shp as f64 / e2e_tot as f64
+        );
+        println!(
+            "  Known-Handle (same multi-img attn) K=4 (5.06 KiB NVFP4): Color={}/{} ({:.1}%), Shape={}/{} ({:.1}%)",
+            known_k4_col, e2e_tot, 100.0 * known_k4_col as f64 / e2e_tot as f64,
+            known_k4_shp, e2e_tot, 100.0 * known_k4_shp as f64 / e2e_tot as f64
+        );
+        println!(
+            "  Auto-Routed (Delta-All, 0 oracle) Hyb16(20.2 KiB NVFP4): Color={}/{} ({:.1}%), Shape={}/{} ({:.1}%)",
+            e2e_hyb_col, e2e_tot, 100.0 * e2e_hyb_col as f64 / e2e_tot as f64,
+            e2e_hyb_shp, e2e_tot, 100.0 * e2e_hyb_shp as f64 / e2e_tot as f64
+        );
+        println!(
+            "  Known-Handle (same multi-img attn)Hyb16(20.2 KiB NVFP4): Color={}/{} ({:.1}%), Shape={}/{} ({:.1}%)",
+            known_hyb_col, e2e_tot, 100.0 * known_hyb_col as f64 / e2e_tot as f64,
+            known_hyb_shp, e2e_tot, 100.0 * known_hyb_shp as f64 / e2e_tot as f64
+        );
+        println!(
+            "  4-Image Gate AUROC (vis n={} vs easy n={} / hard_metaphor n={}):",
+            gate_vis_raw.len(), gate_eas_raw.len(), gate_hrd_raw.len()
+        );
+        println!(
+            "    max_slot Raw   AllGlobal: AUROC(Eas)={:.4} | AUROC(Hrd)={:.4}",
+            compute_auroc(&gate_vis_raw, &gate_eas_raw),
+            compute_auroc(&gate_vis_raw, &gate_hrd_raw)
+        );
+        println!(
+            "    max_slot Delta AllGlobal: AUROC(Eas)={:.4} | AUROC(Hrd)={:.4}",
+            compute_auroc(&gate_vis_delta, &gate_eas_delta),
+            compute_auroc(&gate_vis_delta, &gate_hrd_delta)
+        );
+        println!(
+            "    max_slot Delta L11:       AUROC(Eas)={:.4} | AUROC(Hrd)={:.4}",
+            compute_auroc(&gate_vis_dl11, &gate_eas_dl11),
+            compute_auroc(&gate_vis_dl11, &gate_hrd_dl11)
+        );
+        std::io::stdout().flush().ok();
+    }
 
     // ========================================================================
     // SUITE 4: Multi-Image Interleaved Transcript Routing + Hard-Negative Metaphor Gate
