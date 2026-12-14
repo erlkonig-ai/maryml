@@ -163,7 +163,12 @@ pub fn bounded_pool_grid(grid: (usize, usize), max_tokens: usize) -> Result<(usi
         }
         let area = th * tw;
         let aspect_err = ((th as f64 / tw as f64).ln() - target_log_aspect).abs();
-        if area > best_area || (area == best_area && aspect_err < best_aspect_err - 1e-12) {
+        let better_area = area > best_area;
+        let better_aspect = area == best_area && aspect_err < best_aspect_err - 1e-12;
+        let tie_more_2d = area == best_area
+            && (aspect_err - best_aspect_err).abs() <= 1e-12
+            && th.min(tw) > best.0.min(best.1);
+        if better_area || better_aspect || tie_more_2d {
             best = (th, tw);
             best_area = area;
             best_aspect_err = aspect_err;
@@ -579,6 +584,7 @@ mod tests {
         assert_eq!(bounded_pool_grid((1, 32), 16).unwrap(), (1, 16));
         assert_eq!(bounded_pool_grid((32, 1), 16).unwrap(), (16, 1));
         assert_eq!(bounded_pool_grid((2, 16), 16).unwrap(), (2, 8));
+        assert_eq!(bounded_pool_grid((16, 2), 16).unwrap(), (8, 2));
         assert_eq!(bounded_pool_grid((9, 16), 16).unwrap(), (4, 4));
         assert_eq!(bounded_pool_grid((10, 16), 16).unwrap(), (4, 4));
 
