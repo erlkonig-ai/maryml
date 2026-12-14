@@ -909,6 +909,185 @@ fn run_long_ab(model: Arc<MiniModel>, t0: Instant) -> Result<()> {
     Ok(())
 }
 
+fn collect_rust_prefix_tokens(model: &MiniModel, min_tokens: usize) -> Result<Vec<u32>> {
+    let roots = [
+        "/home/liora/liora/triblespace-rs/triblespace-core/src",
+        "/home/liora/liora/triblespace-rs/triblespace-net/src",
+    ];
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut stack: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
+    while let Some(dir) = stack.pop() {
+        if let Ok(rd) = fs::read_dir(&dir) {
+            let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            entries.sort();
+            for p in entries {
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|e| e == "rs") {
+                    paths.push(p);
+                }
+            }
+        }
+    }
+    paths.sort();
+    let mut ids: Vec<u32> = Vec::new();
+    for p in paths {
+        if let Ok(src) = fs::read_to_string(&p) {
+            let chunk = format!("\n// FILE: {}\n{src}\n", p.display());
+            let enc = model
+                .content_tokenizer()
+                .encode(chunk.as_str(), false)
+                .map_err(|e| anyhow::anyhow!("encode {}: {e}", p.display()))?;
+            ids.extend_from_slice(enc.get_ids());
+            if ids.len() >= min_tokens {
+                break;
+            }
+        }
+    }
+    ensure!(
+        ids.len() >= min_tokens,
+        "rust prefix corpus had {} tokens < {min_tokens}",
+        ids.len()
+    );
+    Ok(ids)
+}
+
+fn run_fixed_suffix_sweep(model: Arc<MiniModel>, t0: Instant) -> Result<()> {
+    println!("\n=== RUN 4: FIXED-SUFFIX x PREFIX-LENGTH SWEEP (2K / 16K / 65K / 131K, KvFormat::Nvfp4, ZERO sampling) ===");
+    let prefix_pool = collect_rust_prefix_tokens(&model, 132_000)?;
+    println!("Loaded {} disjoint Rust prefix tokens from triblespace-core/net.", prefix_pool.len());
+
+    // 3 strictly disjoint 512-token suffixes (never appear in prefix_pool!)
+    let suffix_specs = [
+        ("T1_FacMem_Rust", "/home/liora/liora/faculties/src/memory.rs"),
+        ("T2_FacGoals_Rust", "/home/liora/liora/faculties/src/goals.rs"),
+        ("T3_BookIntro_MD", "/home/liora/liora/triblespace-rs/book/src/introduction.md"),
+    ];
+    let mut suffixes: Vec<(&str, Vec<u32>)> = Vec::new();
+    for &(name, path) in &suffix_specs {
+        let src = fs::read_to_string(path).with_context(|| format!("read {path}"))?;
+        let text = format!("\n// TARGET_DOC: {name}\n{src}");
+        let ids = model
+            .content_tokenizer()
+            .encode(text.as_str(), false)
+            .map_err(|e| anyhow::anyhow!("encode {name}: {e}"))?
+            .get_ids()
+            .to_vec();
+        ensure!(ids.len() >= 512, "suffix {name} too short: {}", ids.len());
+        suffixes.push((name, ids[..512].to_vec()));
+    }
+
+    let arms = [
+        Policy {
+            name: "Nvfp4_Baseline (8/8 KV)",
+            kv_saved_pct: 0.0,
+            pairs: vec![],
+            fresh_window: None,
+        },
+        Policy {
+            name: "Full_P1<-P0 (L11+L17,-25%)",
+            kv_saved_pct: 25.0,
+            pairs: vec![(c(11, 1), c(11, 0)), (c(17, 1), c(17, 0))],
+            fresh_window: None,
+        },
+    ];
+
+    let mut session = MiniSession::with_global_kv_format(Arc::clone(&model), KvFormat::Nvfp4);
+
+    // Explicit warm-up for both arms
+    for arm in &arms {
+        let _ = eval_teacher_forced(&mut session, &prefix_pool[..1024], 64, arm)?;
+        let _ = session.append(&[prefix_pool[1023]], Rows::Last)?;
+        ensure!(session.position() == 1024, "warmup pos mismatch");
+        for s in 0..4 {
+            let _ = session.append(&[prefix_pool[1024 + s]], Rows::Last)?;
+        }
+    }
+    println!("Warm-up complete.\n");
+    std::io::stdout().flush().ok();
+
+    let prefix_lens = [2_048usize, 16_384, 65_536, 131_072];
+    for &plen in &prefix_lens {
+        println!("--- Prefix Length = {plen} tokens (+ 512 fixed suffix tokens = {} total) ---", plen + 512);
+        let mut base_sum = 0.0f64;
+        let mut share_sum = 0.0f64;
+        let mut agr_sum = 0.0f64;
+
+        for (si, (sname, sids)) in suffixes.iter().enumerate() {
+            let mut seq = Vec::with_capacity(plen + sids.len());
+            seq.extend_from_slice(&prefix_pool[..plen]);
+            seq.extend_from_slice(sids);
+            let n = seq.len();
+
+            let (nll_b, preds_b) = eval_teacher_forced(&mut session, &seq, 512, &arms[0])?;
+            let (nll_s, preds_s) = eval_teacher_forced(&mut session, &seq, 512, &arms[1])?;
+            let agr = 100.0
+                * preds_s
+                    .iter()
+                    .zip(&preds_b)
+                    .filter(|(a, b)| a == b)
+                    .count() as f64
+                / (preds_b.len() as f64);
+            base_sum += nll_b;
+            share_sum += nll_s;
+            agr_sum += agr;
+            println!(
+                "  {:<18} | Base {:6.4} | P1<-P0 {:6.4} | ΔNLL {:+7.4} | Agr {:5.1}%",
+                sname,
+                nll_b,
+                nll_s,
+                nll_s - nll_b,
+                agr
+            );
+
+            // On the final 131K length, suffix 0, run a clean contiguous warm ABBA 64-step decode check
+            // (appending seq[n-1] first and asserting session.position() == n per Astra cd8f9257!)
+            if plen == 131_072 && si == 0 {
+                println!("  [Contiguous Warm 131K ABBA Timing (assert position == {n})]");
+                for &(ai, tag) in &[(0usize, "A1"), (1, "B1"), (1, "B2"), (0, "A2")] {
+                    let arm = &arms[ai];
+                    session.reset();
+                    session.set_kv_share(arm.pairs.clone());
+                    let tp = Instant::now();
+                    let _ = append_chunked_last(&mut session, &seq)?;
+                    let pref_s = tp.elapsed().as_secs_f64();
+                    ensure!(session.position() == n, "expected pos {n}, got {}", session.position());
+                    let kv_mib = (session.global_kv_allocated_bytes() as f64) / (1024.0 * 1024.0);
+                    let td = Instant::now();
+                    for step in 0..64 {
+                        let tok = prefix_pool[plen + step];
+                        let _ = session.append(&[tok], Rows::Last)?;
+                    }
+                    let dec_ms = td.elapsed().as_secs_f64() * 1000.0 / 64.0;
+                    ensure!(session.position() == n + 64);
+                    println!(
+                        "    [{tag}] {:<28} | GlobalKV {:7.2} MiB | Prefill {:5.2}s ({:5.0} tok/s) | Contig 64-Dec {:5.2} ms/tok ({:5.1} tok/s)",
+                        arm.name,
+                        kv_mib,
+                        pref_s,
+                        (n as f64) / pref_s,
+                        dec_ms,
+                        1000.0 / dec_ms
+                    );
+                }
+            }
+            std::io::stdout().flush().ok();
+        }
+        let k = suffixes.len() as f64;
+        println!(
+            "  ==> MEAN (n=3 tails, 1536 tok @ plen={plen:6}): Base {:6.4} | P1<-P0 {:6.4} | ΔNLL {:+7.4} | Agr {:5.1}%\n",
+            base_sum / k,
+            share_sum / k,
+            (share_sum - base_sum) / k,
+            agr_sum / k
+        );
+        std::io::stdout().flush().ok();
+    }
+
+    println!("=== FIXED_SUFFIX_SWEEP_COMPLETE in {:.1}s ===", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut mini_pile = PathBuf::from("/home/liora/.local/share/triblespace/custody/self.pile");
     let mut mini_col_str =
@@ -916,6 +1095,7 @@ fn main() -> Result<()> {
     let mut mini_root_hex = "ED50262FB66F0FE619F791BCD176F6DB".to_string();
     let mut nvfp4_stress = false;
     let mut long_ab = false;
+    let mut fixed_suffix_sweep = false;
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -939,6 +1119,9 @@ fn main() -> Result<()> {
             "--long-ab" => {
                 long_ab = true;
             }
+            "--fixed-suffix-sweep" => {
+                fixed_suffix_sweep = true;
+            }
             other => bail!("unknown arg: {other}"),
         }
         i += 1;
@@ -956,6 +1139,9 @@ fn main() -> Result<()> {
     );
     std::io::stdout().flush().ok();
 
+    if fixed_suffix_sweep {
+        return run_fixed_suffix_sweep(model, t0);
+    }
     if long_ab {
         return run_long_ab(model, t0);
     }
