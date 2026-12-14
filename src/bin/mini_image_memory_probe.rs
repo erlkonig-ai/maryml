@@ -3097,7 +3097,7 @@ fn main() -> Result<()> {
                 _ => unreachable!(),
             };
             let k_out = raw.len() / h_dim;
-            let (q, bytes, _) = nvfp4_roundtrip(&dev, &raw, k_out, h_dim);
+            let (q, bytes, _) = nvfp4_roundtrip_rows(&raw, k_out, h_dim, &dev);
             let _ = n_full;
             (q, k_out, bytes)
         };
@@ -3241,14 +3241,14 @@ fn main() -> Result<()> {
                         &ids_c,
                         Some(&rows),
                         &col_tids,
-                        sc.quads[q_idx].0,
+                        sc.objs[q_idx].color,
                     )?;
                     let (ok_s, nll_s, _) = score_forced_choice(
                         &mut session,
                         &ids_s,
                         Some(&rows),
                         &shp_tids,
-                        sc.quads[q_idx].1,
+                        sc.objs[q_idx].shape,
                     )?;
                     n_q += 1;
                     if ok_c { col_ok += 1; }
@@ -3457,25 +3457,25 @@ fn main() -> Result<()> {
                     );
                     for (ai, scores_tok) in rankers.iter().enumerate() {
                         let (k4_r, k4_i) = select_top_k_raster(&p_tgt.feats, scores_tok, h_dim, 4);
-                        let (k4_q, _, _) = nvfp4_roundtrip(&dev, &k4_r, k4_i.len(), h_dim);
+                        let (k4_q, _, _) = nvfp4_roundtrip_rows(&k4_r, k4_i.len(), h_dim, &dev);
                         let id_c = prompts.build_with_image(&model, k4_i.len(), &q_col, Some(col_prefix))?.0;
                         let id_s = prompts.build_with_image(&model, k4_i.len(), &q_shp, Some(shp_prefix))?.0;
-                        if score_forced_choice(&mut session, &id_c, Some(&k4_q), &col_tids, sc.quads[sc.att_q].0)?.0 {
+                        if score_forced_choice(&mut session, &id_c, Some(&k4_q), &col_tids, sc.objs[sc.att_q].color)?.0 {
                             k4_c[ai] += 1;
                         }
-                        if score_forced_choice(&mut session, &id_s, Some(&k4_q), &shp_tids, sc.quads[sc.att_q].1)?.0 {
+                        if score_forced_choice(&mut session, &id_s, Some(&k4_q), &shp_tids, sc.objs[sc.att_q].shape)?.0 {
                             k4_s[ai] += 1;
                         }
 
                         let hyb_r = hybrid_gist_and_attn(&p_tgt.feats, scores_tok, p_tgt.gh, p_tgt.gw, h_dim, 16);
                         let hyb_k = hyb_r.len() / h_dim;
-                        let (hyb_q, _, _) = nvfp4_roundtrip(&dev, &hyb_r, hyb_k, h_dim);
+                        let (hyb_q, _, _) = nvfp4_roundtrip_rows(&hyb_r, hyb_k, h_dim, &dev);
                         let id_hc = prompts.build_with_image(&model, hyb_k, &q_col, Some(col_prefix))?.0;
                         let id_hs = prompts.build_with_image(&model, hyb_k, &q_shp, Some(shp_prefix))?.0;
-                        if score_forced_choice(&mut session, &id_hc, Some(&hyb_q), &col_tids, sc.quads[sc.att_q].0)?.0 {
+                        if score_forced_choice(&mut session, &id_hc, Some(&hyb_q), &col_tids, sc.objs[sc.att_q].color)?.0 {
                             h16_c[ai] += 1;
                         }
-                        if score_forced_choice(&mut session, &id_hs, Some(&hyb_q), &shp_tids, sc.quads[sc.att_q].1)?.0 {
+                        if score_forced_choice(&mut session, &id_hs, Some(&hyb_q), &shp_tids, sc.objs[sc.att_q].shape)?.0 {
                             h16_s[ai] += 1;
                         }
                     }
