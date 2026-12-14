@@ -1250,8 +1250,7 @@ fn main() -> Result<()> {
                 | ArmKind::HybridL11(16, 4, true)
         );
 
-        if !suite4_only {
-    for (i, sc) in scenes.iter().enumerate() {
+        for (i, sc) in scenes.iter().enumerate() {
             let (ref rows_opt, k_tok) = arm_rows[i];
             let eval_quad = |session: &mut MiniSession,
                              q_idx: usize,
