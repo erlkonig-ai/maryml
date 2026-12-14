@@ -363,8 +363,12 @@ mod gpu {
         let prim = t.into_primitive().tensor();
         let client = prim.client.clone();
         let (codes_h, scales_h) = quantize_nvfp4::<CudaRuntime>(&client, &prim.handle, tokens, hidden);
-        let codes = client.read_one(codes_h);
-        let scales = client.read_one(scales_h);
+        let codes = client
+            .read_one(codes_h)
+            .map_err(|e| anyhow!("read NVFP4 visual codes from GPU: {e:?}"))?;
+        let scales = client
+            .read_one(scales_h)
+            .map_err(|e| anyhow!("read NVFP4 visual scales from GPU: {e:?}"))?;
         let code_len = tokens * (hidden / 2);
         let scale_len = tokens * (hidden / 16);
         ensure!(
@@ -407,7 +411,9 @@ mod gpu {
             impression.tokens,
             impression.hidden,
         );
-        let raw = client.read_one(dq_h);
+        let raw = client
+            .read_one(dq_h)
+            .map_err(|e| anyhow!("read dequantized visual rows from GPU: {e:?}"))?;
         let expected_f32 = impression.tokens * impression.hidden;
         ensure!(
             raw.len() == expected_f32 * std::mem::size_of::<f32>(),
