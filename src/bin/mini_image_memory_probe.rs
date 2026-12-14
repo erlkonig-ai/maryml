@@ -809,6 +809,7 @@ fn main() -> Result<()> {
     let max_s2: usize = arg(&args, "--n-real")
         .and_then(|s| s.parse().ok())
         .unwrap_or(16);
+    let focused = args.iter().any(|s| s == "--focused");
 
     let dev = CudaDevice::default();
     let t0 = Instant::now();
@@ -957,6 +958,7 @@ fn main() -> Result<()> {
         gw: usize,
         feats: Vec<f32>, // [N, H]
         attn_all: Vec<f32>,
+        attn_l11: Vec<f32>,
         attn_p0: Vec<f32>,
         attn_maxh: Vec<f32>,
         sal_dev: Vec<f32>,
@@ -985,8 +987,10 @@ fn main() -> Result<()> {
         let visits = session.probe_image_attention(&ids, &feat.values, img_rng, q_rng)?;
 
         let mut mean_all = vec![0.0f32; n_tok];
+        let mut mean_l11 = vec![0.0f32; n_tok];
         let mut mean_p0 = vec![0.0f32; n_tok];
         let mut maxh_all = vec![0.0f32; n_tok];
+        let mut n_l11 = 0usize;
         let mut n_p0 = 0usize;
 
         let target_obj = sc.objs[sc.att_q];
@@ -1021,9 +1025,15 @@ fn main() -> Result<()> {
             for k in 0..n_tok {
                 mean_all[k] += mm[k];
                 maxh_all[k] += mx[k];
+                if *layer == 11 && (*pass == 0 || *pass == 1) {
+                    mean_l11[k] += mm[k];
+                }
                 if *pass == 0 && *layer <= 17 {
                     mean_p0[k] += mm[k];
                 }
+            }
+            if *layer == 11 && (*pass == 0 || *pass == 1) {
+                n_l11 += 1;
             }
             if *pass == 0 && *layer <= 17 {
                 n_p0 += 1;
@@ -1033,6 +1043,9 @@ fn main() -> Result<()> {
         for k in 0..n_tok {
             mean_all[k] /= n_vis;
             maxh_all[k] /= n_vis;
+            if n_l11 > 0 {
+                mean_l11[k] /= n_l11 as f32;
+            }
             if n_p0 > 0 {
                 mean_p0[k] /= n_p0 as f32;
             }
@@ -1043,6 +1056,7 @@ fn main() -> Result<()> {
             gw,
             feats: feat.values,
             attn_all: mean_all,
+            attn_l11: mean_l11,
             attn_p0: mean_p0,
             attn_maxh: maxh_all,
             sal_dev,
@@ -1076,50 +1090,68 @@ fn main() -> Result<()> {
         ToMe(usize, bool),
         SalientDev(usize, bool),
         AttnAll(usize, bool),
+        AttnL11(usize, bool),
         AttnP0(usize, bool),
         AttnMaxH(usize, bool),
         Hybrid(usize, bool),
+        HybridL11(usize, usize, bool), // (gist_k, attn_k, fp4)
     }
 
-    let s1_arms: Vec<(&'static str, ArmKind)> = vec![
-        ("Full_160_f32", ArmKind::Full),
-        ("Full_160_NVFP4", ArmKind::FullNvfp4),
-        ("Blind_0_placeholder", ArmKind::Blind),
-        ("SpatialPool_64_f32", ArmKind::SpatialPool(64, false)),
-        ("SpatialPool_32_f32", ArmKind::SpatialPool(32, false)),
-        ("SpatialPool_32_NVFP4", ArmKind::SpatialPool(32, true)),
-        ("SpatialPool_16_f32", ArmKind::SpatialPool(16, false)),
-        ("SpatialPool_16_NVFP4", ArmKind::SpatialPool(16, true)),
-        ("SpatialPool_8_f32", ArmKind::SpatialPool(8, false)),
-        ("SpatialPool_4_f32", ArmKind::SpatialPool(4, false)),
-        ("ToMe_64_f32", ArmKind::ToMe(64, false)),
-        ("ToMe_32_f32", ArmKind::ToMe(32, false)),
-        ("ToMe_32_NVFP4", ArmKind::ToMe(32, true)),
-        ("ToMe_16_f32", ArmKind::ToMe(16, false)),
-        ("ToMe_16_NVFP4", ArmKind::ToMe(16, true)),
-        ("ToMe_8_f32", ArmKind::ToMe(8, false)),
-        ("ToMe_4_f32", ArmKind::ToMe(4, false)),
-        ("SalientDev_32_f32", ArmKind::SalientDev(32, false)),
-        ("SalientDev_16_f32", ArmKind::SalientDev(16, false)),
-        ("SalientDev_8_f32", ArmKind::SalientDev(8, false)),
-        ("AttnPick_All_64_f32", ArmKind::AttnAll(64, false)),
-        ("AttnPick_All_32_f32", ArmKind::AttnAll(32, false)),
-        ("AttnPick_All_32_NVFP4", ArmKind::AttnAll(32, true)),
-        ("AttnPick_All_16_f32", ArmKind::AttnAll(16, false)),
-        ("AttnPick_All_16_NVFP4", ArmKind::AttnAll(16, true)),
-        ("AttnPick_All_8_f32", ArmKind::AttnAll(8, false)),
-        ("AttnPick_All_8_NVFP4", ArmKind::AttnAll(8, true)),
-        ("AttnPick_All_4_f32", ArmKind::AttnAll(4, false)),
-        ("AttnPick_P0_16_f32", ArmKind::AttnP0(16, false)),
-        ("AttnPick_P0_8_f32", ArmKind::AttnP0(8, false)),
-        ("AttnPick_MaxH_16_f32", ArmKind::AttnMaxH(16, false)),
-        ("Hybrid_32_f32", ArmKind::Hybrid(32, false)),
-        ("Hybrid_32_NVFP4", ArmKind::Hybrid(32, true)),
-        ("Hybrid_16_f32", ArmKind::Hybrid(16, false)),
-        ("Hybrid_16_NVFP4", ArmKind::Hybrid(16, true)),
-        ("Hybrid_8_f32", ArmKind::Hybrid(8, false)),
-        ("Hybrid_8_NVFP4", ArmKind::Hybrid(8, true)),
-    ];
+    let s1_arms: Vec<(&'static str, ArmKind)> = if focused {
+        vec![
+            ("Full_160_NVFP4", ArmKind::FullNvfp4),
+            ("Blind_0_placeholder", ArmKind::Blind),
+            ("SpatialPool_16_NVFP4", ArmKind::SpatialPool(16, true)),
+            ("SpatialPool_4_NVFP4", ArmKind::SpatialPool(4, true)),
+            ("AttnL11_16_NVFP4", ArmKind::AttnL11(16, true)),
+            ("AttnL11_8_NVFP4", ArmKind::AttnL11(8, true)),
+            ("AttnL11_4_NVFP4", ArmKind::AttnL11(4, true)),
+            ("AttnAll_4_NVFP4", ArmKind::AttnAll(4, true)),
+            ("HybridL11_4g4a_NVFP4", ArmKind::HybridL11(4, 4, true)),
+            ("HybridL11_4g12a_NVFP4", ArmKind::HybridL11(4, 12, true)),
+            ("HybridL11_16g4a_NVFP4", ArmKind::HybridL11(16, 4, true)),
+        ]
+    } else {
+        vec![
+            ("Full_160_f32", ArmKind::Full),
+            ("Full_160_NVFP4", ArmKind::FullNvfp4),
+            ("Blind_0_placeholder", ArmKind::Blind),
+            ("SpatialPool_64_f32", ArmKind::SpatialPool(64, false)),
+            ("SpatialPool_32_f32", ArmKind::SpatialPool(32, false)),
+            ("SpatialPool_32_NVFP4", ArmKind::SpatialPool(32, true)),
+            ("SpatialPool_16_f32", ArmKind::SpatialPool(16, false)),
+            ("SpatialPool_16_NVFP4", ArmKind::SpatialPool(16, true)),
+            ("SpatialPool_8_f32", ArmKind::SpatialPool(8, false)),
+            ("SpatialPool_4_f32", ArmKind::SpatialPool(4, false)),
+            ("ToMe_64_f32", ArmKind::ToMe(64, false)),
+            ("ToMe_32_f32", ArmKind::ToMe(32, false)),
+            ("ToMe_32_NVFP4", ArmKind::ToMe(32, true)),
+            ("ToMe_16_f32", ArmKind::ToMe(16, false)),
+            ("ToMe_16_NVFP4", ArmKind::ToMe(16, true)),
+            ("ToMe_8_f32", ArmKind::ToMe(8, false)),
+            ("ToMe_4_f32", ArmKind::ToMe(4, false)),
+            ("SalientDev_32_f32", ArmKind::SalientDev(32, false)),
+            ("SalientDev_16_f32", ArmKind::SalientDev(16, false)),
+            ("SalientDev_8_f32", ArmKind::SalientDev(8, false)),
+            ("AttnPick_All_64_f32", ArmKind::AttnAll(64, false)),
+            ("AttnPick_All_32_f32", ArmKind::AttnAll(32, false)),
+            ("AttnPick_All_32_NVFP4", ArmKind::AttnAll(32, true)),
+            ("AttnPick_All_16_f32", ArmKind::AttnAll(16, false)),
+            ("AttnPick_All_16_NVFP4", ArmKind::AttnAll(16, true)),
+            ("AttnPick_All_8_f32", ArmKind::AttnAll(8, false)),
+            ("AttnPick_All_8_NVFP4", ArmKind::AttnAll(8, true)),
+            ("AttnPick_All_4_f32", ArmKind::AttnAll(4, false)),
+            ("AttnPick_P0_16_f32", ArmKind::AttnP0(16, false)),
+            ("AttnPick_P0_8_f32", ArmKind::AttnP0(8, false)),
+            ("AttnPick_MaxH_16_f32", ArmKind::AttnMaxH(16, false)),
+            ("Hybrid_32_f32", ArmKind::Hybrid(32, false)),
+            ("Hybrid_32_NVFP4", ArmKind::Hybrid(32, true)),
+            ("Hybrid_16_f32", ArmKind::Hybrid(16, false)),
+            ("Hybrid_16_NVFP4", ArmKind::Hybrid(16, true)),
+            ("Hybrid_8_f32", ArmKind::Hybrid(8, false)),
+            ("Hybrid_8_NVFP4", ArmKind::Hybrid(8, true)),
+        ]
+    };
 
     let build_arm_rows = |kind: ArmKind, p: &S1Precomp| -> (Option<Vec<f32>>, usize, usize, Option<f32>) {
         let n_full = p.gh * p.gw;
@@ -1153,6 +1185,10 @@ fn main() -> Result<()> {
                 let (r, idx) = select_top_k_raster(&p.feats, &p.attn_all, h_dim, k);
                 quantize_if(r, idx.len(), fp4)
             }
+            ArmKind::AttnL11(k, fp4) => {
+                let (r, idx) = select_top_k_raster(&p.feats, &p.attn_l11, h_dim, k);
+                quantize_if(r, idx.len(), fp4)
+            }
             ArmKind::AttnP0(k, fp4) => {
                 let (r, idx) = select_top_k_raster(&p.feats, &p.attn_p0, h_dim, k);
                 quantize_if(r, idx.len(), fp4)
@@ -1163,6 +1199,14 @@ fn main() -> Result<()> {
             }
             ArmKind::Hybrid(k, fp4) => {
                 let r = hybrid_gist_and_attn(&p.feats, &p.attn_all, p.gh, p.gw, h_dim, k);
+                let k_out = r.len() / h_dim;
+                quantize_if(r, k_out, fp4)
+            }
+            ArmKind::HybridL11(kg, ka, fp4) => {
+                let (th, tw) = spatial_grid_for_k(kg, p.gh, p.gw);
+                let mut r = spatial_pool(&p.feats, p.gh, p.gw, h_dim, th, tw);
+                let (det, _) = select_top_k_raster(&p.feats, &p.attn_l11, h_dim, ka);
+                r.extend_from_slice(&det);
                 let k_out = r.len() / h_dim;
                 quantize_if(r, k_out, fp4)
             }
@@ -1194,11 +1238,13 @@ fn main() -> Result<()> {
         let do_swap = matches!(
             kind,
             ArmKind::Full
-                | ArmKind::SpatialPool(16, false)
+                | ArmKind::FullNvfp4
+                | ArmKind::SpatialPool(16, _)
                 | ArmKind::ToMe(16, false)
-                | ArmKind::AttnAll(16, false)
-                | ArmKind::AttnAll(16, true)
+                | ArmKind::AttnAll(16, _)
+                | ArmKind::AttnL11(4, true)
                 | ArmKind::Hybrid(16, true)
+                | ArmKind::HybridL11(16, 4, true)
         );
 
         for (i, sc) in scenes.iter().enumerate() {
@@ -1330,8 +1376,10 @@ fn main() -> Result<()> {
         let tok_x = (rp.u / rp.w as f32) * gw as f32;
         let tok_y = (rp.v / rp.h as f32) * gh as f32;
         let mut mean_all = vec![0.0f32; n_tok];
+        let mut mean_l11 = vec![0.0f32; n_tok];
         let mut mean_p0 = vec![0.0f32; n_tok];
         let mut maxh_all = vec![0.0f32; n_tok];
+        let mut n_l11 = 0usize;
         let mut n_p0 = 0usize;
 
         for (layer, pass, mm, mx) in &visits {
@@ -1354,9 +1402,15 @@ fn main() -> Result<()> {
             for k in 0..n_tok {
                 mean_all[k] += mm[k];
                 maxh_all[k] += mx[k];
+                if *layer == 11 && (*pass == 0 || *pass == 1) {
+                    mean_l11[k] += mm[k];
+                }
                 if *pass == 0 && *layer <= 17 {
                     mean_p0[k] += mm[k];
                 }
+            }
+            if *layer == 11 && (*pass == 0 || *pass == 1) {
+                n_l11 += 1;
             }
             if *pass == 0 && *layer <= 17 {
                 n_p0 += 1;
@@ -1366,6 +1420,9 @@ fn main() -> Result<()> {
         for k in 0..n_tok {
             mean_all[k] /= n_vis;
             maxh_all[k] /= n_vis;
+            if n_l11 > 0 {
+                mean_l11[k] /= n_l11 as f32;
+            }
             if n_p0 > 0 {
                 mean_p0[k] /= n_p0 as f32;
             }
@@ -1376,6 +1433,7 @@ fn main() -> Result<()> {
             gw,
             feats: feat.values,
             attn_all: mean_all,
+            attn_l11: mean_l11,
             attn_p0: mean_p0,
             attn_maxh: maxh_all,
             sal_dev,
@@ -1396,23 +1454,38 @@ fn main() -> Result<()> {
         );
     }
 
-    let s2_arms: Vec<(&'static str, ArmKind)> = vec![
-        ("Full_144_f32", ArmKind::Full),
-        ("Full_144_NVFP4", ArmKind::FullNvfp4),
-        ("Blind_0_placeholder", ArmKind::Blind),
-        ("SpatialPool_32_NVFP4", ArmKind::SpatialPool(32, true)),
-        ("SpatialPool_16_NVFP4", ArmKind::SpatialPool(16, true)),
-        ("ToMe_32_NVFP4", ArmKind::ToMe(32, true)),
-        ("ToMe_16_NVFP4", ArmKind::ToMe(16, true)),
-        ("SalientDev_16_f32", ArmKind::SalientDev(16, false)),
-        ("AttnPick_All_32_NVFP4", ArmKind::AttnAll(32, true)),
-        ("AttnPick_All_16_f32", ArmKind::AttnAll(16, false)),
-        ("AttnPick_All_16_NVFP4", ArmKind::AttnAll(16, true)),
-        ("AttnPick_All_8_NVFP4", ArmKind::AttnAll(8, true)),
-        ("Hybrid_32_NVFP4", ArmKind::Hybrid(32, true)),
-        ("Hybrid_16_NVFP4", ArmKind::Hybrid(16, true)),
-        ("Hybrid_8_NVFP4", ArmKind::Hybrid(8, true)),
-    ];
+    let s2_arms: Vec<(&'static str, ArmKind)> = if focused {
+        vec![
+            ("Full_144_NVFP4", ArmKind::FullNvfp4),
+            ("Blind_0_placeholder", ArmKind::Blind),
+            ("SpatialPool_16_NVFP4", ArmKind::SpatialPool(16, true)),
+            ("SpatialPool_4_NVFP4", ArmKind::SpatialPool(4, true)),
+            ("AttnL11_16_NVFP4", ArmKind::AttnL11(16, true)),
+            ("AttnL11_8_NVFP4", ArmKind::AttnL11(8, true)),
+            ("AttnL11_4_NVFP4", ArmKind::AttnL11(4, true)),
+            ("HybridL11_4g4a_NVFP4", ArmKind::HybridL11(4, 4, true)),
+            ("HybridL11_4g12a_NVFP4", ArmKind::HybridL11(4, 12, true)),
+            ("HybridL11_16g4a_NVFP4", ArmKind::HybridL11(16, 4, true)),
+        ]
+    } else {
+        vec![
+            ("Full_144_f32", ArmKind::Full),
+            ("Full_144_NVFP4", ArmKind::FullNvfp4),
+            ("Blind_0_placeholder", ArmKind::Blind),
+            ("SpatialPool_32_NVFP4", ArmKind::SpatialPool(32, true)),
+            ("SpatialPool_16_NVFP4", ArmKind::SpatialPool(16, true)),
+            ("ToMe_32_NVFP4", ArmKind::ToMe(32, true)),
+            ("ToMe_16_NVFP4", ArmKind::ToMe(16, true)),
+            ("SalientDev_16_f32", ArmKind::SalientDev(16, false)),
+            ("AttnPick_All_32_NVFP4", ArmKind::AttnAll(32, true)),
+            ("AttnPick_All_16_f32", ArmKind::AttnAll(16, false)),
+            ("AttnPick_All_16_NVFP4", ArmKind::AttnAll(16, true)),
+            ("AttnPick_All_8_NVFP4", ArmKind::AttnAll(8, true)),
+            ("Hybrid_32_NVFP4", ArmKind::Hybrid(32, true)),
+            ("Hybrid_16_NVFP4", ArmKind::Hybrid(16, true)),
+            ("Hybrid_8_NVFP4", ArmKind::Hybrid(8, true)),
+        ]
+    };
 
     println!(
         "\n{:<22} | {:>4} | {:>7} | {:>8} | {:>7} | {:>7} | {:>7} | {:>9}",
@@ -1570,24 +1643,35 @@ fn main() -> Result<()> {
         let run_rec = |text: &str| -> Result<(Vec<f32>, f64, f64, Vec<(usize, usize, f64)>)> {
             let (ids, img_rng, q_rng) = prompts.build_with_image(&model, n_tok, text, None)?;
             let visits = session.probe_image_attention(&ids, &p.feats, img_rng, q_rng)?;
-            let mut mean_all = vec![0.0f32; n_tok];
+            let mut mean_l11 = vec![0.0f32; n_tok];
+            let mut n_l11 = 0usize;
+            let mut all_sum = 0.0f64;
             let mut maxh_sum = 0.0f64;
             let mut per_v = Vec::with_capacity(visits.len());
             for (layer, pass, mm, mx) in &visits {
                 let s_mm: f64 = mm.iter().map(|&x| x as f64).sum();
                 let s_mx: f64 = mx.iter().map(|&x| x as f64).sum();
                 per_v.push((*layer, *pass, s_mm));
+                all_sum += s_mm;
                 maxh_sum += s_mx;
-                for k in 0..n_tok {
-                    mean_all[k] += mm[k];
+                if *layer == 11 && (*pass == 0 || *pass == 1) {
+                    for k in 0..n_tok {
+                        mean_l11[k] += mm[k];
+                    }
+                    n_l11 += 1;
                 }
             }
-            let nv = visits.len() as f32;
-            for v in &mut mean_all {
-                *v /= nv;
+            if n_l11 > 0 {
+                for v in &mut mean_l11 {
+                    *v /= n_l11 as f32;
+                }
             }
-            let mean_sum: f64 = mean_all.iter().map(|&x| x as f64).sum();
-            Ok((mean_all, mean_sum, maxh_sum / visits.len() as f64, per_v))
+            Ok((
+                mean_l11,
+                all_sum / visits.len() as f64,
+                maxh_sum / visits.len() as f64,
+                per_v,
+            ))
         };
 
         let (scores_a, sum_a, maxh_a, pv_a) = run_rec(&rec_a)?;
@@ -1610,8 +1694,9 @@ fn main() -> Result<()> {
             s3_neg_by_vis.entry((l, pa)).or_default().push(v);
         }
 
-        let (rows_a, idx_a) = select_top_k_raster(&p.feats, &scores_a, h_dim, 16);
-        let (rows_b, idx_b) = select_top_k_raster(&p.feats, &scores_b, h_dim, 16);
+        // Test K=4 L11 NVFP4 (5.06 KiB!) on Rec_A vs Rec_B from the exact same image!
+        let (rows_a, idx_a) = select_top_k_raster(&p.feats, &scores_a, h_dim, 4);
+        let (rows_b, idx_b) = select_top_k_raster(&p.feats, &scores_b, h_dim, 4);
         let set_a: std::collections::HashSet<usize> = idx_a.iter().copied().collect();
         let set_b: std::collections::HashSet<usize> = idx_b.iter().copied().collect();
         let inter = set_a.intersection(&set_b).count() as f64;
@@ -1649,18 +1734,18 @@ fn main() -> Result<()> {
     let mean_neg_all = s3_neg_all.iter().sum::<f64>() / s3_neg_all.len() as f64;
     let mean_pos_maxh = s3_pos_maxh.iter().sum::<f64>() / s3_pos_maxh.len() as f64;
     let mean_neg_maxh = s3_neg_maxh.iter().sum::<f64>() / s3_neg_maxh.len() as f64;
-    println!("\n=== SUITE 3: SAME-IMAGE TWO-RECOLLECTIONS & ZERO-TOKEN RELEVANCE GATE (322f0b9b, K=16 NVFP4 = 20.25 KiB) ===");
+    println!("\n=== SUITE 3: SAME-IMAGE TWO-RECOLLECTIONS & ZERO-TOKEN RELEVANCE GATE (322f0b9b, L11 K=4 NVFP4 = 5.06 KiB) ===");
     println!(
-        "  Same-image Top-16 Jaccard(Rec_A, Rec_B) = {:.3}",
+        "  Same-image Top-4 Jaccard(Rec_A, Rec_B) = {:.3}",
         s3_jacc_sum / n3
     );
     println!(
-        "  Rec_A tokens (20.25 KiB) -> ColorAcc on A = {:5.1}%, on B = {:5.1}%",
+        "  Rec_A tokens (5.06 KiB) -> ColorAcc on A = {:5.1}%, on B = {:5.1}%",
         100.0 * s3_sa_on_a as f64 / n3,
         100.0 * s3_sa_on_b as f64 / n3
     );
     println!(
-        "  Rec_B tokens (20.25 KiB) -> ColorAcc on A = {:5.1}%, on B = {:5.1}%",
+        "  Rec_B tokens (5.06 KiB) -> ColorAcc on A = {:5.1}%, on B = {:5.1}%",
         100.0 * s3_sb_on_a as f64 / n3,
         100.0 * s3_sb_on_b as f64 / n3
     );
