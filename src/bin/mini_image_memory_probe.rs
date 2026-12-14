@@ -813,7 +813,8 @@ fn main() -> Result<()> {
     let suite4_only = args.iter().any(|s| s == "--suite4");
     let suite4d_only = args.iter().any(|s| s == "--suite4d");
     let suite4e_only = args.iter().any(|s| s == "--suite4e");
-    let skip_s123 = suite4_only || suite4d_only || suite4e_only;
+    let suite4f_only = args.iter().any(|s| s == "--suite4f");
+    let skip_s123 = suite4_only || suite4d_only || suite4e_only || suite4f_only;
 
     let dev = CudaDevice::default();
     let t0 = Instant::now();
@@ -1460,7 +1461,7 @@ fn main() -> Result<()> {
         );
     }
 
-    let s2_arms: Vec<(&'static str, ArmKind)> = if suite4d_only || suite4e_only {
+    let s2_arms: Vec<(&'static str, ArmKind)> = if suite4d_only || suite4e_only || suite4f_only {
         vec![]
     } else if suite4_only {
         vec![
@@ -3047,6 +3048,463 @@ fn main() -> Result<()> {
                 compute_auroc(va, na),
                 compute_auroc(v_noa, n_noa),
                 compute_auroc(v_noa, na)
+            );
+        }
+        std::io::stdout().flush().ok();
+    }
+
+    // ========================================================================
+    // SUITE 4F: Wordless memory::image Compression (cue=None) + Astra L23 Control (822e6fea)
+    // ========================================================================
+    if suite4f_only {
+        const NEUTRAL_IMG_CUE: &str =
+            "Briefly describe the room, objects, and layout visible in this photograph.";
+
+        // Helper: compute AllVis attention on a single image under a fixed neutral wordless cue.
+        let wordless_allvis = |session: &mut MiniSession, feats: &[f32], n_tok: usize| -> Result<Vec<f32>> {
+            let (ids, img_rng, q_rng) = prompts.build_with_image(&model, n_tok, NEUTRAL_IMG_CUE, None)?;
+            let visits = session.probe_image_attention(&ids, feats, img_rng, q_rng)?;
+            let mut mean_all = vec![0.0f32; n_tok];
+            for (_, _, mm, _) in &visits {
+                for k in 0..n_tok {
+                    mean_all[k] += mm[k];
+                }
+            }
+            let nv = visits.len().max(1) as f32;
+            for v in &mut mean_all {
+                *v /= nv;
+            }
+            Ok(mean_all)
+        };
+
+        let build_wordless_arm = |arm_idx: usize,
+                                  feats: &[f32],
+                                  gh: usize,
+                                  gw: usize,
+                                  sal_dev: &[f32],
+                                  gen_attn: &[f32]|
+         -> (Vec<f32>, usize, usize) {
+            let n_full = gh * gw;
+            let raw = match arm_idx {
+                0 => feats.to_vec(),
+                1 => {
+                    let (th, tw) = spatial_grid_for_k(16, gh, gw);
+                    spatial_pool(feats, gh, gw, h_dim, th, tw)
+                }
+                2 => select_top_k_raster(feats, sal_dev, h_dim, 16).0,
+                3 => hybrid_gist_and_attn(feats, sal_dev, gh, gw, h_dim, 16),
+                4 => hybrid_gist_and_attn(feats, gen_attn, gh, gw, h_dim, 16),
+                _ => unreachable!(),
+            };
+            let k_out = raw.len() / h_dim;
+            let (q, bytes, _) = nvfp4_roundtrip(&dev, &raw, k_out, h_dim);
+            let _ = n_full;
+            (q, k_out, bytes)
+        };
+
+        const WL_ARMS: [&str; 5] = [
+            "Full_NVFP4",
+            "SpatialPool_16_NVFP4",
+            "SalientDev_16_NVFP4",
+            "HybridSalient_4g12s",
+            "HybridGeneric_4g12a",
+        ];
+
+        // 4F-1: Real unmodified KIND_GAZE desk photos (n=10), wordless (no object phrase given during compression!)
+        let mut s2_gen_attn: Vec<Vec<f32>> = Vec::with_capacity(s2_pre.len());
+        for p in &s2_pre {
+            s2_gen_attn.push(wordless_allvis(&mut session, &p.feats, p.gh * p.gw)?);
+        }
+        println!(
+            "\n=== SUITE 4F-1: WORDLESS REAL REACHY DESK PHOTOS (n={}, cue=None, 16 tok = 20.2 KiB) ===",
+            real_photos.len()
+        );
+        println!(
+            "  {:<22} | {:>4} | {:>7} | {:>8} | {:>7} | {:>7} | {:>7} | {:>9}",
+            "Wordless Arm", "Tok", "KiB", "vs_JPEG", "LR_Acc", "Qd_Acc", "CapNLL", "SwapMarg"
+        );
+        println!("  {}", "-".repeat(90));
+        for ai in 0..5 {
+            let mut acc = S2Accum::default();
+            let mut arm_rows: Vec<(Vec<f32>, usize)> = Vec::with_capacity(real_photos.len());
+            for (i, p) in s2_pre.iter().enumerate() {
+                let (r, kt, bytes) =
+                    build_wordless_arm(ai, &p.feats, p.gh, p.gw, &p.sal_dev, &s2_gen_attn[i]);
+                acc.bytes_sum += bytes;
+                arm_rows.push((r, kt));
+            }
+            for (i, rp) in real_photos.iter().enumerate() {
+                let (ref rows, k_tok) = arm_rows[i];
+                let truth_lr = if rp.u < (rp.w as f32 * 0.5) { 0 } else { 1 };
+                let truth_ud = if rp.v < (rp.h as f32 * 0.5) { 0 } else { 1 };
+                let q_lr = format!(
+                    "In this room photo, is the {} on the left side or the right side? Answer with one word: left or right.",
+                    rp.phrase
+                );
+                let q_ud = format!(
+                    "In this room photo, is the {} in the top half or the bottom half? Answer with one word: top or bottom.",
+                    rp.phrase
+                );
+                let q_cap = "Briefly describe the main object visible in this room photo.";
+                let cap_prefix = "The photo shows the";
+                let cap_target = format!(
+                    " {} on the {} {}.",
+                    rp.phrase,
+                    if truth_lr == 0 { "left" } else { "right" },
+                    if truth_ud == 0 { "upper side" } else { "lower side" }
+                );
+                let cap_p_ids = encode_str(&model, cap_prefix)?;
+                let cap_j_ids = encode_str(&model, &format!("{cap_prefix}{cap_target}"))?;
+                let cap_t_ids = &cap_j_ids[cap_p_ids.len()..];
+
+                let ids_lr = prompts.build_with_image(&model, k_tok, &q_lr, Some(lr_prefix))?.0;
+                let ids_ud = prompts.build_with_image(&model, k_tok, &q_ud, Some(ud_prefix))?.0;
+                let ids_cap = prompts.build_with_image(&model, k_tok, q_cap, Some(cap_prefix))?.0;
+                let (ok_lr, _, _) =
+                    score_forced_choice(&mut session, &ids_lr, Some(rows), &lr_tids, truth_lr)?;
+                let (ok_ud, _, _) =
+                    score_forced_choice(&mut session, &ids_ud, Some(rows), &ud_tids, truth_ud)?;
+                let nll_true = score_span_nll(&mut session, &ids_cap, cap_t_ids, Some(rows))?;
+
+                let sw_idx = (1..real_photos.len())
+                    .map(|off| (i + off) % real_photos.len())
+                    .find(|&j| real_photos[j].obj_key != rp.obj_key)
+                    .unwrap_or((i + 1) % real_photos.len());
+                let (ref sw_rows, sw_k) = arm_rows[sw_idx];
+                let ids_cap_sw = prompts.build_with_image(&model, sw_k, q_cap, Some(cap_prefix))?.0;
+                let nll_swap = score_span_nll(&mut session, &ids_cap_sw, cap_t_ids, Some(sw_rows))?;
+
+                acc.n += 1;
+                if ok_lr { acc.lr_ok += 1; }
+                if ok_lr && ok_ud { acc.quad_ok += 1; }
+                acc.cap_nll_true += nll_true as f64;
+                acc.cap_nll_swap += nll_swap as f64;
+            }
+            let k_disp = arm_rows[0].1;
+            let kib = (acc.bytes_sum as f64 / acc.n as f64) / 1024.0;
+            let cap_true = acc.cap_nll_true / acc.n as f64;
+            let cap_swap = acc.cap_nll_swap / acc.n as f64;
+            println!(
+                "  {:<22} | {:>4} | {:>7.1} | {:>7.2}x | {:>6.1}% | {:>6.1}% | {:>7.3} | {:>+9.3}",
+                WL_ARMS[ai],
+                k_disp,
+                kib,
+                kib / mean_jpeg_kib,
+                100.0 * acc.lr_ok as f64 / acc.n as f64,
+                100.0 * acc.quad_ok as f64 / acc.n as f64,
+                cap_true,
+                cap_swap - cap_true
+            );
+        }
+
+        // 4F-2: Wordless controlled 4-quadrant scenes (n=24, 48 uniformly queried quadrants = att_q + unatt_q)
+        let mut s1_gen_attn: Vec<Vec<f32>> = Vec::with_capacity(s1_pre.len());
+        for p in &s1_pre {
+            s1_gen_attn.push(wordless_allvis(&mut session, &p.feats, p.gh * p.gw)?);
+        }
+        println!(
+            "\n=== SUITE 4F-2: WORDLESS CONTROLLED SCENES (n={} scenes, {} queried quadrants, chance=25%) ===",
+            scenes.len(),
+            scenes.len() * 2
+        );
+        println!(
+            "  {:<22} | {:>4} | {:>7} | {:>8} | {:>8} | {:>8}",
+            "Wordless Arm", "Tok", "KiB", "AllCol", "AllShp", "MeanNLL"
+        );
+        println!("  {}", "-".repeat(70));
+        for ai in 0..5 {
+            let mut col_ok = 0usize;
+            let mut shp_ok = 0usize;
+            let mut nll_sum = 0.0f64;
+            let mut n_q = 0usize;
+            let mut bytes_sum = 0usize;
+            let mut k_disp = 0usize;
+            for (i, sc) in scenes.iter().enumerate() {
+                let p = &s1_pre[i];
+                let (rows, k_tok, bytes) =
+                    build_wordless_arm(ai, &p.feats, p.gh, p.gw, &p.sal_dev, &s1_gen_attn[i]);
+                k_disp = k_tok;
+                bytes_sum += bytes;
+                for &q_idx in &[sc.att_q, sc.unatt_q] {
+                    let q_col = format!(
+                        "Look at the {} corner of this image. What color is the shape there? Choose one: red, blue, green, or yellow.",
+                        QUAD_NAMES[q_idx]
+                    );
+                    let q_shp = format!(
+                        "Look at the {} corner of this image. What shape is there? Choose one: circle, square, triangle, or cross.",
+                        QUAD_NAMES[q_idx]
+                    );
+                    let ids_c = prompts.build_with_image(&model, k_tok, &q_col, Some(col_prefix))?.0;
+                    let ids_s = prompts.build_with_image(&model, k_tok, &q_shp, Some(shp_prefix))?.0;
+                    let (ok_c, nll_c, _) = score_forced_choice(
+                        &mut session,
+                        &ids_c,
+                        Some(&rows),
+                        &col_tids,
+                        sc.quads[q_idx].0,
+                    )?;
+                    let (ok_s, nll_s, _) = score_forced_choice(
+                        &mut session,
+                        &ids_s,
+                        Some(&rows),
+                        &shp_tids,
+                        sc.quads[q_idx].1,
+                    )?;
+                    n_q += 1;
+                    if ok_c { col_ok += 1; }
+                    if ok_s { shp_ok += 1; }
+                    nll_sum += 0.5 * (nll_c + nll_s) as f64;
+                }
+            }
+            let kib = (bytes_sum as f64 / scenes.len() as f64) / 1024.0;
+            println!(
+                "  {:<22} | {:>4} | {:>7.1} | {:>7.1}% | {:>7.1}% | {:>8.3}",
+                WL_ARMS[ai],
+                k_disp,
+                kib,
+                100.0 * col_ok as f64 / n_q as f64,
+                100.0 * shp_ok as f64 / n_q as f64,
+                nll_sum / n_q as f64
+            );
+        }
+
+        // 4F-3: Astra 822e6fea exact L23 isolation control on strictly held-out scenes 16..23 (n=32)
+        // Compares: AllVis (8 visits) vs ExclEarlyP0_KeepL23 (L11/L17 p1+p2 + L23 = 5 visits)
+        //           vs ExclP0_NoL23 (L11/L17 p1+p2 = 4 visits) vs L23_Only (1 visit).
+        let build_multi_img_f = |imgs: &[(&[f32], usize, &str)],
+                                 final_note: &str|
+         -> Result<(Vec<u32>, Vec<std::ops::Range<usize>>, Vec<f32>, std::ops::Range<usize>)> {
+            let mut ids = prompts.sys_prefix.clone();
+            let mut img_ranges = Vec::with_capacity(imgs.len());
+            let mut rows = Vec::new();
+            for &(feats, n_tok, caption) in imgs {
+                ids.push(Marker::MessageUser.id());
+                ids.push(Marker::ContentImage.id());
+                let st = ids.len();
+                ids.extend(std::iter::repeat_n(prompts.img_id, n_tok));
+                let en = ids.len();
+                img_ranges.push(st..en);
+                rows.extend_from_slice(feats);
+                ids.push(Marker::EndMessage.id());
+
+                ids.push(Marker::MessageUser.id());
+                ids.push(Marker::ContentText.id());
+                ids.extend(encode_str(&model, caption)?);
+                ids.push(Marker::EndMessage.id());
+
+                ids.push(Marker::MessageModel.id());
+                ids.push(Marker::ContentText.id());
+                ids.extend(encode_str(&model, "Noted.")?);
+                ids.push(Marker::EndMessage.id());
+            }
+            ids.push(Marker::MessageUser.id());
+            ids.push(Marker::ContentText.id());
+            let q_st = ids.len();
+            ids.extend(encode_str(&model, final_note)?);
+            let q_en = ids.len();
+            ids.push(Marker::EndMessage.id());
+            Ok((ids, img_ranges, rows, q_st..q_en))
+        };
+
+        const ANCHORS_F: [&str; 4] = [
+            "Desk check Alpha.",
+            "Desk check Beta.",
+            "Desk check Gamma.",
+            "Desk check Delta.",
+        ];
+        const ANCHOR_NAMES_F: [&str; 4] = ["Alpha", "Beta", "Gamma", "Delta"];
+        const ANCHOR_PERMS_F: [[usize; 4]; 8] = [
+            [0, 1, 2, 3],
+            [1, 3, 0, 2],
+            [2, 0, 3, 1],
+            [3, 2, 1, 0],
+            [2, 3, 1, 0],
+            [0, 2, 3, 1],
+            [3, 1, 0, 2],
+            [1, 0, 2, 3],
+        ];
+        const NEUTRAL_F: &str = "Journal note: Continuing ordinary work on the checklist.";
+
+        struct L23Attn {
+            all_tok: Vec<Vec<f32>>,
+            keep_l23_tok: Vec<Vec<f32>>, // {L11/L17 p1+p2, L23} = 5 visits
+            no_l23_tok: Vec<Vec<f32>>,   // {L11/L17 p1+p2} = 4 visits
+            l23_only_tok: Vec<Vec<f32>>, // {L23} = 1 visit
+            keep_l23_sum: [f64; 4],
+        }
+
+        let run_l23_attn = |session: &mut MiniSession,
+                            imgs: &[(&[f32], usize, &str)],
+                            note: &str|
+         -> Result<L23Attn> {
+            let (ids, irngs, rows, qrng) = build_multi_img_f(imgs, note)?;
+            let span_base = irngs[0].start;
+            let span_end = irngs[3].end;
+            let visits = session.probe_image_attention(&ids, &rows, span_base..span_end, qrng)?;
+            let n_tok = irngs[0].len();
+            let mut all_tok = vec![vec![0.0f32; n_tok]; 4];
+            let mut keep_l23_tok = vec![vec![0.0f32; n_tok]; 4];
+            let mut no_l23_tok = vec![vec![0.0f32; n_tok]; 4];
+            let mut l23_only_tok = vec![vec![0.0f32; n_tok]; 4];
+            let mut keep_l23_sum = [0.0f64; 4];
+            let mut n_keep = 0usize;
+            let mut n_no = 0usize;
+            let mut n_l23 = 0usize;
+            for (layer, pass, mm, _) in &visits {
+                let is_early_p0 = *pass == 0 && *layer <= 17;
+                let is_l23 = *layer == 23;
+                let is_no = (*layer == 11 || *layer == 17) && (*pass == 1 || *pass == 2);
+                let is_keep = !is_early_p0;
+                if is_keep { n_keep += 1; }
+                if is_no { n_no += 1; }
+                if is_l23 { n_l23 += 1; }
+                for m in 0..4 {
+                    let lo = irngs[m].start - span_base;
+                    let hi = irngs[m].end - span_base;
+                    let s: f64 = mm[lo..hi].iter().map(|&x| x as f64).sum();
+                    if is_keep { keep_l23_sum[m] += s; }
+                    for (k, &v) in mm[lo..hi].iter().enumerate() {
+                        all_tok[m][k] += v;
+                        if is_keep { keep_l23_tok[m][k] += v; }
+                        if is_no { no_l23_tok[m][k] += v; }
+                        if is_l23 { l23_only_tok[m][k] += v; }
+                    }
+                }
+            }
+            let nv = visits.len().max(1) as f32;
+            for m in 0..4 {
+                if n_keep > 0 { keep_l23_sum[m] /= n_keep as f64; }
+                for k in 0..n_tok {
+                    all_tok[m][k] /= nv;
+                    if n_keep > 0 { keep_l23_tok[m][k] /= n_keep as f32; }
+                    if n_no > 0 { no_l23_tok[m][k] /= n_no as f32; }
+                    if n_l23 > 0 { l23_only_tok[m][k] /= n_l23 as f32; }
+                }
+            }
+            Ok(L23Attn { all_tok, keep_l23_tok, no_l23_tok, l23_only_tok, keep_l23_sum })
+        };
+
+        const L23_ARMS: [&str; 7] = [
+            "AllVis_Raw (8v)",
+            "AllVis_Delta (8v)",
+            "ExclEarlyP0_KeepL23_Raw (5v)",
+            "ExclEarlyP0_KeepL23_Del (5v)",
+            "ExclP0_NoL23_Raw (4v)",
+            "ExclP0_NoL23_Delta (4v)",
+            "L23_Only_Raw (1v)",
+        ];
+        let mut tot_f = 0usize;
+        let mut keep_l23_route_hits = 0usize;
+        let mut k4_c = [0usize; 7];
+        let mut k4_s = [0usize; 7];
+        let mut h16_c = [0usize; 7];
+        let mut h16_s = [0usize; 7];
+
+        for g in 0..2 {
+            let base_q = [16 + 4 * g, 16 + 4 * g + 1, 16 + 4 * g + 2, 16 + 4 * g + 3];
+            for rot in 0..4 {
+                let run_idx = g * 4 + rot;
+                let aperm = ANCHOR_PERMS_F[run_idx];
+                let slot_scenes: [usize; 4] = [
+                    base_q[(0 + rot) % 4],
+                    base_q[(1 + rot) % 4],
+                    base_q[(2 + rot) % 4],
+                    base_q[(3 + rot) % 4],
+                ];
+                let imgs: Vec<(&[f32], usize, &str)> = (0..4)
+                    .map(|m| {
+                        let p = &s1_pre[slot_scenes[m]];
+                        (p.feats.as_slice(), p.gh * p.gw, ANCHORS_F[aperm[m]])
+                    })
+                    .collect();
+                let base_a = run_l23_attn(&mut session, &imgs, NEUTRAL_F)?;
+                for target_slot in 0..4 {
+                    let sc = &scenes[slot_scenes[target_slot]];
+                    let note_va = format!(
+                        "Journal note: During Desk check {}, I looked closely at the colored shape in the {} corner.",
+                        ANCHOR_NAMES_F[aperm[target_slot]], QUAD_NAMES[sc.att_q]
+                    );
+                    let ma = run_l23_attn(&mut session, &imgs, &note_va)?;
+                    let pick_keep = (0..4)
+                        .max_by(|&a, &b| ma.keep_l23_sum[a].total_cmp(&ma.keep_l23_sum[b]))
+                        .unwrap();
+                    if pick_keep == target_slot {
+                        keep_l23_route_hits += 1;
+                    }
+                    let p_tgt = &s1_pre[slot_scenes[target_slot]];
+                    let sub = |a: &[f32], b: &[f32]| -> Vec<f32> {
+                        a.iter().zip(b).map(|(&x, &y)| x - y).collect()
+                    };
+                    let d_all = sub(&ma.all_tok[target_slot], &base_a.all_tok[target_slot]);
+                    let d_keep = sub(&ma.keep_l23_tok[target_slot], &base_a.keep_l23_tok[target_slot]);
+                    let d_no = sub(&ma.no_l23_tok[target_slot], &base_a.no_l23_tok[target_slot]);
+                    let rankers: [&[f32]; 7] = [
+                        &ma.all_tok[target_slot],
+                        &d_all,
+                        &ma.keep_l23_tok[target_slot],
+                        &d_keep,
+                        &ma.no_l23_tok[target_slot],
+                        &d_no,
+                        &ma.l23_only_tok[target_slot],
+                    ];
+                    let q_col = format!(
+                        "Look at the {} corner of this image. What color is the shape there? Choose one: red, blue, green, or yellow.",
+                        QUAD_NAMES[sc.att_q]
+                    );
+                    let q_shp = format!(
+                        "Look at the {} corner of this image. What shape is there? Choose one: circle, square, triangle, or cross.",
+                        QUAD_NAMES[sc.att_q]
+                    );
+                    for (ai, scores_tok) in rankers.iter().enumerate() {
+                        let (k4_r, k4_i) = select_top_k_raster(&p_tgt.feats, scores_tok, h_dim, 4);
+                        let (k4_q, _, _) = nvfp4_roundtrip(&dev, &k4_r, k4_i.len(), h_dim);
+                        let id_c = prompts.build_with_image(&model, k4_i.len(), &q_col, Some(col_prefix))?.0;
+                        let id_s = prompts.build_with_image(&model, k4_i.len(), &q_shp, Some(shp_prefix))?.0;
+                        if score_forced_choice(&mut session, &id_c, Some(&k4_q), &col_tids, sc.quads[sc.att_q].0)?.0 {
+                            k4_c[ai] += 1;
+                        }
+                        if score_forced_choice(&mut session, &id_s, Some(&k4_q), &shp_tids, sc.quads[sc.att_q].1)?.0 {
+                            k4_s[ai] += 1;
+                        }
+
+                        let hyb_r = hybrid_gist_and_attn(&p_tgt.feats, scores_tok, p_tgt.gh, p_tgt.gw, h_dim, 16);
+                        let hyb_k = hyb_r.len() / h_dim;
+                        let (hyb_q, _, _) = nvfp4_roundtrip(&dev, &hyb_r, hyb_k, h_dim);
+                        let id_hc = prompts.build_with_image(&model, hyb_k, &q_col, Some(col_prefix))?.0;
+                        let id_hs = prompts.build_with_image(&model, hyb_k, &q_shp, Some(shp_prefix))?.0;
+                        if score_forced_choice(&mut session, &id_hc, Some(&hyb_q), &col_tids, sc.quads[sc.att_q].0)?.0 {
+                            h16_c[ai] += 1;
+                        }
+                        if score_forced_choice(&mut session, &id_hs, Some(&hyb_q), &shp_tids, sc.quads[sc.att_q].1)?.0 {
+                            h16_s[ai] += 1;
+                        }
+                    }
+                    tot_f += 1;
+                }
+            }
+        }
+        let nf = tot_f as f64;
+        println!(
+            "\n=== SUITE 4F-3: ASTRA L23 ISOLATION CONTROL (held-out scenes 16..23, n={}, anchor-named) ===",
+            tot_f
+        );
+        println!(
+            "  Routing Raw ExclEarlyP0_KeepL23 (5v) = {}/{} ({:.1}%)",
+            keep_l23_route_hits, tot_f, 100.0 * keep_l23_route_hits as f64 / nf
+        );
+        println!(
+            "  {:<28} | {:>13} | {:>13} | {:>13} | {:>13}",
+            "Token Ranker (Fixed Handle)", "K4 Col(5.1K)", "K4 Shp(5.1K)", "Hyb16 Col", "Hyb16 Shp"
+        );
+        println!("  {}", "-".repeat(90));
+        for ai in 0..7 {
+            println!(
+                "  {:<28} | {:>2}/{:<2} ({:5.1}%) | {:>2}/{:<2} ({:5.1}%) | {:>2}/{:<2} ({:5.1}%) | {:>2}/{:<2} ({:5.1}%)",
+                L23_ARMS[ai],
+                k4_c[ai], tot_f, 100.0 * k4_c[ai] as f64 / nf,
+                k4_s[ai], tot_f, 100.0 * k4_s[ai] as f64 / nf,
+                h16_c[ai], tot_f, 100.0 * h16_c[ai] as f64 / nf,
+                h16_s[ai], tot_f, 100.0 * h16_s[ai] as f64 / nf
             );
         }
         std::io::stdout().flush().ok();
