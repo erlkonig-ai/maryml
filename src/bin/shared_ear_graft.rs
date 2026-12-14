@@ -56,7 +56,31 @@ use mary::{
     },
     nn::weight_loader::WeightLoader,
 };
-use triblespace::prelude::Id;
+use triblespace::core::metadata;
+use triblespace::core::repo::BlobStoreGet;
+use triblespace::macros::id_hex;
+use triblespace::prelude::blobencodings::{RawBytes, UTF8String};
+use triblespace::prelude::inlineencodings::{GenId, Handle, NsTAIInterval};
+use triblespace::prelude::*;
+
+/// Minimal read-only projection of `faculties/src/schemas/{discord,archive}.rs`
+/// attribute IDs for reading private `discord::utterance_audio` observations
+/// directly from an in-memory read-only `PileSnapshot` (zero files extracted).
+mod discord_ro {
+    use super::*;
+
+    pub const KIND_MESSAGE: Id = id_hex!("1A0841C92BBDA0A26EA9A8252D6ECD9B");
+
+    attributes! {
+        "B8EA57CD650A678ACA5D1479BF195C4C" unsafe as pub channel: GenId;
+        "7C943A11E09C922989CAFE22B92E9A51" unsafe as pub channel_id: Handle<UTF8String>;
+        "2A74F35C6720A0C60BF43D30DF272F85" unsafe as pub user_id: Handle<UTF8String>;
+        "4B9C024EDD627A4E8786E01B196FDF16" as pub message: GenId;
+        "C86AF50A0542619BE20A22EFFBE15033" as pub utterance_audio: Handle<RawBytes>;
+        "838CC157FFDD37C6AC7CC5A472E43ADB" unsafe as pub author: GenId;
+        "ACF09FF3D62B73983A222313FF0C52D2" unsafe as pub content: Handle<UTF8String>;
+    }
+}
 
 type AD = Autodiff<Inner>;
 const MINI_HIDDEN: usize = 2304;
@@ -90,6 +114,17 @@ struct Args {
     /// into frozen Mini Pass-0 + zero-shot cross-pitch (-5 st / +4 st) speaker stress test.
     #[arg(long)]
     stage3: bool,
+    /// Run Stage 4 real-human speech validation (4A prosody + deconfounding, 4B 10x open-vocab
+    /// alignment + bidirectional Breeze <-> Human retrieval & 48-visit NLL) reading private
+    /// `discord::utterance_audio` strictly read-only in memory from `--pile`.
+    #[arg(long)]
+    stage4_human: bool,
+    /// Discord user snowflake passed at runtime for `--stage4-human` (never hardcoded).
+    #[arg(long)]
+    discord_user_id: Option<String>,
+    /// Discord voice channel snowflake passed at runtime for `--stage4-human` (never hardcoded).
+    #[arg(long)]
+    discord_channel_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -402,6 +437,236 @@ fn extract_voxtral_single_pass(ears: &Ears, meta: ClipMeta) -> Result<ClipFeatur
     let (samples, sr) = read_pcm16_mono(&meta.wav_path);
     ensure!(sr == 16_000, "expected 16 kHz wav, got {sr}");
     extract_voxtral_from_samples(ears, &samples, meta)
+}
+
+/// Fast single-pass `Voxtral FastEncoder` (`L32Pre`, 1280-dim pooled at 12.5 Hz)
+/// directly from an in-memory 16 kHz mono PCM slice (skips `FastDecoder`, ~80 ms/clip).
+fn extract_voxtral_l32_only(ears: &Ears, samples: &[f32]) -> (Vec<f32>, usize, f32) {
+    let stt = ears.transcriber();
+    let n_delay = delay_tokens(480);
+    let padded = pad_audio(samples, n_delay);
+    let t_enc = Instant::now();
+    let mel = stt.mel(&padded, true);
+    let n_tokens = mel.dims()[2] / MEL_PER_TOK;
+    let stem = stt.stem(mel);
+    let mut enc_caches = stt.new_enc_caches();
+    let (h_l32, _) = stt.encoder.forward_tapped(stem, &mut enc_caches, &[]);
+    let enc_ms = t_enc.elapsed().as_secs_f32() * 1000.0;
+    let speech_toks = ((samples.len() + SAMPLES_PER_TOK - 1) / SAMPLES_PER_TOK)
+        .max(2)
+        .min(n_tokens.saturating_sub(N_LEFT_PAD_TOKENS));
+    let h32_all: Vec<f32> = h_l32.into_data().convert::<f32>().to_vec().unwrap();
+    let l32_mean = pool4_slice(&h32_all, N_LEFT_PAD_TOKENS, speech_toks, ENC_HIDDEN);
+    (l32_mean, speech_toks, enc_ms)
+}
+
+/// Parse a 16 kHz mono PCM16 WAV strictly in memory (zero files written to disk).
+fn parse_pcm16_mono_bytes(b: &[u8]) -> Result<(Vec<f32>, u32)> {
+    ensure!(b.len() >= 44 && &b[0..4] == b"RIFF" && &b[8..12] == b"WAVE", "not RIFF/WAVE");
+    let (mut sr, mut channels, mut bits) = (0u32, 0u16, 0u16);
+    let mut samples = Vec::new();
+    let mut i = 12usize;
+    while i + 8 <= b.len() {
+        let id = &b[i..i + 4];
+        let size = u32::from_le_bytes([b[i + 4], b[i + 5], b[i + 6], b[i + 7]]) as usize;
+        let end = (i + 8).saturating_add(size).min(b.len());
+        let body = &b[i + 8..end];
+        if id == b"fmt " && body.len() >= 16 {
+            channels = u16::from_le_bytes([body[2], body[3]]);
+            sr = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            bits = u16::from_le_bytes([body[14], body[15]]);
+        } else if id == b"data" {
+            ensure!(bits == 16 && channels == 1, "expected 16-bit mono PCM, got bits={bits} ch={channels}");
+            samples = body
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                .collect();
+        }
+        i = i.saturating_add(8).saturating_add(size).saturating_add(size & 1);
+    }
+    ensure!(!samples.is_empty(), "empty WAV data");
+    Ok((samples, sr))
+}
+
+struct HumanUtterance {
+    created_ns: i128,
+    utc_day: i64,
+    transcript_raw: String,
+    transcript_nopunct: String,
+    /// `Some(1)` for `?`, `Some(0)` for `.`, `None` otherwise.
+    qs_label: Option<usize>,
+    /// True when the first word is NOT an English/German WH or auxiliary question starter.
+    is_non_wh: bool,
+    dsp: [f32; 8],
+    l32_mean: Vec<f32>,
+    n_tok: usize,
+    dur_s: f32,
+    enc_ms: f32,
+}
+
+fn is_non_wh_utterance(nopunct: &str) -> bool {
+    const WH_STARTERS: &[&str] = &[
+        "what", "whats", "what's", "why", "how", "where", "when", "who", "whose", "whom", "which",
+        "do", "does", "did", "don't", "doesn't", "didn't", "can", "can't", "could", "couldn't",
+        "would", "wouldn't", "should", "shouldn't", "is", "isn't", "are", "aren't", "am", "was",
+        "wasn't", "were", "weren't", "have", "haven't", "has", "hasn't", "will", "won't", "shall",
+        "may", "might", "wer", "was", "wie", "wo", "wann", "warum", "welche", "welcher", "welches",
+        "kann", "kannst", "können", "ist", "sind", "hast", "haben", "bist", "würdest", "soll", "darf",
+    ];
+    let first = nopunct.split_whitespace().next().unwrap_or("");
+    !WH_STARTERS.contains(&first)
+}
+
+/// Read private `discord::utterance_audio` clips strictly read-only in memory from
+/// an existing `PileSnapshot` (zero WAVs written to disk, zero private transcripts logged).
+fn load_discord_voice_clips_from_store(
+    store: &triblespace::core::repo::pile::PileSnapshot,
+    ears: &Ears,
+    wanted_user_id: &str,
+    wanted_channel_id: &str,
+) -> Result<Vec<HumanUtterance>> {
+    let cols = mary::model_collection::collections_named_in(store, "discord")?;
+    ensure!(cols.len() == 1, "expected 1 'discord' collection, found {}", cols.len());
+    let snap = snapshot_model_collection_for(store, cols[0])?;
+    let (facts, _support, s) = snap.into_parts();
+
+    // Resolve matching channel & user entity IDs.
+    let mut matching_channels = HashSet::<Id>::new();
+    for (chan, cid_h) in find!(
+        (chan: Id, cid_h: Inline<Handle<UTF8String>>),
+        pattern!(&facts, [{ ?chan @ discord_ro::channel_id: ?cid_h }])
+    ) {
+        if let Ok(cid) = s.get::<anybytes::View<str>, _>(cid_h) {
+            if &*cid == wanted_channel_id {
+                matching_channels.insert(chan);
+            }
+        }
+    }
+    let mut matching_users = HashSet::<Id>::new();
+    for (usr, uid_h) in find!(
+        (usr: Id, uid_h: Inline<Handle<UTF8String>>),
+        pattern!(&facts, [{ ?usr @ discord_ro::user_id: ?uid_h }])
+    ) {
+        if let Ok(uid) = s.get::<anybytes::View<str>, _>(uid_h) {
+            if &*uid == wanted_user_id {
+                matching_users.insert(usr);
+            }
+        }
+    }
+
+    // Collect deduplicated utterances (earliest observation per utterance anchor).
+    let mut by_utterance: HashMap<Id, (i128, String, Inline<Handle<RawBytes>>)> = HashMap::new();
+    let mut total_audio_obs = 0usize;
+    for (utt, chan, author, content_h, created_at, audio_h) in find!(
+        (
+            utt: Id,
+            chan: Id,
+            author: Id,
+            content_h: Inline<Handle<UTF8String>>,
+            created_at: Inline<NsTAIInterval>,
+            audio_h: Inline<Handle<RawBytes>>
+        ),
+        pattern!(&facts, [{
+            _?obs @
+            metadata::tag: discord_ro::KIND_MESSAGE,
+            discord_ro::message: ?utt,
+            discord_ro::channel: ?chan,
+            discord_ro::author: ?author,
+            discord_ro::content: ?content_h,
+            metadata::created_at: ?created_at,
+            discord_ro::utterance_audio: ?audio_h,
+        }])
+    ) {
+        if !matching_channels.contains(&chan) || !matching_users.contains(&author) {
+            continue;
+        }
+        total_audio_obs += 1;
+        let Ok((lower_ns, _)): Result<(i128, i128), _> = created_at.try_from_inline() else {
+            continue;
+        };
+        let Ok(text) = s.get::<anybytes::View<str>, _>(content_h) else {
+            continue;
+        };
+        let entry = by_utterance.entry(utt);
+        entry
+            .and_modify(|cur| {
+                if lower_ns < cur.0 {
+                    *cur = (lower_ns, text.trim().to_owned(), audio_h);
+                }
+            })
+            .or_insert_with(|| (lower_ns, text.trim().to_owned(), audio_h));
+    }
+
+    let mut rows: Vec<(Id, i128, String, Inline<Handle<RawBytes>>)> = by_utterance
+        .into_iter()
+        .map(|(id, (ns, txt, ah))| (id, ns, txt, ah))
+        .collect();
+    rows.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut out = Vec::new();
+    let mut skipped_blob = 0usize;
+    let mut skipped_wav = 0usize;
+    let mut skipped_dur = 0usize;
+    let mut skipped_short_txt = 0usize;
+
+    for (_utt, created_ns, raw_txt, audio_h) in rows {
+        let nopunct = strip_punct(&raw_txt);
+        if nopunct.split_whitespace().count() < 3 {
+            skipped_short_txt += 1;
+            continue;
+        }
+        let Ok(bytes) = s.get::<anybytes::Bytes, RawBytes>(audio_h) else {
+            skipped_blob += 1;
+            continue;
+        };
+        let Ok((samples, sr)) = parse_pcm16_mono_bytes(&bytes) else {
+            skipped_wav += 1;
+            continue;
+        };
+        if sr != 16_000 {
+            skipped_wav += 1;
+            continue;
+        }
+        let dur_s = samples.len() as f32 / 16_000.0;
+        if !(0.5..=20.0).contains(&dur_s) {
+            skipped_dur += 1;
+            continue;
+        }
+        let dsp = analyze_dsp_16k_vec(&samples);
+        let (l32_mean, n_tok, enc_ms) = extract_voxtral_l32_only(ears, &samples);
+        let qs_label = if raw_txt.ends_with('?') {
+            Some(1)
+        } else if raw_txt.ends_with('.') {
+            Some(0)
+        } else {
+            None
+        };
+        let utc_day = ((created_ns - 37_000_000_000i128).div_euclid(86_400_000_000_000i128)) as i64;
+        let is_non_wh = is_non_wh_utterance(&nopunct);
+        out.push(HumanUtterance {
+            created_ns,
+            utc_day,
+            transcript_raw: raw_txt,
+            transcript_nopunct: nopunct,
+            qs_label,
+            is_non_wh,
+            dsp,
+            l32_mean,
+            n_tok,
+            dur_s,
+            enc_ms,
+        });
+    }
+    println!(
+        "[PRIVATE DISCORD VOICE LOADER] matched_audio_obs={} | valid(>=3w, 0.5-20s)={} | skipped(short_txt={}, missing_blob={}, bad_wav={}, dur={})",
+        total_audio_obs,
+        out.len(),
+        skipped_short_txt,
+        skipped_blob,
+        skipped_wav,
+        skipped_dur
+    );
+    Ok(out)
 }
 
 /// Duration-preserving WSOLA pitch shift on 16 kHz mono audio (`semitones`, e.g. -5.0 or +4.0).
@@ -885,6 +1150,127 @@ fn train_binary_probe_gpu(
     (BinaryMetrics { acc, auroc, pair_flip: pf }, probs, w_vec, b_val, mean, std)
 }
 
+fn compute_balanced_acc(labels: &[usize], scores: &[f32], thresh: f32) -> f32 {
+    let (mut tp, mut p, mut tn, mut n) = (0usize, 0usize, 0usize, 0usize);
+    for (&y, &s) in labels.iter().zip(scores) {
+        if y == 1 {
+            p += 1;
+            if s >= thresh { tp += 1; }
+        } else {
+            n += 1;
+            if s < thresh { tn += 1; }
+        }
+    }
+    if p == 0 || n == 0 {
+        return 0.5;
+    }
+    0.5 * ((tp as f32 / p as f32) + (tn as f32 / n as f32))
+}
+
+/// Evaluate a trained linear probe on arbitrary test features, returning `(auroc, bal_acc, logits)`.
+/// When `unsupervised_znorm` is true, standardizes `x_te` using its own unlabeled mean/std
+/// (zero test labels used — models unsupervised per-speaker z-normalization).
+fn eval_probe_logits_host(
+    x_te: &[Vec<f32>],
+    y_te: &[usize],
+    w: &[f32],
+    b: f32,
+    tr_mean: &[f32],
+    tr_std: &[f32],
+    unsupervised_znorm: bool,
+) -> (f32, f32, Vec<f32>) {
+    let d = w.len();
+    let (mn, st): (Vec<f32>, Vec<f32>) = if unsupervised_znorm {
+        let (_, _, m, s) = standardize_train_test(x_te, &x_te[..1]);
+        (m, s)
+    } else {
+        (tr_mean.to_vec(), tr_std.to_vec())
+    };
+    let mut logits = Vec::with_capacity(x_te.len());
+    for row in x_te {
+        let mut z = b;
+        for j in 0..d {
+            z += ((row[j] - mn[j]) / st[j]) * w[j];
+        }
+        logits.push(z);
+    }
+    let auroc = compute_auroc(y_te, &logits);
+    let bal = compute_balanced_acc(y_te, &logits, 0.0);
+    (auroc, bal, logits)
+}
+
+/// Class-balanced binary logistic probe on GPU (`Autodiff<Inner>`) for imbalanced real-world data.
+fn train_binary_probe_balanced_gpu(
+    x_tr: &[Vec<f32>],
+    y_tr: &[usize],
+    x_te: &[Vec<f32>],
+    y_te: &[usize],
+    seed: u64,
+    steps: usize,
+    lr: f32,
+    wd: f32,
+    dev: &CudaDevice,
+) -> (f32, f32, Vec<f32>, Vec<f32>, f32, Vec<f32>, Vec<f32>) {
+    let d = x_tr[0].len();
+    let n_tr = x_tr.len();
+    let (tr_flat, _, mean, std) = standardize_train_test(x_tr, &x_tr[..1]);
+    let n_pos = y_tr.iter().filter(|&&y| y == 1).count().max(1) as f32;
+    let n_neg = y_tr.iter().filter(|&&y| y == 0).count().max(1) as f32;
+    let w_pos = (n_tr as f32) / (2.0 * n_pos);
+    let w_neg = (n_tr as f32) / (2.0 * n_neg);
+    let sample_w: Vec<f32> = y_tr.iter().map(|&y| if y == 1 { w_pos } else { w_neg }).collect();
+
+    let xtr = Tensor::<AD, 2>::from_data(TensorData::new(tr_flat, [n_tr, d]), dev);
+    let ytr = Tensor::<AD, 1>::from_data(
+        TensorData::new(y_tr.iter().map(|&y| y as f32).collect::<Vec<_>>(), [n_tr]),
+        dev,
+    );
+    let sw = Tensor::<AD, 1>::from_data(TensorData::new(sample_w, [n_tr]), dev);
+
+    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let scale = (1.0 / (d as f32)).sqrt() * 0.05;
+    let mut w_init = Vec::with_capacity(d);
+    for _ in 0..d {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let u = ((state >> 33) as f32) / (u32::MAX as f32) - 0.5;
+        w_init.push(u * 2.0 * scale);
+    }
+    let mut w = Tensor::<AD, 2>::from_data(TensorData::new(w_init, [d, 1]), dev).require_grad();
+    let mut b = Tensor::<AD, 1>::zeros([1], dev).require_grad();
+    let mut m_w = Tensor::<Inner, 2>::zeros([d, 1], dev);
+    let mut v_w = Tensor::<Inner, 2>::zeros([d, 1], dev);
+    let mut m_b = Tensor::<Inner, 1>::zeros([1], dev);
+    let mut v_b = Tensor::<Inner, 1>::zeros([1], dev);
+
+    for step in 1..=steps {
+        let logits = xtr.clone().matmul(w.clone()).squeeze::<1>() + b.clone();
+        let abs_z = logits.clone().abs();
+        let relu_z = logits.clone().clamp_min(0.0);
+        let bce = ((relu_z - logits * ytr.clone() + (abs_z.neg().exp() + 1.0).log()) * sw.clone()).mean();
+        let grads = bce.backward();
+        let gw = w.grad(&grads).unwrap();
+        let gb = b.grad(&grads).unwrap();
+        let lr_t = lr * 0.5 * (1.0 + (std::f32::consts::PI * (step as f32) / (steps as f32)).cos());
+        let bc1 = 1.0 - 0.9f32.powi(step as i32);
+        let bc2 = 1.0 - 0.999f32.powi(step as i32);
+
+        m_w = m_w.mul_scalar(0.9) + gw.clone().mul_scalar(0.1);
+        v_w = v_w.mul_scalar(0.999) + (gw.clone() * gw).mul_scalar(0.001);
+        let upd_w = m_w.clone().div_scalar(bc1) / (v_w.clone().div_scalar(bc2).sqrt().add_scalar(1e-8));
+        w = Tensor::<AD, 2>::from_inner(w.inner().mul_scalar(1.0 - lr_t * wd) - upd_w.mul_scalar(lr_t)).require_grad();
+
+        m_b = m_b.mul_scalar(0.9) + gb.clone().mul_scalar(0.1);
+        v_b = v_b.mul_scalar(0.999) + (gb.clone() * gb).mul_scalar(0.001);
+        let upd_b = m_b.clone().div_scalar(bc1) / (v_b.clone().div_scalar(bc2).sqrt().add_scalar(1e-8));
+        b = Tensor::<AD, 1>::from_inner(b.inner() - upd_b.mul_scalar(lr_t)).require_grad();
+    }
+
+    let w_vec = w.inner().into_data().convert::<f32>().to_vec().unwrap();
+    let b_val = b.inner().into_data().convert::<f32>().to_vec().unwrap()[0];
+    let (auroc, bal, logits) = eval_probe_logits_host(x_te, y_te, &w_vec, b_val, &mean, &std, false);
+    (auroc, bal, logits, w_vec, b_val, mean, std)
+}
+
 /// Train a regularized 6-way multiclass linear probe on GPU (`Autodiff<Inner>`).
 fn train_multiclass_probe_gpu(
     x_tr: &[Vec<f32>],
@@ -1110,6 +1496,53 @@ impl VoxAudioAdapter {
                 raw_y.push(emb[t * MINI_HIDDEN..(t + 1) * MINI_HIDDEN].to_vec());
             }
         }
+        Self::train_from_xy(raw_x, raw_y, d_in, d_mid, seed, 260, dev)
+    }
+
+    fn train_from_seq_text_pairs(
+        pairs: &[(&[f32], usize, &str)],
+        d_in: usize,
+        model: &MiniModel,
+        seed: u64,
+        dev: &CudaDevice,
+    ) -> Result<Self> {
+        let d_mid = 512usize;
+        let mut raw_x = Vec::<Vec<f32>>::new();
+        let mut raw_y = Vec::<Vec<f32>>::new();
+        for &(seq, n_tok, text) in pairs {
+            let mut ids = model
+                .content_tokenizer()
+                .encode(text, false)
+                .map_err(|e| anyhow::anyhow!("encode: {e}"))?
+                .get_ids()
+                .to_vec();
+            if ids.is_empty() {
+                continue;
+            }
+            if ids.len() > 64 {
+                ids.truncate(64);
+            }
+            let emb = model.decoder_inputs(&ids, &[])?;
+            let l_txt = ids.len();
+            let aligned = resample_seq(seq, n_tok, l_txt, d_in);
+            for t in 0..l_txt {
+                raw_x.push(aligned[t * d_in..(t + 1) * d_in].to_vec());
+                raw_y.push(emb[t * MINI_HIDDEN..(t + 1) * MINI_HIDDEN].to_vec());
+            }
+        }
+        println!("[VoxAudioAdapter] Training on {} aligned (audio, mini_text) token pairs from {} utterances", raw_x.len(), pairs.len());
+        Self::train_from_xy(raw_x, raw_y, d_in, d_mid, seed, 260, dev)
+    }
+
+    fn train_from_xy(
+        raw_x: Vec<Vec<f32>>,
+        raw_y: Vec<Vec<f32>>,
+        d_in: usize,
+        d_mid: usize,
+        seed: u64,
+        steps: usize,
+        dev: &CudaDevice,
+    ) -> Result<Self> {
         let n = raw_x.len();
         let (x_flat, _, mean, std) = standardize_train_test(&raw_x, &raw_x[..1]);
         let y_flat: Vec<f32> = raw_y.into_iter().flatten().collect();
@@ -1143,7 +1576,6 @@ impl VoxAudioAdapter {
         let mut mb2 = Tensor::<Inner, 2>::zeros([1, MINI_HIDDEN], dev);
         let mut vb2 = Tensor::<Inner, 2>::zeros([1, MINI_HIDDEN], dev);
 
-        let steps = 260;
         let lr = 2e-3f32;
         let wd = 1e-2f32;
         for step in 1..=steps {
@@ -1160,7 +1592,7 @@ impl VoxAudioAdapter {
             let bc1 = 1.0 - 0.9f32.powi(step as i32);
             let bc2 = 1.0 - 0.999f32.powi(step as i32);
 
-            let mut adam2 = |p: Tensor<AD, 2>, m: &mut Tensor<Inner, 2>, v: &mut Tensor<Inner, 2>, decay: f32| -> Tensor<AD, 2> {
+            let adam2 = |p: Tensor<AD, 2>, m: &mut Tensor<Inner, 2>, v: &mut Tensor<Inner, 2>, decay: f32| -> Tensor<AD, 2> {
                 let g = p.grad(&grads).unwrap();
                 *m = m.clone().mul_scalar(0.9) + g.clone().mul_scalar(0.1);
                 *v = v.clone().mul_scalar(0.999) + (g.clone() * g).mul_scalar(0.001);
@@ -1309,6 +1741,560 @@ fn main() -> Result<()> {
         mem0, mem1, mem0 - mem1, vox_load_s
     );
     run_sanity("after_vox_load");
+
+    if args.stage4_human {
+        let user_id = args.discord_user_id.as_deref().context("--discord-user-id required for --stage4-human")?;
+        let chan_id = args.discord_channel_id.as_deref().context("--discord-channel-id required for --stage4-human")?;
+        println!("\n==================== STAGE 4: REAL HUMAN SPEECH VALIDATION & 10x OPEN-VOCAB ALIGNMENT ====================");
+
+        // 1. Fast encoder-only extraction for Breeze synthetic corpus (zero FastDecoder overhead).
+        struct FastBreeze {
+            meta: ClipMeta,
+            l32_mean: Vec<f32>,
+            n_tok: usize,
+        }
+        let mut breeze = Vec::with_capacity(metas.len());
+        for m in metas {
+            let (samples, sr) = read_pcm16_mono(&m.wav_path);
+            ensure!(sr == 16_000, "expected 16 kHz wav, got {sr}");
+            let (l32_mean, n_tok, _ms) = extract_voxtral_l32_only(&ears, &samples);
+            breeze.push(FastBreeze { meta: m, l32_mean, n_tok });
+        }
+
+        // 2. Read private human Discord voice clips strictly read-only in memory from `store`.
+        let human = load_discord_voice_clips_from_store(&store, &ears, user_id, chan_id)?;
+        ensure!(human.len() >= 40, "too few valid human voice clips: {}", human.len());
+        // Drop read-only pile snapshot before loading Mini so no extra snapshot is held.
+        drop(models);
+        drop(store);
+
+        let total_mins: f32 = human.iter().map(|u| u.dur_s).sum::<f32>() / 60.0;
+        let mut enc_ms_h: Vec<f32> = human.iter().skip(1).map(|u| u.enc_ms).collect();
+        let mut distinct_days: Vec<i64> = human.iter().map(|u| u.utc_day).collect();
+        distinct_days.sort_unstable();
+        distinct_days.dedup();
+        // Choose chronological cutoff day so ~75% fall in Train (<= cutoff) and ~25% in future Test (> cutoff).
+        let target_tr = (human.len() * 3) / 4;
+        let mut split_day = distinct_days[distinct_days.len() / 2];
+        let mut best_diff = usize::MAX;
+        for &d in &distinct_days[..distinct_days.len().saturating_sub(1)] {
+            let n_tr = human.iter().filter(|u| u.utc_day <= d).count();
+            let diff = n_tr.abs_diff(target_tr);
+            if diff < best_diff && n_tr > 0 && n_tr < human.len() {
+                best_diff = diff;
+                split_day = d;
+            }
+        }
+        let h_tr: Vec<&HumanUtterance> = human.iter().filter(|u| u.utc_day <= split_day).collect();
+        let h_te: Vec<&HumanUtterance> = human.iter().filter(|u| u.utc_day > split_day).collect();
+        let tr_days = distinct_days.iter().filter(|&&d| d <= split_day).count();
+        let te_days = distinct_days.iter().filter(|&&d| d > split_day).count();
+
+        let h_qs_all: Vec<&HumanUtterance> = human.iter().filter(|u| u.qs_label.is_some()).collect();
+        let h_qs_tr: Vec<&HumanUtterance> = h_tr.iter().copied().filter(|u| u.qs_label.is_some()).collect();
+        let h_qs_te: Vec<&HumanUtterance> = h_te.iter().copied().filter(|u| u.qs_label.is_some()).collect();
+        let h_qs_nwh_all: Vec<&HumanUtterance> = h_qs_all.iter().copied().filter(|u| u.is_non_wh).collect();
+        let h_qs_nwh_te: Vec<&HumanUtterance> = h_qs_te.iter().copied().filter(|u| u.is_non_wh).collect();
+
+        let count_q = |v: &[&HumanUtterance]| v.iter().filter(|u| u.qs_label == Some(1)).count();
+        println!(
+            "[HUMAN CORPUS] total={} clips ({:.1} min, {} UTC days, warm FastEncoder med={:.1} ms) | Chronological split: Train={} ({} days) / Future-Test={} ({} days, 0 day overlap)",
+            human.len(), total_mins, distinct_days.len(), median_f32(&mut enc_ms_h),
+            h_tr.len(), tr_days, h_te.len(), te_days
+        );
+        println!(
+            "[HUMAN QS SUBSETS] All={} (Q={}, S={}) | NonWH_All={} (Q={}, S={}) | Tr={} (Q={}, S={}) | Te={} (Q={}, S={}) | NonWH_Te={} (Q={}, S={})",
+            h_qs_all.len(), count_q(&h_qs_all), h_qs_all.len() - count_q(&h_qs_all),
+            h_qs_nwh_all.len(), count_q(&h_qs_nwh_all), h_qs_nwh_all.len() - count_q(&h_qs_nwh_all),
+            h_qs_tr.len(), count_q(&h_qs_tr), h_qs_tr.len() - count_q(&h_qs_tr),
+            h_qs_te.len(), count_q(&h_qs_te), h_qs_te.len() - count_q(&h_qs_te),
+            h_qs_nwh_te.len(), count_q(&h_qs_nwh_te), h_qs_nwh_te.len() - count_q(&h_qs_nwh_te),
+        );
+        // Aggregate acoustic F0 sanity check on real human speech (zero private text!).
+        let mean_slope = |v: &[&HumanUtterance], lbl: usize| -> (f32, f32) {
+            let f0s: Vec<f32> = v.iter().filter(|u| u.qs_label == Some(lbl) && u.dsp[1] > 0.1).map(|u| u.dsp[2]).collect();
+            let sls: Vec<f32> = v.iter().filter(|u| u.qs_label == Some(lbl) && u.dsp[1] > 0.1).map(|u| u.dsp[4]).collect();
+            (mean_std(&f0s).0, mean_std(&sls).0)
+        };
+        let (hq_f0, hq_sl) = mean_slope(&h_qs_all, 1);
+        let (hs_f0, hs_sl) = mean_slope(&h_qs_all, 0);
+        let (nwq_f0, nwq_sl) = mean_slope(&h_qs_nwh_all, 1);
+        let (nws_f0, nws_sl) = mean_slope(&h_qs_nwh_all, 0);
+        println!(
+            "[HUMAN ACOUSTICS] All Q: bodyF0={:+.2}st slope={:+.2}st vs S: bodyF0={:+.2}st slope={:+.2}st | NonWH Q: bodyF0={:+.2}st slope={:+.2}st vs S: bodyF0={:+.2}st slope={:+.2}st",
+            hq_f0, hq_sl, hs_f0, hs_sl, nwq_f0, nwq_sl, nws_f0, nws_sl
+        );
+
+        // 3. Load Co-Resident Inkling 2 Mini in the SAME process!
+        let t_mini = Instant::now();
+        let mini_root = Id::from_hex(&args.mini_root).context("parse mini_root hex")?;
+        let mini = Arc::new(MiniModel::open(&args.pile, col_handle, mini_root)?);
+        println!(
+            "[MEM] Co-resident Voxtral + Mini loaded in {:.2}s ({:.1} MiB avail)",
+            t_mini.elapsed().as_secs_f64(),
+            mem_available_mib()
+        );
+        run_sanity("stage4_after_mini");
+
+        let d_in = ENC_HIDDEN; // 1280
+        let image_id = mini.image_token_id();
+        let enc_str = |s: &str| -> Result<Vec<u32>> {
+            Ok(mini.content_tokenizer().encode(s, false).map_err(|e| anyhow::anyhow!("tok: {e}"))?.get_ids().to_vec())
+        };
+        let prompt_tail_ids = enc_str("\nListen carefully to what was said and how it was spoken.")?;
+        let nll_prompt_ids = enc_str("\nRepeat the spoken sentence verbatim: ")?;
+
+        // Measure native Mini Layer-0 token RMS norm on human Train transcripts.
+        let mut rms_acc = 0.0f64;
+        let mut rms_n = 0usize;
+        for u in &h_tr {
+            let mut ids = enc_str(&u.transcript_nopunct)?;
+            if ids.len() > 64 { ids.truncate(64); }
+            if ids.is_empty() { continue; }
+            let emb = mini.decoder_inputs(&ids, &[])?;
+            for row in emb.chunks_exact(MINI_HIDDEN) {
+                let r = (row.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (MINI_HIDDEN as f64)).sqrt();
+                rms_acc += r;
+                rms_n += 1;
+            }
+        }
+        let target_rms = (rms_acc / rms_n.max(1) as f64) as f32;
+        println!("Native Mini Layer-0 token RMS norm (on human train tokens): {target_rms:.5} (n={rms_n})");
+
+        let q_vec = build_semi_ortho_1280_to_2304(20261214);
+        let q_t = Tensor::<Inner, 2>::from_data(TensorData::new(q_vec, [d_in, MINI_HIDDEN]), &dev);
+
+        // Train BOTH adapters strictly on punctuation-free words (ZERO prosody labels!):
+        //   (1) adapter_breeze: 48 synthetic Breeze Train sentences (Stage 2 baseline)
+        //   (2) adapter_human:  all chronological human Train utterances (~10x vocabulary)
+        let breeze_tr_pairs: Vec<(&[f32], usize, &str)> = breeze
+            .iter()
+            .filter(|b| b.meta.split == "train")
+            .map(|b| (b.l32_mean.as_slice(), b.n_tok, b.meta.base_text.as_str()))
+            .collect();
+        let human_tr_pairs: Vec<(&[f32], usize, &str)> = h_tr
+            .iter()
+            .map(|u| (u.l32_mean.as_slice(), u.n_tok, u.transcript_nopunct.as_str()))
+            .collect();
+        let adapter_breeze = VoxAudioAdapter::train_from_seq_text_pairs(&breeze_tr_pairs, d_in, &mini, 42, &dev)?;
+        let adapter_human = VoxAudioAdapter::train_from_seq_text_pairs(&human_tr_pairs, d_in, &mini, 42, &dev)?;
+
+        // Compute Breeze Train mean/std for zero-training OrthoIsometry (and Human Train mean/std).
+        let norm_rms = |t: Tensor<Inner, 2>| -> Tensor<Inner, 2> {
+            let r = (t.clone() * t.clone()).mean_dim(1).sqrt().clamp_min(1e-6);
+            (t / r).mul_scalar(target_rms)
+        };
+        let project_seq = |seq: &[f32], n_tok: usize, adp: &VoxAudioAdapter, mode: usize| -> (Tensor<Inner, 2>, usize) {
+            // mode 0 = WordMSE only, 1 = OrthoIsometry only, 2 = DualSub(a=0.5), 3 = DualSub(a=1.0)
+            let (ds, k) = downsample_seq(seq, n_tok, d_in, 2);
+            let k = k.min(128);
+            let ds = &ds[..k * d_in];
+            let mut x_std = Vec::with_capacity(k * d_in);
+            for i in 0..k {
+                let row = &ds[i * d_in..(i + 1) * d_in];
+                for j in 0..d_in {
+                    x_std.push((row[j] - adp.mean[j]) / adp.std[j]);
+                }
+            }
+            let x_t = Tensor::<Inner, 2>::from_data(TensorData::new(x_std, [k, d_in]), &dev);
+            let out = match mode {
+                0 => adp.project_device(ds, k, &dev),
+                1 => norm_rms(x_t.matmul(q_t.clone())),
+                2 => {
+                    let yw = adp.project_device(ds, k, &dev);
+                    let yi = norm_rms(x_t.matmul(q_t.clone()));
+                    norm_rms(yw + yi.mul_scalar(0.5))
+                }
+                _ => {
+                    let yw = adp.project_device(ds, k, &dev);
+                    let yi = norm_rms(x_t.matmul(q_t.clone()));
+                    norm_rms(yw + yi)
+                }
+            };
+            (out, k)
+        };
+
+        let mut session = MiniSession::new(Arc::clone(&mini));
+        let mini_p0_audio = |sess: &mut MiniSession, seq: &[f32], n_tok: usize, adp: &VoxAudioAdapter, mode: usize, text_opt: Option<&str>| -> Result<Vec<f32>> {
+            let (rows_dev, k) = project_seq(seq, n_tok, adp, mode);
+            let mut ids = vec![image_id; k];
+            if let Some(txt) = text_opt {
+                ids.extend_from_slice(&enc_str(" | ")?);
+                let mut tids = enc_str(txt)?;
+                if tids.len() > 64 { tids.truncate(64); }
+                ids.extend_from_slice(&tids);
+            }
+            ids.extend_from_slice(&prompt_tail_ids);
+            let h = sess.pass0_tap_rows(&ids, Some(rows_dev))?;
+            let hv: Vec<f32> = h.into_data().convert::<f32>().to_vec().unwrap();
+            let pool_len = if text_opt.is_some() { ids.len() } else { k };
+            Ok(body_tail_pool(&hv, pool_len, MINI_HIDDEN))
+        };
+        let mini_p0_text_only = |sess: &mut MiniSession, txt: &str| -> Result<Vec<f32>> {
+            let mut ids = enc_str(txt)?;
+            if ids.len() > 64 { ids.truncate(64); }
+            ids.extend_from_slice(&prompt_tail_ids);
+            let h = sess.pass0_tap_rows(&ids, None)?;
+            let hv: Vec<f32> = h.into_data().convert::<f32>().to_vec().unwrap();
+            Ok(body_tail_pool(&hv, ids.len(), MINI_HIDDEN))
+        };
+
+        // =====================================================================
+        // PART 4A-1: ZERO-SHOT BREEZE -> REAL HUMAN PROSODY TRANSFER
+        // =====================================================================
+        println!("\n--- PART 4A-1: ZERO-SHOT BREEZE (IDENTICAL-WORD MINIMAL PAIRS) -> REAL HUMAN SPEECH ---");
+        let b_qs_tr: Vec<&FastBreeze> = breeze.iter().filter(|b| b.meta.task == "qs" && b.meta.split == "train").collect();
+        let b_qs_te: Vec<&FastBreeze> = breeze.iter().filter(|b| b.meta.task == "qs" && b.meta.split == "test").collect();
+        let b_qs_tr_y: Vec<usize> = b_qs_tr.iter().map(|b| b.meta.label).collect();
+        let b_qs_te_y: Vec<usize> = b_qs_te.iter().map(|b| b.meta.label).collect();
+        let b_qs_te_sids: Vec<String> = b_qs_te.iter().map(|b| b.meta.sentence_id.clone()).collect();
+
+        let h_qs_all_y: Vec<usize> = h_qs_all.iter().map(|u| u.qs_label.unwrap()).collect();
+        let h_qs_nwh_y: Vec<usize> = h_qs_nwh_all.iter().map(|u| u.qs_label.unwrap()).collect();
+        let h_qs_te_y: Vec<usize> = h_qs_te.iter().map(|u| u.qs_label.unwrap()).collect();
+        let h_qs_nwh_te_y: Vec<usize> = h_qs_nwh_te.iter().map(|u| u.qs_label.unwrap()).collect();
+
+        let eval_zs = |name: &str, bx_tr: &[Vec<f32>], bx_te: &[Vec<f32>], hx_all: &[Vec<f32>], hx_nwh: &[Vec<f32>], hx_te: &[Vec<f32>], lr: f32| {
+            let (mut b_auc, mut h_all_raw, mut h_all_zn, mut h_all_bal, mut h_nwh_zn, mut h_te_zn) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for &sd in &seeds {
+                let (mb, _, w, b, mn, st) = train_binary_probe_gpu(bx_tr, &b_qs_tr_y, bx_te, &b_qs_te_y, &b_qs_te_sids, sd, 200, lr, 5e-2, &dev);
+                b_auc.push(mb.auroc);
+                let (ar, _, _) = eval_probe_logits_host(hx_all, &h_qs_all_y, &w, b, &mn, &st, false);
+                let (az, bz, _) = eval_probe_logits_host(hx_all, &h_qs_all_y, &w, b, &mn, &st, true);
+                let (an, _, _) = eval_probe_logits_host(hx_nwh, &h_qs_nwh_y, &w, b, &mn, &st, true);
+                let (at, _, _) = eval_probe_logits_host(hx_te, &h_qs_te_y, &w, b, &mn, &st, true);
+                h_all_raw.push(ar); h_all_zn.push(az); h_all_bal.push(bz); h_nwh_zn.push(an); h_te_zn.push(at);
+            }
+            println!(
+                "{:<28} | BreezeTe AUC={:.3} | HumanAll rawAUC={:.3} zNormAUC={:.3} zBalAcc={:5.1}% | NonWH zAUC={:.3} | FutureTe zAUC={:.3}",
+                name,
+                mean_std(&b_auc).0,
+                mean_std(&h_all_raw).0,
+                mean_std(&h_all_zn).0,
+                100.0 * mean_std(&h_all_bal).0,
+                mean_std(&h_nwh_zn).0,
+                mean_std(&h_te_zn).0,
+            );
+        };
+
+        // Zero-shot arms: DSP, Vox_L32Pre, Mini_P0(OrthoIsometry), Mini_P0(WordMSE_Breeze), Mini_P0(DualSub_Breeze_a1.0)
+        let bx_dsp_tr: Vec<Vec<f32>> = b_qs_tr.iter().map(|b| b.meta.dsp.to_vec()).collect();
+        let bx_dsp_te: Vec<Vec<f32>> = b_qs_te.iter().map(|b| b.meta.dsp.to_vec()).collect();
+        let hx_dsp_all: Vec<Vec<f32>> = h_qs_all.iter().map(|u| u.dsp.to_vec()).collect();
+        let hx_dsp_nwh: Vec<Vec<f32>> = h_qs_nwh_all.iter().map(|u| u.dsp.to_vec()).collect();
+        let hx_dsp_te: Vec<Vec<f32>> = h_qs_te.iter().map(|u| u.dsp.to_vec()).collect();
+        eval_zs("DSP_8feat (0-GPU)", &bx_dsp_tr, &bx_dsp_te, &hx_dsp_all, &hx_dsp_nwh, &hx_dsp_te, 5e-2);
+
+        let bx_vox_tr: Vec<Vec<f32>> = b_qs_tr.iter().map(|b| body_tail_pool(&b.l32_mean, b.n_tok, d_in)).collect();
+        let bx_vox_te: Vec<Vec<f32>> = b_qs_te.iter().map(|b| body_tail_pool(&b.l32_mean, b.n_tok, d_in)).collect();
+        let hx_vox_all: Vec<Vec<f32>> = h_qs_all.iter().map(|u| body_tail_pool(&u.l32_mean, u.n_tok, d_in)).collect();
+        let hx_vox_nwh: Vec<Vec<f32>> = h_qs_nwh_all.iter().map(|u| body_tail_pool(&u.l32_mean, u.n_tok, d_in)).collect();
+        let hx_vox_te: Vec<Vec<f32>> = h_qs_te.iter().map(|u| body_tail_pool(&u.l32_mean, u.n_tok, d_in)).collect();
+        eval_zs("Vox_L32Pre(1280) Direct", &bx_vox_tr, &bx_vox_te, &hx_vox_all, &hx_vox_nwh, &hx_vox_te, 3e-3);
+
+        for &(mode, label) in &[
+            (1usize, "Mini_P0(OrthoIsometry)"),
+            (0usize, "Mini_P0(WordMSE_Breeze)"),
+            (3usize, "Mini_P0(DualSub_Brz_a1.0)"),
+        ] {
+            let mut btr = Vec::with_capacity(b_qs_tr.len());
+            for b in &b_qs_tr { btr.push(mini_p0_audio(&mut session, &b.l32_mean, b.n_tok, &adapter_breeze, mode, None)?); }
+            let mut bte = Vec::with_capacity(b_qs_te.len());
+            for b in &b_qs_te { bte.push(mini_p0_audio(&mut session, &b.l32_mean, b.n_tok, &adapter_breeze, mode, None)?); }
+            let mut hall = Vec::with_capacity(h_qs_all.len());
+            for u in &h_qs_all { hall.push(mini_p0_audio(&mut session, &u.l32_mean, u.n_tok, &adapter_breeze, mode, None)?); }
+            let mut hnwh = Vec::with_capacity(h_qs_nwh_all.len());
+            for (idx, u) in h_qs_all.iter().enumerate() { if u.is_non_wh { hnwh.push(hall[idx].clone()); } }
+            let mut hte = Vec::with_capacity(h_qs_te.len());
+            for (idx, u) in h_qs_all.iter().enumerate() { if u.utc_day > split_day { hte.push(hall[idx].clone()); } }
+            eval_zs(label, &btr, &bte, &hall, &hnwh, &hte, 3e-3);
+        }
+
+        // =====================================================================
+        // PART 4A-2: CHRONOLOGICAL HELD-OUT HUMAN -> FUTURE HUMAN (LEXICAL VS ACOUSTIC)
+        // =====================================================================
+        println!("\n--- PART 4A-2: CHRONOLOGICAL HUMAN TRAIN -> FUTURE HUMAN TEST (DECONFOUNDING TEXT VS AUDIO) ---");
+        let h_qs_tr_y: Vec<usize> = h_qs_tr.iter().map(|u| u.qs_label.unwrap()).collect();
+        let nwh_te_mask: Vec<bool> = h_qs_te.iter().map(|u| u.is_non_wh).collect();
+        let eval_chron = |name: &str, xtr: &[Vec<f32>], xte: &[Vec<f32>], lr: f32, shuffle_tr: bool| -> Vec<Vec<f32>> {
+            let mut aucs = Vec::new();
+            let mut bals = Vec::new();
+            let mut nwh_aucs = Vec::new();
+            let mut nwh_bals = Vec::new();
+            let mut per_seed_logits = Vec::new();
+            for &sd in &seeds {
+                let mut ytr = h_qs_tr_y.clone();
+                if shuffle_tr {
+                    let mut st = sd.wrapping_mul(6364136223846793005).wrapping_add(999);
+                    for i in (1..ytr.len()).rev() {
+                        st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let j = ((st >> 33) as usize) % (i + 1);
+                        ytr.swap(i, j);
+                    }
+                }
+                let (auc, bal, logits, _, _, _, _) = train_binary_probe_balanced_gpu(xtr, &ytr, xte, &h_qs_te_y, sd, 200, lr, 5e-2, &dev);
+                aucs.push(auc);
+                bals.push(bal);
+                let nwh_z: Vec<f32> = logits.iter().zip(&nwh_te_mask).filter(|&(_, &m)| m).map(|(&z, _)| z).collect();
+                nwh_aucs.push(compute_auroc(&h_qs_nwh_te_y, &nwh_z));
+                nwh_bals.push(compute_balanced_acc(&h_qs_nwh_te_y, &nwh_z, 0.0));
+                per_seed_logits.push(logits);
+            }
+            println!(
+                "{:<30} | FutureAll AUC={:.3}+/-{:.3} BalAcc={:5.1}% | NonWH_Decl AUC={:.3}+/-{:.3} BalAcc={:5.1}%",
+                name,
+                mean_std(&aucs).0, mean_std(&aucs).1, 100.0 * mean_std(&bals).0,
+                mean_std(&nwh_aucs).0, mean_std(&nwh_aucs).1, 100.0 * mean_std(&nwh_bals).0,
+            );
+            per_seed_logits
+        };
+
+        let hx_vox_tr: Vec<Vec<f32>> = h_qs_tr.iter().map(|u| body_tail_pool(&u.l32_mean, u.n_tok, d_in)).collect();
+        let hx_dsp_tr: Vec<Vec<f32>> = h_qs_tr.iter().map(|u| u.dsp.to_vec()).collect();
+        let mut hx_txt_tr = Vec::with_capacity(h_qs_tr.len());
+        let mut hx_txt_te = Vec::with_capacity(h_qs_te.len());
+        for u in &h_qs_tr { hx_txt_tr.push(mini_p0_text_only(&mut session, &u.transcript_nopunct)?); }
+        for u in &h_qs_te { hx_txt_te.push(mini_p0_text_only(&mut session, &u.transcript_nopunct)?); }
+
+        let mut hx_iso_tr = Vec::with_capacity(h_qs_tr.len());
+        let mut hx_iso_te = Vec::with_capacity(h_qs_te.len());
+        let mut hx_isotxt_tr = Vec::with_capacity(h_qs_tr.len());
+        let mut hx_isotxt_te = Vec::with_capacity(h_qs_te.len());
+        for u in &h_qs_tr {
+            hx_iso_tr.push(mini_p0_audio(&mut session, &u.l32_mean, u.n_tok, &adapter_human, 1, None)?);
+            hx_isotxt_tr.push(mini_p0_audio(&mut session, &u.l32_mean, u.n_tok, &adapter_human, 1, Some(&u.transcript_nopunct))?);
+        }
+        for u in &h_qs_te {
+            hx_iso_te.push(mini_p0_audio(&mut session, &u.l32_mean, u.n_tok, &adapter_human, 1, None)?);
+            hx_isotxt_te.push(mini_p0_audio(&mut session, &u.l32_mean, u.n_tok, &adapter_human, 1, Some(&u.transcript_nopunct))?);
+        }
+
+        let _ = eval_chron("Shuffled-Label Ctrl (Vox)", &hx_vox_tr, &hx_vox_te, 3e-3, true);
+        let z_txt = eval_chron("Mini_P0(Text_NoPunct ONLY)", &hx_txt_tr, &hx_txt_te, 3e-3, false);
+        let _ = eval_chron("DSP_8feat (0-GPU)", &hx_dsp_tr, &hx_dsp_te, 5e-2, false);
+        let z_vox = eval_chron("Vox_L32Pre(1280) Audio ONLY", &hx_vox_tr, &hx_vox_te, 3e-3, false);
+        let _ = eval_chron("Mini_P0(OrthoIsometry) Audio", &hx_iso_tr, &hx_iso_te, 3e-3, false);
+        let _ = eval_chron("Mini_P0(OrthoIso + Text_NoP)", &hx_isotxt_tr, &hx_isotxt_te, 3e-3, false);
+        // Zero-hyperparam 50/50 logit late-fusion of Vox_L32Pre Audio + Mini_P0 Text_NoPunct!
+        {
+            let mut aucs = Vec::new();
+            let mut bals = Vec::new();
+            let mut nwh_aucs = Vec::new();
+            let mut nwh_bals = Vec::new();
+            for s_idx in 0..seeds.len() {
+                let zf: Vec<f32> = z_txt[s_idx].iter().zip(&z_vox[s_idx]).map(|(a, b)| 0.5 * a + 0.5 * b).collect();
+                aucs.push(compute_auroc(&h_qs_te_y, &zf));
+                bals.push(compute_balanced_acc(&h_qs_te_y, &zf, 0.0));
+                let nwh_z: Vec<f32> = zf.iter().zip(&nwh_te_mask).filter(|&(_, &m)| m).map(|(&z, _)| z).collect();
+                nwh_aucs.push(compute_auroc(&h_qs_nwh_te_y, &nwh_z));
+                nwh_bals.push(compute_balanced_acc(&h_qs_nwh_te_y, &nwh_z, 0.0));
+            }
+            println!(
+                "{:<30} | FutureAll AUC={:.3}+/-{:.3} BalAcc={:5.1}% | NonWH_Decl AUC={:.3}+/-{:.3} BalAcc={:5.1}%",
+                "LateFusion(0.5 Vox + 0.5 Txt)",
+                mean_std(&aucs).0, mean_std(&aucs).1, 100.0 * mean_std(&bals).0,
+                mean_std(&nwh_aucs).0, mean_std(&nwh_aucs).1, 100.0 * mean_std(&nwh_bals).0,
+            );
+        }
+
+        // =====================================================================
+        // PART 4B-1: BIDIRECTIONAL CROSS-SPEAKER OPEN-VOCAB RETRIEVAL (HUMAN <-> BREEZE)
+        // =====================================================================
+        println!("\n--- PART 4B-1: BIDIRECTIONAL CROSS-SPEAKER SPEECH-TO-MINI RETRIEVAL (InfoNCE, 3 SEEDS) ---");
+        let embed_text_mean = |txt: &str| -> Result<Vec<f32>> {
+            let mut ids = enc_str(txt)?;
+            if ids.len() > 64 { ids.truncate(64); }
+            let emb = mini.decoder_inputs(&ids, &[])?;
+            Ok(mean_pool(&emb, ids.len(), MINI_HIDDEN))
+        };
+        // Strict zero-text-overlap deduplication for Human Future Test!
+        let h_tr_texts: HashSet<String> = h_tr.iter().map(|u| u.transcript_nopunct.clone()).collect();
+        let mut h_te_uniq: Vec<&HumanUtterance> = Vec::new();
+        let mut seen_te = HashSet::<String>::new();
+        for u in &h_te {
+            if !h_tr_texts.contains(&u.transcript_nopunct) && seen_te.insert(u.transcript_nopunct.clone()) {
+                h_te_uniq.push(u);
+            }
+        }
+        let b_tr_all: Vec<&FastBreeze> = breeze.iter().filter(|b| b.meta.split == "train").collect();
+        let b_te_all: Vec<&FastBreeze> = breeze.iter().filter(|b| b.meta.split == "test").collect();
+        let mut b_te_uniq_s: Vec<String> = Vec::new();
+        for b in &b_te_all { if !b_te_uniq_s.contains(&b.meta.base_text) { b_te_uniq_s.push(b.meta.base_text.clone()); } }
+
+        let b_xtr_mp: Vec<Vec<f32>> = b_tr_all.iter().map(|b| mean_pool(&b.l32_mean, b.n_tok, d_in)).collect();
+        let mut b_ttr = Vec::with_capacity(b_tr_all.len());
+        for b in &b_tr_all { b_ttr.push(embed_text_mean(&b.meta.base_text)?); }
+        let b_xte_mp: Vec<Vec<f32>> = b_te_all.iter().map(|b| mean_pool(&b.l32_mean, b.n_tok, d_in)).collect();
+        let mut b_tte_u = Vec::with_capacity(b_te_uniq_s.len());
+        for s in &b_te_uniq_s { b_tte_u.push(embed_text_mean(s)?); }
+        let b_te_idx: Vec<usize> = b_te_all.iter().map(|b| b_te_uniq_s.iter().position(|s| s == &b.meta.base_text).unwrap()).collect();
+
+        let h_xtr_mp: Vec<Vec<f32>> = h_tr.iter().map(|u| mean_pool(&u.l32_mean, u.n_tok, d_in)).collect();
+        let mut h_ttr = Vec::with_capacity(h_tr.len());
+        for u in &h_tr { h_ttr.push(embed_text_mean(&u.transcript_nopunct)?); }
+        let h_xte_mp: Vec<Vec<f32>> = h_te_uniq.iter().map(|u| mean_pool(&u.l32_mean, u.n_tok, d_in)).collect();
+        let mut h_tte_u = Vec::with_capacity(h_te_uniq.len());
+        for u in &h_te_uniq { h_tte_u.push(embed_text_mean(&u.transcript_nopunct)?); }
+        let h_te_idx: Vec<usize> = (0..h_te_uniq.len()).collect();
+
+        let mut comb_xtr = h_xtr_mp.clone(); comb_xtr.extend(b_xtr_mp.iter().cloned());
+        let mut comb_ttr = h_ttr.clone(); comb_ttr.extend(b_ttr.iter().cloned());
+
+        let run_retr = |label: &str, xtr: &[Vec<f32>], ttr: &[Vec<f32>], xte: &[Vec<f32>], idx: &[usize], cands: &[Vec<f32>]| {
+            let (mut t1s, mut t3s, mut mrrs) = (Vec::new(), Vec::new(), Vec::new());
+            for &sd in &seeds {
+                let (t1, t3, mrr) = eval_content_retrieval_gpu(xtr, ttr, xte, idx, cands, sd, &dev);
+                t1s.push(t1); t3s.push(t3); mrrs.push(mrr);
+            }
+            println!(
+                "{:<34} ({:3}-way, n_q={:3}) | Top1={:5.1}% | Top3={:5.1}% | MRR={:.3} (chance MRR={:.3})",
+                label, cands.len(), xte.len(),
+                100.0 * mean_std(&t1s).0, 100.0 * mean_std(&t3s).0, mean_std(&mrrs).0,
+                (1..=cands.len()).map(|r| 1.0 / r as f32).sum::<f32>() / cands.len().max(1) as f32,
+            );
+        };
+        run_retr("Breeze_Tr -> Breeze_Te (in-dom)", &b_xtr_mp, &b_ttr, &b_xte_mp, &b_te_idx, &b_tte_u);
+        run_retr("Breeze_Tr -> Human_Te (ZERO-SHOT)", &b_xtr_mp, &b_ttr, &h_xte_mp, &h_te_idx, &h_tte_u);
+        run_retr("Human_Tr  -> Human_Te (in-dom)", &h_xtr_mp, &h_ttr, &h_xte_mp, &h_te_idx, &h_tte_u);
+        run_retr("Human_Tr  -> Breeze_Te (ZERO-SHOT)", &h_xtr_mp, &h_ttr, &b_xte_mp, &b_te_idx, &b_tte_u);
+        run_retr("Human+Brz -> Human_Te (multi-spk)", &comb_xtr, &comb_ttr, &h_xte_mp, &h_te_idx, &h_tte_u);
+        run_retr("Human+Brz -> Breeze_Te (multi-spk)", &comb_xtr, &comb_ttr, &b_xte_mp, &b_te_idx, &b_tte_u);
+
+        // =====================================================================
+        // PART 4B-2: 10x HUMAN-TRAINED ADAPTER -> 48-VISIT NLL + PROSODY PRESERVATION
+        // =====================================================================
+        println!("\n--- PART 4B-2: 10x HUMAN-TRAINED ADAPTER -> 48-VISIT NLL & PROSODY PRESERVATION ---");
+        let score_nll = |sess: &mut MiniSession, prefix_ids: &[u32], rows_opt: Option<&[f32]>, target_ids: &[u32]| -> Result<f32> {
+            sess.reset();
+            let mut full_ids = prefix_ids.to_vec();
+            full_ids.extend_from_slice(target_ids);
+            let want = Rows::Tail(target_ids.len() + 1);
+            let logits = match rows_opt {
+                Some(r) => sess.append_with_image_rows(&full_ids, r, want)?,
+                None => sess.append(&full_ids, want)?,
+            };
+            let mut nll = 0.0f32;
+            for k in 0..target_ids.len() {
+                let row = logits.row(k);
+                let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let lse = max_v + row.iter().map(|&v| (v - max_v).exp()).sum::<f32>().ln();
+                nll += lse - row[target_ids[k] as usize];
+            }
+            Ok(nll / target_ids.len().max(1) as f32)
+        };
+        // Evaluate 48-visit NLL on up to 60 strictly unseen future Human Test utterances + all 60 Breeze Test clips!
+        let h_nll_eval: Vec<&HumanUtterance> = h_te_uniq.iter().copied().take(60).collect();
+        let mut h_zero_nll = 0.0f32;
+        let mut h_oracle_nll = 0.0f32;
+        for u in &h_nll_eval {
+            let mut tgt = enc_str(&u.transcript_nopunct)?;
+            if tgt.len() > 48 { tgt.truncate(48); }
+            if tgt.is_empty() { continue; }
+            h_zero_nll += score_nll(&mut session, &nll_prompt_ids, None, &tgt)?;
+            let mut op = enc_str(&u.transcript_nopunct)?;
+            if op.len() > 48 { op.truncate(48); }
+            op.extend_from_slice(&nll_prompt_ids);
+            h_oracle_nll += score_nll(&mut session, &op, None, &tgt)?;
+        }
+        h_zero_nll /= h_nll_eval.len().max(1) as f32;
+        h_oracle_nll /= h_nll_eval.len().max(1) as f32;
+        println!(
+            "[48-VISIT NLL ANCHORS on {} unseen Future Human clips] Zero_Audio={:.3} | Oracle_Text={:.3} (Breeze anchors: Zero=6.493, Mismatch=7.014, Oracle=2.569)",
+            h_nll_eval.len(), h_zero_nll, h_oracle_nll
+        );
+
+        let b_cu_tr: Vec<&FastBreeze> = breeze.iter().filter(|b| b.meta.task == "cu" && b.meta.split == "train").collect();
+        let b_cu_te: Vec<&FastBreeze> = breeze.iter().filter(|b| b.meta.task == "cu" && b.meta.split == "test").collect();
+        let b_cu_tr_y: Vec<usize> = b_cu_tr.iter().map(|b| b.meta.label).collect();
+        let b_cu_te_y: Vec<usize> = b_cu_te.iter().map(|b| b.meta.label).collect();
+        let b_cu_te_sids: Vec<String> = b_cu_te.iter().map(|b| b.meta.sentence_id.clone()).collect();
+
+        let mut eval_adapter_arm = |name: &str, adp: &VoxAudioAdapter, mode: usize| -> Result<()> {
+            // 1. Human Future 48-visit NLL (matched vs cyclic mismatched audio)
+            let mut hn_ok = 0.0f32;
+            let mut hn_mis = 0.0f32;
+            for (idx, u) in h_nll_eval.iter().enumerate() {
+                let mut tgt = enc_str(&u.transcript_nopunct)?;
+                if tgt.len() > 48 { tgt.truncate(48); }
+                if tgt.is_empty() { continue; }
+                let (r_ok, k_ok) = project_seq(&u.l32_mean, u.n_tok, adp, mode);
+                let rh_ok: Vec<f32> = r_ok.into_data().convert::<f32>().to_vec().unwrap();
+                let mut pref = vec![image_id; k_ok]; pref.extend_from_slice(&nll_prompt_ids);
+                hn_ok += score_nll(&mut session, &pref, Some(&rh_ok), &tgt)?;
+
+                let u_mis = h_nll_eval[(idx + h_nll_eval.len() / 2) % h_nll_eval.len()];
+                let (r_m, k_m) = project_seq(&u_mis.l32_mean, u_mis.n_tok, adp, mode);
+                let rh_m: Vec<f32> = r_m.into_data().convert::<f32>().to_vec().unwrap();
+                let mut pref_m = vec![image_id; k_m]; pref_m.extend_from_slice(&nll_prompt_ids);
+                hn_mis += score_nll(&mut session, &pref_m, Some(&rh_m), &tgt)?;
+            }
+            hn_ok /= h_nll_eval.len().max(1) as f32;
+            hn_mis /= h_nll_eval.len().max(1) as f32;
+
+            // 2. Breeze Test 48-visit NLL
+            let mut bn_ok = 0.0f32;
+            for b in &b_te_all {
+                let tgt = enc_str(&b.meta.base_text)?;
+                let (r_ok, k_ok) = project_seq(&b.l32_mean, b.n_tok, adp, mode);
+                let rh_ok: Vec<f32> = r_ok.into_data().convert::<f32>().to_vec().unwrap();
+                let mut pref = vec![image_id; k_ok]; pref.extend_from_slice(&nll_prompt_ids);
+                bn_ok += score_nll(&mut session, &pref, Some(&rh_ok), &tgt)?;
+            }
+            bn_ok /= b_te_all.len().max(1) as f32;
+
+            // 3. Prosody survival through frozen Mini Pass-0: Breeze QS, Breeze CU, and Human Chronological QS!
+            let mut bq_tr_f = Vec::with_capacity(b_qs_tr.len());
+            for b in &b_qs_tr { bq_tr_f.push(mini_p0_audio(&mut session, &b.l32_mean, b.n_tok, adp, mode, None)?); }
+            let mut bq_te_f = Vec::with_capacity(b_qs_te.len());
+            for b in &b_qs_te { bq_te_f.push(mini_p0_audio(&mut session, &b.l32_mean, b.n_tok, adp, mode, None)?); }
+            let mut bc_tr_f = Vec::with_capacity(b_cu_tr.len());
+            for b in &b_cu_tr { bc_tr_f.push(mini_p0_audio(&mut session, &b.l32_mean, b.n_tok, adp, mode, None)?); }
+            let mut bc_te_f = Vec::with_capacity(b_cu_te.len());
+            for b in &b_cu_te { bc_te_f.push(mini_p0_audio(&mut session, &b.l32_mean, b.n_tok, adp, mode, None)?); }
+            let mut hq_tr_f = Vec::with_capacity(h_qs_tr.len());
+            for u in &h_qs_tr { hq_tr_f.push(mini_p0_audio(&mut session, &u.l32_mean, u.n_tok, adp, mode, None)?); }
+            let mut hq_te_f = Vec::with_capacity(h_qs_te.len());
+            for u in &h_qs_te { hq_te_f.push(mini_p0_audio(&mut session, &u.l32_mean, u.n_tok, adp, mode, None)?); }
+
+            let (mut bq_a, mut bc_a, mut hq_a) = (Vec::new(), Vec::new(), Vec::new());
+            for &sd in &seeds {
+                bq_a.push(train_binary_probe_gpu(&bq_tr_f, &b_qs_tr_y, &bq_te_f, &b_qs_te_y, &b_qs_te_sids, sd, 200, 3e-3, 5e-2, &dev).0.auroc);
+                bc_a.push(train_binary_probe_gpu(&bc_tr_f, &b_cu_tr_y, &bc_te_f, &b_cu_te_y, &b_cu_te_sids, sd, 200, 3e-3, 5e-2, &dev).0.auroc);
+                hq_a.push(train_binary_probe_balanced_gpu(&hq_tr_f, &h_qs_tr_y, &hq_te_f, &h_qs_te_y, sd, 200, 3e-3, 5e-2, &dev).0);
+            }
+            println!(
+                "{:<26} | HumanNLL={:.3} (mis={:.3}) | BrzNLL={:.3} | BrzQS_AUC={:.3} | BrzCU_AUC={:.3} | HumQS_AUC={:.3}",
+                name, hn_ok, hn_mis, bn_ok, mean_std(&bq_a).0, mean_std(&bc_a).0, mean_std(&hq_a).0
+            );
+            Ok(())
+        };
+
+        eval_adapter_arm("WordMSE_Breeze (48 sent)", &adapter_breeze, 0)?;
+        eval_adapter_arm("WordMSE_Human (~10x voc)", &adapter_human, 0)?;
+        eval_adapter_arm("DualSub_Human (a=0.5)", &adapter_human, 2)?;
+        eval_adapter_arm("DualSub_Human (a=1.0)", &adapter_human, 3)?;
+        eval_adapter_arm("OrthoIsometry (0-train)", &adapter_human, 1)?;
+
+        if let Some(save_path) = &args.save_pile {
+            if save_path.exists() {
+                fs::remove_file(save_path)?;
+            }
+            let tensors = adapter_human.export_tensors();
+            let signer = SigningKey::from_bytes(&[0x4A; 32]);
+            let root = persist_bf16_tensors_to_pile(
+                &tensors,
+                save_path,
+                &signer,
+                "shared_ear_human_adapter",
+                "voxtral_l32pre_to_mini_bf16",
+            )?;
+            println!("[PRIVATE PILE SAVED] {} (root={root:X}, {} BF16 tensors)", save_path.display(), tensors.len());
+        }
+
+        println!("\n=== STAGE4_HUMAN_DONE ===");
+        return Ok(());
+    }
 
     let mut clips = Vec::with_capacity(metas.len());
     for m in metas {
