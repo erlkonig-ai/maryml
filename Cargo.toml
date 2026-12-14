@@ -877,6 +877,11 @@ required-features = ["inkling2-session", "smolvla"]
 name = "immune_watcher_pass0"
 required-features = ["inkling2-session", "smolvla"]
 
+# Horizon 56a947a3 Stage B: Leave-One-Crate-Out frozen Inkling 2 Mini Pass-0 method binder & calibrated open-world abstainer.
+[[bin]]
+name = "avalanche_pass0_binder"
+required-features = ["inkling2-session", "smolvla"]
+
 # Zero-sampling long-context qualification for Inkling 2 Mini Nvfp4Vt global KV (64K..1M, 394d4f1f).
 [[bin]]
 name = "mini_kv_long_qual"
