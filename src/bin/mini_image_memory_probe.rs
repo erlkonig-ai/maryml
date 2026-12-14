@@ -810,6 +810,7 @@ fn main() -> Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(16);
     let focused = args.iter().any(|s| s == "--focused");
+    let suite4_only = args.iter().any(|s| s == "--suite4");
 
     let dev = CudaDevice::default();
     let t0 = Instant::now();
@@ -1097,7 +1098,9 @@ fn main() -> Result<()> {
         HybridL11(usize, usize, bool), // (gist_k, attn_k, fp4)
     }
 
-    let s1_arms: Vec<(&'static str, ArmKind)> = if focused {
+    let s1_arms: Vec<(&'static str, ArmKind)> = if suite4_only {
+        vec![]
+    } else if focused {
         vec![
             ("Full_160_NVFP4", ArmKind::FullNvfp4),
             ("Blind_0_placeholder", ArmKind::Blind),
@@ -1247,7 +1250,8 @@ fn main() -> Result<()> {
                 | ArmKind::HybridL11(16, 4, true)
         );
 
-        for (i, sc) in scenes.iter().enumerate() {
+        if !suite4_only {
+    for (i, sc) in scenes.iter().enumerate() {
             let (ref rows_opt, k_tok) = arm_rows[i];
             let eval_quad = |session: &mut MiniSession,
                              q_idx: usize,
@@ -1454,7 +1458,14 @@ fn main() -> Result<()> {
         );
     }
 
-    let s2_arms: Vec<(&'static str, ArmKind)> = if focused {
+    let s2_arms: Vec<(&'static str, ArmKind)> = if suite4_only {
+        vec![
+            ("Full_144_NVFP4", ArmKind::FullNvfp4),
+            ("AttnAll_4_NVFP4", ArmKind::AttnAll(4, true)),
+            ("HybridAll_4g4a_NVFP4", ArmKind::Hybrid(8, true)),
+            ("HybridAll_4g12a_NVFP4", ArmKind::Hybrid(16, true)),
+        ]
+    } else if focused {
         vec![
             ("Full_144_NVFP4", ArmKind::FullNvfp4),
             ("Blind_0_placeholder", ArmKind::Blind),
@@ -1627,6 +1638,7 @@ fn main() -> Result<()> {
     let mut s3_pos_maxh: Vec<f64> = Vec::new();
     let mut s3_neg_maxh: Vec<f64> = Vec::new();
 
+    if !suite4_only {
     for (i, sc) in scenes.iter().enumerate() {
         let p = &s1_pre[i];
         let n_tok = p.gh * p.gw;
@@ -1778,6 +1790,433 @@ fn main() -> Result<()> {
             mn,
             compute_auroc(pv, nv)
         );
+    }
+    } // end if !suite4_only
+
+    // ========================================================================
+    // SUITE 4: Multi-Image Interleaved Transcript Routing + Hard-Negative Metaphor Gate
+    // ========================================================================
+    if suite4_only {
+        // Helper: build a 4-image interleaved conversation ending in a verbal memory text.
+        // Returns `(ids, img_ranges[4], concat_image_rows, query_range)`.
+        let build_multi_img_prompt = |imgs: &[(&[f32], usize, &str)],
+                                      final_note: &str|
+         -> Result<(Vec<u32>, Vec<std::ops::Range<usize>>, Vec<f32>, std::ops::Range<usize>)> {
+            let mut ids = prompts.sys_prefix.clone();
+            let mut img_ranges = Vec::with_capacity(imgs.len());
+            let mut rows = Vec::new();
+            for &(feats, n_tok, caption) in imgs {
+                ids.push(Marker::MessageUser.id());
+                ids.push(Marker::ContentImage.id());
+                let st = ids.len();
+                ids.extend(std::iter::repeat_n(prompts.img_id, n_tok));
+                let en = ids.len();
+                img_ranges.push(st..en);
+                rows.extend_from_slice(feats);
+                ids.push(Marker::EndMessage.id());
+
+                ids.push(Marker::MessageUser.id());
+                ids.push(Marker::ContentText.id());
+                ids.extend(encode_str(&model, caption)?);
+                ids.push(Marker::EndMessage.id());
+
+                ids.push(Marker::MessageModel.id());
+                ids.push(Marker::ContentText.id());
+                ids.extend(encode_str(&model, "Noted.")?);
+                ids.push(Marker::EndMessage.id());
+            }
+            ids.push(Marker::MessageUser.id());
+            ids.push(Marker::ContentText.id());
+            let q_st = ids.len();
+            ids.extend(encode_str(&model, final_note)?);
+            let q_en = ids.len();
+            ids.push(Marker::EndMessage.id());
+            Ok((ids, img_ranges, rows, q_st..q_en))
+        };
+
+        // --- Part 4A-1: 4 Real Unmodified Desk Photos Interleaved (576 visual tokens!) ---
+        // Pick 4 distinct object types from real_photos so every transcript has 4 unique real objects.
+        let mut distinct_real: Vec<usize> = Vec::new();
+        let mut seen_keys = std::collections::HashSet::new();
+        for (idx, rp) in real_photos.iter().enumerate() {
+            if seen_keys.insert(rp.obj_key) {
+                distinct_real.push(idx);
+            }
+        }
+        if distinct_real.len() >= 4 {
+            let mut n_4a1 = 0usize;
+            let mut slot_hits_all = [0usize; 4];
+            let mut slot_tot = [0usize; 4];
+            let mut vis_hits_4a1: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+            let mut true_mass_sum = 0.0f64;
+            let mut dist_mass_sum = 0.0f64;
+            let mut pos_max_img_mass: Vec<f64> = Vec::new();
+            let mut neg_max_img_mass: Vec<f64> = Vec::new();
+            let mut pos_l11_max: Vec<f64> = Vec::new();
+            let mut neg_l11_max: Vec<f64> = Vec::new();
+
+            // 4 cyclic rotations of the 4 distinct real photos x 4 target slots = 16 balanced queries
+            let quad_ids = [distinct_real[0], distinct_real[1], distinct_real[2], distinct_real[3]];
+            for rot in 0..4 {
+                let order = [
+                    quad_ids[rot % 4],
+                    quad_ids[(rot + 1) % 4],
+                    quad_ids[(rot + 2) % 4],
+                    quad_ids[(rot + 3) % 4],
+                ];
+                let imgs: Vec<(&[f32], usize, &str)> = order
+                    .iter()
+                    .enumerate()
+                    .map(|(s, &ri)| {
+                        let p = &s2_pre[ri];
+                        let cap = match s {
+                            0 => "Room capture 1.",
+                            1 => "Room capture 2.",
+                            2 => "Room capture 3.",
+                            _ => "Room capture 4.",
+                        };
+                        (p.feats.as_slice(), p.gh * p.gw, cap)
+                    })
+                    .collect();
+
+                for target_slot in 0..4 {
+                    let rp = &real_photos[order[target_slot]];
+                    let note = format!(
+                        "Journal note: Looking back at the {}, I remembered how it sat in the room.",
+                        rp.phrase
+                    );
+                    let (ids, irngs, rows, qrng) = build_multi_img_prompt(&imgs, &note)?;
+                    let span_base = irngs[0].start;
+                    let span_end = irngs[3].end;
+                    let visits = session.probe_image_attention(&ids, &rows, span_base..span_end, qrng)?;
+
+                    let mut all_slot_mass = [0.0f64; 4];
+                    let mut l11_slot_mass = [0.0f64; 4];
+                    let mut n_l11 = 0usize;
+                    for (layer, pass, mm, _) in &visits {
+                        let mut v_mass = [0.0f64; 4];
+                        for m in 0..4 {
+                            let lo = irngs[m].start - span_base;
+                            let hi = irngs[m].end - span_base;
+                            let s: f64 = mm[lo..hi].iter().map(|&x| x as f64).sum();
+                            v_mass[m] = s;
+                            all_slot_mass[m] += s;
+                            if *layer == 11 && (*pass == 0 || *pass == 1) {
+                                l11_slot_mass[m] += s;
+                            }
+                        }
+                        if *layer == 11 && (*pass == 0 || *pass == 1) {
+                            n_l11 += 1;
+                        }
+                        let best_v = (0..4)
+                            .max_by(|&a, &b| v_mass[a].total_cmp(&v_mass[b]))
+                            .unwrap();
+                        if best_v == target_slot {
+                            *vis_hits_4a1.entry((*layer, *pass)).or_insert(0) += 1;
+                        }
+                    }
+                    let nv = visits.len() as f64;
+                    for m in 0..4 {
+                        all_slot_mass[m] /= nv;
+                        if n_l11 > 0 {
+                            l11_slot_mass[m] /= n_l11 as f64;
+                        }
+                    }
+                    let best = (0..4)
+                        .max_by(|&a, &b| all_slot_mass[a].total_cmp(&all_slot_mass[b]))
+                        .unwrap();
+                    n_4a1 += 1;
+                    slot_tot[target_slot] += 1;
+                    if best == target_slot {
+                        slot_hits_all[target_slot] += 1;
+                    }
+                    true_mass_sum += all_slot_mass[target_slot];
+                    for m in 0..4 {
+                        if m != target_slot {
+                            dist_mass_sum += all_slot_mass[m] / 3.0;
+                        }
+                    }
+                    pos_max_img_mass.push(all_slot_mass.iter().copied().fold(0.0f64, f64::max));
+                    pos_l11_max.push(l11_slot_mass.iter().copied().fold(0.0f64, f64::max));
+                }
+
+                // Unrelated memory on the EXACT same 4-image transcript!
+                let unrel = UNRELATED_NOTES[rot % UNRELATED_NOTES.len()];
+                let (ids, irngs, rows, qrng) = build_multi_img_prompt(&imgs, unrel)?;
+                let span_base = irngs[0].start;
+                let span_end = irngs[3].end;
+                let visits = session.probe_image_attention(&ids, &rows, span_base..span_end, qrng)?;
+                let mut all_slot_mass = [0.0f64; 4];
+                let mut l11_slot_mass = [0.0f64; 4];
+                let mut n_l11 = 0usize;
+                for (layer, pass, mm, _) in &visits {
+                    for m in 0..4 {
+                        let lo = irngs[m].start - span_base;
+                        let hi = irngs[m].end - span_base;
+                        let s: f64 = mm[lo..hi].iter().map(|&x| x as f64).sum();
+                        all_slot_mass[m] += s;
+                        if *layer == 11 && (*pass == 0 || *pass == 1) {
+                            l11_slot_mass[m] += s;
+                        }
+                    }
+                    if *layer == 11 && (*pass == 0 || *pass == 1) {
+                        n_l11 += 1;
+                    }
+                }
+                let nv = visits.len() as f64;
+                for m in 0..4 {
+                    all_slot_mass[m] /= nv;
+                    if n_l11 > 0 {
+                        l11_slot_mass[m] /= n_l11 as f64;
+                    }
+                }
+                neg_max_img_mass.push(all_slot_mass.iter().copied().fold(0.0f64, f64::max));
+                neg_l11_max.push(l11_slot_mass.iter().copied().fold(0.0f64, f64::max));
+            }
+
+            let tot_hit: usize = slot_hits_all.iter().sum();
+            println!(
+                "\n=== SUITE 4A-1: 4-IMAGE INTERLEAVED REAL DESK TRANSCRIPT ROUTING (n={}, 576 vis tok, chance=25.0%) ===",
+                n_4a1
+            );
+            println!(
+                "  AllGlobal Top-1 Image Routing: {}/{} ({:.1}%) | by slot [oldest..newest]: s0={}/{}, s1={}/{}, s2={}/{}, s3={}/{}",
+                tot_hit,
+                n_4a1,
+                100.0 * tot_hit as f64 / n_4a1 as f64,
+                slot_hits_all[0], slot_tot[0],
+                slot_hits_all[1], slot_tot[1],
+                slot_hits_all[2], slot_tot[2],
+                slot_hits_all[3], slot_tot[3],
+            );
+            println!(
+                "  Mean slot mass: true_img={:.4} vs distractor_img={:.4} (ratio {:.2}x)",
+                true_mass_sum / n_4a1 as f64,
+                dist_mass_sum / n_4a1 as f64,
+                (true_mass_sum / dist_mass_sum.max(1e-9))
+            );
+            println!(
+                "  4-Image Zero-Token Gate (max_slot_mass, vis n={} vs unrel n={}): AllGlobal AUROC={:.4}, L11_p01 AUROC={:.4}",
+                pos_max_img_mass.len(),
+                neg_max_img_mass.len(),
+                compute_auroc(&pos_max_img_mass, &neg_max_img_mass),
+                compute_auroc(&pos_l11_max, &neg_l11_max)
+            );
+            for ((l, pa), hits) in &vis_hits_4a1 {
+                println!(
+                    "    Visit L{:02} p{} Top-1 Routing: {}/{} ({:5.1}%)",
+                    l,
+                    pa,
+                    hits,
+                    n_4a1,
+                    100.0 * *hits as f64 / n_4a1 as f64
+                );
+            }
+            std::io::stdout().flush().ok();
+        }
+
+        // --- Part 4A-2: 4-Image Controlled Scenes End-to-End Auto-Routed K=4 NVFP4 (5.06 KiB!) ---
+        let mut n_4a2 = 0usize;
+        let mut route_ok_4a2 = 0usize;
+        let mut e2e_col_ok = 0usize;
+        let mut e2e_shp_ok = 0usize;
+        let mut slot_ok_4a2 = [0usize; 4];
+        let mut slot_cnt_4a2 = [0usize; 4];
+        const ANCHORS: [&str; 4] = ["Desk check Alpha.", "Desk check Beta.", "Desk check Gamma.", "Desk check Delta."];
+        const ANCHOR_NAMES: [&str; 4] = ["Alpha", "Beta", "Gamma", "Delta"];
+        let n_groups = (scenes.len() / 4).min(4); // 4 groups x 4 target slots = 16 end-to-end tests
+        for g in 0..n_groups {
+            let base_i = g * 4;
+            let imgs: Vec<(&[f32], usize, &str)> = (0..4)
+                .map(|s| {
+                    let p = &s1_pre[base_i + s];
+                    (p.feats.as_slice(), p.gh * p.gw, ANCHORS[s])
+                })
+                .collect();
+            for target_slot in 0..4 {
+                let sc = &scenes[base_i + target_slot];
+                let note = format!(
+                    "Journal note: During Desk check {}, I looked closely at the colored shape in the {} corner.",
+                    ANCHOR_NAMES[target_slot],
+                    QUAD_NAMES[sc.att_q]
+                );
+                let (ids, irngs, rows, qrng) = build_multi_img_prompt(&imgs, &note)?;
+                let span_base = irngs[0].start;
+                let span_end = irngs[3].end;
+                let visits = session.probe_image_attention(&ids, &rows, span_base..span_end, qrng)?;
+                let n_tok_each = s1_pre[base_i].gh * s1_pre[base_i].gw;
+                let mut slot_scores = vec![vec![0.0f32; n_tok_each]; 4];
+                let mut slot_sums = [0.0f64; 4];
+                for (_, _, mm, _) in &visits {
+                    for m in 0..4 {
+                        let lo = irngs[m].start - span_base;
+                        let hi = irngs[m].end - span_base;
+                        for (k, &val) in mm[lo..hi].iter().enumerate() {
+                            slot_scores[m][k] += val;
+                            slot_sums[m] += val as f64;
+                        }
+                    }
+                }
+                let picked_slot = (0..4)
+                    .max_by(|&a, &b| slot_sums[a].total_cmp(&slot_sums[b]))
+                    .unwrap();
+                n_4a2 += 1;
+                slot_cnt_4a2[target_slot] += 1;
+                if picked_slot == target_slot {
+                    route_ok_4a2 += 1;
+                    slot_ok_4a2[target_slot] += 1;
+                }
+                // Extract top-4 NVFP4 (5.06 KiB) from the AUTO-ROUTED winning image (zero oracle!)
+                let win_p = &s1_pre[base_i + picked_slot];
+                let (top_rows, top_idx) =
+                    select_top_k_raster(&win_p.feats, &slot_scores[picked_slot], h_dim, 4);
+                let (dq, _, _) = nvfp4_roundtrip_rows(&top_rows, top_idx.len(), h_dim, &dev);
+                let q_col = format!(
+                    "Look at the {} corner of this image. What color is the shape there? Choose one: red, blue, green, or yellow.",
+                    QUAD_NAMES[sc.att_q]
+                );
+                let q_shp = format!(
+                    "Look at the {} corner of this image. What shape is there? Choose one: circle, square, triangle, or cross.",
+                    QUAD_NAMES[sc.att_q]
+                );
+                let (ids_c, _, _) = prompts.build_with_image(&model, top_idx.len(), &q_col, Some(col_prefix))?;
+                let (ids_s, _, _) = prompts.build_with_image(&model, top_idx.len(), &q_shp, Some(shp_prefix))?;
+                let (ok_c, _, _) = score_forced_choice(&mut session, &ids_c, Some(&dq), &col_tids, sc.objs[sc.att_q].color)?;
+                let (ok_s, _, _) = score_forced_choice(&mut session, &ids_s, Some(&dq), &shp_tids, sc.objs[sc.att_q].shape)?;
+                if ok_c {
+                    e2e_col_ok += 1;
+                }
+                if ok_s {
+                    e2e_shp_ok += 1;
+                }
+            }
+        }
+        println!(
+            "\n=== SUITE 4A-2: 4-IMAGE CONTROLLED END-TO-END AUTO-ROUTED 5.06 KiB NVFP4 RECALL (n={}, 640 vis tok) ===",
+            n_4a2
+        );
+        println!(
+            "  Top-1 Image Routing: {}/{} ({:.1}%) [s0={}/{}, s1={}/{}, s2={}/{}, s3={}/{}]",
+            route_ok_4a2, n_4a2, 100.0 * route_ok_4a2 as f64 / n_4a2 as f64,
+            slot_ok_4a2[0], slot_cnt_4a2[0],
+            slot_ok_4a2[1], slot_cnt_4a2[1],
+            slot_ok_4a2[2], slot_cnt_4a2[2],
+            slot_ok_4a2[3], slot_cnt_4a2[3],
+        );
+        println!(
+            "  End-to-End Auto-Routed K=4 NVFP4 (5.06 KiB, ZERO oracle image index): ColorAcc={}/{} ({:.1}%), ShapeAcc={}/{} ({:.1}%)",
+            e2e_col_ok, n_4a2, 100.0 * e2e_col_ok as f64 / n_4a2 as f64,
+            e2e_shp_ok, n_4a2, 100.0 * e2e_shp_ok as f64 / n_4a2 as f64,
+        );
+        std::io::stdout().flush().ok();
+
+        // --- Part 4B: Hard-Negative Metaphorical Visual-Word Relevance Gate ---
+        const HARD_METAPHORS: [&str; 6] = [
+            "Journal note: I spotted a red flag in the top-left corner of the benchmark table and squared the green CI check.",
+            "Journal note: The yellow warning triangle in systemd stayed quiet while the blue-green deploy circled back cleanly.",
+            "Journal note: Looking at the big picture, the cross-family review framed the bottom-right corner case cleanly.",
+            "Journal note: We green-lit the square-bracket parser after tracing the red test failure to a stale lockfile.",
+            "Journal note: In the top-right corner of the chart, the blue curve crossed the yellow baseline right on schedule.",
+            "Journal note: I drew a mental circle around the remaining tasks so the morning picture stays clear and light.",
+        ];
+        #[derive(Default)]
+        struct GateStats {
+            all_sum: Vec<f64>,
+            l11_sum: Vec<f64>,
+            all_top4: Vec<f64>,
+            l11_top4: Vec<f64>,
+            all_conc: Vec<f64>,
+            l11_conc: Vec<f64>,
+        }
+        let mut gs_vis = GateStats::default();
+        let mut gs_easy = GateStats::default();
+        let mut gs_hard = GateStats::default();
+
+        let score_gate_note = |session: &mut MiniSession, p: &S1Precomp, text: &str, out: &mut GateStats| -> Result<()> {
+            let n_tok = p.gh * p.gw;
+            let (ids, img_rng, q_rng) = prompts.build_with_image(&model, n_tok, text, None)?;
+            let visits = session.probe_image_attention(&ids, &p.feats, img_rng, q_rng)?;
+            let mut mean_all = vec![0.0f64; n_tok];
+            let mut mean_l11 = vec![0.0f64; n_tok];
+            let mut n_l11 = 0usize;
+            for (layer, pass, mm, _) in &visits {
+                for k in 0..n_tok {
+                    mean_all[k] += mm[k] as f64;
+                    if *layer == 11 && (*pass == 0 || *pass == 1) {
+                        mean_l11[k] += mm[k] as f64;
+                    }
+                }
+                if *layer == 11 && (*pass == 0 || *pass == 1) {
+                    n_l11 += 1;
+                }
+            }
+            let nv = visits.len() as f64;
+            for k in 0..n_tok {
+                mean_all[k] /= nv;
+                if n_l11 > 0 {
+                    mean_l11[k] /= n_l11 as f64;
+                }
+            }
+            let top4_of = |v: &[f64]| -> (f64, f64, f64) {
+                let sum: f64 = v.iter().sum();
+                let mut s = v.to_vec();
+                s.sort_by(|a, b| b.total_cmp(a));
+                let t4: f64 = s.iter().take(4).sum();
+                (sum, t4, t4 / sum.max(1e-9))
+            };
+            let (asum, at4, aconc) = top4_of(&mean_all);
+            let (lsum, lt4, lconc) = top4_of(&mean_l11);
+            out.all_sum.push(asum);
+            out.l11_sum.push(lsum);
+            out.all_top4.push(at4);
+            out.l11_top4.push(lt4);
+            out.all_conc.push(aconc);
+            out.l11_conc.push(lconc);
+            Ok(())
+        };
+
+        for (i, sc) in scenes.iter().enumerate() {
+            let p = &s1_pre[i];
+            let rec_v = format!(
+                "Journal note: I looked at the colored shape in the {} corner of the room.",
+                QUAD_NAMES[sc.att_q]
+            );
+            score_gate_note(&mut session, p, &rec_v, &mut gs_vis)?;
+            score_gate_note(&mut session, p, UNRELATED_NOTES[i % UNRELATED_NOTES.len()], &mut gs_easy)?;
+            score_gate_note(&mut session, p, HARD_METAPHORS[i % HARD_METAPHORS.len()], &mut gs_hard)?;
+        }
+
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        println!(
+            "\n=== SUITE 4B: HARD-NEGATIVE METAPHORICAL VISUAL-WORD RELEVANCE GATE (vis n={}, easy n={}, hard_metaphor n={}) ===",
+            gs_vis.all_sum.len(),
+            gs_easy.all_sum.len(),
+            gs_hard.all_sum.len()
+        );
+        println!(
+            "  {:<22} | {:>7} | {:>7} | {:>7} | {:>10} | {:>10}",
+            "Signal", "VisMean", "EasMean", "HrdMean", "AUROC(Eas)", "AUROC(Hrd)"
+        );
+        println!("  {}", "-".repeat(76));
+        for (label, vp, ep, hp) in [
+            ("AllGlobal total_mass", &gs_vis.all_sum, &gs_easy.all_sum, &gs_hard.all_sum),
+            ("L11_p01   total_mass", &gs_vis.l11_sum, &gs_easy.l11_sum, &gs_hard.l11_sum),
+            ("AllGlobal top4_mass", &gs_vis.all_top4, &gs_easy.all_top4, &gs_hard.all_top4),
+            ("L11_p01   top4_mass", &gs_vis.l11_top4, &gs_easy.l11_top4, &gs_hard.l11_top4),
+            ("AllGlobal top4/sum", &gs_vis.all_conc, &gs_easy.all_conc, &gs_hard.all_conc),
+            ("L11_p01   top4/sum", &gs_vis.l11_conc, &gs_easy.l11_conc, &gs_hard.l11_conc),
+        ] {
+            println!(
+                "  {:<22} | {:>7.4} | {:>7.4} | {:>7.4} | {:>10.4} | {:>10.4}",
+                label,
+                mean(vp),
+                mean(ep),
+                mean(hp),
+                compute_auroc(vp, ep),
+                compute_auroc(vp, hp)
+            );
+        }
+        std::io::stdout().flush().ok();
     }
 
     println!(
