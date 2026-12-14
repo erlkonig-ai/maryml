@@ -2646,6 +2646,20 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
     for chunk in clipped.chunks(DECODE_BF16_MAX_RUNS) {
         let cspan: usize = chunk.iter().map(|(_, _, s)| *s).sum();
         let splits = want.min(cspan.div_ceil(min_k).max(1)).max(1);
+        // Mini global decode on GB10: 16 full pages give 256 tiles. The
+        // usual 24 splits cut across pages and leave uneven work for the
+        // four warps. Eight splits give each warp eight tiles and reduce
+        // the partial output and combine work by 3x. Keep the usual grid
+        // for short groups, clipped pages and multi-query verification.
+        let splits = if kv == KvElem::Nvfp4Vt
+            && (nq, heads, kv_heads) == (1, 24, 8)
+            && chunk.len() == 16
+            && chunk.iter().all(|(_, lo, span)| *lo == 0 && *span == 1024)
+        {
+            splits.min(8)
+        } else {
+            splits
+        };
         groups_out.push(Group {
             items: chunk.to_vec(),
             splits,
@@ -5756,6 +5770,72 @@ mod device_tests {
                     bytes / (us_vt * 1e3)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn nvfp4_vt_full_pages_and_ragged_tail_match_a_single_split_per_group() {
+        let client = CudaRuntime::client(&Default::default());
+        if !device_supports_nvfp4_mma(&client) {
+            return;
+        }
+        let (heads, kv_heads, dim, page) = (24, 8, 128, 1024);
+        let upload = |n, seed| client.create_from_slice(f32::as_bytes(&fill(n, seed)));
+        let q = upload(heads * dim, 0.17);
+        let rel = upload(heads * page, 0.31);
+        let sinks = upload(heads, 0.43);
+        let packed = |seed| {
+            let (words, scales) = packed_pair(page * kv_heads * dim, seed);
+            (
+                client.create_from_slice(u32::as_bytes(&words)),
+                client.create_from_slice(&scales),
+            )
+        };
+        let held: Vec<_> = (0..17).map(|p| (packed(p), packed(p + 5))).collect();
+        let runs: Vec<_> = held
+            .iter()
+            .enumerate()
+            .map(|(p, ((k, ks), (v, vs)))| KeyRun {
+                k,
+                v,
+                k_scales: Some(ks),
+                v_scales: Some(vs),
+                rows: page,
+                base: p * page,
+                lo: 0,
+                hi: page,
+                row0: 0,
+            })
+            .collect();
+
+        // One full launch, then a second launch with a partial last tile.
+        for len in [16 * page, 16 * page + 31] {
+            let read = |target| {
+                let out = flash_decode_bf16_launch_with(
+                    &client,
+                    &q,
+                    &runs,
+                    &rel,
+                    KvElem::Nvfp4Vt,
+                    1,
+                    len - 1,
+                    heads,
+                    kv_heads,
+                    dim,
+                    page,
+                    None,
+                    (dim as f32).powf(-0.5),
+                    Some(&sinks),
+                    DECODE_BF16_NUM_HW,
+                    target,
+                    DECODE_BF16_MIN_KEYS_PER_SPLIT,
+                );
+                f32::from_bytes(&client.read_one(out).unwrap()).to_vec()
+            };
+            let reference = read(kv_heads);
+            let actual = read(DECODE_BF16_TARGET_CUBES);
+            let delta = worst(&actual, &reference);
+            assert!(delta < 1e-4, "{len} keys: max absolute difference {delta}");
         }
     }
 }
