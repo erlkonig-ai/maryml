@@ -882,6 +882,11 @@ required-features = ["inkling2-session", "smolvla"]
 name = "avalanche_pass0_binder"
 required-features = ["inkling2-session", "smolvla"]
 
+# Horizon 56a947a3 Stage B v3: Unified (m+1)-way Cross-Encoder [EXTERNAL] open-world binder & abstainer.
+[[bin]]
+name = "avalanche_pass0_openworld"
+required-features = ["inkling2-session", "smolvla"]
+
 # Zero-sampling long-context qualification for Inkling 2 Mini Nvfp4Vt global KV (64K..1M, 394d4f1f).
 [[bin]]
 name = "mini_kv_long_qual"
