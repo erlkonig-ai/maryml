@@ -330,12 +330,13 @@ mod gpu {
     use anyhow::{Context, Result, anyhow, ensure};
     use burn::backend::cuda::CudaDevice;
     use burn::tensor::{Tensor, TensorData};
-    use burn_cubecl::CubeRuntime;
+    use cubecl::Runtime;
     use cubecl::cuda::CudaRuntime;
 
     use crate::models::inkling::fp4quant::{dequantize_nvfp4, quantize_nvfp4};
+    use crate::models::inkling::seam::Bk;
     use crate::models::inkling2_loop::chat::Marker;
-    use crate::models::inkling2_loop::session::{Bk, MiniModel};
+    use crate::models::inkling2_loop::session::MiniModel;
     use crate::models::inkling2_loop::vision_input::ImageTokens;
 
     use super::{

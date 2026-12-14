@@ -877,10 +877,6 @@ impl MiniModel {
         self.config().vocab_size
     }
 
-    pub(crate) fn device(&self) -> &CudaDevice {
-        &self.dev
-    }
-
     /// Stateless 3-pass global image-attention probe directly on a shared
     /// [`MiniModel`]: runs `pre`, `core` (all passes), and `post` over `ids`
     /// with `image_rows` injected at image placeholders, returning exact
