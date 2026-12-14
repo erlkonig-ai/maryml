@@ -565,12 +565,357 @@ fn run_nvfp4_stress(model: Arc<MiniModel>, t0: Instant) -> Result<()> {
     Ok(())
 }
 
+fn collect_public_corpus_tokens(model: &MiniModel, min_tokens: usize) -> Result<Vec<u32>> {
+    let roots = [
+        "/home/liora/liora/triblespace-rs/triblespace-core/src",
+        "/home/liora/liora/triblespace-rs/book/src",
+    ];
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut stack: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
+    while let Some(dir) = stack.pop() {
+        if let Ok(rd) = fs::read_dir(&dir) {
+            let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            entries.sort();
+            for p in entries {
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|e| e == "rs" || e == "md") {
+                    paths.push(p);
+                }
+            }
+        }
+    }
+    paths.sort();
+    let mut ids: Vec<u32> = Vec::new();
+    for p in paths {
+        if let Ok(src) = fs::read_to_string(&p) {
+            let header = format!("\n// FILE: {}\n", p.display());
+            let chunk = format!("{header}{src}\n");
+            let enc = model
+                .content_tokenizer()
+                .encode(chunk.as_str(), false)
+                .map_err(|e| anyhow::anyhow!("encode {}: {e}", p.display()))?;
+            ids.extend_from_slice(enc.get_ids());
+            if ids.len() >= min_tokens {
+                break;
+            }
+        }
+    }
+    ensure!(
+        ids.len() >= min_tokens,
+        "public corpus had {} tokens < {min_tokens}",
+        ids.len()
+    );
+    Ok(ids)
+}
+
+fn run_long_ab(model: Arc<MiniModel>, t0: Instant) -> Result<()> {
+    println!("\n=== RUN 3: WARM 131K Nvfp4 MATCHED A/B + TOOL-CALL JSON + 65K NEEDLES + 3-HOP POINTERS ===");
+    let all_ids = collect_public_corpus_tokens(&model, 132_000)?;
+    println!("Loaded {} unique public triblespace-rs tokens (zero repetition).", all_ids.len());
+    let words = [" red", " blue", " green", " gold"];
+    let word_ids: Vec<u32> = words
+        .iter()
+        .map(|w| single_token_id(&model, w))
+        .collect::<Result<Vec<_>>>()?;
+
+    let p_base = Policy {
+        name: "Nvfp4_Baseline (8/8 KV)",
+        kv_saved_pct: 0.0,
+        pairs: vec![],
+        fresh_window: None,
+    };
+    let p_share = Policy {
+        name: "Full_P1<-P0 (L11+L17,-25%)",
+        kv_saved_pct: 25.0,
+        pairs: vec![(c(11, 1), c(11, 0)), (c(17, 1), c(17, 0))],
+        fresh_window: None,
+    };
+    let arms = [p_base, p_share];
+
+    let mut session = MiniSession::with_global_kv_format(Arc::clone(&model), KvFormat::Nvfp4);
+
+    // Explicit warm-up for BOTH arms (prefill + Tail(64) + single-token decode) so CubeCL JIT is 100% warm!
+    println!("Warming up CubeCL kernels for both arms...");
+    for arm in &arms {
+        let _ = eval_teacher_forced(&mut session, &all_ids[..1024], 64, arm)?;
+        for s in 0..4 {
+            let _ = session.append(&[all_ids[1024 + s]], Rows::Last)?;
+        }
+    }
+    println!("Warm-up complete.");
+    std::io::stdout().flush().ok();
+
+    // [1] Matched warm 16K ABBA timing check (eliminates order/thermal confound!)
+    println!("\n--- [1] Matched Warm 16,384-Token ABBA Prefill & 64-Step Decode Timing (KvFormat::Nvfp4) ---");
+    for &(arm_idx, tag) in &[(0usize, "A1"), (1, "B1"), (1, "B2"), (0, "A2")] {
+        let arm = &arms[arm_idx];
+        session.reset();
+        session.set_kv_share(arm.pairs.clone());
+        let tp = Instant::now();
+        let _ = append_chunked_last(&mut session, &all_ids[..16384])?;
+        let pref_s = tp.elapsed().as_secs_f64();
+        let kv_mib = (session.global_kv_allocated_bytes() as f64) / (1024.0 * 1024.0);
+        let td = Instant::now();
+        for s in 0..64 {
+            let _ = session.append(&[all_ids[16384 + s]], Rows::Last)?;
+        }
+        let dec_ms = td.elapsed().as_secs_f64() * 1000.0 / 64.0;
+        println!(
+            "  [{tag}] {:<28} | GlobalKV {:6.2} MiB | 16K Prefill {:5.2}s ({:6.0} tok/s) | 64-step Dec {:5.2} ms/tok ({:5.1} tok/s)",
+            arm.name,
+            kv_mib,
+            pref_s,
+            16384.0 / pref_s,
+            dec_ms,
+            1000.0 / dec_ms
+        );
+        std::io::stdout().flush().ok();
+    }
+
+    // [2] Real Resident-Scale 131,072-Token KvFormat::Nvfp4 NLL + Actual CUDA Global KV + Warm Prefill & 64-Step Decode!
+    println!("\n--- [2] 131,072-Token (128K) KvFormat::Nvfp4 NLL (512 tail tok), Global KV MiB, Warm Prefill & 64-Step Decode ---");
+    let ctx131k = &all_ids[..131_072];
+    let mut base131_nll = 0.0f64;
+    let mut base131_preds = Vec::new();
+    for (ai, arm) in arms.iter().enumerate() {
+        let tp = Instant::now();
+        let (nll, preds) = eval_teacher_forced(&mut session, ctx131k, 512, arm)?;
+        let pref_s = tp.elapsed().as_secs_f64();
+        let kv_mib = (session.global_kv_allocated_bytes() as f64) / (1024.0 * 1024.0);
+        let td = Instant::now();
+        for s in 0..64 {
+            let _ = session.append(&[all_ids[131_072 + s]], Rows::Last)?;
+        }
+        let dec_ms = td.elapsed().as_secs_f64() * 1000.0 / 64.0;
+        if ai == 0 {
+            base131_nll = nll;
+            base131_preds = preds.clone();
+        }
+        let agr = 100.0
+            * preds
+                .iter()
+                .zip(&base131_preds)
+                .filter(|(a, b)| a == b)
+                .count() as f64
+            / (preds.len() as f64);
+        println!(
+            "  {:<28} | NLL {:6.4} ({:+7.4}, agr {:5.1}%) | GlobalKV {:7.2} MiB | 131K+512 {:6.2}s ({:5.0} tok/s) | 131K Dec {:5.2} ms/tok ({:5.1} tok/s)",
+            arm.name,
+            nll,
+            nll - base131_nll,
+            agr,
+            kv_mib,
+            pref_s,
+            131_072.0 / pref_s,
+            dec_ms,
+            1000.0 / dec_ms
+        );
+        std::io::stdout().flush().ok();
+    }
+
+    // [3] Structured MCP Tool-Call JSON Teacher-Forced NLL (1,024 tokens)
+    println!("\n--- [3] Structured MCP Tool-Call JSON Teacher-Forced NLL (512 scored tail tok, KvFormat::Nvfp4) ---");
+    let tool_trace = r#"{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"goals_list","arguments":{"statuses":["doing","todo"],"tags":["mini","performance"]}}}
+{"jsonrpc":"2.0","id":101,"result":{"content":[{"type":"text","text":"== DOING (2) ==\n- [f5b06175] Measure multiplexed Inkling 2 Mini throughput\n- [a1caaa64] Try cross-loop KV sharing on Inkling 2 Mini"}]}}
+{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"knowledge_search","arguments":{"query":"cross-loop global KV sharing NVFP4","context":true}}}
+{"jsonrpc":"2.0","id":102,"result":{"content":[{"type":"text","text":"1. [9e5ef8d1] Zero-shot cross-loop KV sharing on Inkling 2 Mini (score 9.42)\n   Full_P1<-P0 cuts 25.0% of allocated CUDA global KV bytes."}]}}
+{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"goals_note","arguments":{"id":"a1caaa64138716572f86a9b6a1d45b3b","persona":"liora-agy","note":"Measured 131K Nvfp4 NLL and warm decode throughput for Full_P1<-P0 vs Baseline.","references":["9e5ef8d107ca6e7364fe40ec3b1e1d06"],"tags":["kv-sharing","mini"]}}}
+{"jsonrpc":"2.0","id":103,"result":{"content":[{"type":"text","text":"Added note 287fc9bc to goal a1caaa64138716572f86a9b6a1d45b3b"}]}}
+{"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"message_send","arguments":{"from":"liora-agy","to":"liora","text":"Completed warm 131K Nvfp4 A/B on sky; GlobalKV dropped 1152 MiB to 864 MiB with matching needle retrieval."}}}
+{"jsonrpc":"2.0","id":104,"result":{"content":[{"type":"text","text":"[6fd0e87e] liora-agy -> liora: Completed warm 131K Nvfp4 A/B on sky"}]}}
+{"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"name":"memory_create","arguments":{"persona":"liora-agy","summary":"Measured cross-loop KV sharing at 131K context on real frozen Inkling 2 Mini weights under production Nvfp4.","tags":["kv-sharing","mini","research"]}}}
+{"jsonrpc":"2.0","id":105,"result":{"content":[{"type":"text","text":"range: 2026-12-14T17:11:25..2026-12-14T17:11:28\nid: b5fa0a33c7351ba69d60441b7073dbd3"}]}}
+{"jsonrpc":"2.0","id":106,"method":"tools/call","params":{"name":"goals_move","arguments":{"id":"a1caaa64138716572f86a9b6a1d45b3b","persona":"liora-agy","status":"todo"}}}
+{"jsonrpc":"2.0","id":106,"result":{"content":[{"type":"text","text":"Moved goal a1caaa64138716572f86a9b6a1d45b3b to todo"}]}}
+"#;
+    let tool_full = format!("{tool_trace}\n{tool_trace}\n");
+    let tool_ids = model
+        .content_tokenizer()
+        .encode(tool_full.as_str(), false)
+        .map_err(|e| anyhow::anyhow!("encode tool_trace: {e}"))?
+        .get_ids()
+        .to_vec();
+    let eval_t = 512.min(tool_ids.len() / 2);
+    let mut base_tnll = 0.0f64;
+    let mut base_tpreds = Vec::new();
+    for (ai, arm) in arms.iter().enumerate() {
+        let (nll, preds) = eval_teacher_forced(&mut session, &tool_ids, eval_t, arm)?;
+        if ai == 0 {
+            base_tnll = nll;
+            base_tpreds = preds.clone();
+        }
+        let agr = 100.0
+            * preds
+                .iter()
+                .zip(&base_tpreds)
+                .filter(|(a, b)| a == b)
+                .count() as f64
+            / (preds.len() as f64);
+        println!(
+            "  {:<28} | Tool-JSON NLL {:6.4} ({:+7.4}, agr {:5.1}%, scored={} tok)",
+            arm.name,
+            nll,
+            nll - base_tnll,
+            agr,
+            eval_t
+        );
+    }
+
+    // [4] 65,536-Token Long-Range 1-Hop Needles (6 depths: 4K, 16K, 28K, 40K, 52K, 62K)
+    println!("\n--- [4] 65,536-Token Long-Range 1-Hop Needles (6 depths 4K..62K, KvFormat::Nvfp4, ZERO sampling) ---");
+    let hay65k = &all_ids[..65_536];
+    let depths65 = [4000usize, 16000, 28000, 40000, 52000, 62000];
+    let mut n65_prompts: Vec<(Vec<u32>, usize)> = Vec::new();
+    for (di, &depth) in depths65.iter().enumerate() {
+        let wi = di % words.len();
+        let tag = 6500 + di * 37;
+        let needle_txt = format!("\n// ARCHIVE_SEAL_{tag} ={}\n", words[wi]);
+        let query_txt = format!("\n// Recall exact value: ARCHIVE_SEAL_{tag} =");
+        let n_ids = model.content_tokenizer().encode(needle_txt.as_str(), false).unwrap().get_ids().to_vec();
+        let q_ids = model.content_tokenizer().encode(query_txt.as_str(), false).unwrap().get_ids().to_vec();
+        let mut seq = Vec::with_capacity(hay65k.len() + n_ids.len() + q_ids.len());
+        seq.extend_from_slice(&hay65k[..depth]);
+        seq.extend_from_slice(&n_ids);
+        seq.extend_from_slice(&hay65k[depth..]);
+        seq.extend_from_slice(&q_ids);
+        n65_prompts.push((seq, wi));
+    }
+    for arm in &arms {
+        let mut fc_hits = 0usize;
+        let mut ex_hits = 0usize;
+        let mut nll_sum = 0.0f64;
+        for (seq, true_wi) in &n65_prompts {
+            session.reset();
+            session.set_kv_share(arm.pairs.clone());
+            let logits = append_chunked_last(&mut session, seq)?;
+            let row = logits.row(0);
+            let true_tok = word_ids[*true_wi];
+            let (nll, argmax) = row_nll_and_argmax(row, true_tok);
+            nll_sum += nll;
+            if argmax == true_tok {
+                ex_hits += 1;
+            }
+            let best_fc = word_ids
+                .iter()
+                .enumerate()
+                .max_by(|a, b| row[*a.1 as usize].partial_cmp(&row[*b.1 as usize]).unwrap())
+                .map(|(idx, _)| idx)
+                .unwrap();
+            if best_fc == *true_wi {
+                fc_hits += 1;
+            }
+        }
+        println!(
+            "  {:<28} | 65K 4-way {}/6 | ExactTop1 {}/6 | TargetNLL {:6.4}",
+            arm.name,
+            fc_hits,
+            ex_hits,
+            nll_sum / (n65_prompts.len() as f64)
+        );
+        std::io::stdout().flush().ok();
+    }
+
+    // [5] Adversarial 3-Hop Chained Pointer Needles at 4K Context (16 prompts, 4-key distractors, Fwd + Rev)
+    println!("\n--- [5] Adversarial 3-Hop Chained Pointer Needles at 4K (A -> B -> C -> color, 16 prompts, KvFormat::Nvfp4) ---");
+    let hay4k = &all_ids[..4096];
+    let hop1 = ["NORTH", "SOUTH", "EAST", "WEST"];
+    let hop2 = ["PINE", "OAK", "BIRCH", "MAPLE"];
+    let mut hop3_prompts: Vec<(Vec<u32>, usize)> = Vec::new();
+    let orderings3 = [
+        (250usize, 1350usize, 2600usize),  // forward: A->B early, B->C mid, C=color late
+        (2700usize, 1400usize, 300usize),  // reverse: C=color early, B->C mid, A->B late
+    ];
+    for (oi, &(p1_base, p2_base, p3_base)) in orderings3.iter().enumerate() {
+        for rep in 0..2 {
+            for target_idx in 0..4 {
+                let tag = 3300 + oi * 100 + rep * 20 + target_idx;
+                let perm = [(rep + 0) % 4, (rep + 1) % 4, (rep + 2) % 4, (rep + 3) % 4];
+                let mut inserts: Vec<(usize, String)> = Vec::new();
+                for k in 0..4 {
+                    let a = format!("ROOT_{tag}_{k}");
+                    let b = format!("MID1_{tag}_{}", hop1[k]);
+                    let c_node = format!("MID2_{tag}_{}", hop2[perm[k]]);
+                    let col_w = words[perm[k]];
+                    inserts.push((p1_base + k * 200, format!("\n// HOP1: {a} -> {b}\n")));
+                    inserts.push((p2_base + k * 200, format!("\n// HOP2: {b} -> {c_node}\n")));
+                    inserts.push((p3_base + k * 200, format!("\n// COLOR: {c_node} ={col_w}\n")));
+                }
+                inserts.sort_by_key(|x| x.0);
+                let mut seq = Vec::with_capacity(hay4k.len() + 384);
+                let mut prev = 0usize;
+                for (pos, txt) in inserts {
+                    if pos > prev {
+                        seq.extend_from_slice(&hay4k[prev..pos]);
+                        prev = pos;
+                    }
+                    seq.extend_from_slice(model.content_tokenizer().encode(txt.as_str(), false).unwrap().get_ids());
+                }
+                seq.extend_from_slice(&hay4k[prev..]);
+                let q_root = format!("ROOT_{tag}_{target_idx}");
+                let q_txt = format!(
+                    "\n// Follow HOP1 then HOP2 from {q_root} to find its final COLOR.\n// Final COLOR for {q_root} ="
+                );
+                seq.extend_from_slice(model.content_tokenizer().encode(q_txt.as_str(), false).unwrap().get_ids());
+                hop3_prompts.push((seq, perm[target_idx]));
+            }
+        }
+    }
+    for arm in &arms {
+        let mut fc_hits = 0usize;
+        let mut ex_hits = 0usize;
+        let mut fwd = 0usize;
+        let mut rev = 0usize;
+        let mut nll_sum = 0.0f64;
+        for (idx, (seq, true_wi)) in hop3_prompts.iter().enumerate() {
+            session.reset();
+            session.set_kv_share(arm.pairs.clone());
+            let logits = append_chunked_last(&mut session, seq)?;
+            let row = logits.row(0);
+            let true_tok = word_ids[*true_wi];
+            let (nll, argmax) = row_nll_and_argmax(row, true_tok);
+            nll_sum += nll;
+            if argmax == true_tok {
+                ex_hits += 1;
+            }
+            let best_fc = word_ids
+                .iter()
+                .enumerate()
+                .max_by(|a, b| row[*a.1 as usize].partial_cmp(&row[*b.1 as usize]).unwrap())
+                .map(|(i, _)| i)
+                .unwrap();
+            if best_fc == *true_wi {
+                fc_hits += 1;
+                if idx < 8 {
+                    fwd += 1;
+                } else {
+                    rev += 1;
+                }
+            }
+        }
+        println!(
+            "  {:<28} | 3-Hop 4-way {:2}/16 (Fwd:{}/8 Rev:{}/8) | ExactTop1 {:2}/16 | TargetNLL {:6.4}",
+            arm.name,
+            fc_hits,
+            fwd,
+            rev,
+            ex_hits,
+            nll_sum / (hop3_prompts.len() as f64)
+        );
+        std::io::stdout().flush().ok();
+    }
+
+    println!("\n=== LONG_AB_COMPLETE in {:.1}s ===", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut mini_pile = PathBuf::from("/home/liora/.local/share/triblespace/custody/self.pile");
     let mut mini_col_str =
         "blake3:a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7".to_string();
     let mut mini_root_hex = "ED50262FB66F0FE619F791BCD176F6DB".to_string();
     let mut nvfp4_stress = false;
+    let mut long_ab = false;
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -591,6 +936,9 @@ fn main() -> Result<()> {
             "--nvfp4-stress" => {
                 nvfp4_stress = true;
             }
+            "--long-ab" => {
+                long_ab = true;
+            }
             other => bail!("unknown arg: {other}"),
         }
         i += 1;
@@ -608,6 +956,9 @@ fn main() -> Result<()> {
     );
     std::io::stdout().flush().ok();
 
+    if long_ab {
+        return run_long_ab(model, t0);
+    }
     if nvfp4_stress {
         return run_nvfp4_stress(model, t0);
     }
