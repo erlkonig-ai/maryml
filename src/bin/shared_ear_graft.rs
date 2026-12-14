@@ -86,6 +86,10 @@ struct Args {
     /// Stop right after Voxtral+Mini co-resident load & pass0_tap_rows sanity checks.
     #[arg(long)]
     smoke_diag: bool,
+    /// Run Stage 3 mechanistic dissection: OrthoIsometry vs WordMSE vs DualSubspace
+    /// into frozen Mini Pass-0 + zero-shot cross-pitch (-5 st / +4 st) speaker stress test.
+    #[arg(long)]
+    stage3: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -304,15 +308,12 @@ fn resample_seq(seq: &[f32], t_in: usize, t_out: usize, d: usize) -> Vec<f32> {
 }
 
 /// Exact single-pass Voxtral `FastEncoder::forward_tapped` + `FastDecoder`
-/// transcription over one 16 kHz clip.
-fn extract_voxtral_single_pass(ears: &Ears, meta: ClipMeta) -> Result<ClipFeatures> {
-    let (samples, sr) = read_pcm16_mono(&meta.wav_path);
-    ensure!(sr == 16_000, "expected 16 kHz wav, got {sr}");
-
+/// transcription over an in-memory 16 kHz mono PCM slice.
+fn extract_voxtral_from_samples(ears: &Ears, samples: &[f32], meta: ClipMeta) -> Result<ClipFeatures> {
     let stt = ears.transcriber();
     let dev = stt.device();
     let n_delay = delay_tokens(480);
-    let padded = pad_audio(&samples, n_delay);
+    let padded = pad_audio(samples, n_delay);
     let prompt = prompt_ids(n_delay);
 
     let t_enc = Instant::now();
@@ -395,6 +396,243 @@ fn extract_voxtral_single_pass(ears: &Ears, meta: ClipMeta) -> Result<ClipFeatur
         proj_ms,
         dec_ms,
     })
+}
+
+fn extract_voxtral_single_pass(ears: &Ears, meta: ClipMeta) -> Result<ClipFeatures> {
+    let (samples, sr) = read_pcm16_mono(&meta.wav_path);
+    ensure!(sr == 16_000, "expected 16 kHz wav, got {sr}");
+    extract_voxtral_from_samples(ears, &samples, meta)
+}
+
+/// Duration-preserving WSOLA pitch shift on 16 kHz mono audio (`semitones`, e.g. -5.0 or +4.0).
+/// Time-scales by `r = 2^(st/12)` with phase-coherent overlap-add (25 ms Hann window,
+/// 10 ms hop, +/- 5 ms search), then resamples back to exact `input.len()` so duration is
+/// preserved to the sample while F0 shifts by `semitones`.
+fn shift_pitch_wsola_16k(input: &[f32], semitones: f32) -> Vec<f32> {
+    let n = input.len();
+    if n < 800 {
+        return input.to_vec();
+    }
+    let ratio = 2.0f64.powf((semitones as f64) / 12.0);
+    // Step 1: time-stretch by `ratio` (so stretched length = n * ratio).
+    let win = 400usize; // 25 ms
+    let hop_s = 200usize; // 50% overlap Hann
+    let search = 80usize; // +/- 5 ms
+    let target_len = ((n as f64) * ratio).round().max(win as f64) as usize;
+    let mut hann = vec![0.0f32; win];
+    for i in 0..win {
+        hann[i] = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * (i as f32) / (win as f32)).cos());
+    }
+    let mut stretched = vec![0.0f32; target_len + win];
+    let mut wsum = vec![0.0f32; target_len + win];
+    let mut out_pos = 0usize;
+    let mut prev_src_end = 0usize;
+    while out_pos + win <= target_len + win && out_pos < target_len {
+        let nom_in = ((out_pos as f64) / ratio).round() as isize;
+        let lo = (nom_in - search as isize).max(0) as usize;
+        let hi = ((nom_in + search as isize).min((n - win) as isize)).max(0) as usize;
+        let best_in = if out_pos == 0 || lo >= hi {
+            nom_in.clamp(0, (n - win) as isize) as usize
+        } else {
+            // Maximize correlation of first `hop_s` samples against already-written tail.
+            let mut best_c = f32::NEG_INFINITY;
+            let mut best_p = lo;
+            let ref_start = prev_src_end.saturating_sub(hop_s).min(n - win);
+            for p in (lo..=hi).step_by(2) {
+                let mut dot = 0.0f32;
+                let mut e1 = 0.0f32;
+                let mut e2 = 0.0f32;
+                for k in 0..hop_s {
+                    let a = input[ref_start + k];
+                    let b = input[p + k];
+                    dot += a * b;
+                    e1 += a * a;
+                    e2 += b * b;
+                }
+                let c = dot / ((e1 * e2).sqrt().max(1e-8));
+                if c > best_c {
+                    best_c = c;
+                    best_p = p;
+                }
+            }
+            best_p
+        };
+        for k in 0..win {
+            let w = hann[k];
+            stretched[out_pos + k] += input[best_in + k] * w;
+            wsum[out_pos + k] += w;
+        }
+        prev_src_end = best_in + hop_s;
+        out_pos += hop_s;
+    }
+    for i in 0..target_len {
+        if wsum[i] > 1e-6 {
+            stretched[i] /= wsum[i];
+        }
+    }
+    // Step 2: linear resample `target_len -> n` (shifts pitch by `ratio`, restores exact duration!).
+    let mut out = vec![0.0f32; n];
+    for i in 0..n {
+        let pos = (i as f64) * ((target_len - 1) as f64) / ((n - 1).max(1) as f64);
+        let lo = (pos.floor() as usize).min(target_len - 1);
+        let hi = (lo + 1).min(target_len - 1);
+        let a = (pos - lo as f64) as f32;
+        out[i] = stretched[lo] * (1.0 - a) + stretched[hi] * a;
+    }
+    out
+}
+
+/// Zero-GPU 8-feature acoustic DSP extractor on 16 kHz mono audio (matches `shared_ear_synth`).
+fn analyze_dsp_16k_vec(samples: &[f32]) -> [f32; 8] {
+    let sr = 16_000usize;
+    let win = 400;
+    let hop = 160;
+    let lag_min = sr / 420;
+    let lag_max = sr / 65; // allow down to 65 Hz for -5 st deep speaker
+    let dur_s = samples.len() as f32 / sr as f32;
+    if samples.len() < win + lag_max {
+        return [dur_s, 0.0, 0.0, 0.0, 0.0, 0.0, -80.0, 0.0];
+    }
+    let mut frame_rms = Vec::new();
+    let mut frame_f0: Vec<Option<f32>> = Vec::new();
+    let mut start = 0usize;
+    while start + win <= samples.len() {
+        let seg = &samples[start..start + win];
+        let mean = seg.iter().copied().sum::<f32>() / win as f32;
+        let energy: f32 = seg.iter().map(|&v| (v - mean) * (v - mean)).sum();
+        let rms = (energy / win as f32).sqrt();
+        frame_rms.push(rms);
+        let f0 = if rms > 0.008 && energy > 1e-6 {
+            let mut best_lag = 0usize;
+            let mut best_corr = 0.0f32;
+            for lag in lag_min..=lag_max.min(win - 1) {
+                let mut num = 0.0f32;
+                let mut e1 = 0.0f32;
+                let mut e2 = 0.0f32;
+                let len = win - lag;
+                for i in 0..len {
+                    let a = seg[i] - mean;
+                    let b = seg[i + lag] - mean;
+                    num += a * b;
+                    e1 += a * a;
+                    e2 += b * b;
+                }
+                let denom = (e1 * e2).sqrt();
+                if denom > 1e-8 {
+                    let c = num / denom;
+                    if c > best_corr {
+                        best_corr = c;
+                        best_lag = lag;
+                    }
+                }
+            }
+            if best_corr > 0.45 && best_lag > 0 {
+                Some(12.0 * ((sr as f32 / best_lag as f32) / 100.0).log2())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        frame_f0.push(f0);
+        start += hop;
+    }
+    let voiced: Vec<f32> = frame_f0.iter().filter_map(|&v| v).collect();
+    let voiced_ratio = voiced.len() as f32 / frame_f0.len().max(1) as f32;
+    let (bm, tm, slope, std_f0) = if voiced.len() >= 4 {
+        let sb = ((voiced.len() as f32) * 0.65).round() as usize;
+        let st = ((voiced.len() as f32) * 0.70).floor() as usize;
+        let mut b = voiced[..sb.max(1)].to_vec();
+        let mut t = voiced[st.min(voiced.len() - 1)..].to_vec();
+        let bm = median_f32(&mut b);
+        let tm = median_f32(&mut t);
+        let ma = voiced.iter().copied().sum::<f32>() / voiced.len() as f32;
+        let var = voiced.iter().map(|&v| (v - ma) * (v - ma)).sum::<f32>() / voiced.len() as f32;
+        (bm, tm, tm - bm, var.sqrt())
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    };
+    let active_rms: Vec<f32> = frame_rms.iter().copied().filter(|&r| r > 0.005).collect();
+    let (rms_db, rms_tail_delta_db) = if active_rms.len() >= 4 {
+        let mr = active_rms.iter().copied().sum::<f32>() / active_rms.len() as f32;
+        let sp = ((active_rms.len() as f32) * 0.70).floor() as usize;
+        let br = active_rms[..sp.max(1)].iter().copied().sum::<f32>() / sp.max(1) as f32;
+        let ts = &active_rms[sp.min(active_rms.len() - 1)..];
+        let tr = ts.iter().copied().sum::<f32>() / ts.len().max(1) as f32;
+        (20.0 * mr.max(1e-6).log10(), 20.0 * (tr.max(1e-6) / br.max(1e-6)).log10())
+    } else {
+        (-80.0, 0.0)
+    };
+    [dur_s, voiced_ratio, bm, tm, slope, std_f0, rms_db, rms_tail_delta_db]
+}
+
+/// Exact block-orthonormal semi-orthogonal matrix `Q: [1280, 2304]` (`Q Q^T = I_1280`
+/// to 1e-6): 8 independent 160x288 Gram-Schmidt orthonormal blocks -> exact Euclidean
+/// isometry in ~5 ms with zero training.
+fn build_semi_ortho_1280_to_2304(seed: u64) -> Vec<f32> {
+    let blocks = 8usize;
+    let br = 1280 / blocks; // 160
+    let bc = 2304 / blocks; // 288
+    let mut q = vec![0.0f32; 1280 * 2304];
+    let mut st = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mut next_gauss = || -> f32 {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let u1 = (((st >> 33) as f64) + 1.0) / ((u32::MAX as f64) + 2.0);
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let u2 = ((st >> 33) as f64) / ((u32::MAX as f64) + 1.0);
+        ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
+    };
+    for blk in 0..blocks {
+        let mut basis: Vec<Vec<f32>> = Vec::with_capacity(br);
+        for r in 0..br {
+            let mut v: Vec<f32> = (0..bc).map(|_| next_gauss()).collect();
+            // Two-pass modified Gram-Schmidt for machine precision.
+            for _ in 0..2 {
+                for prev in &basis {
+                    let dot: f32 = v.iter().zip(prev).map(|(a, b)| a * b).sum();
+                    for j in 0..bc {
+                        v[j] -= dot * prev[j];
+                    }
+                }
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-8);
+            for x in &mut v {
+                *x /= norm;
+            }
+            let gr = blk * br + r;
+            let gc0 = blk * bc;
+            q[gr * 2304 + gc0..gr * 2304 + gc0 + bc].copy_from_slice(&v);
+            basis.push(v);
+        }
+    }
+    q
+}
+
+/// Evaluate a trained binary linear probe `(w, b, mean, std)` on any test matrix `x_te`.
+fn eval_binary_probe_host(
+    x_te: &[Vec<f32>],
+    y_te: &[usize],
+    sids: &[String],
+    w: &[f32],
+    b: f32,
+    mean: &[f32],
+    std: &[f32],
+) -> BinaryMetrics {
+    let mut probs = Vec::with_capacity(x_te.len());
+    for row in x_te {
+        let mut z = b;
+        for j in 0..row.len() {
+            z += ((row[j] - mean[j]) / std[j]) * w[j];
+        }
+        probs.push(1.0 / (1.0 + (-z).exp()));
+    }
+    let preds: Vec<usize> = probs.iter().map(|&p| if p >= 0.5 { 1 } else { 0 }).collect();
+    let correct = preds.iter().zip(y_te).filter(|(a, b)| a == b).count();
+    BinaryMetrics {
+        acc: correct as f32 / y_te.len().max(1) as f32,
+        auroc: compute_auroc(y_te, &probs),
+        pair_flip: pair_flip_acc(sids, y_te, &preds),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1145,6 +1383,270 @@ fn main() -> Result<()> {
         }
     }
     if args.smoke_diag {
+        return Ok(());
+    }
+
+    if args.stage3 {
+        println!("\n==================== STAGE 3: MECHANISTIC MINI-PASS0 DISSECTION & CROSS-PITCH OOD ====================");
+        let tap = TapKind::L32Mean;
+        let d_in = tap.dim(); // 1280
+        let image_id = mini.image_token_id();
+        let enc_str = |s: &str| -> Result<Vec<u32>> {
+            Ok(mini
+                .content_tokenizer()
+                .encode(s, false)
+                .map_err(|e| anyhow::anyhow!("tok: {e}"))?
+                .get_ids()
+                .to_vec())
+        };
+        let prompt_tail_ids = enc_str("\nListen carefully to what was said and how it was spoken.")?;
+        let nll_prompt_ids = enc_str("\nRepeat the spoken sentence verbatim: ")?;
+
+        // Measure exact native Mini Layer-0 token embedding RMS norm on Train words.
+        let mut rms_acc = 0.0f64;
+        let mut rms_n = 0usize;
+        for c in clips.iter().filter(|c| c.meta.split == "train") {
+            let ids = enc_str(&c.meta.base_text)?;
+            let emb = mini.decoder_inputs(&ids, &[])?;
+            for row in emb.chunks_exact(MINI_HIDDEN) {
+                let r = (row.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (MINI_HIDDEN as f64)).sqrt();
+                rms_acc += r;
+                rms_n += 1;
+            }
+        }
+        let target_rms = (rms_acc / rms_n.max(1) as f64) as f32;
+        println!("Measured native Mini Layer-0 token RMS norm: {target_rms:.5} (over {rms_n} train tokens)");
+
+        // Train WordMSE adapter strictly on punctuation-free Train words (ZERO prosody labels).
+        let adapter = VoxAudioAdapter::train(&clips, tap, &mini, 42, &dev)?;
+        let q_vec = build_semi_ortho_1280_to_2304(20261214);
+        let q_t = Tensor::<Inner, 2>::from_data(TensorData::new(q_vec, [d_in, MINI_HIDDEN]), &dev);
+
+        // Build pitch-shifted OOD Test sets (-5.0 st deep voice, +4.0 st high voice) from Test WAVs!
+        let mut test_m5: Vec<ClipFeatures> = Vec::new();
+        let mut test_p4: Vec<ClipFeatures> = Vec::new();
+        let mut f0_delta_m5 = Vec::new();
+        let mut f0_delta_p4 = Vec::new();
+        for c in clips.iter().filter(|c| c.meta.split == "test") {
+            let (raw_pcm, sr) = read_pcm16_mono(&c.meta.wav_path);
+            ensure!(sr == 16_000, "16k wav");
+            let pcm_m5 = shift_pitch_wsola_16k(&raw_pcm, -5.0);
+            let dsp_m5 = analyze_dsp_16k_vec(&pcm_m5);
+            f0_delta_m5.push(dsp_m5[2] - c.meta.dsp[2]);
+            let mut m5 = c.meta.clone();
+            m5.dsp = dsp_m5;
+            test_m5.push(extract_voxtral_from_samples(&ears, &pcm_m5, m5)?);
+
+            let pcm_p4 = shift_pitch_wsola_16k(&raw_pcm, 4.0);
+            let dsp_p4 = analyze_dsp_16k_vec(&pcm_p4);
+            f0_delta_p4.push(dsp_p4[2] - c.meta.dsp[2]);
+            let mut p4 = c.meta.clone();
+            p4.dsp = dsp_p4;
+            test_p4.push(extract_voxtral_from_samples(&ears, &pcm_p4, p4)?);
+        }
+        println!(
+            "WSOLA Pitch-Shift OOD verified (n={} test clips): -5st mean df0={:+.2}st (exact words {}/{}), +4st mean df0={:+.2}st (exact words {}/{})",
+            test_m5.len(),
+            mean_std(&f0_delta_m5).0,
+            test_m5.iter().filter(|c| c.transcript_nopunct == strip_punct(&c.meta.base_text)).count(),
+            test_m5.len(),
+            mean_std(&f0_delta_p4).0,
+            test_p4.iter().filter(|c| c.transcript_nopunct == strip_punct(&c.meta.base_text)).count(),
+            test_p4.len(),
+        );
+
+        // Helper: project a clip's Vox_L32Pre (2x strided -> 6.25 Hz) under one of 4 modes:
+        // mode 0 = WordMSE_Only, mode 1 = OrthoIsometry, mode 2 = Dual(a=0.5), mode 3 = Dual(a=1.0).
+        let project_mode = |c: &ClipFeatures, mode: usize| -> (Tensor<Inner, 2>, usize) {
+            let (ds, k) = downsample_seq(tap.get(c), c.n_tok, d_in, 2);
+            let mut x_std = Vec::with_capacity(k * d_in);
+            for i in 0..k {
+                let row = &ds[i * d_in..(i + 1) * d_in];
+                for j in 0..d_in {
+                    x_std.push((row[j] - adapter.mean[j]) / adapter.std[j]);
+                }
+            }
+            let x_t = Tensor::<Inner, 2>::from_data(TensorData::new(x_std, [k, d_in]), &dev);
+            let norm_rms = |t: Tensor<Inner, 2>| -> Tensor<Inner, 2> {
+                let r = (t.clone() * t.clone()).mean_dim(1).sqrt().clamp_min(1e-6);
+                (t / r).mul_scalar(target_rms)
+            };
+            let out = match mode {
+                0 => adapter.project_device(&ds, k, &dev),
+                1 => norm_rms(x_t.matmul(q_t.clone())),
+                2 => {
+                    let yw = adapter.project_device(&ds, k, &dev);
+                    let yi = norm_rms(x_t.matmul(q_t.clone()));
+                    norm_rms(yw + yi.mul_scalar(0.5))
+                }
+                _ => {
+                    let yw = adapter.project_device(&ds, k, &dev);
+                    let yi = norm_rms(x_t.matmul(q_t.clone()));
+                    norm_rms(yw + yi)
+                }
+            };
+            (out, k)
+        };
+
+        let mut session = MiniSession::new(Arc::clone(&mini));
+        let score_nll = |sess: &mut MiniSession, prefix_ids: &[u32], rows_opt: Option<&[f32]>, target_ids: &[u32]| -> Result<f32> {
+            sess.reset();
+            let mut full_ids = prefix_ids.to_vec();
+            full_ids.extend_from_slice(target_ids);
+            let want = Rows::Tail(target_ids.len() + 1);
+            let logits = match rows_opt {
+                Some(r) => sess.append_with_image_rows(&full_ids, r, want)?,
+                None => sess.append(&full_ids, want)?,
+            };
+            let mut nll = 0.0f32;
+            for k in 0..target_ids.len() {
+                let row = logits.row(k);
+                let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let lse = max_v + row.iter().map(|&v| (v - max_v).exp()).sum::<f32>().ln();
+                nll += lse - row[target_ids[k] as usize];
+            }
+            Ok(nll / target_ids.len().max(1) as f32)
+        };
+
+        // Extract Mini Pass-0 features for Train, Orig-Test, M5-Test, P4-Test across all 4 modes!
+        let mode_names = [
+            "Mini_Pass0(WordMSE_Only)",
+            "Mini_Pass0(OrthoIsometry)",
+            "Mini_Pass0(DualSub_a0.5)",
+            "Mini_Pass0(DualSub_a1.0)",
+        ];
+        let extract_mini_set = |sess: &mut MiniSession, list: &[&ClipFeatures], mode: usize, with_text: bool| -> Result<Vec<Vec<f32>>> {
+            let mut feats = Vec::with_capacity(list.len());
+            for &c in list {
+                let (rows_dev, k) = project_mode(c, mode);
+                let mut ids = vec![image_id; k];
+                if with_text {
+                    ids.extend_from_slice(&enc_str(" | ")?);
+                    ids.extend_from_slice(&enc_str(&c.transcript_raw)?);
+                }
+                ids.extend_from_slice(&prompt_tail_ids);
+                let h = sess.pass0_tap_rows(&ids, Some(rows_dev))?;
+                let hv: Vec<f32> = h.into_data().convert::<f32>().to_vec().unwrap();
+                let pool_len = if with_text { ids.len() } else { k };
+                feats.push(body_tail_pool(&hv, pool_len, MINI_HIDDEN));
+            }
+            Ok(feats)
+        };
+
+        let tr_all: Vec<&ClipFeatures> = clips.iter().filter(|c| c.meta.split == "train").collect();
+        let te_orig: Vec<&ClipFeatures> = clips.iter().filter(|c| c.meta.split == "test").collect();
+        let te_m5_ref: Vec<&ClipFeatures> = test_m5.iter().collect();
+        let te_p4_ref: Vec<&ClipFeatures> = test_p4.iter().collect();
+
+        // Helper to train on Train (`0 st`) and evaluate on Orig (`0 st`), Deep (`-5 st`), High (`+4 st`) over 3 seeds.
+        let run_3cond = |label: &str, f_tr: &[Vec<f32>], f_o: &[Vec<f32>], f_m5: &[Vec<f32>], f_p4: &[Vec<f32>], lr: f32| {
+            let slice_task = |list: &[&ClipFeatures], feats: &[Vec<f32>], task: &str| -> (Vec<Vec<f32>>, Vec<usize>, Vec<String>) {
+                let mut xs = Vec::new();
+                let mut ys = Vec::new();
+                let mut sids = Vec::new();
+                for (i, c) in list.iter().enumerate() {
+                    if c.meta.task == task {
+                        xs.push(feats[i].clone());
+                        ys.push(c.meta.label);
+                        sids.push(c.meta.sentence_id.clone());
+                    }
+                }
+                (xs, ys, sids)
+            };
+            let (qx_tr, qy_tr, _) = slice_task(&tr_all, f_tr, "qs");
+            let (qx_o, qy_o, qs_o) = slice_task(&te_orig, f_o, "qs");
+            let (qx_m5, qy_m5, qs_m5) = slice_task(&te_m5_ref, f_m5, "qs");
+            let (qx_p4, qy_p4, qs_p4) = slice_task(&te_p4_ref, f_p4, "qs");
+
+            let (cx_tr, cy_tr, _) = slice_task(&tr_all, f_tr, "cu");
+            let (cx_o, cy_o, cs_o) = slice_task(&te_orig, f_o, "cu");
+            let (cx_m5, cy_m5, cs_m5) = slice_task(&te_m5_ref, f_m5, "cu");
+            let (cx_p4, cy_p4, cs_p4) = slice_task(&te_p4_ref, f_p4, "cu");
+
+            let (mut qo, mut qm, mut qp, mut qoa, mut qma, mut qpa) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut co, mut cm, mut cp, mut coa, mut cma, mut cpa) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+
+            for &sd in &seeds {
+                let (m_qo, _, w, b, mn, st) = train_binary_probe_gpu(&qx_tr, &qy_tr, &qx_o, &qy_o, &qs_o, sd, 200, lr, 5e-2, &dev);
+                let m_qm = eval_binary_probe_host(&qx_m5, &qy_m5, &qs_m5, &w, b, &mn, &st);
+                let m_qp = eval_binary_probe_host(&qx_p4, &qy_p4, &qs_p4, &w, b, &mn, &st);
+                qo.push(m_qo.acc); qm.push(m_qm.acc); qp.push(m_qp.acc);
+                qoa.push(m_qo.auroc); qma.push(m_qm.auroc); qpa.push(m_qp.auroc);
+
+                let (m_co, _, w, b, mn, st) = train_binary_probe_gpu(&cx_tr, &cy_tr, &cx_o, &cy_o, &cs_o, sd, 200, lr, 5e-2, &dev);
+                let m_cm = eval_binary_probe_host(&cx_m5, &cy_m5, &cs_m5, &w, b, &mn, &st);
+                let m_cp = eval_binary_probe_host(&cx_p4, &cy_p4, &cs_p4, &w, b, &mn, &st);
+                co.push(m_co.acc); cm.push(m_cm.acc); cp.push(m_cp.acc);
+                coa.push(m_co.auroc); cma.push(m_cm.auroc); cpa.push(m_cp.auroc);
+            }
+            println!(
+                "{:<28} | QS 0st={:5.1}%({:.3}) -5st={:5.1}%({:.3}) +4st={:5.1}%({:.3}) | CU 0st={:5.1}%({:.3}) -5st={:5.1}%({:.3}) +4st={:5.1}%({:.3})",
+                label,
+                100.0 * mean_std(&qo).0, mean_std(&qoa).0,
+                100.0 * mean_std(&qm).0, mean_std(&qma).0,
+                100.0 * mean_std(&qp).0, mean_std(&qpa).0,
+                100.0 * mean_std(&co).0, mean_std(&coa).0,
+                100.0 * mean_std(&cm).0, mean_std(&cma).0,
+                100.0 * mean_std(&cp).0, mean_std(&cpa).0,
+            );
+        };
+
+        // Punctuation baseline on 0st / -5st / +4st
+        let punct_qs = |list: &[&ClipFeatures]| -> f32 {
+            let sub: Vec<&ClipFeatures> = list.iter().copied().filter(|c| c.meta.task == "qs").collect();
+            let ok = sub.iter().filter(|c| (if c.transcript_raw.contains('?') { 1 } else { 0 }) == c.meta.label).count();
+            100.0 * ok as f32 / sub.len().max(1) as f32
+        };
+        println!(
+            "Transcript_Raw_Punct QS:     0st={:5.1}% | -5st={:5.1}% | +4st={:5.1}% (CU = 50.0% across all)",
+            punct_qs(&te_orig), punct_qs(&te_m5_ref), punct_qs(&te_p4_ref)
+        );
+        println!();
+
+        // 1. Zero-GPU DSP_8feat
+        let dsp_of = |list: &[&ClipFeatures]| -> Vec<Vec<f32>> { list.iter().map(|c| c.meta.dsp.to_vec()).collect() };
+        run_3cond("DSP_8feat (0-GPU)", &dsp_of(&tr_all), &dsp_of(&te_orig), &dsp_of(&te_m5_ref), &dsp_of(&te_p4_ref), 5e-2);
+
+        // 2. Vox_L32Pre direct (no Mini)
+        let vox_of = |list: &[&ClipFeatures]| -> Vec<Vec<f32>> { list.iter().map(|c| body_tail_pool(tap.get(c), c.n_tok, d_in)).collect() };
+        run_3cond("Vox_L32Pre(1280) Direct", &vox_of(&tr_all), &vox_of(&te_orig), &vox_of(&te_m5_ref), &vox_of(&te_p4_ref), 3e-3);
+
+        // 3. All 4 Frozen Mini Pass-0 audio-only arms + DualSub Audio+Text + 48-visit NLL
+        println!();
+        for mode in 0..4 {
+            let f_tr = extract_mini_set(&mut session, &tr_all, mode, false)?;
+            let f_o = extract_mini_set(&mut session, &te_orig, mode, false)?;
+            let f_m5 = extract_mini_set(&mut session, &te_m5_ref, mode, false)?;
+            let f_p4 = extract_mini_set(&mut session, &te_p4_ref, mode, false)?;
+            run_3cond(mode_names[mode], &f_tr, &f_o, &f_m5, &f_p4, 3e-3);
+
+            // Also check full 48-visit verbatim NLL on Orig Test!
+            let mut nll_sum = 0.0f32;
+            for &c in &te_orig {
+                let (rows_dev, k) = project_mode(c, mode);
+                let rows_h: Vec<f32> = rows_dev.into_data().convert::<f32>().to_vec().unwrap();
+                let mut pref = vec![image_id; k];
+                pref.extend_from_slice(&nll_prompt_ids);
+                let tgt = enc_str(&c.meta.base_text)?;
+                nll_sum += score_nll(&mut session, &pref, Some(&rows_h), &tgt)?;
+            }
+            println!(
+                "    -> 48-visit Verbatim Repeat NLL on {} = {:.3} nats/tok (Zero_Audio=6.493, Mismatched=7.014, Oracle=2.569)",
+                mode_names[mode],
+                nll_sum / te_orig.len().max(1) as f32
+            );
+        }
+
+        // Also Audio+Text for OrthoIsometry and DualSub_a1.0!
+        for &(mode, name) in &[(1usize, "Mini_P0(OrthoIso+Text)"), (3usize, "Mini_P0(DualSub1.0+Text)")] {
+            let f_tr = extract_mini_set(&mut session, &tr_all, mode, true)?;
+            let f_o = extract_mini_set(&mut session, &te_orig, mode, true)?;
+            let f_m5 = extract_mini_set(&mut session, &te_m5_ref, mode, true)?;
+            let f_p4 = extract_mini_set(&mut session, &te_p4_ref, mode, true)?;
+            run_3cond(name, &f_tr, &f_o, &f_m5, &f_p4, 3e-3);
+        }
+
+        println!("\n=== STAGE3_DONE ===");
         return Ok(());
     }
 
