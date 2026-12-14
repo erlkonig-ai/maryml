@@ -399,6 +399,18 @@ fn build_grouped_steers(model: &MiniModel, sessions: &[&mut MiniSession]) -> Vec
         .collect()
 }
 
+/// Exact global-attention key mass from one full-attention visit
+/// (`L5 p0`, `L11 p0..2`, `L17 p0..2`, `L23 p0`).
+#[derive(Clone, Debug)]
+pub struct AttnVisitMass {
+    pub layer: usize,
+    pub pass: usize,
+    /// Mean softmax probability over all query heads and query positions for each key in `key_range`.
+    pub mean_head_mass: Vec<f32>,
+    /// Max over query heads of each head's mean probability across `query_range` for each key.
+    pub max_head_mass: Vec<f32>,
+}
+
 /// `[rows, vocab]` softcapped f32 logits. The last row predicts the token at
 /// [`MiniSession::position`].
 #[derive(Debug, Clone)]
@@ -863,6 +875,163 @@ impl MiniModel {
     /// Rows of the embedding table; an input ID must be below this.
     pub fn embedding_rows(&self) -> usize {
         self.config().vocab_size
+    }
+
+    pub(crate) fn device(&self) -> &CudaDevice {
+        &self.dev
+    }
+
+    /// Stateless 3-pass global image-attention probe directly on a shared
+    /// [`MiniModel`]: runs `pre`, `core` (all passes), and `post` over `ids`
+    /// with `image_rows` injected at image placeholders, returning exact
+    /// causal+sinked attention mass from `query_range` onto `key_range` at
+    /// every global-attention visit (`L5 p0`, `L11 p0..2`, `L17 p0..2`,
+    /// `L23 p0`). Allocates fresh temporary BF16 state and leaves all live
+    /// resident sessions untouched.
+    pub fn probe_image_attention(
+        self: &Arc<Self>,
+        ids: &[u32],
+        image_rows: &[f32],
+        key_range: std::ops::Range<usize>,
+        query_range: std::ops::Range<usize>,
+    ) -> Result<Vec<AttnVisitMass>> {
+        self.check_input(ids, image_rows)?;
+        ensure!(
+            key_range.start <= key_range.end && key_range.end <= ids.len(),
+            "key_range {key_range:?} outside 0..{}",
+            ids.len()
+        );
+        ensure!(
+            query_range.start < query_range.end && query_range.end <= ids.len(),
+            "query_range {query_range:?} outside 0..{}",
+            ids.len()
+        );
+        let model = Arc::clone(self);
+        let num_passes = model.config().loop_config.num_passes;
+        let call = || {
+            let fault = fault_cell(&model.dev);
+            let mut pre_st: Vec<_> = model
+                .pre
+                .iter()
+                .map(|l| l.new_state(&model.dev, &fault, KvFormat::Bf16))
+                .collect();
+            let mut core_st = model.core.new_state_for_passes(
+                num_passes,
+                &model.dev,
+                &fault,
+                KvFormat::Bf16,
+            );
+            let mut post_st: Vec<_> = model
+                .post
+                .iter()
+                .map(|l| l.new_state(&model.dev, &fault, KvFormat::Bf16))
+                .collect();
+            let mut x = model.embed_merged(ids, image_rows);
+            let mut blocks = Vec::new();
+            let mut visits = Vec::new();
+
+            for (i, layer) in model.pre.iter().enumerate() {
+                match layer {
+                    Outer::Full(fl) => {
+                        let (nx, mean_head_mass, max_head_mass) = fl.visit_fast_with_attn_mass(
+                            x,
+                            &mut blocks,
+                            &mut pre_st[i],
+                            0,
+                            None,
+                            key_range.clone(),
+                            query_range.clone(),
+                        );
+                        x = nx;
+                        visits.push(AttnVisitMass {
+                            layer: fl.layer,
+                            pass: 0,
+                            mean_head_mass,
+                            max_head_mass,
+                        });
+                    }
+                    Outer::Sliding(_) => {
+                        x = layer.forward(x, &mut blocks, &mut pre_st[i]);
+                    }
+                }
+            }
+
+            let passes = model.core.forward_with_passes(
+                num_passes,
+                x,
+                &blocks,
+                None,
+                |id, layer, hs, bs, msgs| {
+                    let st = core_st
+                        .visits
+                        .get_mut(&id)
+                        .expect("scheduled core attn probe visit");
+                    match layer {
+                        crate::models::inkling2_loop::loop_core::CoreLayer::Full(fl) => {
+                            let (nx, mean_head_mass, max_head_mass) = fl.visit_fast_with_attn_mass(
+                                hs,
+                                bs,
+                                st,
+                                0,
+                                msgs,
+                                key_range.clone(),
+                                query_range.clone(),
+                            );
+                            visits.push(AttnVisitMass {
+                                layer: id.layer,
+                                pass: id.pass,
+                                mean_head_mass,
+                                max_head_mass,
+                            });
+                            nx
+                        }
+                        crate::models::inkling2_loop::loop_core::CoreLayer::Sliding(_) => {
+                            layer.visit_fast(hs, bs, st, 0, msgs)
+                        }
+                    }
+                },
+            );
+
+            let last_pass = passes.into_iter().last().expect("at least one core pass");
+            let mut px = last_pass.hidden;
+            let mut pblocks = last_pass.blocks;
+            for (i, layer) in model.post.iter().enumerate() {
+                match layer {
+                    Outer::Full(fl) => {
+                        let (nx, mean_head_mass, max_head_mass) = fl.visit_fast_with_attn_mass(
+                            px,
+                            &mut pblocks,
+                            &mut post_st[i],
+                            0,
+                            None,
+                            key_range.clone(),
+                            query_range.clone(),
+                        );
+                        px = nx;
+                        visits.push(AttnVisitMass {
+                            layer: fl.layer,
+                            pass: 0,
+                            mean_head_mass,
+                            max_head_mass,
+                        });
+                    }
+                    Outer::Sliding(_) => {
+                        px = layer.forward(px, &mut pblocks, &mut post_st[i]);
+                    }
+                }
+            }
+            if let Some(flag) = read_fault(&fault) {
+                panic!("router logit is non-finite, logit {}", flag - 1);
+            }
+            visits
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+            Ok(v) => Ok(v),
+            Err(cause) => {
+                let why = panic_text(&*cause);
+                Err(anyhow!("probe_image_attention failed: {why}"))
+            }
+        }
     }
 
     /// Fresh caches for one sequence: every visit's state, and the one router

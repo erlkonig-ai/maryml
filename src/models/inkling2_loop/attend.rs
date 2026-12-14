@@ -1250,6 +1250,140 @@ pub fn attend_prepped_gated_bf16(
     rows::gated_sigmoid_to_bf16(o, &p_f32, gate_off)
 }
 
+/// Exact causal+sinked attention mass from queries in `query_range` onto keys
+/// in `key_range` for a single full-attention visit whose cache holds `0..t`.
+///
+/// Returns `(mean_over_heads, max_over_heads)` of length `key_range.len()`,
+/// where each head's score for key `k` is its mean softmax probability across
+/// `q in query_range`. Used off the hot path by visual-memory attention probes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attn_key_mass(
+    a: &AttnShape,
+    q: &Tensor<Bk, 3>,
+    rel_bf16: &Handle,
+    rel_pad_rows: usize,
+    rel_proj: &RelProj,
+    sinks: &Tensor<Bk, 2>,
+    kv: &Kv,
+    key_range: std::ops::Range<usize>,
+    query_range: std::ops::Range<usize>,
+) -> (Vec<f32>, Vec<f32>) {
+    let [t, heads, hd] = q.dims();
+    let kvh = a.kv_heads;
+    let rep = heads / kvh;
+    let e = a.rel_extent;
+    assert_eq!(kv.base(), 0, "attn_key_mass expects a single-span cache from 0");
+    assert_eq!(kv.end(), t, "attn_key_mass expects cache end == query len");
+    assert!(
+        key_range.start <= key_range.end && key_range.end <= t,
+        "key_range {key_range:?} outside 0..{t}"
+    );
+    assert!(
+        query_range.start < query_range.end && query_range.end <= t,
+        "query_range {query_range:?} outside 0..{t}"
+    );
+    let nk = key_range.len();
+    if nk == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let tq = query_range.len();
+    let dev = q.device();
+    let client = client_of(q);
+
+    let q_f32 = if q.dtype() == DType::F32 {
+        q.clone()
+    } else {
+        q.clone().cast(DType::F32)
+    };
+    let q_sub = q_f32
+        .slice([query_range.clone(), 0..heads, 0..hd])
+        .swap_dims(0, 1); // [heads, tq, hd]
+    let k_all = kv
+        .keys()
+        .expect("attn_key_mass: non-empty kv")
+        .reshape([t, kvh, 1, hd])
+        .repeat_dim(2, rep)
+        .reshape([t, heads, hd])
+        .swap_dims(0, 1); // [heads, t, hd]
+    let scores_t = q_sub.matmul(k_all.swap_dims(1, 2)); // [heads, tq, t]
+    let scores_vec: Vec<f32> = scores_t
+        .into_data()
+        .convert::<f32>()
+        .to_vec()
+        .expect("scores f32");
+
+    let rel_h = rel_proj.table_bf16(&client, &dev, rel_bf16, t * heads, rel_pad_rows);
+    let rel_sub = tensor_of(client, dev, rel_h, t * heads, e)
+        .reshape([t, heads, e])
+        .slice([query_range.clone(), 0..heads, 0..e]);
+    let rel_vec: Vec<f32> = rel_sub
+        .into_data()
+        .convert::<f32>()
+        .to_vec()
+        .expect("rel f32");
+
+    let sinks_vec: Vec<f32> = sinks
+        .clone()
+        .slice([query_range.clone(), 0..heads])
+        .into_data()
+        .convert::<f32>()
+        .to_vec()
+        .expect("sinks f32");
+
+    let inv_sqrt_hd = 1.0 / (hd as f64).sqrt();
+    let mut head_acc = vec![0.0f64; heads * nk];
+    let mut logits = vec![0.0f64; t];
+    for hh in 0..heads {
+        for qi in 0..tq {
+            let p = query_range.start + qi;
+            let lo = a.window.map_or(0, |win| (p + 1).saturating_sub(win));
+            let s_off = (hh * tq + qi) * t;
+            let r_off = (qi * heads + hh) * e;
+            let sink = sinks_vec[qi * heads + hh] as f64;
+            let mut m = sink;
+            for j in lo..=p {
+                let mut s = scores_vec[s_off + j] as f64 * inv_sqrt_hd;
+                let d = p - j;
+                if d < e {
+                    s += rel_vec[r_off + d] as f64;
+                }
+                logits[j] = s;
+                if s > m {
+                    m = s;
+                }
+            }
+            let mut den = (sink - m).exp();
+            for j in lo..=p {
+                den += (logits[j] - m).exp();
+            }
+            let inv_den = 1.0 / den;
+            for (ki, kpos) in (key_range.start..key_range.end).enumerate() {
+                if kpos >= lo && kpos <= p {
+                    head_acc[hh * nk + ki] += (logits[kpos] - m).exp() * inv_den;
+                }
+            }
+        }
+    }
+    let inv_tq = 1.0 / (tq as f64);
+    let inv_h = 1.0 / (heads as f64);
+    let mut mean_mass = vec![0.0f32; nk];
+    let mut max_head_mass = vec![0.0f32; nk];
+    for ki in 0..nk {
+        let mut sum_h = 0.0f64;
+        let mut max_h = 0.0f64;
+        for hh in 0..heads {
+            let v = head_acc[hh * nk + ki] * inv_tq;
+            sum_h += v;
+            if v > max_h {
+                max_h = v;
+            }
+        }
+        mean_mass[ki] = (sum_h * inv_h) as f32;
+        max_head_mass[ki] = max_h as f32;
+    }
+    (mean_mass, max_head_mass)
+}
+
 /// Grouped single-token attention across `owners.len()` independent KV caches,
 /// taking packed `[t, heads, head_dim]` `q`, packed pre-padded BF16 `rel_bf16`,
 /// and packed `[t, heads]` `sinks` from a single [`rows::attn_qrs_prep_with_pos`]
@@ -2073,6 +2207,92 @@ mod tests {
             w = w.max((x - y).abs());
         }
         w
+    }
+
+    #[test]
+    fn attn_key_mass_matches_exact() {
+        let f = Case::new(
+            AttnShape {
+                heads: 4,
+                kv_heads: 2,
+                head_dim: 16,
+                rel_extent: 8,
+                window: None,
+            },
+            4,
+            12,
+            1337,
+        );
+        let (q, rel, sinks, k, v) = f.rows(0..f.n);
+        let proj = f.rel_proj();
+        let client = client_of(&q);
+        let mut kv = Kv::new(16);
+        kv.append(k, v);
+        let m = f.n * f.a.heads;
+        let pad = m.next_multiple_of(bf16gemm::MTILE);
+        let rel_pad = match proj.padded_k() - f.d_rel {
+            0 => rel.clone(),
+            more => Tensor::cat(vec![rel.clone(), Tensor::zeros([m, more], &f.dev)], 1),
+        };
+        let rel_bf16 = to_bf16_launch(&client, &handle_of(rel_pad), m * proj.padded_k(), pad * proj.padded_k());
+
+        let key_range = 2..7;
+        let query_range = 8..12;
+        let (got_mean, got_max) = attn_key_mass(
+            &f.a,
+            &q,
+            &rel_bf16,
+            pad,
+            &proj,
+            &sinks,
+            &kv,
+            key_range.clone(),
+            query_range.clone(),
+        );
+
+        let (h, hd, kvh, e, dr) = (f.a.heads, f.a.head_dim, f.a.kv_heads, f.a.rel_extent, f.d_rel);
+        let rep = h / kvh;
+        let nk = key_range.len();
+        let tq = query_range.len();
+        let mut head_acc = vec![0.0f64; h * nk];
+        for hh in 0..h {
+            let g = hh / rep;
+            for p in query_range.clone() {
+                let qv = &f.q[(p * h + hh) * hd..(p * h + hh + 1) * hd];
+                let rv = &f.rel[(p * h + hh) * dr..(p * h + hh + 1) * dr];
+                let sink = f.sinks[p * h + hh] as f64;
+                let mut w = vec![0.0f64; p + 1];
+                let mut mx = sink;
+                for j in 0..=p {
+                    let kv_row = &f.k[(j * kvh + g) * hd..(j * kvh + g + 1) * hd];
+                    let mut s: f64 = qv.iter().zip(kv_row).map(|(x, y)| *x as f64 * *y as f64).sum::<f64>()
+                        / (hd as f64).sqrt();
+                    let d = p - j;
+                    if d < e {
+                        s += (0..dr).map(|r| rv[r] as f64 * f.proj[r * e + d] as f64).sum::<f64>();
+                    }
+                    w[j] = s;
+                    mx = mx.max(s);
+                }
+                let den = (sink - mx).exp() + w.iter().map(|&s| (s - mx).exp()).sum::<f64>();
+                for (ki, kpos) in key_range.clone().enumerate() {
+                    head_acc[hh * nk + ki] += (w[kpos] - mx).exp() / den;
+                }
+            }
+        }
+        for ki in 0..nk {
+            let mut sum_h = 0.0f64;
+            let mut max_h = 0.0f64;
+            for hh in 0..h {
+                let v = head_acc[hh * nk + ki] / tq as f64;
+                sum_h += v;
+                max_h = max_h.max(v);
+            }
+            let exp_mean = (sum_h / h as f64) as f32;
+            let exp_max = max_h as f32;
+            assert!((got_mean[ki] - exp_mean).abs() < 2e-3, "mean[{ki}]: got={} exp={exp_mean}", got_mean[ki]);
+            assert!((got_max[ki] - exp_max).abs() < 2e-3, "max[{ki}]: got={} exp={exp_max}", got_max[ki]);
+        }
     }
 
     /// Worst absolute difference of any row of `width`, and that row.

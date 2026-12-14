@@ -390,6 +390,76 @@ impl FullLayer {
         out
     }
 
+    /// [`Self::visit_fast`] for a single ungrouped [`State`], additionally
+    /// returning exact causal+sinked attention mass `(mean_heads, max_heads)`
+    /// from `query_range` onto `key_range`. Used only by diagnostic probes.
+    pub(super) fn visit_fast_with_attn_mass(
+        &self,
+        x: Tensor<Bk, 2>,
+        blocks: &mut Vec<Tensor<Bk, 2>>,
+        state: &mut State,
+        origin: usize,
+        messages: Option<&Tensor<Bk, 3>>,
+        key_range: std::ops::Range<usize>,
+        query_range: std::ops::Range<usize>,
+    ) -> (Tensor<Bk, 2>, Vec<f32>, Vec<f32>) {
+        use super::visit_rows::VisitRows;
+        let d = self.dims;
+        let [t, _] = x.dims();
+        let block_residual = x.clone();
+        let inputs = match &self.attention_input {
+            Some(qs) => block_attention_triple(qs, blocks, x.clone()),
+            None => [x.clone(), x.clone(), x.clone()],
+        };
+        let gated = messages.map(|m| {
+            let g = self
+                .gates
+                .as_ref()
+                .unwrap_or_else(|| panic!("layer {} reads no messages", self.layer));
+            assert_eq!(m.dims(), [t, 4, d.hidden], "messages are [t, 4, H]");
+            (g, m)
+        });
+        let normed = match gated {
+            None => {
+                [0, 1, 2].map(|i| rms_norm_bf16(inputs[i].clone(), self.in_norm[i].clone(), d.eps))
+            }
+            Some((g, m)) => [0, 1, 2].map(|j| {
+                g[j].apply_norm_bf16_strided(
+                    inputs[j].clone(),
+                    m,
+                    STREAMS[j],
+                    &self.in_norm[j],
+                    d.eps,
+                )
+            }),
+        };
+        let (attn, mean_mass, max_mass) =
+            self.attention_with_mass(normed, state, origin, key_range, query_range);
+        let residual = if self.is_block_boundary() {
+            blocks.push(block_residual);
+            state.conv_step(&attn, &self.attn_sconv, d.conv_scale(), None, 2)
+        } else {
+            state.conv_step(
+                &attn,
+                &self.attn_sconv,
+                d.conv_scale(),
+                Some(&block_residual),
+                2,
+            )
+        };
+        let mlp_input = block_attention(self.mlp_input.clone(), blocks, residual.clone());
+        let mn = match gated {
+            Some((g, m)) => {
+                g[3].apply_norm_bf16_strided(mlp_input, m, Stream::Mlp, &self.mlp_norm, d.eps)
+            }
+            None => rms_norm_bf16(mlp_input, self.mlp_norm.clone(), d.eps),
+        };
+        let (acc, _) = state.experts(&self.moe, &mn);
+        let out = state.conv_step(&acc, &self.mlp_sconv, d.conv_scale(), Some(&residual), 3);
+        state.advance(t);
+        (out, mean_mass, max_mass)
+    }
+
     pub(super) fn visit_rows(
         &self,
         x: Tensor<Bk, 2>,
@@ -720,6 +790,118 @@ impl FullLayer {
             QUERY_TILE,
         );
         linear_bf16(gated_o, &self.wo)
+    }
+
+    fn attention_with_mass(
+        &self,
+        [qn, kn, vn]: [Tensor<Bk, 2>; 3],
+        state: &mut State,
+        origin: usize,
+        key_range: std::ops::Range<usize>,
+        query_range: std::ops::Range<usize>,
+    ) -> (Tensor<Bk, 2>, Vec<f32>, Vec<f32>) {
+        use super::visit_rows::VisitRows;
+        let d = self.dims;
+        let [t, _] = qn.dims();
+        let (heads, kvh, hd) = (d.heads, d.kv_heads, d.head_dim);
+        let (q_dim, kv_dim, rel_dim) = (d.q_dim(), d.kv_dim(), heads * d.d_rel);
+        let gate_off = q_dim;
+        let rel_off = 2 * q_dim;
+        let sink_off = rel_off + rel_dim;
+
+        let packed = linear_bf16(qn, &self.qgrs);
+        let kp = linear_bf16(kn, &self.wk_proj);
+        let vp = linear_bf16(vn, &self.wv_proj);
+
+        state.note_conv_span(0, &kp, 0, t, 0);
+        state.note_conv_span(1, &vp, 0, t, 0);
+        let dyn_n = kvh * d.kernel;
+        let k = rows::dyn_conv_step_strided(
+            &mut state.conv[0],
+            &kp,
+            kv_dim,
+            &self.k_static,
+            kvh,
+            hd,
+            d.kernel,
+        )
+        .unwrap_or_else(|| {
+            dyn_conv_step(
+                &mut state.conv[0],
+                kp.clone().slice([0..t, 0..kv_dim]),
+                kp.clone().slice([0..t, kv_dim..kv_dim + dyn_n]),
+                &self.k_static,
+                kvh,
+                d.kernel,
+            )
+        });
+        let v = rows::dyn_conv_step_strided(
+            &mut state.conv[1],
+            &vp,
+            kv_dim,
+            &self.v_static,
+            kvh,
+            hd,
+            d.kernel,
+        )
+        .unwrap_or_else(|| {
+            dyn_conv_step(
+                &mut state.conv[1],
+                vp.clone().slice([0..t, 0..kv_dim]),
+                vp.clone().slice([0..t, kv_dim..kv_dim + dyn_n]),
+                &self.v_static,
+                kvh,
+                d.kernel,
+            )
+        });
+        state.kv.append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
+
+        let shape = AttnShape {
+            heads,
+            kv_heads: kvh,
+            head_dim: hd,
+            rel_extent: d.rel_extent,
+            window: None,
+        };
+        let (q, rel_bf16, rel_pad_rows, sinks) = state.attn_qrs_prep(
+            &packed,
+            &self.q_scale,
+            &self.rel_scale,
+            rel_off,
+            sink_off,
+            heads,
+            hd,
+            d.d_rel,
+            self.rel_proj.padded_k(),
+            d.qk_clip,
+            d.rel_clip,
+            origin,
+            Some((self.log_alpha, self.log_floor)),
+            false,
+        );
+        let (mean_mass, max_mass) = super::attend::attn_key_mass(
+            &shape,
+            &q,
+            &rel_bf16,
+            rel_pad_rows,
+            &self.rel_proj,
+            &sinks,
+            &state.kv,
+            key_range,
+            query_range,
+        );
+        let gated_o = state.attend_prepped_gated_bf16(
+            &shape,
+            q,
+            rel_bf16,
+            rel_pad_rows,
+            &self.rel_proj,
+            sinks,
+            &packed,
+            gate_off,
+            QUERY_TILE,
+        );
+        (linear_bf16(gated_o, &self.wo), mean_mass, max_mass)
     }
 }
 

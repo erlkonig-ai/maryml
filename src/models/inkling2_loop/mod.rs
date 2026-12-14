@@ -102,6 +102,7 @@ pub mod vision;
 pub mod vision_input;
 #[cfg(feature = "inkling-cuda")]
 mod visit_rows;
+pub mod visual_memory;
 
 #[cfg(feature = "inkling-cuda")]
 pub use attend::KvFormat;
