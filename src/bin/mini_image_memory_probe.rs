@@ -812,7 +812,8 @@ fn main() -> Result<()> {
     let focused = args.iter().any(|s| s == "--focused");
     let suite4_only = args.iter().any(|s| s == "--suite4");
     let suite4d_only = args.iter().any(|s| s == "--suite4d");
-    let skip_s123 = suite4_only || suite4d_only;
+    let suite4e_only = args.iter().any(|s| s == "--suite4e");
+    let skip_s123 = suite4_only || suite4d_only || suite4e_only;
 
     let dev = CudaDevice::default();
     let t0 = Instant::now();
@@ -1459,7 +1460,7 @@ fn main() -> Result<()> {
         );
     }
 
-    let s2_arms: Vec<(&'static str, ArmKind)> = if suite4d_only {
+    let s2_arms: Vec<(&'static str, ArmKind)> = if suite4d_only || suite4e_only {
         vec![]
     } else if suite4_only {
         vec![
@@ -2695,6 +2696,357 @@ fn main() -> Result<()> {
                 mean(hp),
                 compute_auroc(vp, ep),
                 compute_auroc(vp, hp)
+            );
+        }
+        std::io::stdout().flush().ok();
+    }
+
+    // ========================================================================
+    // SUITE 4E: Held-Out Fixed-Handle Per-Token Ranking Ablation + 2x2 Anchor-Unconfounded 4-Image Gate (Astra c5410e2b)
+    // ========================================================================
+    if suite4e_only {
+        let build_multi_img_prompt = |imgs: &[(&[f32], usize, &str)],
+                                      final_note: &str|
+         -> Result<(Vec<u32>, Vec<std::ops::Range<usize>>, Vec<f32>, std::ops::Range<usize>)> {
+            let mut ids = prompts.sys_prefix.clone();
+            let mut img_ranges = Vec::with_capacity(imgs.len());
+            let mut rows = Vec::new();
+            for &(feats, n_tok, caption) in imgs {
+                ids.push(Marker::MessageUser.id());
+                ids.push(Marker::ContentImage.id());
+                let st = ids.len();
+                ids.extend(std::iter::repeat_n(prompts.img_id, n_tok));
+                let en = ids.len();
+                img_ranges.push(st..en);
+                rows.extend_from_slice(feats);
+                ids.push(Marker::EndMessage.id());
+
+                ids.push(Marker::MessageUser.id());
+                ids.push(Marker::ContentText.id());
+                ids.extend(encode_str(&model, caption)?);
+                ids.push(Marker::EndMessage.id());
+
+                ids.push(Marker::MessageModel.id());
+                ids.push(Marker::ContentText.id());
+                ids.extend(encode_str(&model, "Noted.")?);
+                ids.push(Marker::EndMessage.id());
+            }
+            ids.push(Marker::MessageUser.id());
+            ids.push(Marker::ContentText.id());
+            let q_st = ids.len();
+            ids.extend(encode_str(&model, final_note)?);
+            let q_en = ids.len();
+            ids.push(Marker::EndMessage.id());
+            Ok((ids, img_ranges, rows, q_st..q_en))
+        };
+
+        const ANCHORS_E: [&str; 4] = [
+            "Desk check Alpha.",
+            "Desk check Beta.",
+            "Desk check Gamma.",
+            "Desk check Delta.",
+        ];
+        const ANCHOR_NAMES_E: [&str; 4] = ["Alpha", "Beta", "Gamma", "Delta"];
+        const ANCHOR_PERMS_E: [[usize; 4]; 8] = [
+            [0, 1, 2, 3],
+            [1, 3, 0, 2],
+            [2, 0, 3, 1],
+            [3, 2, 1, 0],
+            [2, 3, 1, 0],
+            [0, 2, 3, 1],
+            [3, 1, 0, 2],
+            [1, 0, 2, 3],
+        ];
+        const NEUTRAL_E: &str = "Journal note: Continuing ordinary work on the checklist.";
+        const HARD_META_BODY: [&str; 4] = [
+            "I spotted a red flag in the top-left corner of the benchmark table and squared the green CI check.",
+            "the yellow warning triangle in systemd stayed quiet while the blue-green deploy circled back cleanly.",
+            "we green-lit the square-bracket parser after tracing the red test failure to a stale lockfile.",
+            "in the top-right corner of the chart, the blue curve crossed the yellow baseline right on schedule.",
+        ];
+
+        struct MultiAttn {
+            // Per-slot total masses [4]
+            all_sum: [f64; 4],
+            excl_p0_sum: [f64; 4], // L11 p1/p2 + L17 p1/p2
+            l11_sum: [f64; 4],
+            l17p1_sum: [f64; 4],
+            // Per-slot per-token scores [4][n_tok]
+            all_tok: Vec<Vec<f32>>,
+            excl_p0_tok: Vec<Vec<f32>>,
+            l17p1_tok: Vec<Vec<f32>>,
+        }
+
+        let run_multi_attn = |session: &mut MiniSession,
+                              imgs: &[(&[f32], usize, &str)],
+                              note: &str|
+         -> Result<MultiAttn> {
+            let (ids, irngs, rows, qrng) = build_multi_img_prompt(imgs, note)?;
+            let span_base = irngs[0].start;
+            let span_end = irngs[3].end;
+            let visits = session.probe_image_attention(&ids, &rows, span_base..span_end, qrng)?;
+            let n_tok = irngs[0].len();
+            let mut all_sum = [0.0f64; 4];
+            let mut excl_p0_sum = [0.0f64; 4];
+            let mut l11_sum = [0.0f64; 4];
+            let mut l17p1_sum = [0.0f64; 4];
+            let mut all_tok = vec![vec![0.0f32; n_tok]; 4];
+            let mut excl_p0_tok = vec![vec![0.0f32; n_tok]; 4];
+            let mut l17p1_tok = vec![vec![0.0f32; n_tok]; 4];
+            let mut n_ep0 = 0usize;
+            let mut n_l11 = 0usize;
+            for (layer, pass, mm, _) in &visits {
+                let is_ep0 = (*layer == 11 || *layer == 17) && (*pass == 1 || *pass == 2);
+                let is_l11 = *layer == 11;
+                let is_l17p1 = *layer == 17 && *pass == 1;
+                if is_ep0 { n_ep0 += 1; }
+                if is_l11 { n_l11 += 1; }
+                for m in 0..4 {
+                    let lo = irngs[m].start - span_base;
+                    let hi = irngs[m].end - span_base;
+                    let s: f64 = mm[lo..hi].iter().map(|&x| x as f64).sum();
+                    all_sum[m] += s;
+                    if is_ep0 { excl_p0_sum[m] += s; }
+                    if is_l11 { l11_sum[m] += s; }
+                    if is_l17p1 { l17p1_sum[m] += s; }
+                    for (k, &v) in mm[lo..hi].iter().enumerate() {
+                        all_tok[m][k] += v;
+                        if is_ep0 { excl_p0_tok[m][k] += v; }
+                        if is_l17p1 { l17p1_tok[m][k] += v; }
+                    }
+                }
+            }
+            let nv = visits.len() as f64;
+            for m in 0..4 {
+                all_sum[m] /= nv;
+                if n_ep0 > 0 { excl_p0_sum[m] /= n_ep0 as f64; }
+                if n_l11 > 0 { l11_sum[m] /= n_l11 as f64; }
+                for k in 0..n_tok {
+                    all_tok[m][k] /= nv as f32;
+                    if n_ep0 > 0 { excl_p0_tok[m][k] /= n_ep0 as f32; }
+                }
+            }
+            Ok(MultiAttn {
+                all_sum,
+                excl_p0_sum,
+                l11_sum,
+                l17p1_sum,
+                all_tok,
+                excl_p0_tok,
+                l17p1_tok,
+            })
+        };
+
+        // Strictly HELD-OUT scenes 16..24 (disjoint from Suite 4D's scenes 0..8!)
+        ensure!(scenes.len() >= 24, "Suite 4E requires >= 24 scenes so 16..24 are strictly held out");
+        let mut tot_e = 0usize;
+        // 5 fixed-handle token ranking arms:
+        // 0: AllVisits_Raw, 1: AllVisits_Delta, 2: ExclP0_Raw (L11/L17 p1+p2), 3: ExclP0_Delta, 4: L17p1_Raw
+        const ARM_NAMES_E: [&str; 5] = [
+            "FixedHandle_AllVis_Raw",
+            "FixedHandle_AllVis_Delta",
+            "FixedHandle_ExclP0_Raw",
+            "FixedHandle_ExclP0_Delta",
+            "FixedHandle_L17p1_Raw",
+        ];
+        let mut k4_col = [0usize; 5];
+        let mut k4_shp = [0usize; 5];
+        let mut hyb_col = [0usize; 5];
+        let mut hyb_shp = [0usize; 5];
+
+        // 2x2 Factorial Gate scores: [group 0=V+A, 1=V-A, 2=N+A(hard), 3=N-A(hard)]
+        // Tracked across 5 signals: RawAll, RawL17p1, DeltaAll, DeltaL11, DeltaExclP0
+        const SIG_NAMES_E: [&str; 5] = [
+            "max_slot Raw   AllGlobal",
+            "max_slot Raw   L17_p1",
+            "max_slot Delta AllGlobal",
+            "max_slot Delta L11",
+            "max_slot Delta ExclP0",
+        ];
+        let mut gate_scores: [[Vec<f64>; 4]; 5] = Default::default();
+        let mut l17p1_route_hits = 0usize;
+        let mut exclp0_route_hits = 0usize;
+
+        let push_gate = |gs: &mut [[Vec<f64>; 4]; 5], grp: usize, ma: &MultiAttn, base: &MultiAttn| {
+            let mx = |a: &[f64; 4]| a.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mxd = |a: &[f64; 4], b: &[f64; 4]| {
+                (0..4).map(|m| a[m] - b[m]).fold(f64::NEG_INFINITY, f64::max)
+            };
+            gs[0][grp].push(mx(&ma.all_sum));
+            gs[1][grp].push(mx(&ma.l17p1_sum));
+            gs[2][grp].push(mxd(&ma.all_sum, &base.all_sum));
+            gs[3][grp].push(mxd(&ma.l11_sum, &base.l11_sum));
+            gs[4][grp].push(mxd(&ma.excl_p0_sum, &base.excl_p0_sum));
+        };
+
+        for qg in 0..2 {
+            let base_i = 16 + qg * 4; // strictly held-out scenes 16..23!
+            for rot in 0..4 {
+                let run_idx = qg * 4 + rot;
+                let aperm = ANCHOR_PERMS_E[run_idx % ANCHOR_PERMS_E.len()];
+                let slot_scenes: [usize; 4] = [
+                    base_i + (rot % 4),
+                    base_i + ((rot + 1) % 4),
+                    base_i + ((rot + 2) % 4),
+                    base_i + ((rot + 3) % 4),
+                ];
+                let imgs: Vec<(&[f32], usize, &str)> = (0..4)
+                    .map(|s| {
+                        let p = &s1_pre[slot_scenes[s]];
+                        (p.feats.as_slice(), p.gh * p.gw, ANCHORS_E[aperm[s]])
+                    })
+                    .collect();
+
+                let base_ma = run_multi_attn(&mut session, &imgs, NEUTRAL_E)?;
+
+                for target_slot in 0..4 {
+                    let sc = &scenes[slot_scenes[target_slot]];
+                    let anchor_name = ANCHOR_NAMES_E[aperm[target_slot]];
+                    let meta_body = HARD_META_BODY[(run_idx + target_slot) % HARD_META_BODY.len()];
+
+                    // 4 factorial notes on the exact same 4-image transcript:
+                    let note_va = format!(
+                        "Journal note: During Desk check {}, I looked closely at the colored shape in the {} corner.",
+                        anchor_name, QUAD_NAMES[sc.att_q]
+                    );
+                    let note_v_noa = format!(
+                        "Journal note: In one of those room snapshots, I looked closely at the colored shape in the {} corner.",
+                        QUAD_NAMES[sc.att_q]
+                    );
+                    let note_na = format!(
+                        "Journal note: During Desk check {}, {}",
+                        anchor_name, meta_body
+                    );
+                    let note_n_noa = format!("Journal note: {}", meta_body);
+
+                    let ma_va = run_multi_attn(&mut session, &imgs, &note_va)?;
+                    let ma_v_noa = run_multi_attn(&mut session, &imgs, &note_v_noa)?;
+                    let ma_na = run_multi_attn(&mut session, &imgs, &note_na)?;
+                    let ma_n_noa = run_multi_attn(&mut session, &imgs, &note_n_noa)?;
+
+                    push_gate(&mut gate_scores, 0, &ma_va, &base_ma);
+                    push_gate(&mut gate_scores, 1, &ma_v_noa, &base_ma);
+                    push_gate(&mut gate_scores, 2, &ma_na, &base_ma);
+                    push_gate(&mut gate_scores, 3, &ma_n_noa, &base_ma);
+
+                    let pick_l17p1 = (0..4)
+                        .max_by(|&a, &b| ma_va.l17p1_sum[a].total_cmp(&ma_va.l17p1_sum[b]))
+                        .unwrap();
+                    if pick_l17p1 == target_slot {
+                        l17p1_route_hits += 1;
+                    }
+                    let pick_ep0 = (0..4)
+                        .max_by(|&a, &b| ma_va.excl_p0_sum[a].total_cmp(&ma_va.excl_p0_sum[b]))
+                        .unwrap();
+                    if pick_ep0 == target_slot {
+                        exclp0_route_hits += 1;
+                    }
+
+                    // Fixed-handle per-token ranking ablation on target_slot using ma_va:
+                    let p_tgt = &s1_pre[slot_scenes[target_slot]];
+                    let all_delta: Vec<f32> = ma_va.all_tok[target_slot]
+                        .iter()
+                        .zip(&base_ma.all_tok[target_slot])
+                        .map(|(&a, &b)| a - b)
+                        .collect();
+                    let ep0_delta: Vec<f32> = ma_va.excl_p0_tok[target_slot]
+                        .iter()
+                        .zip(&base_ma.excl_p0_tok[target_slot])
+                        .map(|(&a, &b)| a - b)
+                        .collect();
+                    let rankers: [&[f32]; 5] = [
+                        &ma_va.all_tok[target_slot],
+                        &all_delta,
+                        &ma_va.excl_p0_tok[target_slot],
+                        &ep0_delta,
+                        &ma_va.l17p1_tok[target_slot],
+                    ];
+
+                    let q_col = format!(
+                        "Look at the {} corner of this image. What color is the shape there? Choose one: red, blue, green, or yellow.",
+                        QUAD_NAMES[sc.att_q]
+                    );
+                    let q_shp = format!(
+                        "Look at the {} corner of this image. What shape is there? Choose one: circle, square, triangle, or cross.",
+                        QUAD_NAMES[sc.att_q]
+                    );
+
+                    for (ai, scores_tok) in rankers.iter().enumerate() {
+                        let (k4_r, k4_i) = select_top_k_raster(&p_tgt.feats, scores_tok, h_dim, 4);
+                        let (dq4, _, _) = nvfp4_roundtrip_rows(&k4_r, k4_i.len(), h_dim, &dev);
+                        let hyb_r = hybrid_gist_and_attn(&p_tgt.feats, scores_tok, p_tgt.gh, p_tgt.gw, h_dim, 16);
+                        let hk = hyb_r.len() / h_dim;
+                        let (dqh, _, _) = nvfp4_roundtrip_rows(&hyb_r, hk, h_dim, &dev);
+
+                        let (ic4, _, _) = prompts.build_with_image(&model, k4_i.len(), &q_col, Some(col_prefix))?;
+                        let (is4, _, _) = prompts.build_with_image(&model, k4_i.len(), &q_shp, Some(shp_prefix))?;
+                        let (ich, _, _) = prompts.build_with_image(&model, hk, &q_col, Some(col_prefix))?;
+                        let (ish, _, _) = prompts.build_with_image(&model, hk, &q_shp, Some(shp_prefix))?;
+
+                        let (oc4, _, _) = score_forced_choice(&mut session, &ic4, Some(&dq4), &col_tids, sc.objs[sc.att_q].color)?;
+                        let (os4, _, _) = score_forced_choice(&mut session, &is4, Some(&dq4), &shp_tids, sc.objs[sc.att_q].shape)?;
+                        let (och, _, _) = score_forced_choice(&mut session, &ich, Some(&dqh), &col_tids, sc.objs[sc.att_q].color)?;
+                        let (osh, _, _) = score_forced_choice(&mut session, &ish, Some(&dqh), &shp_tids, sc.objs[sc.att_q].shape)?;
+                        if oc4 { k4_col[ai] += 1; }
+                        if os4 { k4_shp[ai] += 1; }
+                        if och { hyb_col[ai] += 1; }
+                        if osh { hyb_shp[ai] += 1; }
+                    }
+                    tot_e += 1;
+                }
+            }
+        }
+
+        let ne = tot_e as f64;
+        println!(
+            "\n=== SUITE 4E: HELD-OUT FIXED-HANDLE TOKEN RANKING ABLATION (scenes 16..23, n={}, 640 vis tok) ===",
+            tot_e
+        );
+        println!(
+            "  Held-out Routing replication: Raw L17_p1 = {}/{} ({:.1}%), Raw ExclP0 = {}/{} ({:.1}%)",
+            l17p1_route_hits, tot_e, 100.0 * l17p1_route_hits as f64 / ne,
+            exclp0_route_hits, tot_e, 100.0 * exclp0_route_hits as f64 / ne
+        );
+        println!(
+            "  {:<26} | {:>13} | {:>13} | {:>13} | {:>13}",
+            "Token Ranker (Fixed Handle)", "K4 Col(5.1K)", "K4 Shp(5.1K)", "Hyb16 Col", "Hyb16 Shp"
+        );
+        println!("  {}", "-".repeat(88));
+        for ai in 0..5 {
+            println!(
+                "  {:<26} | {:>2}/{:<2} ({:5.1}%) | {:>2}/{:<2} ({:5.1}%) | {:>2}/{:<2} ({:5.1}%) | {:>2}/{:<2} ({:5.1}%)",
+                ARM_NAMES_E[ai],
+                k4_col[ai], tot_e, 100.0 * k4_col[ai] as f64 / ne,
+                k4_shp[ai], tot_e, 100.0 * k4_shp[ai] as f64 / ne,
+                hyb_col[ai], tot_e, 100.0 * hyb_col[ai] as f64 / ne,
+                hyb_shp[ai], tot_e, 100.0 * hyb_shp[ai] as f64 / ne
+            );
+        }
+
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        println!(
+            "\n=== SUITE 4E: 2x2 ANCHOR-UNCONFOUNDED 4-IMAGE RELEVANCE GATE (n=32 per cell, hard-metaphor negatives) ==="
+        );
+        println!(
+            "  {:<24} | {:>6} {:>6} {:>6} {:>6} | {:>10} | {:>10} | {:>10}",
+            "Signal", "V+A", "V-A", "N+A", "N-A", "V+A vs N+A", "V-A vs N-A", "V-A vs N+A"
+        );
+        println!("  {}", "-".repeat(92));
+        for si in 0..5 {
+            let va = &gate_scores[si][0];
+            let v_noa = &gate_scores[si][1];
+            let na = &gate_scores[si][2];
+            let n_noa = &gate_scores[si][3];
+            println!(
+                "  {:<24} | {:>6.3} {:>6.3} {:>6.3} {:>6.3} | {:>10.4} | {:>10.4} | {:>10.4}",
+                SIG_NAMES_E[si],
+                mean(va),
+                mean(v_noa),
+                mean(na),
+                mean(n_noa),
+                compute_auroc(va, na),
+                compute_auroc(v_noa, n_noa),
+                compute_auroc(v_noa, na)
             );
         }
         std::io::stdout().flush().ok();
