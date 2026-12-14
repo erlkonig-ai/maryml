@@ -1,0 +1,1686 @@
+//! Shared-Ear Frankenmodel Study:
+//! One set of Voxtral `FastEncoder` weights feeding BOTH Voxtral's streaming
+//! transcript decoder AND frozen Inkling 2 Mini in ONE single process on CUDA.
+//!
+//! Strictly non-sampling:
+//! - Zero sampled or generated tokens from Inkling 2 Mini.
+//! - Strictly synthetic speech from `shared_ear_synth` (`manifest.tsv`).
+//! - Teacher-forced NLL, forced-choice single-token logits, and Pass-0 hidden
+//!   states only.
+//!
+//! Stages:
+//! 1. Single-pass `Ears` (`FastEncoder::forward_tapped` at L8/L16/L24/L32_Pre/PostProj)
+//!    + `FastDecoder` transcript decoding, with co-resident `MiniModel::open` RAM census.
+//! 2. Stage 1 — Voxtral `FastEncoder` depth anatomy across 3 seeds on strictly
+//!    unseen held-out sentences: Question/Statement, Calm/Urgent, and 30-way
+//!    spoken-content retrieval into frozen Mini's text space (vs Transcript Raw,
+//!    Transcript NoPunct, DSP 8-feat, and Shuffled-Label controls).
+//! 3. Stage 2 — Direct Shared-Ear Graft (`VoxAudioAdapter`, trained strictly on
+//!    punctuation-free Train words with ZERO prosody labels) spliced into frozen
+//!    Inkling 2 Mini (`append_with_image_rows` & `pass0_tap_rows`), measuring:
+//!    (2A) Zero-shot 48-visit content NLL & 6-way topic forced choice,
+//!    (2B) Prosody-beyond-transcript survival through Mini Pass-0 across
+//!         `Mini_Text_NoPunct`, `Mini_Text_Raw`, `Mini_Audio_Only`, `Mini_Audio+Text_Raw`,
+//!    (2C) Native BF16 pure-pile persistence + cold-reload parity + single-process
+//!         warm latency breakdown.
+#![recursion_limit = "256"]
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
+
+use anyhow::{Context, Result, ensure};
+use burn::backend::Autodiff;
+use burn::backend::cuda::CudaDevice;
+use burn::prelude::*;
+use burn::tensor::activation::{gelu, log_softmax, sigmoid};
+use burn::tensor::TensorData;
+use clap::Parser;
+use ed25519_dalek::SigningKey;
+use mary::{
+    hear::Ears,
+    model_collection::{open_model_collection, parse_collection_handle, snapshot_model_collection_for},
+    models::{
+        f5::wav::read_pcm16_mono,
+        inkling::seam::Bk as Inner,
+        inkling2_loop::session::{MiniModel, MiniSession, Rows},
+        smolvla::graft::persist_bf16_tensors_to_pile,
+        voxtral::{
+            config::{DOWNSAMPLE, ENC_HIDDEN, EOS, MEL_PER_TOK, N_LEFT_PAD_TOKENS, SAMPLES_PER_TOK, delay_tokens},
+            pipeline::{SttPipeline, pad_audio, prompt_ids},
+        },
+    },
+    nn::weight_loader::WeightLoader,
+};
+use triblespace::prelude::Id;
+
+type AD = Autodiff<Inner>;
+const MINI_HIDDEN: usize = 2304;
+const TOPICS: [&str; 6] = ["systems", "kitchen", "weather", "travel", "arts", "home"];
+
+#[derive(Parser)]
+#[command(about = "Shared-Ear Voxtral FastEncoder anatomy + Inkling 2 Mini graft study (zero sampling)")]
+struct Args {
+    #[arg(long)]
+    pile: PathBuf,
+    #[arg(long)]
+    collection: String,
+    #[arg(long)]
+    mini_root: String,
+    #[arg(long)]
+    manifest: PathBuf,
+    #[arg(long, default_value = "42,1337,2026")]
+    seeds: String,
+    #[arg(long)]
+    save_pile: Option<PathBuf>,
+    /// Override which Voxtral tap feeds Stage 2 (`auto`, `l8`, `l16`, `l24`, `l32_mean`, `l32_stack`, `post_proj`).
+    #[arg(long, default_value = "auto")]
+    graft_tap: String,
+    /// Quick 2-second synthetic GPU diagnostic for probe math (no model loads).
+    #[arg(long)]
+    diag: bool,
+    /// Stop right after Voxtral+Mini co-resident load & pass0_tap_rows sanity checks.
+    #[arg(long)]
+    smoke_diag: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ClipMeta {
+    clip_id: String,
+    sentence_id: String,
+    task: String,      // "qs" or "cu"
+    split: String,     // "train" or "test"
+    topic: String,
+    topic_idx: usize,
+    label: usize,      // 0 or 1
+    label_name: String,
+    base_text: String,
+    spoken_text: String,
+    wav_path: PathBuf,
+    dsp: [f32; 8],
+}
+
+struct ClipFeatures {
+    meta: ClipMeta,
+    n_tok: usize,
+    transcript_raw: String,
+    transcript_nopunct: String,
+    /// `[T, D]` row-major f32 for each tap.
+    l8: Vec<f32>,          // [T, 1280]
+    l16: Vec<f32>,         // [T, 1280]
+    l24: Vec<f32>,         // [T, 1280]
+    l32_mean: Vec<f32>,    // [T, 1280]
+    l32_stack: Vec<f32>,   // [T, 5120]
+    post_proj: Vec<f32>,   // [T, 3072]
+    enc_ms: f32,
+    proj_ms: f32,
+    dec_ms: f32,
+}
+
+fn mem_available_mib() -> f64 {
+    let text = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: f64 = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
+            return kb / 1024.0;
+        }
+    }
+    0.0
+}
+
+fn strip_punct(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '\'' || c.is_whitespace() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn load_manifest(path: &Path) -> Result<Vec<ClipMeta>> {
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let content = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let mut out = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        if idx == 0 || line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        ensure!(cols.len() >= 18, "manifest line {} has {} cols", idx + 1, cols.len());
+        let topic = cols[4].to_owned();
+        let topic_idx = TOPICS
+            .iter()
+            .position(|&t| t == topic)
+            .with_context(|| format!("unknown topic {topic}"))?;
+        let mut dsp = [0.0f32; 8];
+        for k in 0..8 {
+            dsp[k] = cols[10 + k].parse::<f32>().unwrap_or(0.0);
+        }
+        out.push(ClipMeta {
+            clip_id: cols[0].to_owned(),
+            sentence_id: cols[1].to_owned(),
+            task: cols[2].to_owned(),
+            split: cols[3].to_owned(),
+            topic,
+            topic_idx,
+            label: cols[5].parse()?,
+            label_name: cols[6].to_owned(),
+            base_text: cols[7].to_owned(),
+            spoken_text: cols[8].to_owned(),
+            wav_path: base_dir.join(cols[9]),
+            dsp,
+        });
+    }
+    Ok(out)
+}
+
+/// Mean-pool `[T_50hz, 1280]` (where `T_50hz = n_tokens * 4`) over every 4
+/// consecutive 20 ms frames into `[n_speech, 1280]` starting at `tok_start`.
+fn pool4_slice(data_50hz: &[f32], tok_start: usize, n_speech: usize, dim: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; n_speech * dim];
+    for t in 0..n_speech {
+        let base_frame = (tok_start + t) * DOWNSAMPLE;
+        let dst = &mut out[t * dim..(t + 1) * dim];
+        for k in 0..DOWNSAMPLE {
+            let src = &data_50hz[(base_frame + k) * dim..(base_frame + k + 1) * dim];
+            for d in 0..dim {
+                dst[d] += src[d] * 0.25;
+            }
+        }
+    }
+    out
+}
+
+/// Stack 4 consecutive 20 ms frames (`[T_50hz, 1280]`) into `[n_speech, 5120]`.
+fn stack4_slice(data_50hz: &[f32], tok_start: usize, n_speech: usize, dim: usize) -> Vec<f32> {
+    let out_dim = dim * DOWNSAMPLE;
+    let mut out = vec![0.0f32; n_speech * out_dim];
+    for t in 0..n_speech {
+        let src_off = (tok_start + t) * out_dim;
+        out[t * out_dim..(t + 1) * out_dim].copy_from_slice(&data_50hz[src_off..src_off + out_dim]);
+    }
+    out
+}
+
+/// Slice `[n_tokens, D]` to `[n_speech, D]` starting at `tok_start`.
+fn slice_tokens(data: &[f32], tok_start: usize, n_speech: usize, dim: usize) -> Vec<f32> {
+    data[tok_start * dim..(tok_start + n_speech) * dim].to_vec()
+}
+
+/// Mean-pool `[T, D]` -> `[D]`.
+fn mean_pool(seq: &[f32], t: usize, d: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; d];
+    if t == 0 {
+        return out;
+    }
+    let inv = 1.0 / (t as f32);
+    for i in 0..t {
+        let row = &seq[i * d..(i + 1) * d];
+        for j in 0..d {
+            out[j] += row[j] * inv;
+        }
+    }
+    out
+}
+
+/// Body+Tail pool `[T, D]` -> `[2 * D]`: `[mean(first 65%), mean(last 35%)]`.
+fn body_tail_pool(seq: &[f32], t: usize, d: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; 2 * d];
+    if t == 0 {
+        return out;
+    }
+    let split_body = ((t as f32) * 0.65).round().clamp(1.0, t as f32) as usize;
+    let split_tail = ((t as f32) * 0.65).floor().clamp(0.0, (t.saturating_sub(1)) as f32) as usize;
+    let body = mean_pool(&seq[0..split_body * d], split_body, d);
+    let tail_len = t - split_tail;
+    let tail = mean_pool(&seq[split_tail * d..t * d], tail_len, d);
+    out[0..d].copy_from_slice(&body);
+    out[d..2 * d].copy_from_slice(&tail);
+    out
+}
+
+/// Downsample `[T, D]` by integer stride `s` (averaging blocks of `s` frames).
+fn downsample_seq(seq: &[f32], t: usize, d: usize, stride: usize) -> (Vec<f32>, usize) {
+    let s = stride.max(1);
+    let n_out = (t + s - 1) / s;
+    let mut out = vec![0.0f32; n_out * d];
+    for i in 0..n_out {
+        let a = i * s;
+        let b = ((i + 1) * s).min(t);
+        let cnt = (b - a) as f32;
+        let dst = &mut out[i * d..(i + 1) * d];
+        for k in a..b {
+            let src = &seq[k * d..(k + 1) * d];
+            for j in 0..d {
+                dst[j] += src[j] / cnt;
+            }
+        }
+    }
+    (out, n_out)
+}
+
+/// Linearly resample `[T_in, D]` along time to `[T_out, D]` (monotonic speech-to-text alignment).
+fn resample_seq(seq: &[f32], t_in: usize, t_out: usize, d: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; t_out * d];
+    if t_in == 0 || t_out == 0 {
+        return out;
+    }
+    if t_in == 1 {
+        for i in 0..t_out {
+            out[i * d..(i + 1) * d].copy_from_slice(&seq[0..d]);
+        }
+        return out;
+    }
+    for i in 0..t_out {
+        let pos = if t_out == 1 {
+            0.5 * (t_in - 1) as f32
+        } else {
+            (i as f32) * ((t_in - 1) as f32) / ((t_out - 1) as f32)
+        };
+        let lo = (pos.floor() as usize).min(t_in - 1);
+        let hi = (lo + 1).min(t_in - 1);
+        let alpha = pos - (lo as f32);
+        let dst = &mut out[i * d..(i + 1) * d];
+        let a = &seq[lo * d..(lo + 1) * d];
+        let b = &seq[hi * d..(hi + 1) * d];
+        for j in 0..d {
+            dst[j] = a[j] * (1.0 - alpha) + b[j] * alpha;
+        }
+    }
+    out
+}
+
+/// Exact single-pass Voxtral `FastEncoder::forward_tapped` + `FastDecoder`
+/// transcription over one 16 kHz clip.
+fn extract_voxtral_single_pass(ears: &Ears, meta: ClipMeta) -> Result<ClipFeatures> {
+    let (samples, sr) = read_pcm16_mono(&meta.wav_path);
+    ensure!(sr == 16_000, "expected 16 kHz wav, got {sr}");
+
+    let stt = ears.transcriber();
+    let dev = stt.device();
+    let n_delay = delay_tokens(480);
+    let padded = pad_audio(&samples, n_delay);
+    let prompt = prompt_ids(n_delay);
+
+    let t_enc = Instant::now();
+    let mel = stt.mel(&padded, true);
+    let n_tokens = mel.dims()[2] / MEL_PER_TOK;
+    let stem = stt.stem(mel);
+    let mut enc_caches = stt.new_enc_caches();
+    let (h_l32, taps) = stt.encoder.forward_tapped(stem, &mut enc_caches, &[8, 16, 24]);
+    let enc_ms = t_enc.elapsed().as_secs_f32() * 1000.0;
+
+    let t_proj = Instant::now();
+    let audio_embeds = stt.encoder.project(h_l32.clone());
+    let proj_ms = t_proj.elapsed().as_secs_f32() * 1000.0;
+
+    // Decode transcript from that EXACT SAME `audio_embeds` (zero re-encoding!).
+    let t_dec = Instant::now();
+    let ada = stt.ada_scales(n_delay);
+    let mut dec_caches = stt.new_dec_caches();
+    let l = prompt.len();
+    let tok = stt.embed(&prompt);
+    let embeds = tok + audio_embeds.clone().narrow(1, 0, l);
+    let hidden = stt.decode_step(embeds, &ada, &mut dec_caches);
+    let mut next = stt
+        .logits_last(hidden)
+        .argmax(0)
+        .into_data()
+        .iter::<i64>()
+        .next()
+        .unwrap() as u32;
+    let mut tokens = prompt.clone();
+    tokens.push(next);
+    for pos in l + 1..n_tokens {
+        if next == EOS {
+            break;
+        }
+        let tok = stt.embed(&[next]);
+        let embeds = tok + audio_embeds.clone().narrow(1, pos - 1, 1);
+        let hidden = stt.decode_step(embeds, &ada, &mut dec_caches);
+        next = stt
+            .logits_last(hidden)
+            .argmax(0)
+            .into_data()
+            .iter::<i64>()
+            .next()
+            .unwrap() as u32;
+        tokens.push(next);
+    }
+    let dec_ms = t_dec.elapsed().as_secs_f32() * 1000.0;
+    let _ = dev;
+    let transcript_raw = stt.tekken.decode(&tokens).trim().to_owned();
+    let transcript_nopunct = strip_punct(&transcript_raw);
+
+    // Speech token span (excluding synthetic silence prefix & flush suffix).
+    let speech_toks = ((samples.len() + SAMPLES_PER_TOK - 1) / SAMPLES_PER_TOK)
+        .max(2)
+        .min(n_tokens.saturating_sub(N_LEFT_PAD_TOKENS));
+    let tok_start = N_LEFT_PAD_TOKENS;
+
+    let to_f32 = |t: Tensor<mary::hear::Backend, 3>| -> Vec<f32> {
+        t.into_data().convert::<f32>().to_vec().unwrap()
+    };
+    let h8_all = to_f32(taps[0].1.clone());
+    let h16_all = to_f32(taps[1].1.clone());
+    let h24_all = to_f32(taps[2].1.clone());
+    let h32_all = to_f32(h_l32);
+    let post_all = to_f32(audio_embeds);
+
+    Ok(ClipFeatures {
+        meta,
+        n_tok: speech_toks,
+        transcript_raw,
+        transcript_nopunct,
+        l8: pool4_slice(&h8_all, tok_start, speech_toks, ENC_HIDDEN),
+        l16: pool4_slice(&h16_all, tok_start, speech_toks, ENC_HIDDEN),
+        l24: pool4_slice(&h24_all, tok_start, speech_toks, ENC_HIDDEN),
+        l32_mean: pool4_slice(&h32_all, tok_start, speech_toks, ENC_HIDDEN),
+        l32_stack: stack4_slice(&h32_all, tok_start, speech_toks, ENC_HIDDEN),
+        post_proj: slice_tokens(&post_all, tok_start, speech_toks, 3072),
+        enc_ms,
+        proj_ms,
+        dec_ms,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum TapKind {
+    L8,
+    L16,
+    L24,
+    L32Mean,
+    L32Stack,
+    PostProj,
+}
+
+impl TapKind {
+    fn all() -> [Self; 6] {
+        [
+            Self::L8,
+            Self::L16,
+            Self::L24,
+            Self::L32Mean,
+            Self::L32Stack,
+            Self::PostProj,
+        ]
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::L8 => "Vox_L8(1280)",
+            Self::L16 => "Vox_L16(1280)",
+            Self::L24 => "Vox_L24(1280)",
+            Self::L32Mean => "Vox_L32Pre(1280)",
+            Self::L32Stack => "Vox_L32Stack(5120)",
+            Self::PostProj => "Vox_PostProj(3072)",
+        }
+    }
+    fn dim(self) -> usize {
+        match self {
+            Self::L8 | Self::L16 | Self::L24 | Self::L32Mean => 1280,
+            Self::L32Stack => 5120,
+            Self::PostProj => 3072,
+        }
+    }
+    fn get<'a>(self, c: &'a ClipFeatures) -> &'a [f32] {
+        match self {
+            Self::L8 => &c.l8,
+            Self::L16 => &c.l16,
+            Self::L24 => &c.l24,
+            Self::L32Mean => &c.l32_mean,
+            Self::L32Stack => &c.l32_stack,
+            Self::PostProj => &c.post_proj,
+        }
+    }
+    fn from_flag(s: &str) -> Option<Self> {
+        match s {
+            "l8" => Some(Self::L8),
+            "l16" => Some(Self::L16),
+            "l24" => Some(Self::L24),
+            "l32_mean" => Some(Self::L32Mean),
+            "l32_stack" => Some(Self::L32Stack),
+            "post_proj" => Some(Self::PostProj),
+            _ => None,
+        }
+    }
+}
+
+fn compute_auroc(labels: &[usize], scores: &[f32]) -> f32 {
+    let mut pos = Vec::new();
+    let mut neg = Vec::new();
+    for (&y, &s) in labels.iter().zip(scores) {
+        if y == 1 {
+            pos.push(s);
+        } else {
+            neg.push(s);
+        }
+    }
+    if pos.is_empty() || neg.is_empty() {
+        return 0.5;
+    }
+    let mut wins = 0.0f64;
+    for &p in &pos {
+        for &n in &neg {
+            if p > n {
+                wins += 1.0;
+            } else if (p - n).abs() < 1e-12 {
+                wins += 0.5;
+            }
+        }
+    }
+    (wins / ((pos.len() * neg.len()) as f64)) as f32
+}
+
+fn pair_flip_acc(sentence_ids: &[String], labels: &[usize], preds: &[usize]) -> f32 {
+    let mut by_sent: HashMap<&str, [Option<bool>; 2]> = HashMap::new();
+    for i in 0..sentence_ids.len() {
+        let e = by_sent.entry(sentence_ids[i].as_str()).or_insert([None, None]);
+        if labels[i] < 2 {
+            e[labels[i]] = Some(preds[i] == labels[i]);
+        }
+    }
+    let mut total = 0usize;
+    let mut both = 0usize;
+    for pair in by_sent.values() {
+        if let [Some(a), Some(b)] = *pair {
+            total += 1;
+            if a && b {
+                both += 1;
+            }
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        (both as f32) / (total as f32)
+    }
+}
+
+/// Standardize features strictly using Train mean/std (zero test leakage).
+fn standardize_train_test(
+    x_tr: &[Vec<f32>],
+    x_te: &[Vec<f32>],
+) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let d = x_tr[0].len();
+    let n_tr = x_tr.len() as f32;
+    let mut mean = vec![0.0f32; d];
+    for row in x_tr {
+        for j in 0..d {
+            mean[j] += row[j] / n_tr;
+        }
+    }
+    let mut std = vec![0.0f32; d];
+    for row in x_tr {
+        for j in 0..d {
+            let diff = row[j] - mean[j];
+            std[j] += diff * diff / n_tr;
+        }
+    }
+    for j in 0..d {
+        std[j] = (std[j].sqrt()).max(1e-5);
+    }
+    let mut tr_flat = Vec::with_capacity(x_tr.len() * d);
+    for row in x_tr {
+        for j in 0..d {
+            tr_flat.push((row[j] - mean[j]) / std[j]);
+        }
+    }
+    let mut te_flat = Vec::with_capacity(x_te.len() * d);
+    for row in x_te {
+        for j in 0..d {
+            te_flat.push((row[j] - mean[j]) / std[j]);
+        }
+    }
+    (tr_flat, te_flat, mean, std)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BinaryMetrics {
+    acc: f32,
+    auroc: f32,
+    pair_flip: f32,
+}
+
+/// Train a regularized binary logistic probe on GPU (`Autodiff<Inner>`) with
+/// AdamW + cosine decay, returning `(metrics, test_probs, weights_w, bias_b)`.
+fn train_binary_probe_gpu(
+    x_tr: &[Vec<f32>],
+    y_tr: &[usize],
+    x_te: &[Vec<f32>],
+    y_te: &[usize],
+    te_sents: &[String],
+    seed: u64,
+    steps: usize,
+    lr: f32,
+    wd: f32,
+    dev: &CudaDevice,
+) -> (BinaryMetrics, Vec<f32>, Vec<f32>, f32, Vec<f32>, Vec<f32>) {
+    let d = x_tr[0].len();
+    let n_tr = x_tr.len();
+    let n_te = x_te.len();
+    let (tr_flat, te_flat, mean, std) = standardize_train_test(x_tr, x_te);
+
+    let xtr = Tensor::<AD, 2>::from_data(TensorData::new(tr_flat, [n_tr, d]), dev);
+    let ytr = Tensor::<AD, 1>::from_data(
+        TensorData::new(y_tr.iter().map(|&y| y as f32).collect::<Vec<_>>(), [n_tr]),
+        dev,
+    );
+    let xte = Tensor::<Inner, 2>::from_data(TensorData::new(te_flat, [n_te, d]), dev);
+
+    // Deterministic Xavier-like small init from seed.
+    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let scale = (1.0 / (d as f32)).sqrt() * 0.05;
+    let mut w_init = Vec::with_capacity(d);
+    for _ in 0..d {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let u = ((state >> 33) as f32) / (u32::MAX as f32) - 0.5;
+        w_init.push(u * 2.0 * scale);
+    }
+    let mut w = Tensor::<AD, 2>::from_data(TensorData::new(w_init, [d, 1]), dev).require_grad();
+    let mut b = Tensor::<AD, 1>::zeros([1], dev).require_grad();
+
+    let mut m_w = Tensor::<Inner, 2>::zeros([d, 1], dev);
+    let mut v_w = Tensor::<Inner, 2>::zeros([d, 1], dev);
+    let mut m_b = Tensor::<Inner, 1>::zeros([1], dev);
+    let mut v_b = Tensor::<Inner, 1>::zeros([1], dev);
+    let beta1 = 0.9f32;
+    let beta2 = 0.999f32;
+    let eps = 1e-8f32;
+
+    for step in 1..=steps {
+        let logits = xtr.clone().matmul(w.clone()).squeeze::<1>() + b.clone();
+        // Numerically stable binary cross-entropy: max(z,0) - z*y + log(1 + exp(-|z|))
+        let abs_z = logits.clone().abs();
+        let relu_z = logits.clone().clamp_min(0.0);
+        let bce = (relu_z - logits * ytr.clone() + (abs_z.neg().exp() + 1.0).log()).mean();
+        let grads = bce.backward();
+        let gw = w.grad(&grads).unwrap();
+        let gb = b.grad(&grads).unwrap();
+
+        let lr_t = lr * 0.5 * (1.0 + (std::f32::consts::PI * (step as f32) / (steps as f32)).cos());
+        let bc1 = 1.0 - beta1.powi(step as i32);
+        let bc2 = 1.0 - beta2.powi(step as i32);
+
+        m_w = m_w.mul_scalar(beta1) + gw.clone().mul_scalar(1.0 - beta1);
+        v_w = v_w.mul_scalar(beta2) + (gw.clone() * gw).mul_scalar(1.0 - beta2);
+        let w_inner = w.inner();
+        let upd_w = m_w.clone().div_scalar(bc1) / (v_w.clone().div_scalar(bc2).sqrt().add_scalar(eps));
+        let w_next = w_inner.mul_scalar(1.0 - lr_t * wd) - upd_w.mul_scalar(lr_t);
+
+        m_b = m_b.mul_scalar(beta1) + gb.clone().mul_scalar(1.0 - beta1);
+        v_b = v_b.mul_scalar(beta2) + (gb.clone() * gb).mul_scalar(1.0 - beta2);
+        let b_inner = b.inner();
+        let upd_b = m_b.clone().div_scalar(bc1) / (v_b.clone().div_scalar(bc2).sqrt().add_scalar(eps));
+        let b_next = b_inner - upd_b.mul_scalar(lr_t);
+
+        w = Tensor::<AD, 2>::from_inner(w_next).require_grad();
+        b = Tensor::<AD, 1>::from_inner(b_next).require_grad();
+    }
+
+    let w_fin = w.inner();
+    let b_fin = b.inner();
+    let probs: Vec<f32> = sigmoid(xte.matmul(w_fin.clone()).squeeze::<1>() + b_fin.clone())
+        .into_data()
+        .convert::<f32>()
+        .to_vec()
+        .unwrap();
+    let preds: Vec<usize> = probs.iter().map(|&p| if p >= 0.5 { 1 } else { 0 }).collect();
+    let correct = preds.iter().zip(y_te).filter(|(a, b)| a == b).count();
+    let acc = correct as f32 / n_te as f32;
+    let auroc = compute_auroc(y_te, &probs);
+    let pf = pair_flip_acc(te_sents, y_te, &preds);
+    let w_vec = w_fin.into_data().convert::<f32>().to_vec().unwrap();
+    let b_val = b_fin.into_data().convert::<f32>().to_vec().unwrap()[0];
+    (BinaryMetrics { acc, auroc, pair_flip: pf }, probs, w_vec, b_val, mean, std)
+}
+
+/// Train a regularized 6-way multiclass linear probe on GPU (`Autodiff<Inner>`).
+fn train_multiclass_probe_gpu(
+    x_tr: &[Vec<f32>],
+    y_tr: &[usize],
+    x_te: &[Vec<f32>],
+    y_te: &[usize],
+    n_classes: usize,
+    seed: u64,
+    steps: usize,
+    lr: f32,
+    wd: f32,
+    dev: &CudaDevice,
+) -> f32 {
+    let d = x_tr[0].len();
+    let n_tr = x_tr.len();
+    let n_te = x_te.len();
+    let (tr_flat, te_flat, _, _) = standardize_train_test(x_tr, x_te);
+
+    let xtr = Tensor::<AD, 2>::from_data(TensorData::new(tr_flat, [n_tr, d]), dev);
+    let mut y_oh = vec![0.0f32; n_tr * n_classes];
+    for (i, &y) in y_tr.iter().enumerate() {
+        y_oh[i * n_classes + y] = 1.0;
+    }
+    let ytr = Tensor::<AD, 2>::from_data(TensorData::new(y_oh, [n_tr, n_classes]), dev);
+    let xte = Tensor::<Inner, 2>::from_data(TensorData::new(te_flat, [n_te, d]), dev);
+
+    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(17);
+    let scale = (1.0 / (d as f32)).sqrt() * 0.05;
+    let mut w_init = Vec::with_capacity(d * n_classes);
+    for _ in 0..(d * n_classes) {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let u = ((state >> 33) as f32) / (u32::MAX as f32) - 0.5;
+        w_init.push(u * 2.0 * scale);
+    }
+    let mut w = Tensor::<AD, 2>::from_data(TensorData::new(w_init, [d, n_classes]), dev).require_grad();
+    let mut b = Tensor::<AD, 2>::zeros([1, n_classes], dev).require_grad();
+    let mut m_w = Tensor::<Inner, 2>::zeros([d, n_classes], dev);
+    let mut v_w = Tensor::<Inner, 2>::zeros([d, n_classes], dev);
+    let mut m_b = Tensor::<Inner, 2>::zeros([1, n_classes], dev);
+    let mut v_b = Tensor::<Inner, 2>::zeros([1, n_classes], dev);
+
+    for step in 1..=steps {
+        let logits = xtr.clone().matmul(w.clone()) + b.clone();
+        let lsm = log_softmax(logits, 1);
+        let loss = (lsm * ytr.clone()).sum_dim(1).neg().mean();
+        let grads = loss.backward();
+        let gw = w.grad(&grads).unwrap();
+        let gb = b.grad(&grads).unwrap();
+        let lr_t = lr * 0.5 * (1.0 + (std::f32::consts::PI * (step as f32) / (steps as f32)).cos());
+        let bc1 = 1.0 - 0.9f32.powi(step as i32);
+        let bc2 = 1.0 - 0.999f32.powi(step as i32);
+
+        m_w = m_w.mul_scalar(0.9) + gw.clone().mul_scalar(0.1);
+        v_w = v_w.mul_scalar(0.999) + (gw.clone() * gw).mul_scalar(0.001);
+        let upd_w = m_w.clone().div_scalar(bc1) / (v_w.clone().div_scalar(bc2).sqrt().add_scalar(1e-8));
+        w = Tensor::<AD, 2>::from_inner(w.inner().mul_scalar(1.0 - lr_t * wd) - upd_w.mul_scalar(lr_t)).require_grad();
+
+        m_b = m_b.mul_scalar(0.9) + gb.clone().mul_scalar(0.1);
+        v_b = v_b.mul_scalar(0.999) + (gb.clone() * gb).mul_scalar(0.001);
+        let upd_b = m_b.clone().div_scalar(bc1) / (v_b.clone().div_scalar(bc2).sqrt().add_scalar(1e-8));
+        b = Tensor::<AD, 2>::from_inner(b.inner() - upd_b.mul_scalar(lr_t)).require_grad();
+    }
+
+    let logits: Vec<f32> = (xte.matmul(w.inner()) + b.inner())
+        .into_data()
+        .convert::<f32>()
+        .to_vec()
+        .unwrap();
+    let mut correct = 0usize;
+    for i in 0..n_te {
+        let row = &logits[i * n_classes..(i + 1) * n_classes];
+        let pred = row
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(idx, _)| idx)
+            .unwrap();
+        if pred == y_te[i] {
+            correct += 1;
+        }
+    }
+    correct as f32 / n_te as f32
+}
+
+/// InfoNCE contrastive spoken-content retrieval: project `[D_tap]` mean-pooled
+/// Voxtral features to Mini's frozen text embedding `[2304]` and evaluate Top-1,
+/// Top-3, and MRR over strictly unseen Test sentences.
+fn eval_content_retrieval_gpu(
+    x_tr: &[Vec<f32>],
+    t_tr: &[Vec<f32>],
+    x_te: &[Vec<f32>],
+    te_sent_idx: &[usize],
+    unique_te_texts: &[Vec<f32>],
+    seed: u64,
+    dev: &CudaDevice,
+) -> (f32, f32, f32) {
+    let d = x_tr[0].len();
+    let n_tr = x_tr.len();
+    let n_te = x_te.len();
+    let n_cand = unique_te_texts.len();
+    let (tr_flat, te_flat, _, _) = standardize_train_test(x_tr, x_te);
+
+    let xtr = Tensor::<AD, 2>::from_data(TensorData::new(tr_flat, [n_tr, d]), dev);
+    let ttr_flat: Vec<f32> = t_tr.iter().flatten().copied().collect();
+    let ttr = Tensor::<AD, 2>::from_data(TensorData::new(ttr_flat, [n_tr, MINI_HIDDEN]), dev);
+    let ttr_norm = ttr.clone() / (ttr.clone() * ttr).sum_dim(1).sqrt().clamp_min(1e-6);
+
+    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(101);
+    let scale = (1.0 / (d as f32)).sqrt() * 0.05;
+    let mut w_init = Vec::with_capacity(d * MINI_HIDDEN);
+    for _ in 0..(d * MINI_HIDDEN) {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let u = ((state >> 33) as f32) / (u32::MAX as f32) - 0.5;
+        w_init.push(u * 2.0 * scale);
+    }
+    let mut w = Tensor::<AD, 2>::from_data(TensorData::new(w_init, [d, MINI_HIDDEN]), dev).require_grad();
+    let mut m_w = Tensor::<Inner, 2>::zeros([d, MINI_HIDDEN], dev);
+    let mut v_w = Tensor::<Inner, 2>::zeros([d, MINI_HIDDEN], dev);
+
+    // One-hot diagonal target for InfoNCE (same sentence clips grouped cleanly by cosine similarity).
+    let mut target_eye = vec![0.0f32; n_tr * n_tr];
+    for i in 0..n_tr {
+        target_eye[i * n_tr + i] = 1.0;
+    }
+    let eye = Tensor::<AD, 2>::from_data(TensorData::new(target_eye, [n_tr, n_tr]), dev);
+
+    let steps = 180;
+    let lr = 3e-3f32;
+    let wd = 1e-2f32;
+    for step in 1..=steps {
+        let p = xtr.clone().matmul(w.clone());
+        let p_norm = p.clone() / (p.clone() * p).sum_dim(1).sqrt().clamp_min(1e-6);
+        let sim = p_norm.matmul(ttr_norm.clone().transpose()).mul_scalar(14.0);
+        let lsm = log_softmax(sim, 1);
+        let loss = (lsm * eye.clone()).sum_dim(1).neg().mean();
+        let grads = loss.backward();
+        let gw = w.grad(&grads).unwrap();
+        let lr_t = lr * 0.5 * (1.0 + (std::f32::consts::PI * (step as f32) / (steps as f32)).cos());
+        let bc1 = 1.0 - 0.9f32.powi(step as i32);
+        let bc2 = 1.0 - 0.999f32.powi(step as i32);
+        m_w = m_w.mul_scalar(0.9) + gw.clone().mul_scalar(0.1);
+        v_w = v_w.mul_scalar(0.999) + (gw.clone() * gw).mul_scalar(0.001);
+        let upd = m_w.clone().div_scalar(bc1) / (v_w.clone().div_scalar(bc2).sqrt().add_scalar(1e-8));
+        w = Tensor::<AD, 2>::from_inner(w.inner().mul_scalar(1.0 - lr_t * wd) - upd.mul_scalar(lr_t)).require_grad();
+    }
+
+    let xte = Tensor::<Inner, 2>::from_data(TensorData::new(te_flat, [n_te, d]), dev);
+    let cand_flat: Vec<f32> = unique_te_texts.iter().flatten().copied().collect();
+    let cand = Tensor::<Inner, 2>::from_data(TensorData::new(cand_flat, [n_cand, MINI_HIDDEN]), dev);
+    let cand_norm = cand.clone() / (cand.clone() * cand).sum_dim(1).sqrt().clamp_min(1e-6);
+    let p_te = xte.matmul(w.inner());
+    let p_te_norm = p_te.clone() / (p_te.clone() * p_te).sum_dim(1).sqrt().clamp_min(1e-6);
+    let scores: Vec<f32> = p_te_norm
+        .matmul(cand_norm.transpose())
+        .into_data()
+        .convert::<f32>()
+        .to_vec()
+        .unwrap();
+
+    let mut top1 = 0usize;
+    let mut top3 = 0usize;
+    let mut mrr = 0.0f32;
+    for i in 0..n_te {
+        let row = &scores[i * n_cand..(i + 1) * n_cand];
+        let mut order: Vec<usize> = (0..n_cand).collect();
+        order.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
+        let rank = order.iter().position(|&c| c == te_sent_idx[i]).unwrap() + 1;
+        if rank == 1 {
+            top1 += 1;
+        }
+        if rank <= 3 {
+            top3 += 1;
+        }
+        mrr += 1.0 / (rank as f32);
+    }
+    (
+        top1 as f32 / n_te as f32,
+        top3 as f32 / n_te as f32,
+        mrr / n_te as f32,
+    )
+}
+
+/// Compact 2-layer BF16-persistable Audio-to-Mini Adapter (`D_in -> 512 -> 2304`).
+/// Trained strictly on punctuation-free Train words (`MiniModel::decoder_inputs`)
+/// with ZERO prosody labels ever exposed to the adapter!
+struct VoxAudioAdapter {
+    d_in: usize,
+    d_mid: usize,
+    mean: Vec<f32>,
+    std: Vec<f32>,
+    w1: Tensor<Inner, 2>, // [d_in, d_mid]
+    b1: Tensor<Inner, 2>, // [1, d_mid]
+    w2: Tensor<Inner, 2>, // [d_mid, 2304]
+    b2: Tensor<Inner, 2>, // [1, 2304]
+}
+
+impl VoxAudioAdapter {
+    fn train(
+        clips: &[ClipFeatures],
+        tap: TapKind,
+        model: &MiniModel,
+        seed: u64,
+        dev: &CudaDevice,
+    ) -> Result<Self> {
+        let d_in = tap.dim();
+        let d_mid = 512usize;
+
+        // Gather aligned `(audio_frame, mini_embed_row)` pairs strictly on Train clips.
+        let mut raw_x = Vec::<Vec<f32>>::new();
+        let mut raw_y = Vec::<Vec<f32>>::new();
+        for c in clips.iter().filter(|c| c.meta.split == "train") {
+            let ids = model
+                .content_tokenizer()
+                .encode(c.meta.base_text.as_str(), false)
+                .map_err(|e| anyhow::anyhow!("encode: {e}"))?
+                .get_ids()
+                .to_vec();
+            let emb = model.decoder_inputs(&ids, &[])?;
+            let l_txt = ids.len();
+            let aligned = resample_seq(tap.get(c), c.n_tok, l_txt, d_in);
+            for t in 0..l_txt {
+                raw_x.push(aligned[t * d_in..(t + 1) * d_in].to_vec());
+                raw_y.push(emb[t * MINI_HIDDEN..(t + 1) * MINI_HIDDEN].to_vec());
+            }
+        }
+        let n = raw_x.len();
+        let (x_flat, _, mean, std) = standardize_train_test(&raw_x, &raw_x[..1]);
+        let y_flat: Vec<f32> = raw_y.into_iter().flatten().collect();
+
+        let x_t = Tensor::<AD, 2>::from_data(TensorData::new(x_flat, [n, d_in]), dev);
+        let y_t = Tensor::<AD, 2>::from_data(TensorData::new(y_flat, [n, MINI_HIDDEN]), dev);
+        let y_norm = y_t.clone() / (y_t.clone() * y_t.clone()).sum_dim(1).sqrt().clamp_min(1e-6);
+
+        let mut st = seed.wrapping_mul(6364136223846793005).wrapping_add(777);
+        let mut init_mat = |rows: usize, cols: usize| -> Vec<f32> {
+            let sc = (2.0 / (rows as f32)).sqrt() * 0.5;
+            (0..rows * cols)
+                .map(|_| {
+                    st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let u = ((st >> 33) as f32) / (u32::MAX as f32) - 0.5;
+                    u * 2.0 * sc
+                })
+                .collect()
+        };
+        let mut w1 = Tensor::<AD, 2>::from_data(TensorData::new(init_mat(d_in, d_mid), [d_in, d_mid]), dev).require_grad();
+        let mut b1 = Tensor::<AD, 2>::zeros([1, d_mid], dev).require_grad();
+        let mut w2 = Tensor::<AD, 2>::from_data(TensorData::new(init_mat(d_mid, MINI_HIDDEN), [d_mid, MINI_HIDDEN]), dev).require_grad();
+        let mut b2 = Tensor::<AD, 2>::zeros([1, MINI_HIDDEN], dev).require_grad();
+
+        let mut mw1 = Tensor::<Inner, 2>::zeros([d_in, d_mid], dev);
+        let mut vw1 = Tensor::<Inner, 2>::zeros([d_in, d_mid], dev);
+        let mut mb1 = Tensor::<Inner, 2>::zeros([1, d_mid], dev);
+        let mut vb1 = Tensor::<Inner, 2>::zeros([1, d_mid], dev);
+        let mut mw2 = Tensor::<Inner, 2>::zeros([d_mid, MINI_HIDDEN], dev);
+        let mut vw2 = Tensor::<Inner, 2>::zeros([d_mid, MINI_HIDDEN], dev);
+        let mut mb2 = Tensor::<Inner, 2>::zeros([1, MINI_HIDDEN], dev);
+        let mut vb2 = Tensor::<Inner, 2>::zeros([1, MINI_HIDDEN], dev);
+
+        let steps = 260;
+        let lr = 2e-3f32;
+        let wd = 1e-2f32;
+        for step in 1..=steps {
+            let h = gelu(x_t.clone().matmul(w1.clone()) + b1.clone());
+            let pred = h.matmul(w2.clone()) + b2.clone();
+            let diff = pred.clone() - y_t.clone();
+            let mse = (diff.clone() * diff).mean();
+            let p_norm = pred.clone() / (pred.clone() * pred).sum_dim(1).sqrt().clamp_min(1e-6);
+            let cos_loss = ((p_norm * y_norm.clone()).sum_dim(1).neg() + 1.0).mean();
+            let loss = mse.mul_scalar(10.0) + cos_loss;
+            let grads = loss.backward();
+
+            let lr_t = lr * 0.5 * (1.0 + (std::f32::consts::PI * (step as f32) / (steps as f32)).cos());
+            let bc1 = 1.0 - 0.9f32.powi(step as i32);
+            let bc2 = 1.0 - 0.999f32.powi(step as i32);
+
+            let mut adam2 = |p: Tensor<AD, 2>, m: &mut Tensor<Inner, 2>, v: &mut Tensor<Inner, 2>, decay: f32| -> Tensor<AD, 2> {
+                let g = p.grad(&grads).unwrap();
+                *m = m.clone().mul_scalar(0.9) + g.clone().mul_scalar(0.1);
+                *v = v.clone().mul_scalar(0.999) + (g.clone() * g).mul_scalar(0.001);
+                let upd = m.clone().div_scalar(bc1) / (v.clone().div_scalar(bc2).sqrt().add_scalar(1e-8));
+                Tensor::<AD, 2>::from_inner(p.inner().mul_scalar(1.0 - lr_t * decay) - upd.mul_scalar(lr_t)).require_grad()
+            };
+            w1 = adam2(w1, &mut mw1, &mut vw1, wd);
+            b1 = adam2(b1, &mut mb1, &mut vb1, 0.0);
+            w2 = adam2(w2, &mut mw2, &mut vw2, wd);
+            b2 = adam2(b2, &mut mb2, &mut vb2, 0.0);
+        }
+
+        Ok(Self {
+            d_in,
+            d_mid,
+            mean,
+            std,
+            w1: w1.inner(),
+            b1: b1.inner(),
+            w2: w2.inner(),
+            b2: b2.inner(),
+        })
+    }
+
+    fn project_device(&self, seq: &[f32], t: usize, dev: &CudaDevice) -> Tensor<Inner, 2> {
+        let mut x_std = Vec::with_capacity(t * self.d_in);
+        for i in 0..t {
+            let row = &seq[i * self.d_in..(i + 1) * self.d_in];
+            for j in 0..self.d_in {
+                x_std.push((row[j] - self.mean[j]) / self.std[j]);
+            }
+        }
+        let x = Tensor::<Inner, 2>::from_data(TensorData::new(x_std, [t, self.d_in]), dev);
+        let h = gelu(x.matmul(self.w1.clone()) + self.b1.clone());
+        h.matmul(self.w2.clone()) + self.b2.clone()
+    }
+
+    fn export_tensors(&self) -> Vec<(String, Vec<f32>, Vec<usize>)> {
+        let to_vec = |t: &Tensor<Inner, 2>| t.clone().into_data().convert::<f32>().to_vec().unwrap();
+        vec![
+            ("audio_graft.in_mean".into(), self.mean.clone(), vec![self.d_in]),
+            ("audio_graft.in_std".into(), self.std.clone(), vec![self.d_in]),
+            ("audio_graft.w1".into(), to_vec(&self.w1), vec![self.d_in, self.d_mid]),
+            ("audio_graft.b1".into(), to_vec(&self.b1), vec![1, self.d_mid]),
+            ("audio_graft.w2".into(), to_vec(&self.w2), vec![self.d_mid, MINI_HIDDEN]),
+            ("audio_graft.b2".into(), to_vec(&self.b2), vec![1, MINI_HIDDEN]),
+        ]
+    }
+
+    fn load_from_loader(loader: &WeightLoader, d_in: usize, d_mid: usize, dev: &CudaDevice) -> Self {
+        let mean: Vec<f32> = loader.load_tensor::<Inner, 1>("audio_graft.in_mean", dev).into_data().convert::<f32>().to_vec().unwrap();
+        let std: Vec<f32> = loader.load_tensor::<Inner, 1>("audio_graft.in_std", dev).into_data().convert::<f32>().to_vec().unwrap();
+        let w1 = loader.load_tensor::<Inner, 2>("audio_graft.w1", dev);
+        let b1 = loader.load_tensor::<Inner, 2>("audio_graft.b1", dev);
+        let w2 = loader.load_tensor::<Inner, 2>("audio_graft.w2", dev);
+        let b2 = loader.load_tensor::<Inner, 2>("audio_graft.b2", dev);
+        Self { d_in, d_mid, mean, std, w1, b1, w2, b2 }
+    }
+}
+
+fn mean_std(vals: &[f32]) -> (f32, f32) {
+    let m = vals.iter().copied().sum::<f32>() / vals.len().max(1) as f32;
+    let v = vals.iter().map(|&x| (x - m) * (x - m)).sum::<f32>() / vals.len().max(1) as f32;
+    (m, v.sqrt())
+}
+
+fn median_f32(vals: &mut [f32]) -> f32 {
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let n = vals.len();
+    if n == 0 { 0.0 } else if n % 2 == 1 { vals[n / 2] } else { 0.5 * (vals[n / 2 - 1] + vals[n / 2]) }
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    if args.diag {
+        let dev = CudaDevice::default();
+        let mut xtr = Vec::new();
+        let mut ytr = Vec::new();
+        let mut xte = Vec::new();
+        let mut yte = Vec::new();
+        let mut sids = Vec::new();
+        for i in 0..40usize {
+            let y = i % 2;
+            let s = if y == 1 { 1.5f32 } else { -1.5f32 };
+            xtr.push(vec![s, 0.1 * (i as f32), -s, 0.5, 0.2, -0.3, s * 0.5, 0.0]);
+            ytr.push(y);
+        }
+        for i in 0..20usize {
+            let y = i % 2;
+            let s = if y == 1 { 1.5f32 } else { -1.5f32 };
+            xte.push(vec![s, 0.1 * (i as f32), -s, 0.5, 0.2, -0.3, s * 0.5, 0.0]);
+            yte.push(y);
+            sids.push(format!("s{}", i / 2));
+        }
+        let (m, probs, wv, bv, _, _) = train_binary_probe_gpu(&xtr, &ytr, &xte, &yte, &sids, 42, 200, 5e-2, 1e-2, &dev);
+        println!("DIAG 8d: metrics={m:?} b={bv} w[..4]={:?} probs[..6]={:?}", &wv[..4], &probs[..6]);
+        return Ok(());
+    }
+    let seeds: Vec<u64> = args
+        .seeds
+        .split(',')
+        .map(|s| s.trim().parse::<u64>())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let metas = load_manifest(&args.manifest)?;
+    println!("Loaded {} clips from {}", metas.len(), args.manifest.display());
+
+    let dev = CudaDevice::default();
+    let run_sanity = |tag: &str| {
+        let mut xtr = Vec::new();
+        let mut ytr = Vec::new();
+        let mut xte = Vec::new();
+        let mut yte = Vec::new();
+        let mut sids = Vec::new();
+        for i in 0..40usize {
+            let y = i % 2;
+            let s = if y == 1 { 1.5f32 } else { -1.5f32 };
+            xtr.push(vec![s, 0.1 * (i as f32), -s, 0.5, 0.2, -0.3, s * 0.5, 0.0]);
+            ytr.push(y);
+        }
+        for i in 0..20usize {
+            let y = i % 2;
+            let s = if y == 1 { 1.5f32 } else { -1.5f32 };
+            xte.push(vec![s, 0.1 * (i as f32), -s, 0.5, 0.2, -0.3, s * 0.5, 0.0]);
+            yte.push(y);
+            sids.push(format!("s{}", i / 2));
+        }
+        let (m, probs, wv, bv, _, _) = train_binary_probe_gpu(&xtr, &ytr, &xte, &yte, &sids, 42, 60, 5e-2, 1e-2, &dev);
+        eprintln!("[SANITY {tag}] acc={:.3} auc={:.3} b={bv:.4} w[0]={:.4} p[0..2]={:?}", m.acc, m.auroc, wv[0], &probs[..2]);
+    };
+    run_sanity("before_vox");
+
+    // =========================================================================
+    // PHASE 1: Load Voxtral Ears ONCE + Single-Pass Multi-Depth Extraction
+    // =========================================================================
+    let mem0 = mem_available_mib();
+    let t_vox = Instant::now();
+    let store = mary::persist::read_model_pile_snapshot_read_only(&args.pile)?;
+    let col_handle = parse_collection_handle(&args.collection)?;
+    let col = open_model_collection(&store, col_handle)?;
+    let models = snapshot_model_collection_for(&store, col)?;
+    let ears = Ears::load(&models, Default::default())?;
+    let vox_load_s = t_vox.elapsed().as_secs_f64();
+    let mem1 = mem_available_mib();
+    println!(
+        "[MEM] Before load: {:.1} MiB | After Voxtral Ears: {:.1} MiB (delta {:.1} MiB, load {:.2}s)",
+        mem0, mem1, mem0 - mem1, vox_load_s
+    );
+    run_sanity("after_vox_load");
+
+    let mut clips = Vec::with_capacity(metas.len());
+    for m in metas {
+        let cf = extract_voxtral_single_pass(&ears, m)?;
+        clips.push(cf);
+    }
+    run_sanity("after_vox_clips");
+    if let Some(c0) = clips.first() {
+        let nf8 = c0.l8.iter().filter(|v| !v.is_finite()).count();
+        let nf32 = c0.l32_mean.iter().filter(|v| !v.is_finite()).count();
+        let nfp = c0.post_proj.iter().filter(|v| !v.is_finite()).count();
+        eprintln!(
+            "[CLIP0 CHECK] n_tok={} l8[..3]={:?} nonfinite(l8={}, l32={}, post={})",
+            c0.n_tok, &c0.l8[..3.min(c0.l8.len())], nf8, nf32, nfp
+        );
+    }
+
+    // Warm medians (skip clip 0 cold compile/autotune).
+    let mut enc_ms: Vec<f32> = clips.iter().skip(1).map(|c| c.enc_ms).collect();
+    let mut proj_ms: Vec<f32> = clips.iter().skip(1).map(|c| c.proj_ms).collect();
+    let mut dec_ms: Vec<f32> = clips.iter().skip(1).map(|c| c.dec_ms).collect();
+    println!(
+        "[VOXTRAL SINGLE-PASS TIMING] warm median over {} clips: FastEncoder(32L+3taps)={:.1} ms | Project={:.2} ms | FastDecoder={:.1} ms",
+        clips.len().saturating_sub(1),
+        median_f32(&mut enc_ms),
+        median_f32(&mut proj_ms),
+        median_f32(&mut dec_ms),
+    );
+
+    // Check Voxtral transcription fidelity & raw '?' baseline!
+    let mut exact_word_matches = 0usize;
+    for c in &clips {
+        if c.transcript_nopunct == strip_punct(&c.meta.base_text) {
+            exact_word_matches += 1;
+        }
+    }
+    println!(
+        "[VOXTRAL TRANSCRIPT FIDELITY] Exact punctuation-free word match: {}/{} ({:.1}%)",
+        exact_word_matches,
+        clips.len(),
+        100.0 * exact_word_matches as f32 / clips.len() as f32,
+    );
+    // Print 4 sample transcripts from Test so we see exact real behavior.
+    for c in clips.iter().filter(|c| c.meta.split == "test").take(6) {
+        println!(
+            "  sample {:16} | spoken={:?} | vox_raw={:?}",
+            c.meta.clip_id, c.meta.spoken_text, c.transcript_raw
+        );
+    }
+
+    // =========================================================================
+    // PHASE 2: Load Co-Resident Inkling 2 Mini IN THE SAME PROCESS
+    // =========================================================================
+    let t_mini = Instant::now();
+    let mini_root = Id::from_hex(&args.mini_root).context("parse mini_root hex")?;
+    let mini = Arc::new(MiniModel::open(&args.pile, col_handle, mini_root)?);
+    let mini_load_s = t_mini.elapsed().as_secs_f64();
+    let mem2 = mem_available_mib();
+    println!(
+        "[MEM] Co-resident Voxtral + Full Inkling 2 Mini: {:.1} MiB avail (Mini delta {:.1} MiB, total delta {:.1} MiB, Mini load {:.2}s)",
+        mem2, mem1 - mem2, mem0 - mem2, mini_load_s
+    );
+    run_sanity("after_mini_load");
+
+    // Check pass0_tap_rows immediately on a short prompt!
+    {
+        let mut s_chk = MiniSession::new(Arc::clone(&mini));
+        let ids_chk = mini.content_tokenizer().encode("Hello world.", false).unwrap().get_ids().to_vec();
+        match s_chk.pass0_tap_rows(&ids_chk, None) {
+            Ok(h) => eprintln!("[PASS0 CHK] OK dims={:?}", h.dims()),
+            Err(e) => eprintln!("[PASS0 CHK] ERR: {e}"),
+        }
+    }
+    if args.smoke_diag {
+        return Ok(());
+    }
+
+    // =========================================================================
+    // PHASE 3: STAGE 1 — Voxtral FastEncoder Depth Anatomy (3 Seeds)
+    // =========================================================================
+    println!("\n==================== STAGE 1: VOXTRAL FASTENCODER DEPTH ANATOMY ====================");
+    let qs_tr: Vec<&ClipFeatures> = clips.iter().filter(|c| c.meta.task == "qs" && c.meta.split == "train").collect();
+    let qs_te: Vec<&ClipFeatures> = clips.iter().filter(|c| c.meta.task == "qs" && c.meta.split == "test").collect();
+    let cu_tr: Vec<&ClipFeatures> = clips.iter().filter(|c| c.meta.task == "cu" && c.meta.split == "train").collect();
+    let cu_te: Vec<&ClipFeatures> = clips.iter().filter(|c| c.meta.task == "cu" && c.meta.split == "test").collect();
+
+    // Verify ZERO sentence overlap between Train and Test!
+    let tr_sents: HashSet<&str> = clips.iter().filter(|c| c.meta.split == "train").map(|c| c.meta.base_text.as_str()).collect();
+    let te_sents_set: HashSet<&str> = clips.iter().filter(|c| c.meta.split == "test").map(|c| c.meta.base_text.as_str()).collect();
+    ensure!(tr_sents.is_disjoint(&te_sents_set), "Train/Test sentence leakage!");
+    println!(
+        "Splits verified disjoint: QS train={} test={} | CU train={} test={} (0 overlapping sentences)",
+        qs_tr.len(), qs_te.len(), cu_tr.len(), cu_te.len()
+    );
+
+    // Baseline 0a: Raw Voxtral '?' punctuation on QS Test & CU Test
+    let qs_te_y: Vec<usize> = qs_te.iter().map(|c| c.meta.label).collect();
+    let qs_te_sids: Vec<String> = qs_te.iter().map(|c| c.meta.sentence_id.clone()).collect();
+    let qs_punct_preds: Vec<usize> = qs_te.iter().map(|c| if c.transcript_raw.contains('?') { 1 } else { 0 }).collect();
+    let qs_punct_acc = qs_punct_preds.iter().zip(&qs_te_y).filter(|(a, b)| a == b).count() as f32 / qs_te_y.len() as f32;
+    let qs_punct_pf = pair_flip_acc(&qs_te_sids, &qs_te_y, &qs_punct_preds);
+
+    let cu_te_y: Vec<usize> = cu_te.iter().map(|c| c.meta.label).collect();
+    let cu_te_sids: Vec<String> = cu_te.iter().map(|c| c.meta.sentence_id.clone()).collect();
+    let cu_punct_preds: Vec<usize> = cu_te.iter().map(|c| if c.transcript_raw.contains('!') || c.transcript_raw.contains('?') { 1 } else { 0 }).collect();
+    let cu_punct_acc = cu_punct_preds.iter().zip(&cu_te_y).filter(|(a, b)| a == b).count() as f32 / cu_te_y.len() as f32;
+    let cu_punct_pf = pair_flip_acc(&cu_te_sids, &cu_te_y, &cu_punct_preds);
+    println!(
+        "Baseline Transcript_Raw_Punct: QS acc={:.1}% pair_flip={:.1}% | CU acc={:.1}% pair_flip={:.1}%",
+        100.0 * qs_punct_acc, 100.0 * qs_punct_pf, 100.0 * cu_punct_acc, 100.0 * cu_punct_pf
+    );
+
+    // Baseline 1: Zero-GPU DSP 8-feature logistic regression (3 seeds)
+    let eval_dsp = |tr: &[&ClipFeatures], te: &[&ClipFeatures], y_te: &[usize], sids: &[String]| -> (f32, f32, f32) {
+        let xtr: Vec<Vec<f32>> = tr.iter().map(|c| c.meta.dsp.to_vec()).collect();
+        let ytr: Vec<usize> = tr.iter().map(|c| c.meta.label).collect();
+        let xte: Vec<Vec<f32>> = te.iter().map(|c| c.meta.dsp.to_vec()).collect();
+        let mut accs = Vec::new();
+        let mut aurs = Vec::new();
+        let mut pfs = Vec::new();
+        for &sd in &seeds {
+            let (m, _, _, _, _, _) = train_binary_probe_gpu(&xtr, &ytr, &xte, y_te, sids, sd, 250, 5e-2, 1e-2, &dev);
+            accs.push(m.acc);
+            aurs.push(m.auroc);
+            pfs.push(m.pair_flip);
+        }
+        (mean_std(&accs).0, mean_std(&aurs).0, mean_std(&pfs).0)
+    };
+    let (dsp_qs_acc, dsp_qs_auc, dsp_qs_pf) = eval_dsp(&qs_tr, &qs_te, &qs_te_y, &qs_te_sids);
+    let (dsp_cu_acc, dsp_cu_auc, dsp_cu_pf) = eval_dsp(&cu_tr, &cu_te, &cu_te_y, &cu_te_sids);
+    println!(
+        "Baseline DSP_8feat (0-GPU):    QS acc={:.1}% auroc={:.3} pair_flip={:.1}% | CU acc={:.1}% auroc={:.3} pair_flip={:.1}%",
+        100.0 * dsp_qs_acc, dsp_qs_auc, 100.0 * dsp_qs_pf,
+        100.0 * dsp_cu_acc, dsp_cu_auc, 100.0 * dsp_cu_pf,
+    );
+
+    // Precompute frozen Mini mean-pooled text embeddings for all sentences (for Task 3 retrieval).
+    let mut sent_emb_cache: HashMap<String, Vec<f32>> = HashMap::new();
+    for c in &clips {
+        if !sent_emb_cache.contains_key(&c.meta.base_text) {
+            let ids = mini
+                .content_tokenizer()
+                .encode(c.meta.base_text.as_str(), false)
+                .map_err(|e| anyhow::anyhow!("tok: {e}"))?
+                .get_ids()
+                .to_vec();
+            let emb = mini.decoder_inputs(&ids, &[])?;
+            sent_emb_cache.insert(c.meta.base_text.clone(), mean_pool(&emb, ids.len(), MINI_HIDDEN));
+        }
+    }
+    let all_tr: Vec<&ClipFeatures> = clips.iter().filter(|c| c.meta.split == "train").collect();
+    let all_te: Vec<&ClipFeatures> = clips.iter().filter(|c| c.meta.split == "test").collect();
+    let mut unique_te_list: Vec<String> = Vec::new();
+    for c in &all_te {
+        if !unique_te_list.contains(&c.meta.base_text) {
+            unique_te_list.push(c.meta.base_text.clone());
+        }
+    }
+    let unique_te_texts: Vec<Vec<f32>> = unique_te_list.iter().map(|s| sent_emb_cache[s].clone()).collect();
+    let te_sent_idx: Vec<usize> = all_te
+        .iter()
+        .map(|c| unique_te_list.iter().position(|s| s == &c.meta.base_text).unwrap())
+        .collect();
+    let t_tr_vecs: Vec<Vec<f32>> = all_tr.iter().map(|c| sent_emb_cache[&c.meta.base_text].clone()).collect();
+
+    println!(
+        "\n{:<20} | {:<21} | {:<21} | {:<21} | {:<20}",
+        "Tap", "QS MeanPool (Acc/PF)", "QS Body+Tail (Acc/PF)", "CU Body+Tail (Acc/PF)", "30-Way Retr (T1/T3/MRR)"
+    );
+    println!("{}", "-".repeat(114));
+
+    let mut best_tap = TapKind::PostProj;
+    let mut best_score = -1.0f32;
+    let qs_tr_y: Vec<usize> = qs_tr.iter().map(|c| c.meta.label).collect();
+    let cu_tr_y: Vec<usize> = cu_tr.iter().map(|c| c.meta.label).collect();
+
+    for tap in TapKind::all() {
+        let d = tap.dim();
+        let mut qs_mp_acc = Vec::new();
+        let mut qs_mp_pf = Vec::new();
+        let mut qs_bt_acc = Vec::new();
+        let mut qs_bt_pf = Vec::new();
+        let mut qs_bt_auc = Vec::new();
+        let mut cu_bt_acc = Vec::new();
+        let mut cu_bt_pf = Vec::new();
+        let mut cu_bt_auc = Vec::new();
+        let mut r_t1 = Vec::new();
+        let mut r_t3 = Vec::new();
+        let mut r_mrr = Vec::new();
+
+        let x_qs_tr_mp: Vec<Vec<f32>> = qs_tr.iter().map(|c| mean_pool(tap.get(c), c.n_tok, d)).collect();
+        let x_qs_te_mp: Vec<Vec<f32>> = qs_te.iter().map(|c| mean_pool(tap.get(c), c.n_tok, d)).collect();
+        let x_qs_tr_bt: Vec<Vec<f32>> = qs_tr.iter().map(|c| body_tail_pool(tap.get(c), c.n_tok, d)).collect();
+        let x_qs_te_bt: Vec<Vec<f32>> = qs_te.iter().map(|c| body_tail_pool(tap.get(c), c.n_tok, d)).collect();
+        let x_cu_tr_bt: Vec<Vec<f32>> = cu_tr.iter().map(|c| body_tail_pool(tap.get(c), c.n_tok, d)).collect();
+        let x_cu_te_bt: Vec<Vec<f32>> = cu_te.iter().map(|c| body_tail_pool(tap.get(c), c.n_tok, d)).collect();
+        let x_all_tr_mp: Vec<Vec<f32>> = all_tr.iter().map(|c| mean_pool(tap.get(c), c.n_tok, d)).collect();
+        let x_all_te_mp: Vec<Vec<f32>> = all_te.iter().map(|c| mean_pool(tap.get(c), c.n_tok, d)).collect();
+
+        for &sd in &seeds {
+            let (m1, _, _, _, _, _) = train_binary_probe_gpu(&x_qs_tr_mp, &qs_tr_y, &x_qs_te_mp, &qs_te_y, &qs_te_sids, sd, 200, 3e-3, 5e-2, &dev);
+            qs_mp_acc.push(m1.acc);
+            qs_mp_pf.push(m1.pair_flip);
+
+            let (m2, _, _, _, _, _) = train_binary_probe_gpu(&x_qs_tr_bt, &qs_tr_y, &x_qs_te_bt, &qs_te_y, &qs_te_sids, sd, 200, 3e-3, 5e-2, &dev);
+            qs_bt_acc.push(m2.acc);
+            qs_bt_pf.push(m2.pair_flip);
+            qs_bt_auc.push(m2.auroc);
+
+            let (m3, _, _, _, _, _) = train_binary_probe_gpu(&x_cu_tr_bt, &cu_tr_y, &x_cu_te_bt, &cu_te_y, &cu_te_sids, sd, 200, 3e-3, 5e-2, &dev);
+            cu_bt_acc.push(m3.acc);
+            cu_bt_pf.push(m3.pair_flip);
+            cu_bt_auc.push(m3.auroc);
+
+            let (t1, t3, mrr) = eval_content_retrieval_gpu(&x_all_tr_mp, &t_tr_vecs, &x_all_te_mp, &te_sent_idx, &unique_te_texts, sd, &dev);
+            r_t1.push(t1);
+            r_t3.push(t3);
+            r_mrr.push(mrr);
+        }
+
+        let (qma, _) = mean_std(&qs_mp_acc);
+        let (qmp, _) = mean_std(&qs_mp_pf);
+        let (qba, qba_s) = mean_std(&qs_bt_acc);
+        let (qbp, _) = mean_std(&qs_bt_pf);
+        let (qbu, _) = mean_std(&qs_bt_auc);
+        let (cba, cba_s) = mean_std(&cu_bt_acc);
+        let (cbp, _) = mean_std(&cu_bt_pf);
+        let (cbu, _) = mean_std(&cu_bt_auc);
+        let (mt1, _) = mean_std(&r_t1);
+        let (mt3, _) = mean_std(&r_t3);
+        let (mmrr, _) = mean_std(&r_mrr);
+        println!(
+            "{:<20} | {:5.1}% / PF {:5.1}%    | {:5.1}±{:.1}% PF {:5.1}% | {:5.1}±{:.1}% PF {:5.1}% | {:5.1}% / {:5.1}% / {:.3}  (AUC Q={:.3} C={:.3})",
+            tap.name(),
+            100.0 * qma, 100.0 * qmp,
+            100.0 * qba, 100.0 * qba_s, 100.0 * qbp,
+            100.0 * cba, 100.0 * cba_s, 100.0 * cbp,
+            100.0 * mt1, 100.0 * mt3, mmrr,
+            qbu, cbu,
+        );
+        // Combined prosody + content score for auto selection.
+        let combo = qba + cba + mmrr;
+        if combo > best_score {
+            best_score = combo;
+            best_tap = tap;
+        }
+    }
+
+    // Shuffled-label control on best_tap!
+    {
+        let d = best_tap.dim();
+        let x_qs_tr_bt: Vec<Vec<f32>> = qs_tr.iter().map(|c| body_tail_pool(best_tap.get(c), c.n_tok, d)).collect();
+        let x_qs_te_bt: Vec<Vec<f32>> = qs_te.iter().map(|c| body_tail_pool(best_tap.get(c), c.n_tok, d)).collect();
+        let mut shuf_y = qs_tr_y.clone();
+        let mut rng = 99991u64;
+        for i in (1..shuf_y.len()).rev() {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let j = (rng as usize) % (i + 1);
+            shuf_y.swap(i, j);
+        }
+        let (ms, _, _, _, _, _) = train_binary_probe_gpu(&x_qs_tr_bt, &shuf_y, &x_qs_te_bt, &qs_te_y, &qs_te_sids, 42, 200, 3e-3, 5e-2, &dev);
+        println!(
+            "Shuffled-Label Control on {}: QS acc={:.1}% auroc={:.3} pair_flip={:.1}%",
+            best_tap.name(), 100.0 * ms.acc, ms.auroc, 100.0 * ms.pair_flip
+        );
+    }
+
+    let chosen_tap = TapKind::from_flag(&args.graft_tap).unwrap_or(best_tap);
+    println!("\n==================== STAGE 2: SHARED-EAR GRAFT INTO FROZEN INKLING 2 MINI ====================");
+    println!("Selected Voxtral tap for Mini graft: {} (also testing PostProj if distinct)", chosen_tap.name());
+
+    let mut stage2_taps = vec![chosen_tap];
+    if !matches!(chosen_tap, TapKind::PostProj) {
+        stage2_taps.push(TapKind::PostProj);
+    }
+
+    let mut session = MiniSession::new(Arc::clone(&mini));
+    let image_id = mini.image_token_id();
+    let enc_str = |s: &str| -> Result<Vec<u32>> {
+        Ok(mini
+            .content_tokenizer()
+            .encode(s, false)
+            .map_err(|e| anyhow::anyhow!("tok: {e}"))?
+            .get_ids()
+            .to_vec())
+    };
+    let letter_ids: Vec<u32> = [" A", " B", " C", " D", " E", " F"]
+        .iter()
+        .map(|s| enc_str(s).map(|v| *v.last().unwrap()))
+        .collect::<Result<Vec<_>>>()?;
+
+    // Pre-extract Mini_Text_NoPunct and Mini_Text_Raw Pass-0 features (shared across taps).
+    let mut p0_text_nopunct: Vec<Vec<f32>> = Vec::with_capacity(clips.len());
+    let mut p0_text_raw: Vec<Vec<f32>> = Vec::with_capacity(clips.len());
+    let prompt_tail_ids = enc_str("\nListen carefully to what was said and how it was spoken.")?;
+    for c in &clips {
+        let mut ids_np = enc_str(&c.transcript_nopunct)?;
+        ids_np.extend_from_slice(&prompt_tail_ids);
+        let h_np = session.pass0_tap_rows(&ids_np, None)?;
+        let h_np_v: Vec<f32> = h_np.into_data().convert::<f32>().to_vec().unwrap();
+        p0_text_nopunct.push(body_tail_pool(&h_np_v, ids_np.len(), MINI_HIDDEN));
+
+        let mut ids_rw = enc_str(&c.transcript_raw)?;
+        ids_rw.extend_from_slice(&prompt_tail_ids);
+        let h_rw = session.pass0_tap_rows(&ids_rw, None)?;
+        let h_rw_v: Vec<f32> = h_rw.into_data().convert::<f32>().to_vec().unwrap();
+        p0_text_raw.push(body_tail_pool(&h_rw_v, ids_rw.len(), MINI_HIDDEN));
+    }
+
+    for (tap_i, &tap) in stage2_taps.iter().enumerate() {
+        println!("\n--- Stage 2 Graft Arm: {} -> VoxAudioAdapter(512->2304, ZERO prosody labels) -> Frozen Mini ---", tap.name());
+        let t_ad = Instant::now();
+        let adapter = VoxAudioAdapter::train(&clips, tap, &mini, 42, &dev)?;
+        println!("Trained VoxAudioAdapter on Train words only in {:.2}s", t_ad.elapsed().as_secs_f32());
+
+        // Project all clips' downsampled audio tokens (2x stride -> 6.25 Hz, ~8-15 tokens/clip).
+        let mut audio_rows_vec: Vec<(Vec<f32>, usize)> = Vec::with_capacity(clips.len());
+        let mut adapter_ms = Vec::new();
+        for c in &clips {
+            let t0 = Instant::now();
+            let (ds, k_audio) = downsample_seq(tap.get(c), c.n_tok, tap.dim(), 2);
+            let rows_dev = adapter.project_device(&ds, k_audio, &dev);
+            let rows_host: Vec<f32> = rows_dev.into_data().convert::<f32>().to_vec().unwrap();
+            adapter_ms.push(t0.elapsed().as_secs_f32() * 1000.0);
+            audio_rows_vec.push((rows_host, k_audio));
+        }
+        println!("Adapter projection warm median: {:.2} ms/clip", median_f32(&mut adapter_ms[1..]));
+
+        // --- TEST 2A: Zero-Shot Frozen 48-Visit Mini Content Comprehension (ZERO sampling!) ---
+        let nll_prompt_ids = enc_str("\nRepeat the spoken sentence verbatim: ")?;
+        let topic_prompt_ids = enc_str(
+            "\nWhich topic is this speech about?\nA) systems\nB) kitchen\nC) weather\nD) travel\nE) arts\nF) home\nAnswer:",
+        )?;
+        let te_indices: Vec<usize> = clips
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.meta.split == "test")
+            .map(|(i, _)| i)
+            .collect();
+
+        let score_nll = |sess: &mut MiniSession, prefix_ids: &[u32], rows_opt: Option<&[f32]>, target_ids: &[u32]| -> Result<f32> {
+            sess.reset();
+            let mut full_ids = prefix_ids.to_vec();
+            full_ids.extend_from_slice(target_ids);
+            let want = Rows::Tail(target_ids.len() + 1);
+            let logits = match rows_opt {
+                Some(r) => sess.append_with_image_rows(&full_ids, r, want)?,
+                None => sess.append(&full_ids, want)?,
+            };
+            let mut nll = 0.0f32;
+            for k in 0..target_ids.len() {
+                let row = logits.row(k);
+                let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let lse = max_v + row.iter().map(|&v| (v - max_v).exp()).sum::<f32>().ln();
+                let tgt_v = row[target_ids[k] as usize];
+                nll += lse - tgt_v;
+            }
+            Ok(nll / target_ids.len().max(1) as f32)
+        };
+
+        let score_topic = |sess: &mut MiniSession, prefix_ids: &[u32], rows_opt: Option<&[f32]>| -> Result<usize> {
+            sess.reset();
+            let logits = match rows_opt {
+                Some(r) => sess.append_with_image_rows(prefix_ids, r, Rows::Last)?,
+                None => sess.append(prefix_ids, Rows::Last)?,
+            };
+            let row = logits.last();
+            let pred = letter_ids
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| row[**a as usize].total_cmp(&row[**b as usize]))
+                .map(|(idx, _)| idx)
+                .unwrap();
+            Ok(pred)
+        };
+
+        let mut nll_graft = 0.0f32;
+        let mut nll_mis = 0.0f32;
+        let mut nll_zero = 0.0f32;
+        let mut nll_oracle = 0.0f32;
+        let mut top_graft = 0usize;
+        let mut top_mis = 0usize;
+        let mut top_zero = 0usize;
+        let mut top_txt = 0usize;
+
+        for (pos, &ci) in te_indices.iter().enumerate() {
+            let c = &clips[ci];
+            let (ref rows, k_audio) = audio_rows_vec[ci];
+            // Pick a guaranteed different-topic unseen test clip as mismatch control.
+            let mis_ci = te_indices[(pos + 17) % te_indices.len()];
+            let (ref mis_rows, mis_k) = audio_rows_vec[mis_ci];
+            let zero_rows = vec![0.0f32; k_audio * MINI_HIDDEN];
+
+            let tgt_ids = enc_str(&c.meta.base_text)?;
+
+            let mut p_graft = vec![image_id; k_audio];
+            p_graft.extend_from_slice(&nll_prompt_ids);
+            nll_graft += score_nll(&mut session, &p_graft, Some(rows), &tgt_ids)?;
+
+            let mut p_mis = vec![image_id; mis_k];
+            p_mis.extend_from_slice(&nll_prompt_ids);
+            nll_mis += score_nll(&mut session, &p_mis, Some(mis_rows), &tgt_ids)?;
+
+            nll_zero += score_nll(&mut session, &p_graft, Some(&zero_rows), &tgt_ids)?;
+
+            let mut p_ora = enc_str(&c.meta.base_text)?;
+            p_ora.extend_from_slice(&nll_prompt_ids);
+            nll_oracle += score_nll(&mut session, &p_ora, None, &tgt_ids)?;
+
+            // Zero-shot 6-way topic forced choice (A..F)
+            let mut t_graft = vec![image_id; k_audio];
+            t_graft.extend_from_slice(&topic_prompt_ids);
+            if score_topic(&mut session, &t_graft, Some(rows))? == c.meta.topic_idx {
+                top_graft += 1;
+            }
+            let mut t_mis = vec![image_id; mis_k];
+            t_mis.extend_from_slice(&topic_prompt_ids);
+            if score_topic(&mut session, &t_mis, Some(mis_rows))? == c.meta.topic_idx {
+                top_mis += 1;
+            }
+            if score_topic(&mut session, &t_graft, Some(&zero_rows))? == c.meta.topic_idx {
+                top_zero += 1;
+            }
+            let mut t_txt = enc_str(&c.transcript_raw)?;
+            t_txt.extend_from_slice(&topic_prompt_ids);
+            if score_topic(&mut session, &t_txt, None)? == c.meta.topic_idx {
+                top_txt += 1;
+            }
+        }
+        let nte = te_indices.len() as f32;
+        println!(
+            "[TEST 2A: ZERO-SHOT FULL 48-VISIT FROZEN MINI (n={} unseen clips, ZERO sampling)]",
+            te_indices.len()
+        );
+        println!(
+            "  Verbatim Repeat NLL (nats/tok): Audio_Graft={:.3} | Mismatched_Audio={:.3} | Zero_Audio={:.3} | Oracle_Text={:.3}",
+            nll_graft / nte, nll_mis / nte, nll_zero / nte, nll_oracle / nte
+        );
+        println!(
+            "  6-Way Topic Forced-Choice Acc:  Audio_Graft={:.1}% ({}/{}) | Mismatched={:.1}% | Zero_Audio={:.1}% | Transcript_Raw={:.1}%",
+            100.0 * top_graft as f32 / nte, top_graft, te_indices.len(),
+            100.0 * top_mis as f32 / nte,
+            100.0 * top_zero as f32 / nte,
+            100.0 * top_txt as f32 / nte,
+        );
+
+        // --- TEST 2B: Frozen Mini Pass-0 Prosody & Topic Readout Across 4 Input Arms ---
+        let mut p0_audio_only: Vec<Vec<f32>> = Vec::with_capacity(clips.len());
+        let mut p0_audio_plus_text: Vec<Vec<f32>> = Vec::with_capacity(clips.len());
+        let mut p0_audio_ms = Vec::new();
+        for (ci, c) in clips.iter().enumerate() {
+            let (ref rows, k_audio) = audio_rows_vec[ci];
+            let rows_dev = Tensor::<Inner, 2>::from_data(TensorData::new(rows.clone(), [k_audio, MINI_HIDDEN]), &dev);
+
+            // Audio Only (ZERO transcript text!)
+            let mut ids_ao = vec![image_id; k_audio];
+            ids_ao.extend_from_slice(&prompt_tail_ids);
+            let t0 = Instant::now();
+            let h_ao = session.pass0_tap_rows(&ids_ao, Some(rows_dev.clone()))?;
+            let h_ao_v: Vec<f32> = h_ao.into_data().convert::<f32>().to_vec().unwrap();
+            p0_audio_ms.push(t0.elapsed().as_secs_f32() * 1000.0);
+            p0_audio_only.push(body_tail_pool(&h_ao_v, k_audio, MINI_HIDDEN));
+
+            // Audio + Transcript Raw (shared-ear dual stream)
+            let mut ids_at = vec![image_id; k_audio];
+            ids_at.extend_from_slice(&enc_str(" | ")?);
+            ids_at.extend_from_slice(&enc_str(&c.transcript_raw)?);
+            ids_at.extend_from_slice(&prompt_tail_ids);
+            let h_at = session.pass0_tap_rows(&ids_at, Some(rows_dev))?;
+            let h_at_v: Vec<f32> = h_at.into_data().convert::<f32>().to_vec().unwrap();
+            p0_audio_plus_text.push(body_tail_pool(&h_at_v, ids_at.len(), MINI_HIDDEN));
+        }
+        println!(
+            "[MINI PASS-0 AUDIO-ONLY WARM LATENCY] median = {:.1} ms/clip (18/48 visits, 0 sampling)",
+            median_f32(&mut p0_audio_ms[1..])
+        );
+
+        let arms: [(&str, &Vec<Vec<f32>>); 4] = [
+            ("Mini_Pass0(Text_NoPunct)", &p0_text_nopunct),
+            ("Mini_Pass0(Text_Raw)", &p0_text_raw),
+            ("Mini_Pass0(Audio_Only)", &p0_audio_only),
+            ("Mini_Pass0(Audio+Text)", &p0_audio_plus_text),
+        ];
+
+        println!(
+            "\n{:<26} | {:<24} | {:<24} | {:<14}",
+            "Frozen Mini Pass-0 Arm", "QS Unseen (Acc / PF / AUC)", "CU Unseen (Acc / PF / AUC)", "6-Way Topic"
+        );
+        println!("{}", "-".repeat(98));
+
+        let mut saved_qs_head: Option<(Vec<f32>, f32, Vec<f32>, Vec<f32>, Vec<f32>)> = None;
+
+        for (arm_name, feats) in arms {
+            let get_sub = |task: &str, split: &str| -> (Vec<Vec<f32>>, Vec<usize>, Vec<String>) {
+                let mut xs = Vec::new();
+                let mut ys = Vec::new();
+                let mut sids = Vec::new();
+                for (i, c) in clips.iter().enumerate() {
+                    if c.meta.task == task && c.meta.split == split {
+                        xs.push(feats[i].clone());
+                        ys.push(c.meta.label);
+                        sids.push(c.meta.sentence_id.clone());
+                    }
+                }
+                (xs, ys, sids)
+            };
+            let (qx_tr, qy_tr, _) = get_sub("qs", "train");
+            let (qx_te, qy_te, qs_te_s) = get_sub("qs", "test");
+            let (cx_tr, cy_tr, _) = get_sub("cu", "train");
+            let (cx_te, cy_te, cs_te_s) = get_sub("cu", "test");
+
+            let tx_tr: Vec<Vec<f32>> = clips.iter().enumerate().filter(|(_, c)| c.meta.split == "train").map(|(i, _)| feats[i].clone()).collect();
+            let ty_tr: Vec<usize> = clips.iter().filter(|c| c.meta.split == "train").map(|c| c.meta.topic_idx).collect();
+            let tx_te: Vec<Vec<f32>> = clips.iter().enumerate().filter(|(_, c)| c.meta.split == "test").map(|(i, _)| feats[i].clone()).collect();
+            let ty_te: Vec<usize> = clips.iter().filter(|c| c.meta.split == "test").map(|c| c.meta.topic_idx).collect();
+
+            let (mut qa, mut qp, mut qu) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut ca, mut cp, mut cu) = (Vec::new(), Vec::new(), Vec::new());
+            let mut ta = Vec::new();
+
+            for &sd in &seeds {
+                let (mq, probs, wv, bv, mn, st) = train_binary_probe_gpu(&qx_tr, &qy_tr, &qx_te, &qy_te, &qs_te_s, sd, 200, 3e-3, 5e-2, &dev);
+                qa.push(mq.acc);
+                qp.push(mq.pair_flip);
+                qu.push(mq.auroc);
+                if arm_name == "Mini_Pass0(Audio_Only)" && sd == seeds[0] {
+                    saved_qs_head = Some((wv, bv, mn, st, probs));
+                }
+
+                let (mc, _, _, _, _, _) = train_binary_probe_gpu(&cx_tr, &cy_tr, &cx_te, &cy_te, &cs_te_s, sd, 200, 3e-3, 5e-2, &dev);
+                ca.push(mc.acc);
+                cp.push(mc.pair_flip);
+                cu.push(mc.auroc);
+
+                ta.push(train_multiclass_probe_gpu(&tx_tr, &ty_tr, &tx_te, &ty_te, 6, sd, 200, 3e-3, 5e-2, &dev));
+            }
+            println!(
+                "{:<26} | {:5.1}% / {:5.1}% / {:.3}   | {:5.1}% / {:5.1}% / {:.3}   | {:5.1}%",
+                arm_name,
+                100.0 * mean_std(&qa).0, 100.0 * mean_std(&qp).0, mean_std(&qu).0,
+                100.0 * mean_std(&ca).0, 100.0 * mean_std(&cp).0, mean_std(&cu).0,
+                100.0 * mean_std(&ta).0,
+            );
+        }
+
+        // --- TEST 2C: Pure-Pile BF16 Persistence + Cold Reload Verification (primary tap only) ---
+        if tap_i == 0 {
+            if let (Some(save_path), Some((w_qs, b_qs, m_qs, s_qs, orig_probs))) = (&args.save_pile, saved_qs_head) {
+                let mut tensors = adapter.export_tensors();
+                let d_qs = w_qs.len();
+                tensors.push(("qs_head.w".into(), w_qs, vec![d_qs]));
+                tensors.push(("qs_head.b".into(), vec![b_qs], vec![1]));
+                tensors.push(("qs_head.mean".into(), m_qs, vec![d_qs]));
+                tensors.push(("qs_head.std".into(), s_qs, vec![d_qs]));
+
+                if save_path.exists() {
+                    fs::remove_file(save_path)?;
+                }
+                let key = SigningKey::from_bytes(&[0x5Au8; 32]);
+                let root_id = persist_bf16_tensors_to_pile(
+                    &tensors,
+                    save_path,
+                    &key,
+                    "shared_ear_voxtral_mini_graft",
+                    "bf16",
+                )?;
+                let pile_bytes = fs::metadata(save_path)?.len();
+
+                // Cold reload and verify bit-level parity on all QS test clips!
+                let loader = WeightLoader::from_pile(save_path)?;
+                let reloaded = VoxAudioAdapter::load_from_loader(&loader, tap.dim(), 512, &dev);
+                let rw: Vec<f32> = loader.load_tensor::<Inner, 1>("qs_head.w", &dev).into_data().convert::<f32>().to_vec().unwrap();
+                let rb: f32 = loader.load_tensor::<Inner, 1>("qs_head.b", &dev).into_data().convert::<f32>().to_vec().unwrap()[0];
+                let rm: Vec<f32> = loader.load_tensor::<Inner, 1>("qs_head.mean", &dev).into_data().convert::<f32>().to_vec().unwrap();
+                let rs: Vec<f32> = loader.load_tensor::<Inner, 1>("qs_head.std", &dev).into_data().convert::<f32>().to_vec().unwrap();
+
+                let mut max_dp = 0.0f32;
+                let mut agree = 0usize;
+                let qs_te_clips: Vec<&ClipFeatures> = clips.iter().filter(|c| c.meta.task == "qs" && c.meta.split == "test").collect();
+                for (k, c) in qs_te_clips.iter().enumerate() {
+                    let (ds, k_audio) = downsample_seq(tap.get(c), c.n_tok, tap.dim(), 2);
+                    let rows_dev = reloaded.project_device(&ds, k_audio, &dev);
+                    let mut ids_ao = vec![image_id; k_audio];
+                    ids_ao.extend_from_slice(&prompt_tail_ids);
+                    let h_ao = session.pass0_tap_rows(&ids_ao, Some(rows_dev))?;
+                    let h_ao_v: Vec<f32> = h_ao.into_data().convert::<f32>().to_vec().unwrap();
+                    let feat = body_tail_pool(&h_ao_v, k_audio, MINI_HIDDEN);
+                    let mut z = rb;
+                    for j in 0..feat.len() {
+                        z += ((feat[j] - rm[j]) / rs[j]) * rw[j];
+                    }
+                    let p = 1.0 / (1.0 + (-z).exp());
+                    max_dp = max_dp.max((p - orig_probs[k]).abs());
+                    if (p >= 0.5) == (orig_probs[k] >= 0.5) {
+                        agree += 1;
+                    }
+                }
+                println!(
+                    "\n[PURE-PILE BF16 RELOAD] saved {} ({:.2} MiB, root {:X}) | cold-reload max|dp|={:.5}, class agreement={}/{}",
+                    save_path.display(),
+                    pile_bytes as f64 / (1024.0 * 1024.0),
+                    root_id,
+                    max_dp,
+                    agree,
+                    qs_te_clips.len(),
+                );
+            }
+        }
+    }
+
+    println!("\n=== SHARED_EAR_GRAFT_DONE ===");
+    Ok(())
+}

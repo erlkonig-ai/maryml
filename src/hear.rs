@@ -150,6 +150,13 @@ impl Ears {
             &self.stt.tekken, delay_ms,
         )
     }
+
+    /// Borrow the underlying resident [`RealtimeTranscriber`] so a single
+    /// loaded ear can also feed tapped encoder features to local models without
+    /// duplicating weights.
+    pub fn transcriber(&self) -> &RealtimeTranscriber<Backend> {
+        &self.stt
+    }
 }
 
 /// One stream of speech being turned into text.

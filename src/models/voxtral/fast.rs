@@ -925,6 +925,34 @@ impl<B: Backend> FastEncoder<B> {
         rms(x, EPS)
     }
 
+    /// Like [`Self::forward`], also returning weightless-RMS'd post-layer
+    /// hidden tensors after each 1-based layer index in `tap_layers` (e.g.
+    /// `&[8, 16, 24]`). Leaves `forward` untouched for zero-overhead streaming.
+    pub fn forward_tapped(
+        &self,
+        embeds: Tensor<B, 3>,
+        caches: &mut FastCaches<B>,
+        tap_layers: &[usize],
+    ) -> (Tensor<B, 3>, Vec<(usize, Tensor<B, 3>)>) {
+        let l = embeds.dims()[1];
+        let pos = caches.0[0].pos;
+        let (cos, sin) = self.rope.slices(pos, l);
+        let mask = build_mask::<B>(l, caches.0[0].next_lk(l), pos, ENC_WINDOW, &embeds.device());
+        let mut x = embeds;
+        let mut taps = Vec::with_capacity(tap_layers.len());
+        for (idx, ((attn, mlp), cache)) in self.layers.iter().zip(caches.0.iter_mut()).enumerate() {
+            let att = attn.forward(rms(x.clone(), EPS), &cos, &sin, mask.as_ref(), cache);
+            let x1 = x + att;
+            let m = mlp.forward(rms(x1.clone(), EPS));
+            x = x1 + m;
+            let layer_1based = idx + 1;
+            if tap_layers.contains(&layer_1based) {
+                taps.push((layer_1based, rms(x.clone(), EPS)));
+            }
+        }
+        (rms(x, EPS), taps)
+    }
+
     /// Weightless-normed hidden `[1, l, 1280]` (l multiple of 4) → audio
     /// embeds `[1, l/4, 3072]`.
     pub fn project(&self, hidden: Tensor<B, 3>) -> Tensor<B, 3> {

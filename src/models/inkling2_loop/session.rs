@@ -1786,6 +1786,36 @@ impl MiniSession {
                 Some(Tensor::cat(feats, 0))
             }
         };
+        self.pass0_tap_rows(ids, device_images)
+    }
+
+    /// Fast stateless Pass-0 tap accepting arbitrary device-resident
+    /// `[n_placeholders, hidden]` continuous rows (vision, visual memory, or
+    /// grafted audio embeddings) spliced at `model.image_token_id()` slots.
+    pub fn pass0_tap_rows(
+        &mut self,
+        ids: &[u32],
+        device_rows: Option<Tensor<Bk, 2>>,
+    ) -> Result<Tensor<Bk, 2>> {
+        if self.poisoned {
+            bail!("this session failed mid-forward and must be reset and replayed");
+        }
+        ensure!(!ids.is_empty(), "pass0_tap_rows needs at least one token");
+        let limit = self.model.embedding_rows();
+        if let Some((i, &id)) = ids
+            .iter()
+            .enumerate()
+            .find(|(_, id)| **id as usize >= limit)
+        {
+            bail!("token {i} is id {id}, the embedding has {limit} rows");
+        }
+        let image_id = self.model.image_token_id();
+        let placeholders = ids.iter().filter(|&&id| id == image_id).count();
+        let provided = device_rows.as_ref().map(|t| t.dims()[0]).unwrap_or(0);
+        ensure!(
+            provided == placeholders,
+            "{placeholders} continuous placeholders (id {image_id}) need {placeholders} rows; {provided} provided",
+        );
         self.reset();
         let model = Arc::clone(&self.model);
         let caches = &mut self.caches;
@@ -1804,7 +1834,7 @@ impl MiniSession {
             }
         }
         let call = || {
-            let mut x = model.embed_merged_device(ids, device_images);
+            let mut x = model.embed_merged_device(ids, device_rows);
             let mut blocks = Vec::new();
             for (i, layer) in model.pre.iter().enumerate() {
                 x = layer.forward(x, &mut blocks, &mut caches.pre[i]);
@@ -1832,7 +1862,7 @@ impl MiniSession {
             Err(cause) => {
                 self.poisoned = true;
                 let why = panic_text(&*cause);
-                Err(anyhow!("pass0_tap_images failed: {why}; the session is poisoned"))
+                Err(anyhow!("pass0_tap_rows failed: {why}; the session is poisoned"))
             }
         }
     }
