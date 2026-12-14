@@ -97,6 +97,21 @@ impl CoreLayer {
             CoreLayer::Full(l) => l.visit_rows_fast(x, blocks, state, origin, messages),
         }
     }
+
+    pub(super) fn visit_fast_shared_kv(
+        &self,
+        x: Tensor<Bk, 2>,
+        blocks: &mut Vec<Tensor<Bk, 2>>,
+        state: &mut State,
+        donor_kv: &super::attend::Kv,
+        origin: usize,
+        messages: Option<&Tensor<Bk, 3>>,
+    ) -> Tensor<Bk, 2> {
+        match self {
+            CoreLayer::Sliding(_) => panic!("visit_fast_shared_kv is only valid on Full layers"),
+            CoreLayer::Full(l) => l.visit_fast_shared_kv(x, blocks, state, donor_kv, origin, messages),
+        }
+    }
 }
 
 /// The looped core's weights: its layers and the cross-pass message queries.

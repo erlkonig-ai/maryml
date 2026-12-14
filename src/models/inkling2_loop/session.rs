@@ -1051,6 +1051,7 @@ impl MiniModel {
                 .map(|l| l.new_state(&self.dev, &fault, global_kv_format))
                 .collect(),
             fault,
+            kv_share: BTreeMap::new(),
             #[cfg(test)]
             nan_input: false,
         }
@@ -1420,6 +1421,25 @@ impl VisitCaches for SingleCaches<'_> {
         blocks: &mut Vec<HiddenRows>,
         messages: Option<&Tensor<Bk, 3>>,
     ) -> HiddenRows {
+        if let Some(&donor_id) = self.0.kv_share.get(&id) {
+            let mut dst = self
+                .0
+                .core
+                .visits
+                .remove(&id)
+                .expect("scheduled core visit");
+            let out = {
+                let donor = self
+                    .0
+                    .core
+                    .visits
+                    .get(&donor_id)
+                    .expect("donor core visit");
+                layer.visit_fast_shared_kv(x, blocks, &mut dst, &donor.kv, 0, messages)
+            };
+            self.0.core.visits.insert(id, dst);
+            return out;
+        }
         layer.visit_fast(
             x,
             blocks,
@@ -1443,6 +1463,8 @@ struct Caches {
     /// another session over the same model has its own, and [`MiniSession::reset`]
     /// replaces it with the caches.
     fault: FaultCell,
+    /// Optional diagnostic mapping `dst_visit -> donor_visit` for cross-loop KV sharing probes (`a1caaa64`).
+    kv_share: BTreeMap<CacheId, CacheId>,
     /// Test only: the next forward multiplies its embedded input by NaN, so
     /// the first layer's router sees non-finite logits by the ordinary path.
     #[cfg(test)]
@@ -1647,6 +1669,91 @@ impl MiniSession {
         self.position = 0;
         self.poisoned = false;
         self.open = 0;
+    }
+
+    /// Configure diagnostic cross-loop KV sharing (`dst_visit -> donor_visit`, `a1caaa64`).
+    pub fn set_kv_share(&mut self, pairs: Vec<(CacheId, CacheId)>) {
+        let dsts: std::collections::HashSet<CacheId> = pairs.iter().map(|&(d, _)| d).collect();
+        for &(_, src) in &pairs {
+            assert!(
+                !dsts.contains(&src),
+                "kv_share donor {src:?} cannot also be a shared destination"
+            );
+        }
+        self.caches.kv_share = pairs.into_iter().collect();
+    }
+
+    /// Total device bytes currently allocated in all global (full-attention) KV caches
+    /// (`L5` pre, `L11`/`L17` core passes `0..3`, `L23` post).
+    pub fn global_kv_allocated_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for (l, st) in self.model.pre.iter().zip(&self.caches.pre) {
+            if matches!(l, Outer::Full(_)) {
+                total += st.kv.allocated_bytes();
+            }
+        }
+        for (&id, st) in &self.caches.core.visits {
+            if matches!(
+                self.model.config().attn_kind(id.layer),
+                crate::models::inkling2_loop::config::AttnKind::Global
+            ) {
+                total += st.kv.allocated_bytes();
+            }
+        }
+        for (l, st) in self.model.post.iter().zip(&self.caches.post) {
+            if matches!(l, Outer::Full(_)) {
+                total += st.kv.allocated_bytes();
+            }
+        }
+        total
+    }
+
+    /// Copy `src`'s BF16 KV cache rows and K/V conv states into `dst` (for hybrid
+    /// prefix-shared + fresh-window evaluation in `a1caaa64`).
+    pub fn copy_kv_from(&mut self, dst: CacheId, src: CacheId) -> Result<()> {
+        let (k, v, c0, c1) = {
+            let s = self
+                .caches
+                .core
+                .visits
+                .get(&src)
+                .ok_or_else(|| anyhow!("missing src visit {src:?}"))?;
+            let k = s
+                .kv
+                .keys()
+                .ok_or_else(|| anyhow!("src visit {src:?} has empty keys"))?;
+            let v = s
+                .kv
+                .values()
+                .ok_or_else(|| anyhow!("src visit {src:?} has empty values"))?;
+            (k, v, s.conv[0].clone(), s.conv[1].clone())
+        };
+        let d = self
+            .caches
+            .core
+            .visits
+            .get_mut(&dst)
+            .ok_or_else(|| anyhow!("missing dst visit {dst:?}"))?;
+        ensure!(
+            d.kv.rows() == 0,
+            "copy_kv_from requires empty dst kv, got {} rows",
+            d.kv.rows()
+        );
+        d.kv.append(k, v);
+        d.conv[0] = c0;
+        d.conv[1] = c1;
+        Ok(())
+    }
+
+    /// Read back `(keys_f32, values_f32, rows)` for a core visit (diagnostic geometry probe).
+    pub fn visit_kv_f32(&self, id: CacheId) -> Option<(Vec<f32>, Vec<f32>, usize)> {
+        let s = self.caches.core.visits.get(&id)?;
+        let k = s.kv.keys()?;
+        let v = s.kv.values()?;
+        let [rows, _] = k.dims();
+        let kf: Vec<f32> = k.into_data().convert::<f32>().to_vec().ok()?;
+        let vf: Vec<f32> = v.into_data().convert::<f32>().to_vec().ok()?;
+        Some((kf, vf, rows))
     }
 
     /// The state identities this session holds, in execution order.

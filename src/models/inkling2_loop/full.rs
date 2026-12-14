@@ -390,6 +390,112 @@ impl FullLayer {
         out
     }
 
+    /// Experimental cross-loop KV sharing probe (`a1caaa64`): identical to
+    /// [`Self::visit_rows_fast`] except attention skips K/V projections and
+    /// cache writes, reading `donor_kv` directly.
+    pub(super) fn visit_fast_shared_kv(
+        &self,
+        x: Tensor<Bk, 2>,
+        blocks: &mut Vec<Tensor<Bk, 2>>,
+        state: &mut State,
+        donor_kv: &super::attend::Kv,
+        origin: usize,
+        messages: Option<&Tensor<Bk, 3>>,
+    ) -> Tensor<Bk, 2> {
+        use super::visit_rows::VisitRows;
+        let d = self.dims;
+        let [t, _] = x.dims();
+        let block_residual = x.clone();
+        let inputs = match &self.attention_input {
+            Some(qs) => block_attention_triple(qs, blocks, x.clone()),
+            None => [x.clone(), x.clone(), x.clone()],
+        };
+        let gated = messages.map(|m| {
+            let g = self
+                .gates
+                .as_ref()
+                .unwrap_or_else(|| panic!("layer {} reads no messages", self.layer));
+            assert_eq!(m.dims(), [t, 4, d.hidden], "messages are [t, 4, H]");
+            (g, m)
+        });
+        let qn = match gated {
+            None => rms_norm_bf16(inputs[0].clone(), self.in_norm[0].clone(), d.eps),
+            Some((g, m)) => g[0].apply_norm_bf16_strided(
+                inputs[0].clone(),
+                m,
+                STREAMS[0],
+                &self.in_norm[0],
+                d.eps,
+            ),
+        };
+        let (heads, kvh, hd) = (d.heads, d.kv_heads, d.head_dim);
+        let (q_dim, rel_dim) = (d.q_dim(), heads * d.d_rel);
+        let gate_off = q_dim;
+        let rel_off = 2 * q_dim;
+        let sink_off = rel_off + rel_dim;
+        let packed = linear_bf16(qn, &self.qgrs);
+        let shape = AttnShape {
+            heads,
+            kv_heads: kvh,
+            head_dim: hd,
+            rel_extent: d.rel_extent,
+            window: None,
+        };
+        let (q, rel_bf16, rel_pad_rows, sinks) = state.attn_qrs_prep(
+            &packed,
+            &self.q_scale,
+            &self.rel_scale,
+            rel_off,
+            sink_off,
+            heads,
+            hd,
+            d.d_rel,
+            self.rel_proj.padded_k(),
+            d.qk_clip,
+            d.rel_clip,
+            origin,
+            Some((self.log_alpha, self.log_floor)),
+            wants_bf16_q(&shape, t),
+        );
+        let gated_o = super::attend::attend_prepped_gated_bf16(
+            &shape,
+            q,
+            rel_bf16,
+            rel_pad_rows,
+            &self.rel_proj,
+            sinks,
+            &packed,
+            gate_off,
+            donor_kv,
+            state.pos,
+            QUERY_TILE,
+        );
+        let attn = linear_bf16(gated_o, &self.wo);
+        let residual = if self.is_block_boundary() {
+            blocks.push(block_residual);
+            state.conv_step(&attn, &self.attn_sconv, d.conv_scale(), None, 2)
+        } else {
+            state.conv_step(
+                &attn,
+                &self.attn_sconv,
+                d.conv_scale(),
+                Some(&block_residual),
+                2,
+            )
+        };
+        let mlp_input = block_attention(self.mlp_input.clone(), blocks, residual.clone());
+        let mn = match gated {
+            Some((g, m)) => {
+                g[3].apply_norm_bf16_strided(mlp_input, m, Stream::Mlp, &self.mlp_norm, d.eps)
+            }
+            None => rms_norm_bf16(mlp_input, self.mlp_norm.clone(), d.eps),
+        };
+        let (acc, _) = state.experts(&self.moe, &mn);
+        let out = state.conv_step(&acc, &self.mlp_sconv, d.conv_scale(), Some(&residual), 3);
+        state.advance(t);
+        out
+    }
+
     /// [`Self::visit_fast`] for a single ungrouped [`State`], additionally
     /// returning exact causal+sinked attention mass `(mean_heads, max_heads)`
     /// from `query_range` onto `key_range`. Used only by diagnostic probes.
