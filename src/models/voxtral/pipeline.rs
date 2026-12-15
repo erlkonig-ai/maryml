@@ -36,6 +36,11 @@ pub fn prompt_ids(num_delay_tokens: usize) -> Vec<u32> {
     ids
 }
 
+/// Canonical 1-based Voxtral `FastEncoder` mid-depth layer tapped for shared-ear
+/// prosody and wordless audio impressions (`11.3%` DC energy vs `96.9%` constant DC
+/// carrier at final L32, Goal `e97f1ce7`, Wiki `89576676`).
+pub const PROSODY_TAP_LAYER: usize = 16;
+
 /// The stage surface the transcription loops run against. Two implementations:
 /// [`Transcriber`] — the parity-first op-for-op layout (the trust anchor, what the
 /// probe gates against the oracle) — and [`super::fast::RealtimeTranscriber`] — the
@@ -52,6 +57,14 @@ pub trait SttPipeline<B: Backend> {
     fn new_dec_caches(&self) -> Self::DecCaches;
     /// Encoder transformer over the next stem positions (append-only KV).
     fn encode(&self, embeds: Tensor<B, 3>, caches: &mut Self::EncCaches) -> Tensor<B, 3>;
+    /// Like [`Self::encode`], also returning the weightless-normed mid-depth hidden
+    /// state at 1-based `tap_layer` for prosody capture without extra encoder passes.
+    fn encode_with_tap(
+        &self,
+        embeds: Tensor<B, 3>,
+        caches: &mut Self::EncCaches,
+        tap_layer: usize,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>);
     fn project(&self, hidden: Tensor<B, 3>) -> Tensor<B, 3>;
     fn ada_scales(&self, n_delay: usize) -> AdaScales<B>;
     fn embed(&self, ids: &[u32]) -> Tensor<B, 3>;
@@ -100,6 +113,14 @@ impl<B: Backend> SttPipeline<B> for Transcriber<B> {
     }
     fn encode(&self, embeds: Tensor<B, 3>, caches: &mut Self::EncCaches) -> Tensor<B, 3> {
         self.encoder.forward(embeds, caches)
+    }
+    fn encode_with_tap(
+        &self,
+        embeds: Tensor<B, 3>,
+        caches: &mut Self::EncCaches,
+        tap_layer: usize,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>) {
+        self.encoder.forward_tapped(embeds, caches, tap_layer)
     }
     fn project(&self, hidden: Tensor<B, 3>) -> Tensor<B, 3> {
         self.encoder.project(hidden)
@@ -382,16 +403,16 @@ impl<'a, B: Backend, O: SttPipeline<B>> StreamingTranscriber<'a, B, O> {
         self.finished
     }
 
-    /// Opt into capturing per-80ms active-speech `L32Pre` encoder frames
-    /// (`k >= N_LEFT_PAD_TOKENS`) on the device during streaming, with zero
-    /// per-step host sync. Read them once via [`Self::take_prosody_frames`].
+    /// Opt into capturing per-80ms active-speech mid-depth `Vox_L16` encoder frames
+    /// (`k >= N_LEFT_PAD_TOKENS`, [`PROSODY_TAP_LAYER`]) on the device during streaming,
+    /// with zero per-step host sync. Read them once via [`Self::take_prosody_frames`].
     pub fn enable_prosody_capture(&mut self) {
         if self.prosody_frames.is_none() {
             self.prosody_frames = Some(Vec::new());
         }
     }
 
-    /// Consume up to `max_frames` captured active-speech `L32Pre` frames
+    /// Consume up to `max_frames` captured active-speech `Vox_L16` frames
     /// (`[count, dim]` flat f32, single device readback).
     pub fn take_prosody_frames(&mut self, max_frames: usize) -> (Vec<f32>, usize, usize) {
         let Some(mut frames) = self.prosody_frames.take() else {
@@ -426,15 +447,23 @@ impl<'a, B: Backend, O: SttPipeline<B>> StreamingTranscriber<'a, B, O> {
         self.samples.extend_from_slice(new_samples);
         let available = Instant::now();
         let stems: Vec<_> = (0..18).map(|i| self.stem_step(self.tokens_encoded + i)).collect();
-        let hidden = self.stt.encode(Tensor::cat(stems, 1), &mut self.enc_caches);
+        let (hidden, tap_hidden) = if self.prosody_frames.is_some() {
+            let (h, tap) = self
+                .stt
+                .encode_with_tap(Tensor::cat(stems, 1), &mut self.enc_caches, PROSODY_TAP_LAYER);
+            (h, Some(tap))
+        } else {
+            (self.stt.encode(Tensor::cat(stems, 1), &mut self.enc_caches), None)
+        };
         #[cfg(test)]
         { self.encoder_calls += 1; self.grouped_finishes += 1; }
         for i in 0..18 {
             let slice = hidden.clone().narrow(1, i * DOWNSAMPLE, DOWNSAMPLE);
             if self.tokens_encoded + i >= N_LEFT_PAD_TOKENS {
-                if let Some(ref mut pf) = self.prosody_frames {
-                    let dim = slice.dims()[2];
-                    pf.push(slice.clone().mean_dim(1).reshape([1, dim]));
+                if let (Some(pf), Some(tap)) = (self.prosody_frames.as_mut(), tap_hidden.as_ref()) {
+                    let tap_slice = tap.clone().narrow(1, i * DOWNSAMPLE, DOWNSAMPLE);
+                    let dim = tap_slice.dims()[2];
+                    pf.push(tap_slice.mean_dim(1).reshape([1, dim]));
                 }
             }
             // Keep each L4 projector's stacking and matmul shape unchanged.
@@ -486,13 +515,20 @@ impl<'a, B: Backend, O: SttPipeline<B>> StreamingTranscriber<'a, B, O> {
             }
             let avail = Instant::now();
             let new = self.stem_step(k);
-            let h = self.stt.encode(new, &mut self.enc_caches);
-            if k >= N_LEFT_PAD_TOKENS {
-                if let Some(ref mut pf) = self.prosody_frames {
-                    let dim = h.dims()[2];
-                    pf.push(h.clone().mean_dim(1).reshape([1, dim]));
+            let h = if self.prosody_frames.is_some() {
+                let (h, tap) = self
+                    .stt
+                    .encode_with_tap(new, &mut self.enc_caches, PROSODY_TAP_LAYER);
+                if k >= N_LEFT_PAD_TOKENS {
+                    if let Some(ref mut pf) = self.prosody_frames {
+                        let dim = tap.dims()[2];
+                        pf.push(tap.mean_dim(1).reshape([1, dim]));
+                    }
                 }
-            }
+                h
+            } else {
+                self.stt.encode(new, &mut self.enc_caches)
+            };
             let proj = self.stt.project(h);
             #[cfg(test)]
             { self.encoder_calls += 1; self.projector_calls += 1; }
@@ -680,6 +716,16 @@ mod prefix_tests {
             let kv = x.clone().reshape([1, 1, rows, 1]);
             let _ = caches.0[0].update(kv.clone(), kv);
             x
+        }
+        fn encode_with_tap(
+            &self,
+            x: Tensor<Cpu, 3>,
+            caches: &mut FastCaches<Cpu>,
+            tap_layer: usize,
+        ) -> (Tensor<Cpu, 3>, Tensor<Cpu, 3>) {
+            assert_eq!(tap_layer, PROSODY_TAP_LAYER);
+            let h = self.encode(x, caches);
+            (h.clone(), h.add_scalar(1000.0))
         }
         fn project(&self, hidden: Tensor<Cpu, 3>) -> Tensor<Cpu, 3> {
             assert_eq!(hidden.dims(), [1, DOWNSAMPLE, 1], "projector must remain L4");
@@ -897,15 +943,17 @@ mod prefix_tests {
 
     #[test]
     fn prosody_capture_preserves_tokens_and_trims_to_active_speech() {
-        let probe = Probe::default();
-        let mut warm = StreamingTranscriber::new(&probe, 480);
+        let warm_probe = Probe::default();
+        let mut warm = StreamingTranscriber::new(&warm_probe, 480);
         let seed = warm.prepare_encoder_prefix();
 
         let speech = vec![0.25f32; 5 * SAMPLES_PER_TOK];
         let tail = tail_samples(speech.len(), 480);
 
-        let mut plain = StreamingTranscriber::from_encoder_prefix(&probe, 480, &seed);
-        let mut with_p = StreamingTranscriber::from_encoder_prefix(&probe, 480, &seed);
+        let plain_probe = Probe::default();
+        let with_p_probe = Probe::default();
+        let mut plain = StreamingTranscriber::from_encoder_prefix(&plain_probe, 480, &seed);
+        let mut with_p = StreamingTranscriber::from_encoder_prefix(&with_p_probe, 480, &seed);
         with_p.enable_prosody_capture();
 
         let a1: Vec<_> = plain.push(&speech).into_iter().map(|t| t.id).collect();
@@ -921,6 +969,23 @@ mod prefix_tests {
         assert_eq!(dim, 1);
         assert_eq!(frames.len(), 5);
         assert!(frames.iter().all(|v| v.is_finite()));
+        // Verify captured frames came from `encode_with_tap` (+1000 shift) across both
+        // single-step `push` and grouped `push_finish`, while `project` still received
+        // the exact unmodified final encoder output on every step.
+        // `from_encoder_prefix` starts at `k = N_LEFT_PAD_TOKENS - 1`, so projector input 0
+        // is the boundary left-pad token (`k = 31`, excluded from active-speech capture) and
+        // projector input `i + 1` is active speech frame `i` (`k = N_LEFT_PAD_TOKENS + i`).
+        let plain_proj = plain_probe.projector_inputs.borrow();
+        let with_p_proj = with_p_probe.projector_inputs.borrow();
+        assert_eq!(*plain_proj, *with_p_proj);
+        for (i, &f) in frames.iter().enumerate() {
+            let expected_final: f32 =
+                with_p_proj[i + 1].iter().sum::<f32>() / with_p_proj[i + 1].len() as f32;
+            assert!(
+                (f - (expected_final + 1000.0)).abs() < 1e-3,
+                "frame {i} should come from tapped layer (+1000), got {f} vs final {expected_final}"
+            );
+        }
         assert_eq!(plain.take_prosody_frames(5), (Vec::new(), 0, 0));
     }
 }

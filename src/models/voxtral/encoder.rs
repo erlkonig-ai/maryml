@@ -155,6 +155,40 @@ impl<B: Backend> AudioEncoder<B> {
         self.norm.forward(x)
     }
 
+    /// Like [`Self::forward`], also returning the weightless-RMS'd hidden state
+    /// after 1-based `tap_layer` (matching [`super::fast::FastEncoder::forward_tapped`]).
+    pub fn forward_tapped(
+        &self,
+        embeds: Tensor<B, 3>,
+        caches: &mut EncoderCaches<B>,
+        tap_layer: usize,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>) {
+        let l = embeds.dims()[1];
+        let offset = caches.0[0].seq_len();
+        let (cos, sin) = self.rope.slices(offset, l);
+        let device = embeds.device();
+        let mut x = embeds;
+        let mut tapped = None;
+        for (idx, (layer, cache)) in self.layers.iter().zip(caches.0.iter_mut()).enumerate() {
+            let att = layer.attn.forward(
+                layer.attn_norm.forward(x.clone()),
+                &cos,
+                &sin,
+                cache,
+                &device,
+            );
+            let x1 = x + att;
+            let mlp = layer.mlp.forward(layer.mlp_norm.forward(x1.clone()));
+            x = x1 + mlp;
+            if idx + 1 == tap_layer {
+                tapped = Some(super::fast::rms(x.clone(), EPS));
+            }
+        }
+        let final_h = self.norm.forward(x);
+        let tap = tapped.unwrap_or_else(|| final_h.clone());
+        (final_h, tap)
+    }
+
     /// Encoder hidden `[1, l, 1280]` (l a multiple of 4) → audio embeds in
     /// decoder space `[1, l/4, 3072]`.
     pub fn project(&self, hidden: Tensor<B, 3>) -> Tensor<B, 3> {

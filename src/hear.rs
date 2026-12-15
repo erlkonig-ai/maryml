@@ -151,7 +151,7 @@ impl Ears {
         )
     }
 
-    /// Like [`Self::listen`], also capturing active-speech `Vox_L32Pre` encoder
+    /// Like [`Self::listen`], also capturing active-speech mid-depth `Vox_L16` encoder
     /// frames (`[count, 1280]` at 80 ms per frame) from the same encoder pass,
     /// returned by [`Listening::finish_with_prosody`].
     pub fn listen_with_prosody(&self, delay_ms: usize) -> Listening<'_> {
@@ -162,7 +162,7 @@ impl Ears {
     }
 }
 
-/// Active-speech `Vox_L32Pre` encoder frames (`80 ms` per frame) captured from
+/// Active-speech mid-depth `Vox_L16` encoder frames (`80 ms` per frame) captured from
 /// the same single Voxtral encoder pass as streaming transcription.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProsodyFrames {
@@ -208,7 +208,7 @@ impl Listening<'_> {
     }
 
     /// Like [`Self::finish`], also returning the captured active-speech
-    /// `Vox_L32Pre` encoder frames (trimmed to the accepted speech samples,
+    /// mid-depth `Vox_L16` encoder frames (trimmed to the accepted speech samples,
     /// excluding trailing silence flush). Empty if started via [`Ears::listen`].
     pub fn finish_with_prosody(mut self) -> (String, ProsodyFrames) {
         let text = self.finish_inner();

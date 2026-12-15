@@ -1245,7 +1245,7 @@ impl MiniModel {
     }
 
     /// Return (lazily initializing once on the model's CUDA device) the canonical
-    /// GPU-resident Voxtral `L32Pre` (`1280`) -> Mini (`hidden_size`) semi-orthogonal
+    /// GPU-resident Voxtral `L16` (`1280`) -> Mini (`hidden_size`) semi-orthogonal
     /// `TokAdd_Unif` projection matched to this model's [`Self::embed_rms`].
     pub fn shared_ear_isometry(&self) -> Result<Arc<super::shared_ear::OrthoIsometry<Bk>>> {
         let mut slot = self

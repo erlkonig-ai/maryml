@@ -1282,6 +1282,19 @@ impl<B: Backend> SttPipeline<B> for RealtimeTranscriber<B> {
     fn encode(&self, embeds: Tensor<B, 3>, caches: &mut Self::EncCaches) -> Tensor<B, 3> {
         self.encoder.forward(embeds, caches)
     }
+    fn encode_with_tap(
+        &self,
+        embeds: Tensor<B, 3>,
+        caches: &mut Self::EncCaches,
+        tap_layer: usize,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>) {
+        let (final_h, mut taps) = self.encoder.forward_tapped(embeds, caches, &[tap_layer]);
+        let tapped = taps
+            .pop()
+            .map(|(_, t)| t)
+            .unwrap_or_else(|| final_h.clone());
+        (final_h, tapped)
+    }
     fn project(&self, hidden: Tensor<B, 3>) -> Tensor<B, 3> {
         self.encoder.project(hidden)
     }

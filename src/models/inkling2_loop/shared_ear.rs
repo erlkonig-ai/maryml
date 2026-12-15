@@ -1,17 +1,17 @@
 //! Zero-training shared-ear prosody projection (`TokAdd_Unif`) for Inkling 2 Mini.
 //!
-//! Aligns active-speech `Vox_L32Pre` encoder frames (`[n_frames, 1280]`, captured
+//! Aligns active-speech mid-depth `Vox_L16` encoder frames (`[n_frames, 1280]`, captured
 //! from the same single Voxtral streaming pass via `mary::hear::Ears::listen_with_prosody`)
 //! onto the transcript's Mini token span and projects them on the device through a
 //! deterministic, norm-matched semi-orthogonal isometry `Q_iso: [1280, 2304]`
 //! (`Q Q^T = I`) for additive modulation `E_mini(tok_i) + alpha * Q_iso(frame_i)`
 //! with zero extra KV-cache tokens, zero trained parameters, and zero CPU matmuls
-//! (Goal `e97f1ce7`, Wiki `56a3b497`).
+//! (Goal `e97f1ce7`, Wiki `89576676`).
 
 use anyhow::{Result, ensure};
 use burn::tensor::{Tensor, TensorData, backend::Backend};
 
-/// Canonical Voxtral `FastEncoder` hidden dimension (`L32Pre`).
+/// Canonical Voxtral `FastEncoder` hidden dimension (`Vox_L16`).
 pub const VOXTRAL_ENC_DIM: usize = 1280;
 /// Canonical Inkling 2 Mini hidden dimension.
 pub const MINI_HIDDEN_DIM: usize = 2304;
@@ -25,20 +25,20 @@ pub const CANONICAL_SEED: u64 = 0x5EED_0EA2_2026_1215;
 const NEWTON_SCHULZ_ITERS: usize = 20;
 
 /// Parse little-endian raw `f32` bytes into `(frames, n_frames)` for
-/// [`VOXTRAL_ENC_DIM`]-wide active-speech `Vox_L32Pre` frames, rejecting
+/// [`VOXTRAL_ENC_DIM`]-wide active-speech `Vox_L16` prosody frames, rejecting
 /// empty payloads, misaligned widths, and non-finite values.
-pub fn parse_l32pre_f32_bytes(bytes: &[u8]) -> Result<(Vec<f32>, usize)> {
+pub fn parse_voxtral_prosody_f32_bytes(bytes: &[u8]) -> Result<(Vec<f32>, usize)> {
     let stride = VOXTRAL_ENC_DIM * 4;
     ensure!(
         !bytes.is_empty() && bytes.len() % stride == 0,
-        "Voxtral L32Pre payload of {} bytes is not a non-empty multiple of {stride}",
+        "Voxtral prosody payload of {} bytes is not a non-empty multiple of {stride}",
         bytes.len()
     );
     let n_frames = bytes.len() / stride;
     let mut frames = Vec::with_capacity(n_frames * VOXTRAL_ENC_DIM);
     for chunk in bytes.chunks_exact(4) {
         let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        ensure!(v.is_finite(), "Voxtral L32Pre payload contains non-finite value");
+        ensure!(v.is_finite(), "Voxtral prosody payload contains non-finite value");
         frames.push(v);
     }
     Ok((frames, n_frames))
@@ -125,7 +125,7 @@ impl<B: Backend> OrthoIsometry<B> {
         })
     }
 
-    /// Canonical Voxtral `L32Pre` (`1280`) -> Inkling 2 Mini (`2304`) isometry on `device`.
+    /// Canonical Voxtral `L16` (`1280`) -> Inkling 2 Mini (`2304`) isometry on `device`.
     pub fn voxtral_to_mini(target_rms: f32, device: B::Device) -> Result<Self> {
         Self::new(
             VOXTRAL_ENC_DIM,
@@ -346,17 +346,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_l32pre_f32_bytes_validates_geometry_and_finiteness() {
-        assert!(parse_l32pre_f32_bytes(&[]).is_err());
-        assert!(parse_l32pre_f32_bytes(&[0u8; 16]).is_err());
+    fn parse_voxtral_prosody_f32_bytes_validates_geometry_and_finiteness() {
+        assert!(parse_voxtral_prosody_f32_bytes(&[]).is_err());
+        assert!(parse_voxtral_prosody_f32_bytes(&[0u8; 16]).is_err());
         let mut good = vec![0u8; 2 * VOXTRAL_ENC_DIM * 4];
         good[0..4].copy_from_slice(&1.25f32.to_le_bytes());
-        let (frames, n) = parse_l32pre_f32_bytes(&good).unwrap();
+        let (frames, n) = parse_voxtral_prosody_f32_bytes(&good).unwrap();
         assert_eq!(n, 2);
         assert_eq!(frames.len(), 2 * VOXTRAL_ENC_DIM);
         assert_eq!(frames[0], 1.25);
         good[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
-        assert!(parse_l32pre_f32_bytes(&good).is_err());
+        assert!(parse_voxtral_prosody_f32_bytes(&good).is_err());
     }
 
     #[test]
