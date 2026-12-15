@@ -113,6 +113,179 @@ pub fn apply_delta_clamped(
     Ok(([target_yaw, target_pitch], target_pose))
 }
 
+/// How zero-shot Pass-0 attention pointing turns a pixel into a head-frame ray.
+pub enum Lens {
+    /// The camera's own calibration, as Soma serves it on `/camera/calibration`.
+    Calibrated(soma_client::camera_model::CameraCalibration),
+    /// Linear field-of-view fallback `[horizontal_rad, vertical_rad]`.
+    Linear([f64; 2]),
+}
+
+impl Lens {
+    /// Head-frame ray `(forward +X, left +Y, up +Z)` through continuous pixel
+    /// coordinates `xy` in a `size = [width, height]` frame.
+    pub fn head_ray(&self, xy: [f64; 2], size: [u32; 2]) -> Result<Option<[f64; 3]>> {
+        ensure!(size[0] > 0 && size[1] > 0, "empty frame size {size:?}");
+        match self {
+            Lens::Linear(fov) => Ok(Some([
+                1.0,
+                -(2.0 * xy[0] / size[0] as f64 - 1.0) * (fov[0] / 2.0).tan(),
+                -(2.0 * xy[1] / size[1] as f64 - 1.0) * (fov[1] / 2.0).tan(),
+            ])),
+            Lens::Calibrated(c) => {
+                ensure!(
+                    [c.width, c.height] == size,
+                    "camera calibration is for {}x{} frames, this frame is {}x{}",
+                    c.width,
+                    c.height,
+                    size[0],
+                    size[1]
+                );
+                Ok(c.unproject(xy[0] - 0.5, xy[1] - 0.5)
+                    .map(|p| [1.0, -p[0], -p[1]]))
+            }
+        }
+    }
+}
+
+/// Convert a head-frame ray `(forward +X, left +Y, up +Z)` into `(dpitch_rad, dyaw_rad)`
+/// matching [`apply_delta_clamped`]: `+yaw` turns left, `+pitch` tilts down, `-pitch` tilts up.
+pub fn ray_to_head_delta(ray: [f64; 3]) -> Result<(f32, f32)> {
+    ensure!(
+        ray.iter().all(|v| v.is_finite()) && ray[0] > 0.0,
+        "invalid head ray {ray:?}"
+    );
+    let dyaw = ray[1].atan2(ray[0]) as f32;
+    let dpitch = (-ray[2]).atan2(ray[0].hypot(ray[1])) as f32;
+    Ok((dpitch, dyaw))
+}
+
+/// Average Pass-0 global attention visits (`[L05_p0, L11_p0, L17_p0]`) over a `gh x gw`
+/// patch grid and return `(u_norm, v_norm, mass_sum)`.
+///
+/// Finds the winning `Pass0(3v)` peak `(r0, c0)` and takes a quarter-max (`>= 0.25 * peak`)
+/// weighted centroid strictly inside its `3x3` neighbourhood, giving smooth sub-patch
+/// tracking across multi-patch objects while ignoring any distant distractors or border
+/// sinks. Maps `(c + 0.5, r + 0.5) * tile` against the unpadded resized dimensions
+/// `(img_w, img_h)` so partial-tile padding never biases the ray.
+pub fn pass0_argmax_uv(
+    visits: &[&[f32]],
+    gh: usize,
+    gw: usize,
+    tile: usize,
+    img_w: usize,
+    img_h: usize,
+) -> Result<(f32, f32, f32)> {
+    ensure!(!visits.is_empty(), "pass0_argmax_uv requires >= 1 visit");
+    let n = gh.checked_mul(gw).context("grid overflow")?;
+    ensure!(n > 0, "empty attention grid {gh}x{gw}");
+    ensure!(
+        tile > 0 && img_w > 0 && img_h > 0,
+        "invalid tile/image geometry tile={tile} {img_w}x{img_h}"
+    );
+    let mut avg = vec![0.0f32; n];
+    for v in visits {
+        ensure!(
+            v.len() == n,
+            "visit attention len {} != grid {gh}x{gw} ({n})",
+            v.len()
+        );
+        for (dst, &src) in avg.iter_mut().zip(v.iter()) {
+            *dst += src;
+        }
+    }
+    let inv = 1.0 / visits.len() as f32;
+    let mut best_i = 0usize;
+    let mut best_s = f32::NEG_INFINITY;
+    let mut mass_sum = 0.0f32;
+    for (i, x) in avg.iter_mut().enumerate() {
+        *x *= inv;
+        mass_sum += *x;
+        if *x > best_s {
+            best_s = *x;
+            best_i = i;
+        }
+    }
+    let r0 = best_i / gw;
+    let c0 = best_i % gw;
+    let (r_f, c_f) = if best_s > 0.0 {
+        let thr = 0.25 * best_s;
+        let r_lo = r0.saturating_sub(1);
+        let r_hi = (r0 + 1).min(gh - 1);
+        let c_lo = c0.saturating_sub(1);
+        let c_hi = (c0 + 1).min(gw - 1);
+        let mut w_sum = 0.0f64;
+        let mut r_sum = 0.0f64;
+        let mut c_sum = 0.0f64;
+        for r in r_lo..=r_hi {
+            for c in c_lo..=c_hi {
+                let s = avg[r * gw + c];
+                if s >= thr {
+                    let w = s as f64;
+                    w_sum += w;
+                    r_sum += w * r as f64;
+                    c_sum += w * c as f64;
+                }
+            }
+        }
+        if w_sum > 0.0 {
+            ((r_sum / w_sum) as f32, (c_sum / w_sum) as f32)
+        } else {
+            (r0 as f32, c0 as f32)
+        }
+    } else {
+        (r0 as f32, c0 as f32)
+    };
+    let u = (((c_f + 0.5) * tile as f32) / img_w as f32).clamp(0.0, 1.0);
+    let v = (((r_f + 0.5) * tile as f32) / img_h as f32).clamp(0.0, 1.0);
+    Ok((u, v, mass_sum))
+}
+
+/// Normalize a free-form `body intent` string into `(prefix, target_noun, suffix)`
+/// so `ids` carries the full instruction while `query_range` can focus strictly on
+/// the target noun tokens (avoiding boilerplate `"Look at the "` border sinks).
+pub fn split_attention_cue(raw: &str) -> (String, String, String) {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for lead in [
+        "look at the ",
+        "look at ",
+        "watch the ",
+        "watch ",
+        "find the ",
+        "find ",
+        "focus on the ",
+        "focus on ",
+        "gaze at the ",
+        "gaze at ",
+        "track the ",
+        "track ",
+        "turn to the ",
+        "turn to ",
+    ] {
+        if lower.starts_with(lead) && trimmed.len() > lead.len() {
+            let prefix = trimmed[..lead.len()].to_string();
+            let rest = trimmed[lead.len()..].trim();
+            let (noun, suffix) = match rest.strip_suffix(['.', '!', '?']) {
+                Some(n) if !n.is_empty() => (n.to_string(), rest[n.len()..].to_string()),
+                _ => (rest.to_string(), ".".to_string()),
+            };
+            return (prefix, noun, suffix);
+        }
+    }
+    let (noun, suffix) = match trimmed.strip_suffix(['.', '!', '?']) {
+        Some(n) if !n.is_empty() => (n.to_string(), trimmed[n.len()..].to_string()),
+        _ => (trimmed.to_string(), ".".to_string()),
+    };
+    ("Look at the ".to_string(), noun, suffix)
+}
+
+/// Convenience wrapper joining [`split_attention_cue`] into one full sentence.
+pub fn format_attention_cue(raw: &str) -> String {
+    let (p, n, s) = split_attention_cue(raw);
+    format!("{p}{n}{s}")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IntentRecord {
     pub id: Id,
@@ -133,6 +306,23 @@ pub enum ActiveIntent {
     Hold(HoldReason),
 }
 
+/// Classify a literal CLI `--intent` string (no pile ID or TTL required).
+pub fn classify_literal_intent(text: &str) -> ActiveIntent {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return ActiveIntent::Hold(HoldReason::RestCommand(String::new()));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped = lower.trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'));
+    if matches!(stripped, "hold" | "hold still" | "rest" | "stop" | "sleep" | "none") {
+        return ActiveIntent::Hold(HoldReason::RestCommand(trimmed.to_string()));
+    }
+    ActiveIntent::Active {
+        text: trimmed.to_string(),
+        age_s: None,
+    }
+}
+
 /// Classify a sparse `IntentRecord` against wall-clock TAI time and optional expiry TTL.
 /// Empty text or explicit rest/hold/stop/sleep directives transition cleanly to `Hold`.
 pub fn classify_intent(
@@ -143,15 +333,9 @@ pub fn classify_intent(
     let Some(rec) = record else {
         return ActiveIntent::Hold(HoldReason::NoIntent);
     };
-    let trimmed = rec.text.trim();
-    if trimmed.is_empty() {
-        return ActiveIntent::Hold(HoldReason::RestCommand(String::new()));
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let stripped = lower.trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'));
-    if matches!(stripped, "hold" | "hold still" | "rest" | "stop" | "sleep" | "none") {
-        return ActiveIntent::Hold(HoldReason::RestCommand(trimmed.to_string()));
-    }
+    let ActiveIntent::Active { text, .. } = classify_literal_intent(&rec.text) else {
+        return classify_literal_intent(&rec.text);
+    };
     let age_s = (now_tai_ns - rec.tai_ns) as f64 * 1e-9;
     if let Some(ttl) = ttl_s {
         if age_s > ttl {
@@ -159,7 +343,7 @@ pub fn classify_intent(
         }
     }
     ActiveIntent::Active {
-        text: trimmed.to_string(),
+        text,
         age_s: Some(age_s),
     }
 }
@@ -428,5 +612,79 @@ mod tests {
 
         drop(pile);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lens_ray_and_head_delta_follow_soma_sign_convention() {
+        let lens = Lens::Linear([75.0_f64.to_radians(), 46.0_f64.to_radians()]);
+        let size = [640, 480];
+
+        // Optical center -> (0, 0)
+        let rc = lens.head_ray([320.0, 240.0], size).unwrap().unwrap();
+        let (pc, yc) = ray_to_head_delta(rc).unwrap();
+        assert!(pc.abs() < 1e-6 && yc.abs() < 1e-6, "center ({pc}, {yc})");
+
+        // Left of frame -> +yaw (turn left), upper half -> -pitch (tilt up)
+        let rul = lens.head_ray([64.0, 48.0], size).unwrap().unwrap();
+        let (pul, yul) = ray_to_head_delta(rul).unwrap();
+        assert!(yul > 0.3, "left pixel must yield +yaw, got {yul}");
+        assert!(pul < -0.2, "top pixel must yield -pitch (up), got {pul}");
+
+        // Right of frame -> -yaw (turn right), lower half -> +pitch (tilt down)
+        let rlr = lens.head_ray([576.0, 432.0], size).unwrap().unwrap();
+        let (plr, ylr) = ray_to_head_delta(rlr).unwrap();
+        assert!(ylr < -0.3, "right pixel must yield -yaw, got {ylr}");
+        assert!(plr > 0.2, "bottom pixel must yield +pitch (down), got {plr}");
+    }
+
+    #[test]
+    fn pass0_argmax_uv_and_cue_formatting_are_exact() {
+        // 2x4 grid at tile=40 over unpadded 160x80: visit mean peaks at (row 1, col 3)
+        // -> u = 140/160 = 0.875, v = 60/80 = 0.75, while mass_sum averages both visits cleanly.
+        let v1 = [0.05, 0.01, 0.02, 0.01, 0.01, 0.02, 0.02, 0.36];
+        let v2 = [0.02, 0.01, 0.01, 0.01, 0.01, 0.01, 0.03, 0.50];
+        let (u, v, mass_sum) = pass0_argmax_uv(&[&v1, &v2], 2, 4, 40, 160, 80).unwrap();
+        assert!((u - 0.875).abs() < 1e-6, "u={u}");
+        assert!((v - 0.75).abs() < 1e-6, "v={v}");
+        assert!((mass_sum - 0.55).abs() < 1e-5, "mass_sum={mass_sum}");
+
+        // Partial-tile right/bottom padding (150x70 -> still 2x4 at tile=40): (row 0, col 1)
+        // centre is pixel (60, 20) -> u = 60/150 = 0.40, v = 20/70, not 1.5/4 or 0.5/2.
+        let v3 = [0.0, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let (up, vp, _) = pass0_argmax_uv(&[&v3], 2, 4, 40, 150, 70).unwrap();
+        assert!((up - 0.4).abs() < 1e-6, "up={up}");
+        assert!((vp - (20.0 / 70.0)).abs() < 1e-6, "vp={vp}");
+
+        // Equal two-patch horizontal straddle at (row 1, col 1..2) interpolates cleanly to c = 1.5
+        // (u = 80/160 = 0.50) while ignoring a distant high distractor at (row 0, col 3).
+        let v4 = [0.0, 0.0, 0.0, 0.35, 0.01, 0.40, 0.40, 0.01];
+        let (us, vs, _) = pass0_argmax_uv(&[&v4], 2, 4, 40, 160, 80).unwrap();
+        assert!((us - 0.5).abs() < 1e-6, "us={us}");
+        assert!((vs - 0.75).abs() < 1e-6, "vs={vs}");
+
+        assert_eq!(format_attention_cue("globe lamp"), "Look at the globe lamp.");
+        assert_eq!(
+            split_attention_cue("Look at the white mug."),
+            (
+                "Look at the ".to_string(),
+                "white mug".to_string(),
+                ".".to_string()
+            )
+        );
+        assert_eq!(
+            format_attention_cue("Watch the person's face!"),
+            "Watch the person's face!"
+        );
+        assert_eq!(
+            classify_literal_intent("Look at the lamp."),
+            ActiveIntent::Active {
+                text: "Look at the lamp.".to_string(),
+                age_s: None
+            }
+        );
+        assert!(matches!(
+            classify_literal_intent("hold"),
+            ActiveIntent::Hold(HoldReason::RestCommand(_))
+        ));
     }
 }

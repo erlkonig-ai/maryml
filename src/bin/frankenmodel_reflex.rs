@@ -1,15 +1,16 @@
-//! Live closed-loop Inkling 2 Mini -> SmolVLA Frankenmodel gaze reflex.
+//! Live closed-loop Inkling 2 Mini Pass-0 gaze reflex.
 //!
 //! Bridges sparse `body intent` instructions stored in a TribleSpace pile with Soma's live
 //! `/camera/stream` + `/state` and ordered `GotoBasis`-stamped retargeted `POST /motion/goto`:
 //!   - Reads latest `KIND_INTENT` from `--intent-pile` (reopening only when file size grows)
 //!     or uses a literal `--intent` string, enforcing `--intent-ttl-s` expiry and rest words.
-//!   - Runs frozen Inkling 2 Mini `Pass 0` (`pass0_tap_images`, ~37 ms) keeping hidden states
-//!     100% device-resident on CUDA.
-//!   - Runs 2-fold zero-oracle `CalibUncertaintyGate` (`Gate-K4`, ~1 ms): when ambiguous/absent
-//!     (`IDK`), enters zero-motion `HOLD` (~26 Hz) and sends ZERO motor commands.
-//!   - When grounded (`ACT`), runs merged `GraftActionHead` (`2`-step Euler flow matching, ~30 ms)
-//!     and dispatches clamped, `GotoBasis`-stamped retargeted gotos to Soma (~14 Hz).
+//!   - Default mode (no `--head-pile`, zero trained weights, open-vocabulary cues): runs
+//!     frozen Inkling 2 Mini Pass-0 (`probe_image_attention_pass0`, 18/48 visits: `L5/L11/L17`),
+//!     localizes the target via a `3x3` quarter-max centroid around the `Pass0(3v)` peak,
+//!     gates absent targets on `--attn-min-mass` (`HOLD_ATTN`), and unprojects through Soma's
+//!     `/camera/calibration` (or `--horizontal-fov`/`--vertical-fov` fallback).
+//!   - Optional `--head-pile` mode: runs `pass0_tap_images` + 2-fold `CalibUncertaintyGate`
+//!     (`Gate-K4`) + merged `GraftActionHead` (`2`-step Euler flow matching).
 //!
 //! No camera frames or embeddings are archived; only optional scalar JSONL trace lines emit.
 
@@ -22,10 +23,15 @@ use burn::prelude::*;
 use burn::tensor::TensorData;
 use burn::tensor::activation::softmax;
 use clap::Parser;
-use control::{ActiveIntent, IntentWatcher, Pose, apply_delta_clamped, classify_intent, pose_to_rpy, tai_ns_from_unix_s};
+use control::{
+    ActiveIntent, IntentWatcher, Lens, Pose, apply_delta_clamped, classify_intent,
+    classify_literal_intent, pass0_argmax_uv, pose_to_rpy, ray_to_head_delta,
+    split_attention_cue, tai_ns_from_unix_s,
+};
 use mary::model_collection::parse_collection_handle;
 use mary::models::inkling::seam::Bk as Inner;
 use mary::models::inkling2_loop::attend::KvFormat;
+use mary::models::inkling2_loop::chat::Marker;
 use mary::models::inkling2_loop::session::{MiniModel, MiniSession};
 use mary::models::inkling2_loop::vision_input::{Pixels, Raster, preprocess};
 use mary::models::smolvla::graft::{
@@ -62,9 +68,30 @@ struct Args {
     /// Inkling 2 Mini model root ID (32 hex chars).
     #[arg(long, default_value = "ED50262FB66F0FE619F791BCD176F6DB")]
     mini_root: String,
-    /// Self-contained Frankenmodel head `.pile` (merged `GraftActionHead` + `graft.projector` + `gate_a` + `gate_b`).
+    /// Optional self-contained Frankenmodel head `.pile` (merged `GraftActionHead` + `Gate-K4`).
+    /// When omitted, runs in zero-shot Pass-0 attention-to-gaze mode (`probe_image_attention_pass0`
+    /// + Soma camera calibration, zero trained head weights, open-vocabulary cues).
     #[arg(long)]
-    head_pile: PathBuf,
+    head_pile: Option<PathBuf>,
+    /// Width of the resized frame for zero-shot Pass-0 attention mode (default `400` -> exact unpadded 6x10 = 60 tok at tile=40, ~19 Hz).
+    #[arg(long, default_value_t = 400)]
+    attn_width: usize,
+    /// Height of the resized frame for zero-shot Pass-0 attention mode (default `240` -> exact unpadded 6x10 = 60 tok at tile=40).
+    #[arg(long, default_value_t = 240)]
+    attn_height: usize,
+    /// Optional minimum Pass-0 total image attention mass for zero-shot absent-target hold.
+    /// Below this threshold, enters zero-motion `HOLD_ATTN` and sends zero gotos.
+    #[arg(long)]
+    attn_min_mass: Option<f32>,
+    /// Linear-FOV horizontal fallback (degrees) when Soma serves no `/camera/calibration`.
+    #[arg(long, default_value_t = 75.0)]
+    horizontal_fov: f64,
+    /// Linear-FOV vertical fallback (degrees) when Soma serves no `/camera/calibration`.
+    #[arg(long, default_value_t = 46.0)]
+    vertical_fov: f64,
+    /// Ignore Soma's `/camera/calibration` and use `--horizontal-fov`/`--vertical-fov` directly.
+    #[arg(long)]
+    ignore_calibration: bool,
     /// Explicit Soma origin (`http://host:port`). No default robot, proxies, or redirects.
     #[arg(long)]
     soma: String,
@@ -240,6 +267,82 @@ fn http_client(timeout: Option<Duration>) -> Result<reqwest::blocking::Client> {
         .build()?)
 }
 
+fn fetch_lens(a: &Args, base: &str) -> Result<Lens> {
+    let linear = Lens::Linear([
+        a.horizontal_fov.to_radians(),
+        a.vertical_fov.to_radians(),
+    ]);
+    let (lens, why) = if a.ignore_calibration {
+        (linear, "--ignore-calibration".to_string())
+    } else {
+        let url = format!("{base}{}", soma_client::camera_model::CALIBRATION_PATH);
+        let http = http_client(Some(Duration::from_secs(5)))?;
+        let began = Instant::now();
+        loop {
+            let response = http
+                .get(&url)
+                .send()
+                .with_context(|| format!("GET {url}"))?;
+            match response.status() {
+                reqwest::StatusCode::OK => {
+                    let c: soma_client::camera_model::CameraCalibration =
+                        serde_json::from_slice(&response.bytes()?)
+                            .context("camera calibration JSON")?;
+                    c.validate().map_err(anyhow::Error::msg)?;
+                    break (Lens::Calibrated(c), String::new());
+                }
+                reqwest::StatusCode::NOT_FOUND => break (linear, response.text()?),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    if began.elapsed() < Duration::from_secs(15) =>
+                {
+                    thread::sleep(Duration::from_millis(250));
+                }
+                status => anyhow::bail!(
+                    "GET {url}: {status}: {}",
+                    response.text().unwrap_or_default()
+                ),
+            }
+        }
+    };
+    let said = match &lens {
+        Lens::Calibrated(c) => format!(
+            "calibrated {}x{} fx {:.2} fy {:.2} cx {:.2} cy {:.2}, {} distortion coefficients ({})",
+            c.width,
+            c.height,
+            c.fx,
+            c.fy,
+            c.cx,
+            c.cy,
+            c.distortion.len(),
+            c.source
+        ),
+        Lens::Linear(fov) => format!(
+            "linear FOV {:.1} x {:.1} deg (no calibration: {})",
+            fov[0].to_degrees(),
+            fov[1].to_degrees(),
+            why.trim()
+        ),
+    };
+    eprintln!("frankenmodel_reflex lens: {said}");
+    emit(a, serde_json::json!({"event": "lens", "lens": said}));
+    Ok(lens)
+}
+
+enum GazeBackend {
+    Pass0Attention {
+        lens: Lens,
+        sys_prefix: Vec<u32>,
+    },
+    GraftHead {
+        session: MiniSession,
+        head: GraftActionHead<Inner>,
+        projector: Tensor<Inner, 2>,
+        gate_a: CalibUncertaintyGate<Inner>,
+        gate_b: CalibUncertaintyGate<Inner>,
+        noise_t: Tensor<Inner, 3>,
+    },
+}
+
 fn run(a: &Args) -> Result<()> {
     ensure!(
         a.intent.is_some() ^ a.intent_pile.is_some(),
@@ -293,7 +396,9 @@ fn run(a: &Args) -> Result<()> {
         None => None,
     };
 
-    // 1. Load persistent pure-pile models onto GPU (Pass-0-only Mini + self-contained head bundle pile)
+    // 1. Load persistent pure-pile models onto GPU:
+    //    - Pass-0-only Mini (`open_pass0_only`) always
+    //    - Optional trained head bundle (`--head-pile`) OR zero-shot Pass-0 attention pointing
     let dev = CudaDevice::default();
     let mini_col = parse_collection_handle(&a.mini_collection)?;
     let mini_root = Id::from_hex(&a.mini_root).context("parse --mini-root")?;
@@ -301,26 +406,73 @@ fn run(a: &Args) -> Result<()> {
     let geom = mini.vision_geometry()?;
     let img_tok_id = mini.image_token_id();
     ensure!(mini.config().hidden_size == HIDDEN, "unexpected Mini hidden_size");
-    let mut session = MiniSession::with_global_kv_format(Arc::clone(&mini), KvFormat::Nvfp4);
     let tok = mini.tokenizer();
 
-    let head_loader = WeightLoader::from_pile(&a.head_pile)?;
-    let head = GraftActionHead::<Inner>::load(&head_loader, GraftConfig::inkling2_mini(), &dev);
-    let projector = GraftActionHead::<Inner>::load_projector(&head_loader, &dev);
-    let gate_cfg = CalibGateConfig::inkling2_mini_quadrants();
-    let gate_a = CalibUncertaintyGate::<Inner>::load(&head_loader, "gate_a", gate_cfg, &dev);
-    let gate_b = CalibUncertaintyGate::<Inner>::load(&head_loader, "gate_b", gate_cfg, &dev);
-
-    // Pre-allocate deterministic flow-matching initial noise tensor on device (reused every ACT tick)
-    let mut nrng = Rng::new(0x1AFE_2026);
-    let noise_vec: Vec<f32> = (0..CHUNK * ACT_DIM).map(|_| nrng.normal()).collect();
-    let noise_t = Tensor::<Inner, 3>::from_data(TensorData::new(noise_vec, [1, CHUNK, ACT_DIM]), &dev);
-
-    eprintln!(
-        "frankenmodel_reflex loaded Pass-0-only Mini + pure-pile head bundle {} (dry_run={})",
-        a.head_pile.display(),
-        a.dry_run
-    );
+    let mut backend = match &a.head_pile {
+        Some(head_pile) => {
+            let session = MiniSession::with_global_kv_format(Arc::clone(&mini), KvFormat::Nvfp4);
+            let head_loader = WeightLoader::from_pile(head_pile)?;
+            let head = GraftActionHead::<Inner>::load(&head_loader, GraftConfig::inkling2_mini(), &dev);
+            let projector = GraftActionHead::<Inner>::load_projector(&head_loader, &dev);
+            let gate_cfg = CalibGateConfig::inkling2_mini_quadrants();
+            let gate_a = CalibUncertaintyGate::<Inner>::load(&head_loader, "gate_a", gate_cfg, &dev);
+            let gate_b = CalibUncertaintyGate::<Inner>::load(&head_loader, "gate_b", gate_cfg, &dev);
+            let mut nrng = Rng::new(0x1AFE_2026);
+            let noise_vec: Vec<f32> = (0..CHUNK * ACT_DIM).map(|_| nrng.normal()).collect();
+            let noise_t =
+                Tensor::<Inner, 3>::from_data(TensorData::new(noise_vec, [1, CHUNK, ACT_DIM]), &dev);
+            eprintln!(
+                "frankenmodel_reflex loaded Pass-0-only Mini + pure-pile head bundle {} (dry_run={})",
+                head_pile.display(),
+                a.dry_run
+            );
+            GazeBackend::GraftHead {
+                session,
+                head,
+                projector,
+                gate_a,
+                gate_b,
+                noise_t,
+            }
+        }
+        None => {
+            ensure!(
+                a.attn_width >= 64 && a.attn_height >= 64,
+                "invalid --attn-width/--attn-height {}x{}",
+                a.attn_width,
+                a.attn_height
+            );
+            ensure!(
+                a.horizontal_fov.is_finite()
+                    && a.horizontal_fov > 0.0
+                    && a.horizontal_fov < 180.0
+                    && a.vertical_fov.is_finite()
+                    && a.vertical_fov > 0.0
+                    && a.vertical_fov < 180.0,
+                "horizontal/vertical FOV out of range"
+            );
+            let lens = fetch_lens(a, &base)?;
+            let mut sys_prefix = Vec::new();
+            sys_prefix.push(Marker::MessageSystem.id());
+            sys_prefix.push(Marker::ContentText.id());
+            let sys_ids = mini
+                .content_tokenizer()
+                .encode("Thinking effort level: 0", false)
+                .map_err(|e| anyhow::anyhow!("encode sys prompt: {e}"))?
+                .get_ids()
+                .to_vec();
+            sys_prefix.extend_from_slice(&sys_ids);
+            sys_prefix.push(Marker::EndMessage.id());
+            eprintln!(
+                "frankenmodel_reflex loaded Pass-0-only Mini in zero-shot attention mode ({}x{}, min_mass={:?}, dry_run={})",
+                a.attn_width,
+                a.attn_height,
+                a.attn_min_mass,
+                a.dry_run
+            );
+            GazeBackend::Pass0Attention { lens, sys_prefix }
+        }
+    };
 
     // 2. Connect Soma camera stream + state poller (identical safety contract to gaze_reflex)
     let shared = Arc::new(Mutex::new(Sensors::default()));
@@ -427,65 +579,125 @@ fn run(a: &Args) -> Result<()> {
             thread::sleep(Duration::from_millis(10));
         };
 
-        // 2-tick CUDA warmup (both Gate-K4 and GraftActionHead) so runtime loop starts hot
+        // 2-tick CUDA warmup so runtime loop starts hot
         {
             let rgb_full = image::load_from_memory_with_format(
                 &warmup_frame.jpeg,
                 image::ImageFormat::Jpeg,
             )?
             .to_rgb8();
-            let rgb = resize_rgb_bilinear(
-                rgb_full.as_raw(),
-                rgb_full.width() as usize,
-                rgb_full.height() as usize,
-                IMG_W,
-                IMG_H,
-            );
-            let im = preprocess(
-                geom,
-                Raster {
-                    width: IMG_W,
-                    height: IMG_H,
-                    pixels: Pixels::Rgb8(&rgb),
-                },
-            )
-            .map_err(|e| anyhow::anyhow!(e))?;
-            let tail = tok
-                .encode(" Look at the bookshelf.", false)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .get_ids()
-                .to_vec();
-            let mut ids = Vec::with_capacity(im.tokens() + tail.len());
-            ids.resize(im.tokens(), img_tok_id);
-            ids.extend_from_slice(&tail);
-            let lp = ids.len();
-            for _ in 0..2 {
-                let tap = session.pass0_tap_images(&ids, std::slice::from_ref(&im))?;
-                let hl_t = tap.clone().slice([(lp - 1)..lp, 0..HIDDEN]);
-                let x_t = if lp < LP_MAX {
-                    let pad = Tensor::<Inner, 2>::zeros([LP_MAX - lp, HIDDEN], &dev);
-                    Tensor::cat(vec![tap, pad], 0).unsqueeze_dim::<3>(0)
-                } else {
-                    tap.unsqueeze_dim::<3>(0)
-                };
-                let mut m_b = vec![-1e9f32; LP_MAX];
-                for j in 0..lp {
-                    m_b[j] = 0.0;
+            match &mut backend {
+                GazeBackend::GraftHead {
+                    session,
+                    head,
+                    projector,
+                    gate_a,
+                    gate_b,
+                    noise_t,
+                } => {
+                    let rgb = resize_rgb_bilinear(
+                        rgb_full.as_raw(),
+                        rgb_full.width() as usize,
+                        rgb_full.height() as usize,
+                        IMG_W,
+                        IMG_H,
+                    );
+                    let im = preprocess(
+                        geom,
+                        Raster {
+                            width: IMG_W,
+                            height: IMG_H,
+                            pixels: Pixels::Rgb8(&rgb),
+                        },
+                    )
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                    let tail = tok
+                        .encode(" Look at the bookshelf.", false)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?
+                        .get_ids()
+                        .to_vec();
+                    let mut ids = Vec::with_capacity(im.tokens() + tail.len());
+                    ids.resize(im.tokens(), img_tok_id);
+                    ids.extend_from_slice(&tail);
+                    let lp = ids.len();
+                    for _ in 0..2 {
+                        let tap = session.pass0_tap_images(&ids, std::slice::from_ref(&im))?;
+                        let hl_t = tap.clone().slice([(lp - 1)..lp, 0..HIDDEN]);
+                        let x_t = if lp < LP_MAX {
+                            let pad = Tensor::<Inner, 2>::zeros([LP_MAX - lp, HIDDEN], &dev);
+                            Tensor::cat(vec![tap, pad], 0).unsqueeze_dim::<3>(0)
+                        } else {
+                            tap.unsqueeze_dim::<3>(0)
+                        };
+                        let mut m_b = vec![-1e9f32; LP_MAX];
+                        for j in 0..lp {
+                            m_b[j] = 0.0;
+                        }
+                        let m_t =
+                            Tensor::<Inner, 2>::from_data(TensorData::new(m_b, [1, LP_MAX]), &dev);
+                        let _ = gate_a.forward(x_t.clone(), hl_t.clone(), m_t.clone());
+                        let _ = gate_b.forward(x_t.clone(), hl_t, m_t);
+                        let st_t = Tensor::<Inner, 3>::zeros([1, 1, ACT_DIM], &dev);
+                        let _ = head.rollout_masked_with_layers(
+                            head.denoiser.layers(),
+                            projector,
+                            x_t,
+                            &[lp],
+                            Some(st_t),
+                            noise_t.clone(),
+                            a.euler_steps,
+                            &dev,
+                        );
+                    }
                 }
-                let m_t = Tensor::<Inner, 2>::from_data(TensorData::new(m_b, [1, LP_MAX]), &dev);
-                let _ = gate_a.forward(x_t.clone(), hl_t.clone(), m_t.clone());
-                let _ = gate_b.forward(x_t.clone(), hl_t, m_t);
-                let st_t = Tensor::<Inner, 3>::zeros([1, 1, ACT_DIM], &dev);
-                let _ = head.rollout_masked_with_layers(
-                    head.denoiser.layers(),
-                    &projector,
-                    x_t,
-                    &[lp],
-                    Some(st_t),
-                    noise_t.clone(),
-                    a.euler_steps,
-                    &dev,
-                );
+                GazeBackend::Pass0Attention { sys_prefix, .. } => {
+                    let rgb = resize_rgb_bilinear(
+                        rgb_full.as_raw(),
+                        rgb_full.width() as usize,
+                        rgb_full.height() as usize,
+                        a.attn_width,
+                        a.attn_height,
+                    );
+                    let im = preprocess(
+                        geom,
+                        Raster {
+                            width: a.attn_width,
+                            height: a.attn_height,
+                            pixels: Pixels::Rgb8(&rgb),
+                        },
+                    )
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                    let cue_ids = mini
+                        .content_tokenizer()
+                        .encode("Look at the lamp.", false)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?
+                        .get_ids()
+                        .to_vec();
+                    let mut ids = Vec::with_capacity(sys_prefix.len() + im.tokens() + cue_ids.len() + 8);
+                    ids.extend_from_slice(sys_prefix);
+                    ids.push(Marker::MessageUser.id());
+                    ids.push(Marker::ContentImage.id());
+                    let key_start = ids.len();
+                    ids.extend(std::iter::repeat_n(img_tok_id, im.tokens()));
+                    let key_end = ids.len();
+                    ids.push(Marker::EndMessage.id());
+                    ids.push(Marker::MessageUser.id());
+                    ids.push(Marker::ContentText.id());
+                    let q_start = ids.len();
+                    ids.extend_from_slice(&cue_ids);
+                    let q_end = ids.len();
+                    ids.push(Marker::EndMessage.id());
+                    for _ in 0..2 {
+                        let mut projs = mini.project_images(std::slice::from_ref(&im))?;
+                        let feats = projs.pop().context("warmup project_images empty")?.values;
+                        let _ = mini.probe_image_attention_pass0(
+                            &ids,
+                            &feats,
+                            key_start..key_end,
+                            q_start..q_end,
+                        )?;
+                    }
+                }
             }
         }
 
@@ -496,6 +708,7 @@ fn run(a: &Args) -> Result<()> {
         let mut last_intent_poll = Instant::now() - poll_interval;
         let mut last_intent_key: Option<String> = None;
         let mut cached_tail: Option<(String, Vec<u32>)> = None;
+        let mut cached_attn_cue: Option<(String, Vec<u32>, usize, usize)> = None;
         let mut consumed = None;
         let mut last_sent: Option<u64> = None;
         let mut act_ticks = 0u64;
@@ -533,13 +746,7 @@ fn run(a: &Args) -> Result<()> {
                 let rec = watcher.cached();
                 classify_intent(rec, tai_ns_from_unix_s(now_unix_s()), a.intent_ttl_s)
             } else {
-                let text = a.intent.as_deref().unwrap_or("");
-                let rec = control::IntentRecord {
-                    id: Id::from_hex("00000000000000000000000000000000").unwrap(),
-                    tai_ns: tai_ns_from_unix_s(now_unix_s()),
-                    text: text.to_string(),
-                };
-                classify_intent(Some(&rec), tai_ns_from_unix_s(now_unix_s()), None)
+                classify_literal_intent(a.intent.as_deref().unwrap_or(""))
             };
 
             let intent_key = match &active_intent {
@@ -633,134 +840,260 @@ fn run(a: &Args) -> Result<()> {
                 rgb_full.dimensions() == (frame.header.width, frame.header.height),
                 "camera header/image dimensions differ"
             );
-            let rgb = resize_rgb_bilinear(
-                rgb_full.as_raw(),
-                rgb_full.width() as usize,
-                rgb_full.height() as usize,
-                IMG_W,
-                IMG_H,
-            );
-            let im = preprocess(
-                geom,
-                Raster {
-                    width: IMG_W,
-                    height: IMG_H,
-                    pixels: Pixels::Rgb8(&rgb),
-                },
-            )
-            .map_err(|e| anyhow::anyhow!(e))?;
-
-            let cue_sp = if cue_text.starts_with(' ') {
-                cue_text.clone()
-            } else {
-                format!(" {cue_text}")
-            };
-            let tail = match &cached_tail {
-                Some((prev, ids)) if prev == &cue_sp => ids.clone(),
-                _ => {
-                    let ids = tok
-                        .encode(cue_sp.as_str(), false)
-                        .map_err(|e| anyhow::anyhow!("{e}"))?
-                        .get_ids()
-                        .to_vec();
-                    cached_tail = Some((cue_sp.clone(), ids.clone()));
-                    ids
-                }
-            };
-            let mut ids = Vec::with_capacity(im.tokens() + tail.len());
-            ids.resize(im.tokens(), img_tok_id);
-            ids.extend_from_slice(&tail);
-            let lp = ids.len();
-            ensure!(lp <= LP_MAX, "prompt tokens {lp} > LP_MAX {LP_MAX}");
-
-            // Device-resident Inkling 2 Mini Pass 0 tap -> 2-fold zero-oracle Gate-K4
-            let tap = session.pass0_tap_images(&ids, std::slice::from_ref(&im))?;
-            let hl_t = tap.clone().slice([(lp - 1)..lp, 0..HIDDEN]);
-            let x_t = if lp < LP_MAX {
-                let pad = Tensor::<Inner, 2>::zeros([LP_MAX - lp, HIDDEN], &dev);
-                Tensor::cat(vec![tap, pad], 0).unsqueeze_dim::<3>(0)
-            } else {
-                tap.unsqueeze_dim::<3>(0)
-            };
-            let mut m_b = vec![-1e9f32; LP_MAX];
-            for j in 0..lp {
-                m_b[j] = 0.0;
-            }
-            let m_t = Tensor::<Inner, 2>::from_data(TensorData::new(m_b, [1, LP_MAX]), &dev);
-            let pa: Vec<f32> = softmax(gate_a.forward(x_t.clone(), hl_t.clone(), m_t.clone()), 1)
-                .into_data()
-                .convert::<f32>()
-                .to_vec()
-                .unwrap();
-            let pb: Vec<f32> = softmax(gate_b.forward(x_t.clone(), hl_t, m_t), 1)
-                .into_data()
-                .convert::<f32>()
-                .to_vec()
-                .unwrap();
-            let mut probs = [0.0f32; 5];
-            for c in 0..5 {
-                probs[c] = 0.5 * (pa[c] + pb[c]);
-            }
-            let mut best_c = 0usize;
-            for c in 1..5 {
-                if probs[c] > probs[best_c] {
-                    best_c = c;
-                }
-            }
-            let pidk = probs[4];
-            let should_hold = match a.idk_threshold {
-                Some(thr) => pidk >= thr,
-                None => best_c == 4,
-            };
-
-            if should_hold {
-                hold_gate_ticks += 1;
-                let infer_ms = t_tick.elapsed().as_secs_f64() * 1000.0;
-                emit(
-                    a,
-                    serde_json::json!({
-                        "event": "tick",
-                        "t_s": start.elapsed().as_secs_f64(),
-                        "seq": stamp.1,
-                        "mode": "HOLD",
-                        "p_idk": pidk,
-                        "best_c": best_c,
-                        "infer_ms": infer_ms,
-                        "cue": cue_text
-                    }),
-                );
-                continue;
-            }
-
-            // Grounded ACT: populate s_0 from capture-time pose and run GraftActionHead
             let cap_pose = pose.unwrap();
-            let [roll, pitch, yaw] = pose_to_rpy(&cap_pose);
-            let mut st_b = vec![0.0f32; ACT_DIM];
-            st_b[0] = cap_pose[0][3] as f32 / DEL_SCALE;
-            st_b[1] = cap_pose[1][3] as f32 / DEL_SCALE;
-            st_b[2] = cap_pose[2][3] as f32 / DEL_SCALE;
-            st_b[3] = roll as f32 / DEL_SCALE;
-            st_b[4] = pitch as f32 / DEL_SCALE;
-            st_b[5] = yaw as f32 / DEL_SCALE;
-            st_b[6] = current.1.joints.body_yaw as f32 / DEL_SCALE;
-            st_b[7] = current.1.joints.antennas[0] as f32 / DEL_SCALE;
-            st_b[8] = current.1.joints.antennas[1] as f32 / DEL_SCALE;
-            let st_t = Tensor::<Inner, 3>::from_data(TensorData::new(st_b, [1, 1, ACT_DIM]), &dev);
-            let out = head.rollout_masked_with_layers(
-                head.denoiser.layers(),
-                &projector,
-                x_t,
-                &[lp],
-                Some(st_t),
-                noise_t.clone(),
-                a.euler_steps,
-                &dev,
-            );
-            let ov: Vec<f32> = out.into_data().convert::<f32>().to_vec().unwrap();
-            let last_off = (CHUNK - 1) * ACT_DIM;
-            let dpitch = ov[last_off + 4] * DEL_SCALE;
-            let dyaw = ov[last_off + 5] * DEL_SCALE;
-            let infer_ms = t_tick.elapsed().as_secs_f64() * 1000.0;
+            let (dpitch, dyaw, pidk, infer_ms) = match &mut backend {
+                GazeBackend::GraftHead {
+                    session,
+                    head,
+                    projector,
+                    gate_a,
+                    gate_b,
+                    noise_t,
+                } => {
+                    let rgb = resize_rgb_bilinear(
+                        rgb_full.as_raw(),
+                        rgb_full.width() as usize,
+                        rgb_full.height() as usize,
+                        IMG_W,
+                        IMG_H,
+                    );
+                    let im = preprocess(
+                        geom,
+                        Raster {
+                            width: IMG_W,
+                            height: IMG_H,
+                            pixels: Pixels::Rgb8(&rgb),
+                        },
+                    )
+                    .map_err(|e| anyhow::anyhow!(e))?;
+
+                    let cue_sp = if cue_text.starts_with(' ') {
+                        cue_text.clone()
+                    } else {
+                        format!(" {cue_text}")
+                    };
+                    let tail = match &cached_tail {
+                        Some((prev, ids)) if prev == &cue_sp => ids.clone(),
+                        _ => {
+                            let ids = tok
+                                .encode(cue_sp.as_str(), false)
+                                .map_err(|e| anyhow::anyhow!("{e}"))?
+                                .get_ids()
+                                .to_vec();
+                            cached_tail = Some((cue_sp.clone(), ids.clone()));
+                            ids
+                        }
+                    };
+                    let mut ids = Vec::with_capacity(im.tokens() + tail.len());
+                    ids.resize(im.tokens(), img_tok_id);
+                    ids.extend_from_slice(&tail);
+                    let lp = ids.len();
+                    ensure!(lp <= LP_MAX, "prompt tokens {lp} > LP_MAX {LP_MAX}");
+
+                    let tap = session.pass0_tap_images(&ids, std::slice::from_ref(&im))?;
+                    let hl_t = tap.clone().slice([(lp - 1)..lp, 0..HIDDEN]);
+                    let x_t = if lp < LP_MAX {
+                        let pad = Tensor::<Inner, 2>::zeros([LP_MAX - lp, HIDDEN], &dev);
+                        Tensor::cat(vec![tap, pad], 0).unsqueeze_dim::<3>(0)
+                    } else {
+                        tap.unsqueeze_dim::<3>(0)
+                    };
+                    let mut m_b = vec![-1e9f32; LP_MAX];
+                    for j in 0..lp {
+                        m_b[j] = 0.0;
+                    }
+                    let m_t =
+                        Tensor::<Inner, 2>::from_data(TensorData::new(m_b, [1, LP_MAX]), &dev);
+                    let pa: Vec<f32> = softmax(gate_a.forward(x_t.clone(), hl_t.clone(), m_t.clone()), 1)
+                        .into_data()
+                        .convert::<f32>()
+                        .to_vec()
+                        .unwrap();
+                    let pb: Vec<f32> = softmax(gate_b.forward(x_t.clone(), hl_t, m_t), 1)
+                        .into_data()
+                        .convert::<f32>()
+                        .to_vec()
+                        .unwrap();
+                    let mut probs = [0.0f32; 5];
+                    for c in 0..5 {
+                        probs[c] = 0.5 * (pa[c] + pb[c]);
+                    }
+                    let mut best_c = 0usize;
+                    for c in 1..5 {
+                        if probs[c] > probs[best_c] {
+                            best_c = c;
+                        }
+                    }
+                    let pidk = probs[4];
+                    let should_hold = match a.idk_threshold {
+                        Some(thr) => pidk >= thr,
+                        None => best_c == 4,
+                    };
+
+                    if should_hold {
+                        hold_gate_ticks += 1;
+                        let infer_ms = t_tick.elapsed().as_secs_f64() * 1000.0;
+                        emit(
+                            a,
+                            serde_json::json!({
+                                "event": "tick",
+                                "t_s": start.elapsed().as_secs_f64(),
+                                "seq": stamp.1,
+                                "mode": "HOLD",
+                                "p_idk": pidk,
+                                "best_c": best_c,
+                                "infer_ms": infer_ms,
+                                "cue": cue_text
+                            }),
+                        );
+                        continue;
+                    }
+
+                    let [roll, pitch, yaw] = pose_to_rpy(&cap_pose);
+                    let mut st_b = vec![0.0f32; ACT_DIM];
+                    st_b[0] = cap_pose[0][3] as f32 / DEL_SCALE;
+                    st_b[1] = cap_pose[1][3] as f32 / DEL_SCALE;
+                    st_b[2] = cap_pose[2][3] as f32 / DEL_SCALE;
+                    st_b[3] = roll as f32 / DEL_SCALE;
+                    st_b[4] = pitch as f32 / DEL_SCALE;
+                    st_b[5] = yaw as f32 / DEL_SCALE;
+                    st_b[6] = current.1.joints.body_yaw as f32 / DEL_SCALE;
+                    st_b[7] = current.1.joints.antennas[0] as f32 / DEL_SCALE;
+                    st_b[8] = current.1.joints.antennas[1] as f32 / DEL_SCALE;
+                    let st_t =
+                        Tensor::<Inner, 3>::from_data(TensorData::new(st_b, [1, 1, ACT_DIM]), &dev);
+                    let out = head.rollout_masked_with_layers(
+                        head.denoiser.layers(),
+                        projector,
+                        x_t,
+                        &[lp],
+                        Some(st_t),
+                        noise_t.clone(),
+                        a.euler_steps,
+                        &dev,
+                    );
+                    let ov: Vec<f32> = out.into_data().convert::<f32>().to_vec().unwrap();
+                    let last_off = (CHUNK - 1) * ACT_DIM;
+                    let dpitch = ov[last_off + 4] * DEL_SCALE;
+                    let dyaw = ov[last_off + 5] * DEL_SCALE;
+                    (dpitch, dyaw, pidk, t_tick.elapsed().as_secs_f64() * 1000.0)
+                }
+                GazeBackend::Pass0Attention { lens, sys_prefix } => {
+                    let rgb = resize_rgb_bilinear(
+                        rgb_full.as_raw(),
+                        rgb_full.width() as usize,
+                        rgb_full.height() as usize,
+                        a.attn_width,
+                        a.attn_height,
+                    );
+                    let im = preprocess(
+                        geom,
+                        Raster {
+                            width: a.attn_width,
+                            height: a.attn_height,
+                            pixels: Pixels::Rgb8(&rgb),
+                        },
+                    )
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                    let (gh, gw) = im.grid;
+                    let (cue_ids, noun_start_rel, noun_end_rel) = match &cached_attn_cue {
+                        Some((prev, ids, ns, ne)) if prev == &cue_text => (ids.clone(), *ns, *ne),
+                        _ => {
+                            let (p_txt, n_txt, s_txt) = split_attention_cue(&cue_text);
+                            let p_ids = mini
+                                .content_tokenizer()
+                                .encode(p_txt.as_str(), false)
+                                .map_err(|e| anyhow::anyhow!("{e}"))?
+                                .get_ids()
+                                .to_vec();
+                            let pn_ids = mini
+                                .content_tokenizer()
+                                .encode(format!("{p_txt}{n_txt}").as_str(), false)
+                                .map_err(|e| anyhow::anyhow!("{e}"))?
+                                .get_ids()
+                                .to_vec();
+                            let full_ids = mini
+                                .content_tokenizer()
+                                .encode(format!("{p_txt}{n_txt}{s_txt}").as_str(), false)
+                                .map_err(|e| anyhow::anyhow!("{e}"))?
+                                .get_ids()
+                                .to_vec();
+                            let ns = p_ids.len().min(pn_ids.len());
+                            let ne = pn_ids.len().max(ns + 1).min(full_ids.len());
+                            cached_attn_cue = Some((cue_text.clone(), full_ids.clone(), ns, ne));
+                            (full_ids, ns, ne)
+                        }
+                    };
+                    let mut ids =
+                        Vec::with_capacity(sys_prefix.len() + im.tokens() + cue_ids.len() + 8);
+                    ids.extend_from_slice(sys_prefix);
+                    ids.push(Marker::MessageUser.id());
+                    ids.push(Marker::ContentImage.id());
+                    let key_start = ids.len();
+                    ids.extend(std::iter::repeat_n(img_tok_id, im.tokens()));
+                    let key_end = ids.len();
+                    ids.push(Marker::EndMessage.id());
+                    ids.push(Marker::MessageUser.id());
+                    ids.push(Marker::ContentText.id());
+                    let text_start = ids.len();
+                    ids.extend_from_slice(&cue_ids);
+                    let q_start = text_start + noun_start_rel;
+                    let q_end = text_start + noun_end_rel;
+                    ids.push(Marker::EndMessage.id());
+
+                    let mut projs = mini.project_images(std::slice::from_ref(&im))?;
+                    let feats = projs.pop().context("project_images empty")?.values;
+                    let visits = mini.probe_image_attention_pass0(
+                        &ids,
+                        &feats,
+                        key_start..key_end,
+                        q_start..q_end,
+                    )?;
+                    let slices: Vec<&[f32]> =
+                        visits.iter().map(|v| v.mean_head_mass.as_slice()).collect();
+                    let (u_norm, v_norm, mass_sum) = pass0_argmax_uv(
+                        &slices,
+                        gh,
+                        gw,
+                        geom.tile(),
+                        a.attn_width,
+                        a.attn_height,
+                    )?;
+                    let infer_ms = t_tick.elapsed().as_secs_f64() * 1000.0;
+
+                    if a.attn_min_mass.is_some_and(|thr| mass_sum < thr) {
+                        hold_gate_ticks += 1;
+                        emit(
+                            a,
+                            serde_json::json!({
+                                "event": "tick",
+                                "t_s": start.elapsed().as_secs_f64(),
+                                "seq": stamp.1,
+                                "mode": "HOLD_ATTN",
+                                "mass_sum": mass_sum,
+                                "u": u_norm,
+                                "v": v_norm,
+                                "infer_ms": infer_ms,
+                                "cue": cue_text
+                            }),
+                        );
+                        continue;
+                    }
+
+                    let xy = [
+                        u_norm as f64 * frame.header.width as f64,
+                        v_norm as f64 * frame.header.height as f64,
+                    ];
+                    let Some(ray) =
+                        lens.head_ray(xy, [frame.header.width, frame.header.height])?
+                    else {
+                        hold_gate_ticks += 1;
+                        continue;
+                    };
+                    let (dpitch, dyaw) = ray_to_head_delta(ray)?;
+                    (dpitch, dyaw, 1.0 - mass_sum.clamp(0.0, 1.0), infer_ms)
+                }
+            };
 
             let pitch_up_limit_rad = a.pitch_up_limit_deg.min(a.pitch_limit_deg).to_radians();
             let (target_angles, target_head) = apply_delta_clamped(
