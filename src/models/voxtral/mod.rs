@@ -256,6 +256,7 @@ pub mod pipeline;
 #[cfg(feature = "voxtral-cuda")]
 mod swiglu_cuda;
 pub mod tokenizer;
+pub mod voiceprint;
 
 #[cfg(test)]
 mod tests {

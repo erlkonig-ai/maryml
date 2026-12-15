@@ -23,6 +23,7 @@ use crate::models::voxtral::config::{
 use crate::models::voxtral::fast::{FastCaches, LoadOptions, PromptLane, RealtimeTranscriber, Weights};
 use crate::models::voxtral::pipeline::{EncoderPrefix, StreamingTranscriber};
 use crate::models::voxtral::tokenizer::Tekken;
+use crate::models::voxtral::voiceprint::{SpeakerVoiceprint, VoiceprintScore};
 use crate::nn::backend::hear;
 
 /// The backend the ears run on, always the folded f16 layout. On CUDA it is
@@ -175,6 +176,25 @@ pub struct ProsodyFrames {
 impl ProsodyFrames {
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    /// Encode the captured `[count, dim]` `Vox_L16` frames as raw little-endian `f32` bytes
+    /// (matching Drive's `VOXTRAL_PROSODY_FRAMES_MIME` payload format).
+    pub fn to_le_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.frames.len() * 4);
+        for &v in &self.frames {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    /// Score these captured `Vox_L16` frames against a positive-only [`SpeakerVoiceprint`].
+    pub fn score_voiceprint(
+        &self,
+        voiceprint: &SpeakerVoiceprint,
+        active: Option<&[bool]>,
+    ) -> anyhow::Result<VoiceprintScore> {
+        voiceprint.score(&self.frames, self.count, active)
     }
 }
 
