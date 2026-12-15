@@ -160,6 +160,12 @@ impl Ears {
         stream.enable_prosody_capture();
         Listening::from_stream(stream, &self.stt.tekken, delay_ms)
     }
+
+    /// Borrow the underlying loaded realtime Voxtral transcriber for read-only
+    /// encoder depth inspection without loading a second copy of the weights.
+    pub fn transcriber(&self) -> &RealtimeTranscriber<Backend> {
+        &self.stt
+    }
 }
 
 /// Active-speech mid-depth `Vox_L16` encoder frames (`80 ms` per frame) captured from
