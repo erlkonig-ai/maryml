@@ -641,6 +641,16 @@ impl MiniModel {
         Self::open_from_root(root, false)
     }
 
+    /// Like [`Self::open`], reusing an already-open [`MiniMetadata`] (e.g. from Drive's
+    /// CPU `prepare` step) so standalone startup never opens the pile or scans metadata twice.
+    pub fn open_from_metadata(
+        metadata: super::pile::MiniMetadata,
+    ) -> Result<MiniModel> {
+        let root =
+            MiniRoot::from_metadata(metadata).context("open the Mini model root")?;
+        Self::open_from_root(root, false)
+    }
+
     /// Open only the vision + embedding + pre-core + core weights needed by
     /// [`MiniSession::pass0_tap_images`], skipping post-core outer layers (`18..23`)
     /// and the `lm_head` unembedding (~2.5 GiB less VRAM and faster cold startup).

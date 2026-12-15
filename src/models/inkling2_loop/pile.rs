@@ -32,6 +32,7 @@ type TextHandle = Inline<inlineencodings::Handle<blobencodings::UTF8String>>;
 
 /// The release metadata and the snapshot it refers to. Reading this view
 /// never resolves model or drafter tensor payloads.
+#[derive(Clone)]
 pub struct MiniMetadata {
     store: PileSnapshot,
     facts: TribleSet,
@@ -250,7 +251,9 @@ impl MiniRoot {
         Self::from_metadata(metadata)
     }
 
-    fn from_metadata(metadata: MiniMetadata) -> Result<Self> {
+    /// Resolve tensor leaves directly from an already-opened [`MiniMetadata`] without
+    /// reopening the pile or re-snapshotting the model collection.
+    pub fn from_metadata(metadata: MiniMetadata) -> Result<Self> {
         let root = metadata.root;
         let facts = &metadata.facts;
         let store = &metadata.store;
