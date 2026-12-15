@@ -368,16 +368,16 @@ fn centroid_3x3_thr(scores: &[f32], gh: usize, gw: usize, rel_thr: f32) -> (f32,
     }
 }
 
-fn pass0_point_on_rgb(
+fn pass0_attention_map(
     model: &Arc<MiniModel>,
     geom: &Geometry,
     sys_prefix: &[u32],
     rgb: &[u8],
     w: usize,
     h: usize,
-    cue_text: &str,
-    rel_thr: f32,
-) -> Result<(f32, f32, f32, f32, f64)> {
+    prompt_text: &str,
+    l17_only: bool,
+) -> Result<(Vec<f32>, usize, usize, f64)> {
     let t0 = Instant::now();
     let tok = preprocess(
         *geom,
@@ -393,7 +393,7 @@ fn pass0_point_on_rgb(
     let mut projs = model.project_images(std::slice::from_ref(&tok))?;
     let feats = projs.pop().context("empty project_images")?.values;
 
-    let full_ids = encode_str(model, &format!("Locate {cue_text} on this screen."))?;
+    let full_ids = encode_str(model, prompt_text)?;
     let img_id = model.image_token_id();
     let mut ids = Vec::with_capacity(sys_prefix.len() + n_tok + full_ids.len() + 8);
     ids.extend_from_slice(sys_prefix);
@@ -412,17 +412,60 @@ fn pass0_point_on_rgb(
 
     let visits = model.probe_image_attention_pass0(&ids, &feats, key_start..key_end, q_start..q_end)?;
     let mut avg = vec![0.0f32; n_tok];
+    let mut cnt = 0usize;
     for v in &visits {
+        if l17_only && v.layer != 17 {
+            continue;
+        }
         for (d, &s) in avg.iter_mut().zip(&v.mean_head_mass) {
             *d += s;
         }
+        cnt += 1;
     }
-    let inv = 1.0 / visits.len().max(1) as f32;
+    let inv = 1.0 / cnt.max(1) as f32;
     for x in &mut avg {
         *x *= inv;
     }
+    Ok((avg, gh, gw, t0.elapsed().as_secs_f64() * 1000.0))
+}
+
+fn pass0_point_on_rgb(
+    model: &Arc<MiniModel>,
+    geom: &Geometry,
+    sys_prefix: &[u32],
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    cue_text: &str,
+    rel_thr: f32,
+) -> Result<(f32, f32, f32, f32, f64)> {
+    let prompt = format!("Locate {cue_text} on this screen.");
+    let (avg, gh, gw, ms) = pass0_attention_map(model, geom, sys_prefix, rgb, w, h, &prompt, false)?;
     let (u, v, max_patch, mass_sum) = centroid_3x3_thr(&avg, gh, gw, rel_thr);
-    Ok((u, v, max_patch, mass_sum, t0.elapsed().as_secs_f64() * 1000.0))
+    Ok((u, v, max_patch, mass_sum, ms))
+}
+
+fn pass0_point_neutral_sub(
+    model: &Arc<MiniModel>,
+    geom: &Geometry,
+    sys_prefix: &[u32],
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    cue_text: &str,
+    neutral_map: &[f32],
+    l17_only: bool,
+    rel_thr: f32,
+) -> Result<(f32, f32, f32, f64)> {
+    let prompt = format!("Locate {cue_text} on this screen.");
+    let (avg, gh, gw, ms) = pass0_attention_map(model, geom, sys_prefix, rgb, w, h, &prompt, l17_only)?;
+    let delta: Vec<f32> = avg
+        .iter()
+        .zip(neutral_map.iter())
+        .map(|(&a, &b)| (a - b).max(0.0))
+        .collect();
+    let (u, v, max_patch, _) = centroid_3x3_thr(&delta, gh, gw, rel_thr);
+    Ok((u * SCR_W as f32, v * SCR_H as f32, max_patch, ms))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -704,6 +747,101 @@ fn main() -> Result<()> {
     sys_prefix.push(Marker::ContentText.id());
     sys_prefix.extend(encode_str(&model, "Thinking effort level: 0")?);
     sys_prefix.push(Marker::EndMessage.id());
+
+    let neutral_sub_mode = args.iter().any(|a| a == "--neutral-sub");
+    if neutral_sub_mode {
+        println!("\n=== NEUTRAL-SUBTRACTED PASS-0 REGISTER-SINK ABLATION (mass(cue) - mass(\"Describe this screen.\")) ===");
+        println!(
+            "\n  {:<18} | {:<10} | {:>7} | {:>8} | {:>8} | {:>8} | {:>7} | {:>7} | {:>7}",
+            "NSub Arm", "Regime", "BBoxHit", "Near40px", "Swap2Way", "MedErrPx", "AbsAUC", "FA@90R", "MedMs"
+        );
+        println!("  {}", "-".repeat(106));
+        let configs: [(&str, usize, usize, bool, f32); 4] = [
+            ("NSub_640_P0_t60", 640, 360, false, 0.60),
+            ("NSub_640_L17_t60", 640, 360, true, 0.60),
+            ("NSub_960_P0_t60", 960, 560, false, 0.60),
+            ("NSub_960_L17_t60", 960, 560, true, 0.60),
+        ];
+        for (name, rw, rh, l17_only, rel_thr) in configs {
+            for regime in ["Color+Text", "MonoText", "IconOnly"] {
+                let mut bbox_hits = 0usize;
+                let mut near_hits = 0usize;
+                let mut total_evals = 0usize;
+                let mut swap_both = 0usize;
+                let mut swap_pairs = 0usize;
+                let mut errs = Vec::new();
+                let mut ms_list = Vec::new();
+                let mut pos_peaks = Vec::new();
+                let mut neg_peaks = Vec::new();
+
+                for (ci, c) in cases.iter().filter(|c| c.regime == regime).enumerate() {
+                    let ab_s = resize_rgb(&c.screen_ab, SCR_W, SCR_H, rw, rh);
+                    let ba_s = resize_rgb(&c.screen_ba, SCR_W, SCR_H, rw, rh);
+                    let (n_ab, _, _, _) = pass0_attention_map(&model, &geom, &sys_prefix, &ab_s, rw, rh, "Describe this screen.", l17_only)?;
+                    let (n_ba, _, _, _) = pass0_attention_map(&model, &geom, &sys_prefix, &ba_s, rw, rh, "Describe this screen.", l17_only)?;
+
+                    let (xa1, ya1, pa1, ma1) = pass0_point_neutral_sub(&model, &geom, &sys_prefix, &ab_s, rw, rh, &c.cue_a, &n_ab, l17_only, rel_thr)?;
+                    let (xa2, ya2, pa2, ma2) = pass0_point_neutral_sub(&model, &geom, &sys_prefix, &ba_s, rw, rh, &c.cue_a, &n_ba, l17_only, rel_thr)?;
+                    let (xb1, yb1, pb1, mb1) = pass0_point_neutral_sub(&model, &geom, &sys_prefix, &ab_s, rw, rh, &c.cue_b, &n_ab, l17_only, rel_thr)?;
+                    let (xb2, yb2, pb2, mb2) = pass0_point_neutral_sub(&model, &geom, &sys_prefix, &ba_s, rw, rh, &c.cue_b, &n_ba, l17_only, rel_thr)?;
+                    let (_, _, na1, _) = pass0_point_neutral_sub(&model, &geom, &sys_prefix, &ab_s, rw, rh, &c.absent_cue, &n_ab, l17_only, rel_thr)?;
+                    let (_, _, na2, _) = pass0_point_neutral_sub(&model, &geom, &sys_prefix, &ba_s, rw, rh, &c.absent_cue, &n_ba, l17_only, rel_thr)?;
+                    neg_peaks.push(na1);
+                    neg_peaks.push(na2);
+
+                    let evals = [
+                        (xa1, ya1, pa1, ma1, c.rect_left),
+                        (xa2, ya2, pa2, ma2, c.rect_right),
+                        (xb1, yb1, pb1, mb1, c.rect_right),
+                        (xb2, yb2, pb2, mb2, c.rect_left),
+                    ];
+                    let mut hits_arr = [false; 4];
+                    for (ei, &(px, py, pk, ms, r)) in evals.iter().enumerate() {
+                        let (cx, cy) = r.center();
+                        let err = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+                        let in_box = r.contains(px, py);
+                        hits_arr[ei] = in_box;
+                        if in_box { bbox_hits += 1; }
+                        if err <= 40.0 { near_hits += 1; }
+                        total_evals += 1;
+                        errs.push(err);
+                        ms_list.push(ms as f32);
+                        pos_peaks.push(pk);
+                    }
+                    if hits_arr[0] && hits_arr[1] { swap_both += 1; }
+                    if hits_arr[2] && hits_arr[3] { swap_both += 1; }
+                    swap_pairs += 2;
+                    if regime == "IconOnly" && name == "NSub_960_L17_t60" {
+                        let (cx, cy) = c.rect_left.center();
+                        let (dx, dy) = c.rect_right.center();
+                        let err_t = ((xa1 - cx).powi(2) + (ya1 - cy).powi(2)).sqrt();
+                        let err_d = ((xa1 - dx).powi(2) + (ya1 - dy).powi(2)).sqrt();
+                        println!("    [DIAG_NSUB_ICON #{}] cue={:?} pred=({:.0},{:.0}) tgt=({:.0},{:.0}) err_t={:.0}px err_dist={:.0}px pk={:.4}", ci, c.cue_a, xa1, ya1, cx, cy, err_t, err_d, pa1);
+                    }
+                }
+                let abs_auc = auroc(&pos_peaks, &neg_peaks);
+                let mut sp = pos_peaks.clone();
+                sp.sort_by(|a, b| a.total_cmp(b));
+                let thr_90r = sp[((sp.len() as f64 * 0.10).floor() as usize).min(sp.len() - 1)];
+                let fa_at_90r = neg_peaks.iter().filter(|&&x| x >= thr_90r).count() as f64 / neg_peaks.len().max(1) as f64;
+                println!(
+                    "  {:<18} | {:<10} | {:>6.1}% | {:>7.1}% | {:>7.1}% | {:>6.1}px | {:>7.4} | {:>6.1}% | {:>6.1}",
+                    name, regime,
+                    100.0 * bbox_hits as f64 / total_evals as f64,
+                    100.0 * near_hits as f64 / total_evals as f64,
+                    100.0 * swap_both as f64 / swap_pairs as f64,
+                    median_f32(&errs),
+                    abs_auc,
+                    100.0 * fa_at_90r,
+                    median_f32(&ms_list),
+                );
+                std::io::stdout().flush().ok();
+            }
+            println!("  {}", "-".repeat(106));
+        }
+        println!("\nUI_FOVEAL_NSUB_PROBE_OK total_elapsed_s={:.1}", t0.elapsed().as_secs_f64());
+        return Ok(());
+    }
 
     println!(
         "\n  {:<15} | {:<10} | {:>7} | {:>8} | {:>8} | {:>8} | {:>7} | {:>7} | {:>7}",
