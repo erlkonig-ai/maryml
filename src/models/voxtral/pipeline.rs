@@ -302,6 +302,10 @@ pub struct StreamingTranscriber<'a, B: Backend, O: SttPipeline<B>> {
     queue: std::collections::VecDeque<(Tensor<B, 3>, Instant, f32)>,
     pub tokens: Vec<u32>, // full sequence: prompt + generated
     finished: bool,       // saw EOS
+    /// Optional per-token mean-pooled encoder hidden states (`[1, ENC_HIDDEN]`)
+    /// captured on the device for active speech steps (`k >= N_LEFT_PAD_TOKENS`)
+    /// with zero per-step GPU-to-CPU sync. `None` on ordinary transcription.
+    prosody_frames: Option<Vec<Tensor<B, 2>>>,
     #[cfg(test)]
     encoder_calls: usize,
     #[cfg(test)]
@@ -332,6 +336,7 @@ impl<'a, B: Backend, O: SttPipeline<B>> StreamingTranscriber<'a, B, O> {
             queue: std::collections::VecDeque::new(),
             tokens: Vec::new(),
             finished: false,
+            prosody_frames: None,
             #[cfg(test)]
             encoder_calls: 0,
             #[cfg(test)]
@@ -377,6 +382,36 @@ impl<'a, B: Backend, O: SttPipeline<B>> StreamingTranscriber<'a, B, O> {
         self.finished
     }
 
+    /// Opt into capturing per-80ms active-speech `L32Pre` encoder frames
+    /// (`k >= N_LEFT_PAD_TOKENS`) on the device during streaming, with zero
+    /// per-step host sync. Read them once via [`Self::take_prosody_frames`].
+    pub fn enable_prosody_capture(&mut self) {
+        if self.prosody_frames.is_none() {
+            self.prosody_frames = Some(Vec::new());
+        }
+    }
+
+    /// Consume up to `max_frames` captured active-speech `L32Pre` frames
+    /// (`[count, dim]` flat f32, single device readback).
+    pub fn take_prosody_frames(&mut self, max_frames: usize) -> (Vec<f32>, usize, usize) {
+        let Some(mut frames) = self.prosody_frames.take() else {
+            return (Vec::new(), 0, 0);
+        };
+        frames.truncate(max_frames);
+        if frames.is_empty() {
+            return (Vec::new(), 0, 0);
+        }
+        let dim = frames[0].dims()[1];
+        let count = frames.len();
+        let cat = Tensor::cat(frames, 0);
+        let data: Vec<f32> = cat
+            .into_data()
+            .convert::<f32>()
+            .to_vec()
+            .expect("prosody frames readback");
+        (data, count, dim)
+    }
+
     /// Finish-only specialization: same finite padding, frontend windows and
     /// projector groups, but one causal encoder block for the known18-step tail.
     /// All other requests retain push's exact original schedule.
@@ -395,8 +430,15 @@ impl<'a, B: Backend, O: SttPipeline<B>> StreamingTranscriber<'a, B, O> {
         #[cfg(test)]
         { self.encoder_calls += 1; self.grouped_finishes += 1; }
         for i in 0..18 {
+            let slice = hidden.clone().narrow(1, i * DOWNSAMPLE, DOWNSAMPLE);
+            if self.tokens_encoded + i >= N_LEFT_PAD_TOKENS {
+                if let Some(ref mut pf) = self.prosody_frames {
+                    let dim = slice.dims()[2];
+                    pf.push(slice.clone().mean_dim(1).reshape([1, dim]));
+                }
+            }
             // Keep each L4 projector's stacking and matmul shape unchanged.
-            let projected = self.stt.project(hidden.clone().narrow(1, i * DOWNSAMPLE, DOWNSAMPLE));
+            let projected = self.stt.project(slice);
             self.queue.push_back((projected, available, 0.0));
             #[cfg(test)]
             { self.projector_calls += 1; }
@@ -445,6 +487,12 @@ impl<'a, B: Backend, O: SttPipeline<B>> StreamingTranscriber<'a, B, O> {
             let avail = Instant::now();
             let new = self.stem_step(k);
             let h = self.stt.encode(new, &mut self.enc_caches);
+            if k >= N_LEFT_PAD_TOKENS {
+                if let Some(ref mut pf) = self.prosody_frames {
+                    let dim = h.dims()[2];
+                    pf.push(h.clone().mean_dim(1).reshape([1, dim]));
+                }
+            }
             let proj = self.stt.project(h);
             #[cfg(test)]
             { self.encoder_calls += 1; self.projector_calls += 1; }
@@ -845,5 +893,34 @@ mod prefix_tests {
         assert_eq!((a.queue.len(),b.queue.len(),b.grouped_finishes),(17,17,1));
         assert_eq!(a.tokens,b.tokens);
         assert_eq!(a.enc_caches.0[0].prefix_test_sample(),b.enc_caches.0[0].prefix_test_sample());
+    }
+
+    #[test]
+    fn prosody_capture_preserves_tokens_and_trims_to_active_speech() {
+        let probe = Probe::default();
+        let mut warm = StreamingTranscriber::new(&probe, 480);
+        let seed = warm.prepare_encoder_prefix();
+
+        let speech = vec![0.25f32; 5 * SAMPLES_PER_TOK];
+        let tail = tail_samples(speech.len(), 480);
+
+        let mut plain = StreamingTranscriber::from_encoder_prefix(&probe, 480, &seed);
+        let mut with_p = StreamingTranscriber::from_encoder_prefix(&probe, 480, &seed);
+        with_p.enable_prosody_capture();
+
+        let a1: Vec<_> = plain.push(&speech).into_iter().map(|t| t.id).collect();
+        let b1: Vec<_> = with_p.push(&speech).into_iter().map(|t| t.id).collect();
+        let a2: Vec<_> = plain.push_finish(&tail).into_iter().map(|t| t.id).collect();
+        let b2: Vec<_> = with_p.push_finish(&tail).into_iter().map(|t| t.id).collect();
+        assert_eq!(a1, b1);
+        assert_eq!(a2, b2);
+        assert_eq!(plain.tokens, with_p.tokens);
+
+        let (frames, count, dim) = with_p.take_prosody_frames(5);
+        assert_eq!(count, 5);
+        assert_eq!(dim, 1);
+        assert_eq!(frames.len(), 5);
+        assert!(frames.iter().all(|v| v.is_finite()));
+        assert_eq!(plain.take_prosody_frames(5), (Vec::new(), 0, 0));
     }
 }

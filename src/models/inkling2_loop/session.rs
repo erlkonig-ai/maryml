@@ -487,6 +487,7 @@ pub struct MiniModel {
     content_tokenizer: tokenizers::Tokenizer,
     dev: Dev,
     embed_gain: Tensor<Bk, 1>,
+    embed_rms: f32,
     pre: Vec<Outer>,
     core: Core,
     post: Vec<Outer>,
@@ -607,6 +608,16 @@ fn panic_text(cause: &(dyn std::any::Any + Send)) -> &str {
         .unwrap_or("non-text panic")
 }
 
+/// An additive continuous modulation span (`[count, hidden_size]` f32 on the
+/// model's CUDA device) added to token embeddings starting at `start` inside
+/// `ids` (e.g., zero-extra-token `TokAdd_Unif` prosody from
+/// [`super::shared_ear::OrthoIsometry`]).
+#[derive(Clone, Debug)]
+pub struct TokenDelta {
+    pub start: usize,
+    pub rows: Tensor<Bk, 2>,
+}
+
 impl MiniModel {
     /// Open `root` in `collection` of the pile at `path` and bind every layer
     /// on the default CUDA device. The weights are views over the pile
@@ -650,8 +661,11 @@ impl MiniModel {
         let l = &t.loop_config;
         let h = t.hidden_size;
         let gain = want(&root, Slot::EmbedNorm, Dtype::Bf16, &[h]).map_err(|e| anyhow!(e))?;
-        let embed_gain =
-            Tensor::<Bk, 1>::from_data(TensorData::new(bf16_to_f32(gain.bytes), [h]), &dev);
+        let gain_f32 = bf16_to_f32(gain.bytes);
+        let embed_rms =
+            (gain_f32.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / h as f64).sqrt()
+                as f32;
+        let embed_gain = Tensor::<Bk, 1>::from_data(TensorData::new(gain_f32, [h]), &dev);
         want(&root, Slot::Embed, Dtype::Bf16, &[t.vocab_size, h]).map_err(|e| anyhow!(e))?;
         let outer = |range: std::ops::Range<usize>| -> Result<Vec<Outer>> {
             range
@@ -679,6 +693,7 @@ impl MiniModel {
             content_tokenizer,
             dev,
             embed_gain,
+            embed_rms,
             pre,
             core,
             post,
@@ -1189,20 +1204,102 @@ impl MiniModel {
         x
     }
 
-    /// The whole forward of `ids` (with `image_rows` at its placeholders)
-    /// through `caches`, and the head on the last `rows` rows. Input is
-    /// checked by the caller.
+    /// Expected post-`embed_norm` token embedding RMS (`RMS(embed_norm)`), used
+    /// to norm-match zero-training additive spans such as [`Self::shared_ear_isometry`].
+    pub fn embed_rms(&self) -> f32 {
+        self.embed_rms
+    }
+
+    /// Build the canonical GPU-resident Voxtral `L32Pre` (`1280`) -> Mini
+    /// (`hidden_size`) semi-orthogonal `TokAdd_Unif` projection matched to this
+    /// model's [`Self::embed_rms`] on its CUDA device.
+    pub fn shared_ear_isometry(&self) -> Result<super::shared_ear::OrthoIsometry<Bk>> {
+        super::shared_ear::OrthoIsometry::new(
+            super::shared_ear::VOXTRAL_ENC_DIM,
+            self.config().hidden_size,
+            self.embed_rms,
+            super::shared_ear::CANONICAL_SEED,
+            self.dev.clone(),
+        )
+    }
+
+    fn check_token_deltas(&self, ids_len: usize, deltas: &[TokenDelta]) -> Result<()> {
+        let h = self.config().hidden_size;
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(deltas.len());
+        for (idx, d) in deltas.iter().enumerate() {
+            let [n, cols] = d.rows.dims();
+            ensure!(
+                cols == h,
+                "token delta {idx}: width {cols} != hidden_size {h}"
+            );
+            let end = d
+                .start
+                .checked_add(n)
+                .ok_or_else(|| anyhow!("token delta {idx}: span overflow"))?;
+            ensure!(
+                end <= ids_len,
+                "token delta {idx}: span {}..{end} exceeds {} ids",
+                d.start,
+                ids_len
+            );
+            if n > 0 {
+                ranges.push((d.start, end));
+            }
+        }
+        ranges.sort_unstable();
+        for w in ranges.windows(2) {
+            ensure!(
+                w[0].1 <= w[1].0,
+                "overlapping token delta spans {}..{} and {}..{}",
+                w[0].0,
+                w[0].1,
+                w[1].0,
+                w[1].1
+            );
+        }
+        Ok(())
+    }
+
+    fn embed_merged_with_deltas(
+        &self,
+        ids: &[u32],
+        image_rows: &[f32],
+        deltas: &[TokenDelta],
+    ) -> Tensor<Bk, 2> {
+        let mut x = self.embed_merged(ids, image_rows);
+        if deltas.is_empty() {
+            return x;
+        }
+        let h = self.config().hidden_size;
+        for d in deltas {
+            let [run, _] = d.rows.dims();
+            if run == 0 {
+                continue;
+            }
+            let end = d.start + run;
+            let cur = x.clone().slice([d.start..end, 0..h]);
+            x = x.slice_assign([d.start..end, 0..h], cur + d.rows.clone());
+        }
+        x
+    }
+
+    /// The whole forward of `ids` (with `image_rows` at its placeholders and
+    /// optional additive `deltas` on token spans) through `caches`, and the
+    /// head on the last `rows` rows. Input is checked by the caller.
     fn forward(
         &self,
         ids: &[u32],
         image_rows: &[f32],
+        deltas: &[TokenDelta],
         caches: &mut Caches,
         rows: usize,
         taps: Option<(&TapPoints, &mut Vec<Tensor<Bk, 2>>)>,
         steer: Option<&DeviceSteer>,
     ) -> Logits {
         prof::at(usize::MAX, 0);
-        let x = prof::span("embed", &self.dev, || self.embed_merged(ids, image_rows));
+        let x = prof::span("embed", &self.dev, || {
+            self.embed_merged_with_deltas(ids, image_rows, deltas)
+        });
         #[cfg(test)]
         let x = if std::mem::take(&mut caches.nan_input) {
             x.mul_scalar(f32::NAN)
@@ -1730,7 +1827,22 @@ impl MiniSession {
     /// Text only: an image placeholder among `ids` is embedded as its own
     /// table row. [`Self::append_with_image_rows`] puts features there.
     pub fn append(&mut self, ids: &[u32], rows: Rows) -> Result<Logits> {
-        self.run(ids, None, rows, None, false)
+        self.run(ids, None, &[], rows, None, false)
+    }
+
+    /// [`Self::append`] with zero-extra-KV-token additive per-token embedding
+    /// deltas (e.g. `TokAdd_Unif` prosody from [`MiniModel::shared_ear_isometry`]).
+    /// Empty `deltas` or all-zero tensors are identical to [`Self::append`].
+    ///
+    /// Refused before any state is touched if any span overflows `ids`, has
+    /// width != `hidden_size`, or overlaps another span.
+    pub fn append_with_token_deltas(
+        &mut self,
+        ids: &[u32],
+        deltas: &[TokenDelta],
+        rows: Rows,
+    ) -> Result<Logits> {
+        self.run(ids, None, deltas, rows, None, false)
     }
 
     /// [`Self::append`], also returning the hidden states at `points`, every
@@ -1744,7 +1856,7 @@ impl MiniSession {
         revocable: bool,
     ) -> Result<(Logits, Vec<Tensor<Bk, 2>>)> {
         let mut taps = Vec::new();
-        let logits = self.run(ids, None, rows, Some((points, &mut taps)), revocable)?;
+        let logits = self.run(ids, None, &[], rows, Some((points, &mut taps)), revocable)?;
         Ok((logits, taps))
     }
 
@@ -1779,7 +1891,7 @@ impl MiniSession {
         image_rows: &[f32],
         rows: Rows,
     ) -> Result<Logits> {
-        self.run(ids, Some(image_rows), rows, None, false)
+        self.run(ids, Some(image_rows), &[], rows, None, false)
     }
 
     /// Fast stateless Pass-0 visuomotor tap: resets `pre` and `core` pass-0
@@ -2404,6 +2516,7 @@ impl MiniSession {
         &mut self,
         ids: &[u32],
         image_rows: Option<&[f32]>,
+        deltas: &[TokenDelta],
         rows: Rows,
         taps: Option<(&TapPoints, &mut Vec<Tensor<Bk, 2>>)>,
         revocable: bool,
@@ -2429,6 +2542,9 @@ impl MiniSession {
                 &[]
             }
         };
+        if !deltas.is_empty() {
+            self.model.check_token_deltas(ids.len(), deltas)?;
+        }
         let rows = match rows {
             Rows::Last => 1,
             Rows::Tail(n) => {
@@ -2447,7 +2563,7 @@ impl MiniSession {
         self.open = 0;
         caches.states().for_each(|s| s.record(revocable));
         let call = || {
-            let logits = model.forward(ids, image_rows, caches, rows, taps, steer);
+            let logits = model.forward(ids, image_rows, deltas, caches, rows, taps, steer);
             caches.check_router();
             logits
         };

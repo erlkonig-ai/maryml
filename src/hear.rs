@@ -150,6 +150,32 @@ impl Ears {
             &self.stt.tekken, delay_ms,
         )
     }
+
+    /// Like [`Self::listen`], also capturing active-speech `Vox_L32Pre` encoder
+    /// frames (`[count, 1280]` at 80 ms per frame) from the same encoder pass,
+    /// returned by [`Listening::finish_with_prosody`].
+    pub fn listen_with_prosody(&self, delay_ms: usize) -> Listening<'_> {
+        let mut stream =
+            StreamingTranscriber::from_encoder_prefix(&self.stt, delay_ms, &self.prefix);
+        stream.enable_prosody_capture();
+        Listening::from_stream(stream, &self.stt.tekken, delay_ms)
+    }
+}
+
+/// Active-speech `Vox_L32Pre` encoder frames (`80 ms` per frame) captured from
+/// the same single Voxtral encoder pass as streaming transcription.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProsodyFrames {
+    /// Row-major `[count, dim]` f32 frames (`dim == 1280` for Voxtral).
+    pub frames: Vec<f32>,
+    pub count: usize,
+    pub dim: usize,
+}
+
+impl ProsodyFrames {
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
 }
 
 /// One stream of speech being turned into text.
@@ -179,6 +205,16 @@ impl Listening<'_> {
     /// character as replacement text.
     pub fn finish(mut self) -> String {
         self.finish_inner()
+    }
+
+    /// Like [`Self::finish`], also returning the captured active-speech
+    /// `Vox_L32Pre` encoder frames (trimmed to the accepted speech samples,
+    /// excluding trailing silence flush). Empty if started via [`Ears::listen`].
+    pub fn finish_with_prosody(mut self) -> (String, ProsodyFrames) {
+        let text = self.finish_inner();
+        let active_tokens = self.accepted.div_ceil(SAMPLES_PER_TOK);
+        let (frames, count, dim) = self.stream.take_prosody_frames(active_tokens);
+        (text, ProsodyFrames { frames, count, dim })
     }
 
     fn finish_inner(&mut self) -> String {
