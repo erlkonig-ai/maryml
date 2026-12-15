@@ -714,7 +714,10 @@ fn main() -> Result<()> {
     println!("  Strictly non-sampling (0 generated tokens, 0 extra weights, open_pass0_only 18/48 visits)");
 
     let cases = build_ui_cases();
-    if let Some(p) = sample_png {
+    let dense16_mode = args.iter().any(|a| a == "--dense16");
+    if !dense16_mode
+        && let Some(ref p) = sample_png
+    {
         // Save a 3-panel sample (Color+Text, MonoText, IconOnly) stacked? Or just first Color+Text + IconOnly
         let img = image::RgbImage::from_raw(SCR_W as u32, SCR_H as u32, cases[0].screen_ab.clone())
             .context("build sample RgbImage")?;
@@ -747,6 +750,216 @@ fn main() -> Result<()> {
     sys_prefix.push(Marker::ContentText.id());
     sys_prefix.extend(encode_str(&model, "Thinking effort level: 0")?);
     sys_prefix.push(Marker::EndMessage.id());
+
+    if dense16_mode {
+        // Stress-test on dense 16-control 1280x720 desktop screens (random button = 6.25%)
+        // across 4 layout permutations (dark/light + rotated button assignments = 64 present + 32 absent).
+        let dense_slots: [Rect; 16] = [
+            // Top nav bar (4 controls)
+            Rect { x: 24, y: 12, w: 112, h: 36 },
+            Rect { x: 250, y: 12, w: 220, h: 36 }, // Search bar
+            Rect { x: 960, y: 12, w: 120, h: 36 },
+            Rect { x: 1110, y: 12, w: 130, h: 36 },
+            // Left sidebar nav items (4 controls)
+            Rect { x: 24, y: 90, w: 168, h: 38 },
+            Rect { x: 24, y: 152, w: 168, h: 38 },
+            Rect { x: 24, y: 214, w: 168, h: 38 },
+            Rect { x: 24, y: 276, w: 168, h: 38 },
+            // Main feed card buttons (5 controls across 3 cards)
+            Rect { x: 278, y: 205, w: 124, h: 40 },
+            Rect { x: 422, y: 205, w: 124, h: 40 },
+            Rect { x: 778, y: 205, w: 124, h: 40 },
+            Rect { x: 278, y: 420, w: 124, h: 40 },
+            Rect { x: 778, y: 632, w: 124, h: 40 },
+            // Right column controls (3 controls)
+            Rect { x: 984, y: 290, w: 116, h: 40 },
+            Rect { x: 1116, y: 290, w: 116, h: 40 },
+            Rect { x: 984, y: 632, w: 240, h: 40 },
+        ];
+        // Mix of colored CTA buttons and identical neutral-grey controls (realistic web app!)
+        let catalog: [(&str, [u8; 3], &str); 16] = [
+            ("HOME", [66, 74, 86], "the HOME button"),
+            ("SEARCH", [52, 58, 68], "the SEARCH bar"),
+            ("INBOX", [66, 74, 86], "the INBOX button"),
+            ("POST", [34, 112, 224], "the blue POST button"),
+            ("FEED", [66, 74, 86], "the FEED tab"),
+            ("DRAFTS", [66, 74, 86], "the DRAFTS tab"),
+            ("ALERTS", [66, 74, 86], "the ALERTS tab"),
+            ("PROFILE", [66, 74, 86], "the PROFILE tab"),
+            ("LIKE", [66, 74, 86], "the LIKE button"),
+            ("REPLY", [66, 74, 86], "the REPLY button"),
+            ("SHARE", [34, 168, 78], "the green SHARE button"),
+            ("EDIT", [134, 64, 208], "the purple EDIT button"),
+            ("DELETE", [214, 48, 48], "the red DELETE button"),
+            ("SAVE", [34, 168, 78], "the green SAVE button"),
+            ("CANCEL", [66, 74, 86], "the CANCEL button"),
+            ("EXPORT", [224, 128, 28], "the orange EXPORT button"),
+        ];
+        let absent_pool: [&str; 8] = [
+            "the PRINT button",
+            "the UPLOAD button",
+            "the LOGOUT button",
+            "the BILLING tab",
+            "the ARCHIVE button",
+            "the RETRY button",
+            "the MUTE button",
+            "the HELP button",
+        ];
+
+        let mut screens: Vec<(Vec<u8>, Vec<(Rect, String, bool)>)> = Vec::new();
+        for perm in 0..4usize {
+            let mut rgb = render_desktop_shell(perm);
+            let mut items = Vec::with_capacity(16);
+            for slot_i in 0..16 {
+                // Rotate assignments cleanly across the 16 slots so every button moves across all 4 quadrants!
+                let cat_i = (slot_i + perm * 4) % 16;
+                let (label, bg, cue) = catalog[cat_i];
+                let r = dense_slots[slot_i];
+                draw_text_button(&mut rgb, r, bg, [255, 255, 255], label);
+                let is_mono = bg == [66, 74, 86] || bg == [52, 58, 68];
+                items.push((r, cue.to_string(), is_mono));
+            }
+            if perm == 0 {
+                if let Some(p) = sample_png.as_deref() {
+                    let img = image::RgbImage::from_raw(SCR_W as u32, SCR_H as u32, rgb.clone())
+                        .context("build dense16 RgbImage")?;
+                    img.save(p)?;
+                    println!("  Saved dense16 sample PNG: {p}");
+                }
+            }
+            screens.push((rgb, items));
+        }
+
+        println!("\n=== DENSE 16-CONTROL 1280x720 WEB-APP STRESS TEST (4 permutations = 64 present + 32 absent, chance=6.25%) ===");
+        println!(
+            "\n  {:<18} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>7} | {:>7}",
+            "Dense16 Arm", "AllBBox", "ColBBox", "MonoBBox", "Near40px", "MedErrPx", "P0AbsAUC", "FA@90R", "MedMs"
+        );
+        println!("  {}", "-".repeat(104));
+        let configs: [(&str, usize, usize, bool); 4] = [
+            ("NSub_640_L17_t60", 640, 360, true),
+            ("NSub_960_P0_t60", 960, 560, false),
+            ("NSub_960_L17_t60", 960, 560, true),
+            ("NSub_1280_L17_t60", 1280, 720, true),
+        ];
+        for (name, rw, rh, l17_only) in configs {
+            let mut all_hit = 0usize;
+            let mut col_hit = 0usize;
+            let mut col_tot = 0usize;
+            let mut mono_hit = 0usize;
+            let mut mono_tot = 0usize;
+            let mut near_hit = 0usize;
+            let mut errs = Vec::new();
+            let mut ms_list = Vec::new();
+            let mut pos_p0_peaks = Vec::new();
+            let mut neg_p0_peaks = Vec::new();
+
+            for (rgb, items) in &screens {
+                let s_rgb = if rw == SCR_W && rh == SCR_H {
+                    rgb.clone()
+                } else {
+                    resize_rgb(rgb, SCR_W, SCR_H, rw, rh)
+                };
+                // Compute once-per-screen neutral Pass0(3v) AND L17_p0 maps in one single call!
+                let (n_p0, _, _, _) = pass0_attention_map(&model, &geom, &sys_prefix, &s_rgb, rw, rh, "Describe this screen.", false)?;
+                let (n_l17, _, _, _) = if l17_only {
+                    pass0_attention_map(&model, &geom, &sys_prefix, &s_rgb, rw, rh, "Describe this screen.", true)?
+                } else {
+                    (n_p0.clone(), 0, 0, 0.0)
+                };
+
+                for (r, cue, is_mono) in items {
+                    let prompt = format!("Locate {cue} on this screen.");
+                    // One single Pass-0 forward pass returns BOTH L17_p0 and Pass0(3v)!
+                    let t_q = Instant::now();
+                    let tok = preprocess(geom, Raster { width: rw, height: rh, pixels: Pixels::Rgb8(&s_rgb) })
+                        .map_err(|e| anyhow::anyhow!("preprocess: {e}"))?;
+                    let (gh, gw) = tok.grid;
+                    let n_tok = gh * gw;
+                    let mut projs = model.project_images(std::slice::from_ref(&tok))?;
+                    let feats = projs.pop().context("empty")?.values;
+                    let full_ids = encode_str(&model, &prompt)?;
+                    let img_id = model.image_token_id();
+                    let mut ids = Vec::with_capacity(sys_prefix.len() + n_tok + full_ids.len() + 8);
+                    ids.extend_from_slice(&sys_prefix);
+                    ids.push(Marker::MessageUser.id());
+                    ids.push(Marker::ContentImage.id());
+                    let key_start = ids.len();
+                    ids.extend(std::iter::repeat_n(img_id, n_tok));
+                    let key_end = ids.len();
+                    ids.push(Marker::EndMessage.id());
+                    ids.push(Marker::MessageUser.id());
+                    ids.push(Marker::ContentText.id());
+                    let q_start = ids.len();
+                    ids.extend_from_slice(&full_ids);
+                    let q_end = ids.len();
+                    ids.push(Marker::EndMessage.id());
+                    let visits = model.probe_image_attention_pass0(&ids, &feats, key_start..key_end, q_start..q_end)?;
+                    let ms = t_q.elapsed().as_secs_f64() * 1000.0;
+
+                    let mut p0_map = vec![0.0f32; n_tok];
+                    let mut l17_map = vec![0.0f32; n_tok];
+                    for v in &visits {
+                        for (d, &s) in p0_map.iter_mut().zip(&v.mean_head_mass) { *d += s; }
+                        if v.layer == 17 {
+                            l17_map.copy_from_slice(&v.mean_head_mass);
+                        }
+                    }
+                    let inv = 1.0 / visits.len().max(1) as f32;
+                    for x in &mut p0_map { *x *= inv; }
+
+                    let p0_delta: Vec<f32> = p0_map.iter().zip(n_p0.iter()).map(|(&a, &b)| (a - b).max(0.0)).collect();
+                    let loc_delta: Vec<f32> = if l17_only {
+                        l17_map.iter().zip(n_l17.iter()).map(|(&a, &b)| (a - b).max(0.0)).collect()
+                    } else {
+                        p0_delta.clone()
+                    };
+                    let (u, v, _, _) = centroid_3x3_thr(&loc_delta, gh, gw, 0.60);
+                    let p0_pk = p0_delta.iter().copied().fold(0.0f32, f32::max);
+                    let (px, py) = (u * SCR_W as f32, v * SCR_H as f32);
+                    let (cx, cy) = r.center();
+                    let err = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+                    let hit = r.contains(px, py);
+                    if hit { all_hit += 1; }
+                    if *is_mono {
+                        mono_tot += 1;
+                        if hit { mono_hit += 1; }
+                    } else {
+                        col_tot += 1;
+                        if hit { col_hit += 1; }
+                    }
+                    if err <= 40.0 { near_hit += 1; }
+                    errs.push(err);
+                    ms_list.push(ms as f32);
+                    pos_p0_peaks.push(p0_pk);
+                }
+                for abs_cue in absent_pool {
+                    let (_, _, pk, _) = pass0_point_neutral_sub(&model, &geom, &sys_prefix, &s_rgb, rw, rh, abs_cue, &n_p0, false, 0.60)?;
+                    neg_p0_peaks.push(pk);
+                }
+            }
+            let abs_auc = auroc(&pos_p0_peaks, &neg_p0_peaks);
+            let mut sp = pos_p0_peaks.clone();
+            sp.sort_by(|a, b| a.total_cmp(b));
+            let thr_90r = sp[((sp.len() as f64 * 0.10).floor() as usize).min(sp.len() - 1)];
+            let fa_at_90r = neg_p0_peaks.iter().filter(|&&x| x >= thr_90r).count() as f64 / neg_p0_peaks.len().max(1) as f64;
+            println!(
+                "  {:<18} | {:>7.1}% | {:>7.1}% | {:>7.1}% | {:>7.1}% | {:>6.1}px | {:>8.4} | {:>6.1}% | {:>6.1}",
+                name,
+                100.0 * all_hit as f64 / 64.0,
+                100.0 * col_hit as f64 / col_tot.max(1) as f64,
+                100.0 * mono_hit as f64 / mono_tot.max(1) as f64,
+                100.0 * near_hit as f64 / 64.0,
+                median_f32(&errs),
+                abs_auc,
+                100.0 * fa_at_90r,
+                median_f32(&ms_list),
+            );
+            std::io::stdout().flush().ok();
+        }
+        println!("\nUI_DENSE16_PROBE_OK total_elapsed_s={:.1}", t0.elapsed().as_secs_f64());
+        return Ok(());
+    }
 
     let neutral_sub_mode = args.iter().any(|a| a == "--neutral-sub");
     if neutral_sub_mode {
