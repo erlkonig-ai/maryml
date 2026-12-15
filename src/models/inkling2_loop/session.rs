@@ -891,6 +891,32 @@ impl MiniModel {
         key_range: std::ops::Range<usize>,
         query_range: std::ops::Range<usize>,
     ) -> Result<Vec<AttnVisitMass>> {
+        self.probe_image_attention_inner(ids, image_rows, key_range, query_range, false)
+    }
+
+    /// Stateless Pass-0-only global image-attention probe (`18/48` visits:
+    /// `L5 p0`, `L11 p0`, `L17 p0`, skipping core passes `1..` and post layers).
+    ///
+    /// Works on both full [`MiniModel`] and [`MiniModel::open_pass0_only`],
+    /// leaving all live resident sessions untouched.
+    pub fn probe_image_attention_pass0(
+        self: &Arc<Self>,
+        ids: &[u32],
+        image_rows: &[f32],
+        key_range: std::ops::Range<usize>,
+        query_range: std::ops::Range<usize>,
+    ) -> Result<Vec<AttnVisitMass>> {
+        self.probe_image_attention_inner(ids, image_rows, key_range, query_range, true)
+    }
+
+    fn probe_image_attention_inner(
+        self: &Arc<Self>,
+        ids: &[u32],
+        image_rows: &[f32],
+        key_range: std::ops::Range<usize>,
+        query_range: std::ops::Range<usize>,
+        pass0_only: bool,
+    ) -> Result<Vec<AttnVisitMass>> {
         self.check_input(ids, image_rows)?;
         ensure!(
             key_range.start <= key_range.end && key_range.end <= ids.len(),
@@ -903,7 +929,11 @@ impl MiniModel {
             ids.len()
         );
         let model = Arc::clone(self);
-        let num_passes = model.config().loop_config.num_passes;
+        let num_passes = if pass0_only {
+            1
+        } else {
+            model.config().loop_config.num_passes
+        };
         let call = || {
             let fault = fault_cell(&model.dev);
             let mut pre_st: Vec<_> = model
@@ -917,11 +947,15 @@ impl MiniModel {
                 &fault,
                 KvFormat::Bf16,
             );
-            let mut post_st: Vec<_> = model
-                .post
-                .iter()
-                .map(|l| l.new_state(&model.dev, &fault, KvFormat::Bf16))
-                .collect();
+            let mut post_st: Vec<_> = if pass0_only {
+                Vec::new()
+            } else {
+                model
+                    .post
+                    .iter()
+                    .map(|l| l.new_state(&model.dev, &fault, KvFormat::Bf16))
+                    .collect()
+            };
             let mut x = model.embed_merged(ids, image_rows);
             let mut blocks = Vec::new();
             let mut visits = Vec::new();
@@ -988,31 +1022,33 @@ impl MiniModel {
                 },
             );
 
-            let last_pass = passes.into_iter().last().expect("at least one core pass");
-            let mut px = last_pass.hidden;
-            let mut pblocks = last_pass.blocks;
-            for (i, layer) in model.post.iter().enumerate() {
-                match layer {
-                    Outer::Full(fl) => {
-                        let (nx, mean_head_mass, max_head_mass) = fl.visit_fast_with_attn_mass(
-                            px,
-                            &mut pblocks,
-                            &mut post_st[i],
-                            0,
-                            None,
-                            key_range.clone(),
-                            query_range.clone(),
-                        );
-                        px = nx;
-                        visits.push(AttnVisitMass {
-                            layer: fl.layer,
-                            pass: 0,
-                            mean_head_mass,
-                            max_head_mass,
-                        });
-                    }
-                    Outer::Sliding(_) => {
-                        px = layer.forward(px, &mut pblocks, &mut post_st[i]);
+            if !pass0_only {
+                let last_pass = passes.into_iter().last().expect("at least one core pass");
+                let mut px = last_pass.hidden;
+                let mut pblocks = last_pass.blocks;
+                for (i, layer) in model.post.iter().enumerate() {
+                    match layer {
+                        Outer::Full(fl) => {
+                            let (nx, mean_head_mass, max_head_mass) = fl.visit_fast_with_attn_mass(
+                                px,
+                                &mut pblocks,
+                                &mut post_st[i],
+                                0,
+                                None,
+                                key_range.clone(),
+                                query_range.clone(),
+                            );
+                            px = nx;
+                            visits.push(AttnVisitMass {
+                                layer: fl.layer,
+                                pass: 0,
+                                mean_head_mass,
+                                max_head_mass,
+                            });
+                        }
+                        Outer::Sliding(_) => {
+                            px = layer.forward(px, &mut pblocks, &mut post_st[i]);
+                        }
                     }
                 }
             }

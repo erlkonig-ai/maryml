@@ -847,6 +847,11 @@ required-features = ["inkling-cuda", "smolvla", "import"]
 name = "mini_frankenmodel_gaze"
 required-features = ["inkling2-session", "smolvla"]
 
+# Zero-shot frozen Inkling 2 Mini attention-to-gaze position-swap, real-desk mirror-swap, and absent-target study (zero sampling).
+[[bin]]
+name = "attention_gaze_probe"
+required-features = ["inkling2-session", "yunet"]
+
 # Zero-oracle Calib-JP-IDK visual epistemic uncertainty (Unique vs Duplicate vs Absent + zero-shot unseen 4th color) on real Inkling 2 Mini taps.
 [[bin]]
 name = "mini_frankenmodel_idk"
