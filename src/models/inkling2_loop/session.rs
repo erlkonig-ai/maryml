@@ -625,14 +625,40 @@ impl MiniModel {
     /// on the default CUDA device. The weights are views over the pile
     /// mapping until bound; binding uploads them.
     pub fn open(path: &Path, collection: CollectionHandle, root: Id) -> Result<MiniModel> {
-        Self::open_inner(path, collection, root, false)
+        let root = MiniRoot::open(path, collection, root).context("open the Mini model root")?;
+        Self::open_from_root(root, false)
+    }
+
+    /// Like [`Self::open`], reusing an already-open read-only [`PileSnapshot`] so
+    /// co-resident models never pay a second full pile open.
+    pub fn open_from_store(
+        store: triblespace::core::repo::pile::PileSnapshot,
+        collection: CollectionHandle,
+        root: Id,
+    ) -> Result<MiniModel> {
+        let root = MiniRoot::from_store(store, collection, root)
+            .context("open the Mini model root from snapshot")?;
+        Self::open_from_root(root, false)
     }
 
     /// Open only the vision + embedding + pre-core + core weights needed by
     /// [`MiniSession::pass0_tap_images`], skipping post-core outer layers (`18..23`)
     /// and the `lm_head` unembedding (~2.5 GiB less VRAM and faster cold startup).
     pub fn open_pass0_only(path: &Path, collection: CollectionHandle, root: Id) -> Result<MiniModel> {
-        Self::open_inner(path, collection, root, true)
+        let root = MiniRoot::open(path, collection, root).context("open the Mini model root")?;
+        Self::open_from_root(root, true)
+    }
+
+    /// Like [`Self::open_pass0_only`], reusing an already-open read-only [`PileSnapshot`]
+    /// so co-resident models never pay a second full pile open.
+    pub fn open_pass0_from_store(
+        store: triblespace::core::repo::pile::PileSnapshot,
+        collection: CollectionHandle,
+        root: Id,
+    ) -> Result<MiniModel> {
+        let root = MiniRoot::from_store(store, collection, root)
+            .context("open the Mini model root from snapshot")?;
+        Self::open_from_root(root, true)
     }
 
     /// Whether post-core outer layers and `lm_head` were bound (`false` for `open_pass0_only`).
@@ -640,13 +666,7 @@ impl MiniModel {
         self.head.is_some()
     }
 
-    fn open_inner(
-        path: &Path,
-        collection: CollectionHandle,
-        root: Id,
-        pass0_only: bool,
-    ) -> Result<MiniModel> {
-        let root = MiniRoot::open(path, collection, root).context("open the Mini model root")?;
+    fn open_from_root(root: MiniRoot, pass0_only: bool) -> Result<MiniModel> {
         let cfg =
             Inkling2LoopConfig::from_json(&root.config().context("config facts")?.to_string())
                 .map_err(|e| anyhow!("config: {e}"))?;

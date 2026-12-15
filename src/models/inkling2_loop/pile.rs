@@ -115,9 +115,20 @@ impl MiniMetadata {
     /// Open the exact selected model graph read-only, without loading its tensor leaves.
     pub fn open(path: &Path, collection: CollectionHandle, root: Id) -> Result<Self> {
         let store = crate::persist::read_model_pile_snapshot_read_only(path)?;
+        Self::from_store(store, collection, root)
+            .with_context(|| format!("{path:?}: model collection {collection:?}"))
+    }
+
+    /// Open the exact selected model graph from an already-open read-only [`PileSnapshot`],
+    /// avoiding a second full pile open when co-hosting multiple models from the same pile.
+    pub fn from_store(
+        store: PileSnapshot,
+        collection: CollectionHandle,
+        root: Id,
+    ) -> Result<Self> {
         let opened = crate::model_collection::open_model_collection(&store, collection)?;
         let snapshot = crate::model_collection::snapshot_model_collection_for(&store, opened)
-            .with_context(|| format!("{path:?}: model collection {collection:?}"))?;
+            .with_context(|| format!("model collection {collection:?}"))?;
         let facts = snapshot.facts().clone();
         ensure!(
             exists!(pattern!(&facts, [{ root @ attrs::member: _?m }])),
@@ -226,6 +237,21 @@ impl MiniRoot {
     /// Resolve every required release member, including the tensor leaves.
     pub fn open(path: &Path, collection: CollectionHandle, root: Id) -> Result<Self> {
         let metadata = MiniMetadata::open(path, collection, root)?;
+        Self::from_metadata(metadata)
+    }
+
+    /// Open the exact selected model root from an already-open read-only [`PileSnapshot`].
+    pub fn from_store(
+        store: PileSnapshot,
+        collection: CollectionHandle,
+        root: Id,
+    ) -> Result<Self> {
+        let metadata = MiniMetadata::from_store(store, collection, root)?;
+        Self::from_metadata(metadata)
+    }
+
+    fn from_metadata(metadata: MiniMetadata) -> Result<Self> {
+        let root = metadata.root;
         let facts = &metadata.facts;
         let store = &metadata.store;
         let model = tensors(facts, store, root)?;
@@ -342,5 +368,50 @@ impl super::sliding::Weights for MiniRoot {
     fn tensor(&self, name: &str) -> Result<super::sliding::Stored<'_>, String> {
         let (dtype, shape, bytes) = MiniRoot::tensor(self, name)?;
         Ok(super::sliding::Stored { dtype, shape, bytes })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
+    use triblespace::core::collection::{AdmissionPolicy, Collection, CollectionPolicy};
+    use triblespace::core::repo::pile::Pile;
+
+    #[test]
+    fn from_store_matches_open_error_semantics_on_missing_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "mary-mini-from-store-{}-{:X}",
+            std::process::id(),
+            genid().id
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let pile_path = dir.join("scratch.pile");
+        std::fs::File::create(&pile_path).unwrap();
+        let col_handle = {
+            let mut pile = Pile::open(&pile_path).unwrap();
+            let policy = CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open);
+            let col: Collection<SimpleArchive> = pile.collection("models", policy).unwrap();
+            let h = col.handle();
+            pile.close().unwrap();
+            h
+        };
+        let missing_root = *genid();
+        let err_open = format!(
+            "{:#}",
+            MiniMetadata::open(&pile_path, col_handle, missing_root)
+                .err()
+                .expect("missing root should fail via open")
+        );
+        let store = crate::persist::read_model_pile_snapshot_read_only(&pile_path).unwrap();
+        let err_store = format!(
+            "{:#}",
+            MiniMetadata::from_store(store, col_handle, missing_root)
+                .err()
+                .expect("missing root should fail via from_store")
+        );
+        assert!(err_open.contains("has no members"), "{err_open}");
+        assert!(err_store.contains("has no members"), "{err_store}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
