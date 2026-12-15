@@ -1056,7 +1056,12 @@ fn main() -> Result<()> {
 
     configure_bounded_host_uploads(std::num::NonZeroUsize::new(1024 * 1024 * 1024).unwrap())?;
 
-    println!("=== Stage 6C: Unified 1280-D Shared-Ear Tap Decision (L32Pre vs L16 vs Fused) ===");
+    let centering_ablation = std::env::args().any(|a| a == "--centering-ablation");
+    println!(
+        "=== Stage {}: Unified 1280-D Shared-Ear Tap Decision ({}) ===",
+        if centering_ablation { "6D" } else { "6C" },
+        if centering_ablation { "Raw vs Breeze-Z vs HumanTr-Z Centering Ablation" } else { "L32Pre vs L16 vs Fused" }
+    );
     let t0 = std::time::Instant::now();
     let store = read_model_pile_snapshot_read_only(pile)?;
 
@@ -1291,6 +1296,17 @@ fn main() -> Result<()> {
         }
         (out, ys)
     };
+    // If running Stage 6D centering ablation, extract public synthetic Breeze-Train taps
+    // BEFORE dropping `breeze_tr` and `ears` (zero private human stats!).
+    let breeze_vox: Vec<([Vec<f32>; 4], usize)> = if centering_ablation {
+        breeze_tr
+            .iter()
+            .map(|pcm| extract_four_taps(&ears, pcm))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let (v6a_tr, y6a_tr) = extract_vox_set(&t6a_tr_pcm);
     let (v6a_te, y6a_te) = extract_vox_set(&t6a_te_pcm);
     let (v6c_tr, y6c_tr) = extract_vox_set(&t6c_tr_pcm);
@@ -1324,6 +1340,236 @@ fn main() -> Result<()> {
         t1.elapsed().as_secs_f64(),
         mini.embed_rms()
     );
+
+    if centering_ablation {
+        let compute_stats = |seqs: &[(&[f32], usize)]| -> (Vec<f32>, Vec<f32>, f64) {
+            let mut mean = vec![0.0f64; VOXTRAL_ENC_DIM];
+            let mut total = 0usize;
+            let mut rms_sq = 0.0f64;
+            for &(frames, n_tok) in seqs {
+                for t in 0..n_tok {
+                    let row = &frames[t * VOXTRAL_ENC_DIM..(t + 1) * VOXTRAL_ENC_DIM];
+                    for d in 0..VOXTRAL_ENC_DIM {
+                        let v = row[d] as f64;
+                        mean[d] += v;
+                        rms_sq += v * v;
+                    }
+                    total += 1;
+                }
+            }
+            for v in &mut mean {
+                *v /= total.max(1) as f64;
+            }
+            let mean_sq: f64 = mean.iter().map(|v| v * v).sum();
+            let dc_frac = mean_sq / (rms_sq / total.max(1) as f64).max(1e-12);
+            let mut var = vec![0.0f64; VOXTRAL_ENC_DIM];
+            for &(frames, n_tok) in seqs {
+                for t in 0..n_tok {
+                    let row = &frames[t * VOXTRAL_ENC_DIM..(t + 1) * VOXTRAL_ENC_DIM];
+                    for d in 0..VOXTRAL_ENC_DIM {
+                        let diff = row[d] as f64 - mean[d];
+                        var[d] += diff * diff;
+                    }
+                }
+            }
+            let mf: Vec<f32> = mean.into_iter().map(|v| v as f32).collect();
+            let sf: Vec<f32> = var
+                .into_iter()
+                .map(|v| (v / total.max(1) as f64).sqrt().max(1e-4) as f32)
+                .collect();
+            (mf, sf, dc_frac)
+        };
+        let apply_z = |frames: &[f32], n_tok: usize, mean: &[f32], std: &[f32]| -> Vec<f32> {
+            let mut out = vec![0.0f32; n_tok * VOXTRAL_ENC_DIM];
+            for t in 0..n_tok {
+                for d in 0..VOXTRAL_ENC_DIM {
+                    let i = t * VOXTRAL_ENC_DIM + d;
+                    out[i] = (frames[i] - mean[d]) / std[d];
+                }
+            }
+            out
+        };
+
+        let key_arms = [
+            (TapArm::L32Pre, "L32Pre"),
+            (TapArm::L16, "L16"),
+            (TapArm::Fused08_16_32, "Fused(08+16+32)"),
+        ];
+
+        println!("\n=== STAGE 6D: MODEL-INTRINSIC DC CARRIER DIAGNOSTIC (Breeze-Train vs Human-Train) ===");
+        let mut brz_stats: HashMap<usize, (Vec<f32>, Vec<f32>)> = HashMap::new();
+        let mut hum_stats: HashMap<usize, (Vec<f32>, Vec<f32>)> = HashMap::new();
+        for &(arm, label) in &key_arms {
+            let i = arm as usize;
+            let bseqs: Vec<(&[f32], usize)> =
+                breeze_vox.iter().map(|(t, n)| (t[i].as_slice(), *n)).collect();
+            let hseqs: Vec<(&[f32], usize)> = h_tr_idx
+                .iter()
+                .map(|&ci| (human_vox[ci].0[i].as_slice(), human_vox[ci].1))
+                .collect();
+            let (bm, bs, b_dc) = compute_stats(&bseqs);
+            let (hm, hs, h_dc) = compute_stats(&hseqs);
+            let cos_mu = 1.0 - cos_dist(&bm, &hm);
+            println!(
+                "  {:<18} | DC_energy(Breeze)={:>5.1}% | DC_energy(HumanTr)={:>5.1}% | cos(mu_breeze, mu_human)={:.5}",
+                label,
+                b_dc * 100.0,
+                h_dc * 100.0,
+                cos_mu
+            );
+            brz_stats.insert(i, (bm, bs));
+            hum_stats.insert(i, (hm, hs));
+        }
+
+        // Wordless 6A & 6C under Breeze-Z (0 human stats) vs Raw
+        let y6a_tr_sp: Vec<usize> = y6a_tr.iter().map(|&y| usize::from(y == 5)).collect();
+        let y6a_te_sp: Vec<usize> = y6a_te.iter().map(|&y| usize::from(y == 5)).collect();
+        println!("\n=== STAGE 6D WORDLESS (Mini_P0 K=16, Breeze-Z 0-human-stats) ===");
+        println!(
+            "{:<26} | {:>15} | {:>18} | {:>19}",
+            "Arm + Norm", "6A 6-Cls OOD", "6A SpeechVsNon", "6C Rhythm (OOD Tempo)"
+        );
+        println!("{}", "-".repeat(88));
+        for &(arm, label) in &key_arms {
+            let i = arm as usize;
+            let (bm, bs) = &brz_stats[&i];
+            let run_w = |vox: &[([Vec<f32>; 4], usize)], ms: &mut MiniSession| -> Result<Vec<Vec<f32>>> {
+                let mut out = Vec::with_capacity(vox.len());
+                for (taps, n_tok) in vox {
+                    let z = apply_z(&taps[i], *n_tok, bm, bs);
+                    out.push(run_mini_wordless(ms, &iso, &z, *n_tok, 16, image_id)?);
+                }
+                Ok(out)
+            };
+            let atr = run_w(&v6a_tr, &mut mini_sess)?;
+            let ate = run_w(&v6a_te, &mut mini_sess)?;
+            let ctr = run_w(&v6c_tr, &mut mini_sess)?;
+            let cte = run_w(&v6c_te, &mut mini_sess)?;
+            let atr_r: Vec<&[f32]> = atr.iter().map(|v| v.as_slice()).collect();
+            let ate_r: Vec<&[f32]> = ate.iter().map(|v| v.as_slice()).collect();
+            let ctr_r: Vec<&[f32]> = ctr.iter().map(|v| v.as_slice()).collect();
+            let cte_r: Vec<&[f32]> = cte.iter().map(|v| v.as_slice()).collect();
+            let (a_acc, a_sd, _) = eval_gpu_multiclass_probe(&device, &atr_r, &y6a_tr, &ate_r, &y6a_te, 6);
+            let (sp_acc, _, sp_auc) = eval_gpu_multiclass_probe(&device, &atr_r, &y6a_tr_sp, &ate_r, &y6a_te_sp, 2);
+            let (c_acc, _, c_auc) = eval_gpu_multiclass_probe(&device, &ctr_r, &y6c_tr, &cte_r, &y6c_te, 2);
+            println!(
+                "{:<26} | {:>5.1}% ± {:>4.1}% | {:>5.1}% (AUC {:.4}) | {:>5.1}% (AUC {:.3})",
+                format!("{label} + Breeze-Z"),
+                a_acc * 100.0,
+                a_sd * 100.0,
+                sp_acc * 100.0,
+                sp_auc,
+                c_acc * 100.0,
+                c_auc
+            );
+        }
+
+        // Spoken TokAdd_Ortho on 478 Real Human clips: Breeze-Z vs HumanTr-Z
+        let enc_str = |s: &str| -> Result<Vec<u32>> {
+            Ok(mini
+                .tokenizer()
+                .encode(s, false)
+                .map_err(|e| anyhow::anyhow!("tok: {e}"))?
+                .get_ids()
+                .to_vec())
+        };
+        let prompt_tail_ids = enc_str("\nListen carefully to what was said and how it was spoken.")?;
+        let mut human_taps: Vec<([Vec<f32>; 4], usize, Vec<u32>)> = Vec::with_capacity(human_vox.len());
+        for (taps, n_tok, nopunct) in human_vox {
+            let mut tids = enc_str(&nopunct)?;
+            if tids.is_empty() {
+                tids.push(0);
+            }
+            if tids.len() > 64 {
+                tids.truncate(64);
+            }
+            human_taps.push((taps, n_tok, tids));
+        }
+        let y_tr_h: Vec<usize> = h_tr_idx.iter().map(|&i| human_qs[i].qs_label).collect();
+        let y_te_h: Vec<usize> = h_te_idx.iter().map(|&i| human_qs[i].qs_label).collect();
+        let nwh_te_mask: Vec<bool> = h_te_idx.iter().map(|&i| human_qs[i].is_non_wh).collect();
+
+        let run_tok_z = |indices: &[usize],
+                         arm_i: usize,
+                         alpha: f32,
+                         mismatch: bool,
+                         stats: Option<&(Vec<f32>, Vec<f32>)>,
+                         ms: &mut MiniSession|
+         -> Result<Vec<Vec<f32>>> {
+            let mut out = Vec::with_capacity(indices.len());
+            let n = indices.len();
+            for (pos, &ci) in indices.iter().enumerate() {
+                let tids = &human_taps[ci].2;
+                let mut ids = tids.clone();
+                ids.extend_from_slice(&prompt_tail_ids);
+                let h = if alpha == 0.0 {
+                    ms.pass0_tap_with_token_deltas(&ids, &[])?
+                } else {
+                    let src_ci = if mismatch { indices[(pos + n / 2) % n] } else { ci };
+                    let raw = &human_taps[src_ci].0[arm_i];
+                    let n_tok = human_taps[src_ci].1;
+                    let rows = if let Some((m, s)) = stats {
+                        let z = apply_z(raw, n_tok, m, s);
+                        iso.align_and_project(&z, n_tok, tids.len(), alpha)?
+                    } else {
+                        iso.align_and_project(raw, n_tok, tids.len(), alpha)?
+                    };
+                    ms.pass0_tap_with_token_deltas(&ids, &[TokenDelta { start: 0, rows }])?
+                };
+                let [_, dim] = h.dims();
+                let hv: Vec<f32> = h.into_data().convert::<f32>().to_vec().unwrap();
+                out.push(body_tail_pool(&hv, tids.len(), dim));
+            }
+            Ok(out)
+        };
+
+        let x0_tr = run_tok_z(&h_tr_idx, 0, 0.0, false, None, &mut mini_sess)?;
+        let x0_te = run_tok_z(&h_te_idx, 0, 0.0, false, None, &mut mini_sess)?;
+        let x0_tr_r: Vec<&[f32]> = x0_tr.iter().map(|v| v.as_slice()).collect();
+        let x0_te_r: Vec<&[f32]> = x0_te.iter().map(|v| v.as_slice()).collect();
+        let (a0, b0, na0, nb0) =
+            eval_gpu_balanced_binary(&device, &x0_tr_r, &y_tr_h, &x0_te_r, &y_te_h, &nwh_te_mask);
+        println!(
+            "\n=== STAGE 6D SPOKEN TokAdd_Ortho (478 Human Clips, Breeze-Z vs HumanTr-Z) ===\nBaseline Text-Only (a=0.00): FutureAll AUC={:.3} Bal={:5.1}% | NonWH AUC={:.3} Bal={:5.1}%",
+            a0, b0 * 100.0, na0, nb0 * 100.0
+        );
+        println!(
+            "{:<26} | {:>5} | {:>21} | {:>21} | {:>16}",
+            "Tap + Norm", "alpha", "Matched (All / NonWH)", "Mismatch (All / NonWH)", "ΔAUC (All / NWH)"
+        );
+        println!("{}", "-".repeat(102));
+        for &(arm, label) in &key_arms {
+            let i = arm as usize;
+            for (norm_name, st) in [("Breeze-Z", &brz_stats[&i]), ("HumanTr-Z", &hum_stats[&i])] {
+                for &alpha in &[0.50f32, 1.00f32] {
+                    let xm_tr = run_tok_z(&h_tr_idx, i, alpha, false, Some(st), &mut mini_sess)?;
+                    let xm_te = run_tok_z(&h_te_idx, i, alpha, false, Some(st), &mut mini_sess)?;
+                    let xms_tr = run_tok_z(&h_tr_idx, i, alpha, true, Some(st), &mut mini_sess)?;
+                    let xms_te = run_tok_z(&h_te_idx, i, alpha, true, Some(st), &mut mini_sess)?;
+                    let m_tr_r: Vec<&[f32]> = xm_tr.iter().map(|v| v.as_slice()).collect();
+                    let m_te_r: Vec<&[f32]> = xm_te.iter().map(|v| v.as_slice()).collect();
+                    let ms_tr_r: Vec<&[f32]> = xms_tr.iter().map(|v| v.as_slice()).collect();
+                    let ms_te_r: Vec<&[f32]> = xms_te.iter().map(|v| v.as_slice()).collect();
+                    let (ma, mb, mna, _) = eval_gpu_balanced_binary(&device, &m_tr_r, &y_tr_h, &m_te_r, &y_te_h, &nwh_te_mask);
+                    let (sa, _, sna, _) = eval_gpu_balanced_binary(&device, &ms_tr_r, &y_tr_h, &ms_te_r, &y_te_h, &nwh_te_mask);
+                    println!(
+                        "{:<26} | {:>5.2} | {:.3} ({:4.1}%) / {:.3}   | {:.3} / {:.3}          | {:>+.3} / {:>+.3}",
+                        format!("{label} + {norm_name}"),
+                        alpha,
+                        ma,
+                        mb * 100.0,
+                        mna,
+                        sa,
+                        sna,
+                        ma - sa,
+                        mna - sna
+                    );
+                }
+            }
+        }
+        println!("\nSTAGE6D_CENTERING_OK elapsed={:.1}s", t0.elapsed().as_secs_f64());
+        return Ok(());
+    }
 
     // ── AXIS 2 & AXIS 3: Wordless 6A OOD + 6C Strict Tempo Holdout in Mini Pass-0 (K=16) ──
     println!("\n=== AXES 2 & 3: WORDLESS MINI PASS-0 (K=16, 0 EXTRA TOKENS) ===");
