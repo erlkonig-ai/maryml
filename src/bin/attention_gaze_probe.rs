@@ -1177,6 +1177,221 @@ fn eval_real_desk_mirror_suite(
     Ok(())
 }
 
+fn pass0_centroid3x3_uv(scores: &[f32], gh: usize, gw: usize) -> (f32, f32) {
+    let mut best_i = 0usize;
+    let mut best_s = f32::NEG_INFINITY;
+    for (i, &s) in scores.iter().enumerate() {
+        if s > best_s {
+            best_s = s;
+            best_i = i;
+        }
+    }
+    let r0 = best_i / gw;
+    let c0 = best_i % gw;
+    let (r_f, c_f) = if best_s > 0.0 {
+        let thr = 0.25 * best_s;
+        let r_lo = r0.saturating_sub(1);
+        let r_hi = (r0 + 1).min(gh - 1);
+        let c_lo = c0.saturating_sub(1);
+        let c_hi = (c0 + 1).min(gw - 1);
+        let mut w_sum = 0.0f64;
+        let mut r_sum = 0.0f64;
+        let mut c_sum = 0.0f64;
+        for r in r_lo..=r_hi {
+            for c in c_lo..=c_hi {
+                let s = scores[r * gw + c];
+                if s >= thr {
+                    let w = s as f64;
+                    w_sum += w;
+                    r_sum += w * r as f64;
+                    c_sum += w * c as f64;
+                }
+            }
+        }
+        if w_sum > 0.0 {
+            ((r_sum / w_sum) as f32, (c_sum / w_sum) as f32)
+        } else {
+            (r0 as f32, c0 as f32)
+        }
+    } else {
+        (r0 as f32, c0 as f32)
+    };
+    ((c_f + 0.5) / gw as f32, (r_f + 0.5) / gh as f32)
+}
+
+fn eval_real_desk_absent_calibration(
+    model: &Arc<MiniModel>,
+    geom: &Geometry,
+    sys_prefix: &[u32],
+    real_photos: &[RealPhoto],
+    w: usize,
+    h: usize,
+) -> Result<()> {
+    // Concrete everyday indoor objects guaranteed absent from the 10 historical desk photos.
+    let absent_cues = [
+        "red fire extinguisher",
+        "yellow banana",
+        "bicycle helmet",
+        "green watering can",
+    ];
+    let mut pos_mass = Vec::new();
+    let mut neg_mass = Vec::new();
+    let mut pos_max = Vec::new();
+    let mut neg_max = Vec::new();
+    let mut pos_conc = Vec::new();
+    let mut neg_conc = Vec::new();
+    let mut pos_l17_mass = Vec::new();
+    let mut neg_l17_mass = Vec::new();
+    let mut pos_l17_max = Vec::new();
+    let mut neg_l17_max = Vec::new();
+
+    let mut argmax_lr = 0usize;
+    let mut cent_lr = 0usize;
+    let mut argmax_degs = Vec::new();
+    let mut cent_degs = Vec::new();
+    let mut gh_out = 0usize;
+    let mut gw_out = 0usize;
+
+    let metrics_of = |visits: &[AttnVisitMass]| -> (f32, f32, f32, f32, f32, Vec<f32>) {
+        let n = visits[0].mean_head_mass.len();
+        let mut avg = vec![0.0f32; n];
+        for v in visits {
+            for (d, &s) in avg.iter_mut().zip(&v.mean_head_mass) {
+                *d += s;
+            }
+        }
+        let inv = 1.0 / visits.len() as f32;
+        for x in &mut avg {
+            *x *= inv;
+        }
+        let mass: f32 = avg.iter().sum();
+        let max_p: f32 = avg.iter().cloned().fold(0.0f32, f32::max);
+        let mean_p = (mass / n as f32).max(1e-9);
+        let conc = max_p / mean_p;
+        let l17 = &visits.last().unwrap().mean_head_mass;
+        let l17_mass: f32 = l17.iter().sum();
+        let l17_max: f32 = l17.iter().cloned().fold(0.0f32, f32::max);
+        (mass, max_p, conc, l17_mass, l17_max, avg)
+    };
+
+    for rp in real_photos {
+        let rgb_orig = resize_rgb(&rp.rgb_full, rp.w, rp.h, w, h);
+        let rgb_flip = mirror_rgb_h(&rgb_orig, w, h);
+        for (is_flip, rgb) in [(false, &rgb_orig), (true, &rgb_flip)] {
+            let f = project_rgb(model, geom, rgb, w, h)?;
+            gh_out = f.gh;
+            gw_out = f.gw;
+            let n_tok = f.gh * f.gw;
+            let (vp, _) = run_attn_probe(
+                model,
+                sys_prefix,
+                &f.feats,
+                n_tok,
+                "Look at the ",
+                rp.phrase,
+                ".",
+                true,
+                true,
+            )?;
+            let (m, mx, cc, lm, lmx, avg) = metrics_of(&vp);
+            pos_mass.push(m);
+            pos_max.push(mx);
+            pos_conc.push(cc);
+            pos_l17_mass.push(lm);
+            pos_l17_max.push(lmx);
+
+            let true_u = if is_flip { 1.0 - rp.u_norm } else { rp.u_norm };
+            let pa = Readout::Argmax.predict_uv(&avg, f.gh, f.gw);
+            let pc = pass0_centroid3x3_uv(&avg, f.gh, f.gw);
+            if (pa.0 < 0.5) == (true_u < 0.5) {
+                argmax_lr += 1;
+            }
+            if (pc.0 < 0.5) == (true_u < 0.5) {
+                cent_lr += 1;
+            }
+            argmax_degs.push(deg_err(pa.0, pa.1, true_u, rp.v_norm));
+            cent_degs.push(deg_err(pc.0, pc.1, true_u, rp.v_norm));
+
+            for &ac in &absent_cues {
+                let (vn, _) = run_attn_probe(
+                    model,
+                    sys_prefix,
+                    &f.feats,
+                    n_tok,
+                    "Look at the ",
+                    ac,
+                    ".",
+                    true,
+                    true,
+                )?;
+                let (m, mx, cc, lm, lmx, _) = metrics_of(&vn);
+                neg_mass.push(m);
+                neg_max.push(mx);
+                neg_conc.push(cc);
+                neg_l17_mass.push(lm);
+                neg_l17_max.push(lmx);
+            }
+        }
+    }
+
+    let n2 = (real_photos.len() * 2) as f64;
+    println!(
+        "\n=== SUITE 2B: REAL-ROOM PRESENT vs ABSENT CALIBRATION + 3x3 CENTROID ({w}x{h} -> {gh_out}x{gw_out} = {} tok, pos={}, neg={}) ===",
+        gh_out * gw_out,
+        pos_mass.len(),
+        neg_mass.len()
+    );
+    println!(
+        "  Localization (Pass0 NounOnly): Argmax LR={:.1}% DegMn={:.1}° DegMd={:.1}° | Centroid3x3 LR={:.1}% DegMn={:.1}° DegMd={:.1}°",
+        100.0 * argmax_lr as f64 / n2,
+        argmax_degs.iter().map(|&x| x as f64).sum::<f64>() / n2,
+        median_f32(&argmax_degs),
+        100.0 * cent_lr as f64 / n2,
+        cent_degs.iter().map(|&x| x as f64).sum::<f64>() / n2,
+        median_f32(&cent_degs),
+    );
+    println!(
+        "  {:<18} | {:>7} | {:>8} | {:>19} | {:>19} | {:>8}",
+        "Signal", "AUROC", "R@5%FA", "Present min/med/max", "Absent min/med/max", "Thr@5%FA"
+    );
+    println!("  {}", "-".repeat(94));
+    for (name, pos, neg) in [
+        ("Pass0_mass_sum", &pos_mass, &neg_mass),
+        ("Pass0_max_patch", &pos_max, &neg_max),
+        ("Pass0_peak/mean", &pos_conc, &neg_conc),
+        ("L17_mass_sum", &pos_l17_mass, &neg_l17_mass),
+        ("L17_max_patch", &pos_l17_max, &neg_l17_max),
+    ] {
+        // Higher signal = present, so absent is neg (score = -signal for hold, or AUROC(pos, neg))
+        let auc = auroc(pos, neg);
+        let r5 = recall_at_5pct_fa(neg, pos); // recall of ABSENT at <=5% false hold on PRESENT? Wait: compute cleanly below
+        let mut s_pos = pos.clone();
+        s_pos.sort_by(|a, b| a.total_cmp(b));
+        let mut s_neg = neg.clone();
+        s_neg.sort_by(|a, b| a.total_cmp(b));
+        // Hold when score < thr: FA on present = fraction of pos < thr <= 5%
+        let fa_idx = (s_pos.len() as f64 * 0.05).floor() as usize;
+        let thr_5fa = s_pos[fa_idx.min(s_pos.len() - 1)];
+        let absent_hold_at_5fa =
+            s_neg.iter().filter(|&&x| x < thr_5fa).count() as f64 / s_neg.len() as f64;
+        let _ = r5;
+        println!(
+            "  {:<18} | {:>7.4} | {:>7.1}% | {:>5.3}/{:>5.3}/{:>5.3} | {:>5.3}/{:>5.3}/{:>5.3} | {:>8.4}",
+            name,
+            auc,
+            100.0 * absent_hold_at_5fa,
+            s_pos[0],
+            median_f32(&s_pos),
+            s_pos[s_pos.len() - 1],
+            s_neg[0],
+            median_f32(&s_neg),
+            s_neg[s_neg.len() - 1],
+            thr_5fa,
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let pile_path = PathBuf::from(
@@ -1281,17 +1496,24 @@ fn main() -> Result<()> {
     drop(snap);
     drop(store);
 
+    let real_absent_only = args.iter().any(|a| a == "--real-absent-only");
+
     // 2. Open frozen Inkling 2 Mini on GPU.
     let model_col = parse_collection_handle(&model_col_str)?;
     let root = Id::from_hex(&root_hex).context("parse root id")?;
     let t_open = Instant::now();
-    let model = Arc::new(MiniModel::open(&pile_path, model_col, root)?);
+    let model = Arc::new(if real_absent_only {
+        MiniModel::open_pass0_only(&pile_path, model_col, root)?
+    } else {
+        MiniModel::open(&pile_path, model_col, root)?
+    });
     let geom: Geometry = model.vision_geometry()?;
     println!(
-        "MODEL_OPENED ms={:.1} hidden={} img_tok_id={}",
+        "MODEL_OPENED ms={:.1} hidden={} img_tok_id={} pass0_only={}",
         t_open.elapsed().as_secs_f64() * 1000.0,
         model.config().hidden_size,
-        model.image_token_id()
+        model.image_token_id(),
+        real_absent_only
     );
 
     let mut sys_prefix = Vec::new();
@@ -1299,6 +1521,16 @@ fn main() -> Result<()> {
     sys_prefix.push(Marker::ContentText.id());
     sys_prefix.extend(encode_str(&model, "Thinking effort level: 0")?);
     sys_prefix.push(Marker::EndMessage.id());
+
+    if real_absent_only {
+        eval_real_desk_absent_calibration(&model, &geom, &sys_prefix, &real_photos, 400, 240)?;
+        eval_real_desk_absent_calibration(&model, &geom, &sys_prefix, &real_photos, 640, 360)?;
+        println!(
+            "\nATTENTION_GAZE_REAL_ABSENT_DONE total_s={:.1}",
+            t0.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
 
     let real_bgs: Vec<(usize, usize, Arc<Vec<u8>>)> = real_photos
         .iter()

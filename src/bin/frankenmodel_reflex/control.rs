@@ -161,7 +161,7 @@ pub fn ray_to_head_delta(ray: [f64; 3]) -> Result<(f32, f32)> {
 }
 
 /// Average Pass-0 global attention visits (`[L05_p0, L11_p0, L17_p0]`) over a `gh x gw`
-/// patch grid and return `(u_norm, v_norm, mass_sum)`.
+/// patch grid and return `(u_norm, v_norm, mass_sum, max_patch)`.
 ///
 /// Finds the winning `Pass0(3v)` peak `(r0, c0)` and takes a quarter-max (`>= 0.25 * peak`)
 /// weighted centroid strictly inside its `3x3` neighbourhood, giving smooth sub-patch
@@ -175,7 +175,7 @@ pub fn pass0_argmax_uv(
     tile: usize,
     img_w: usize,
     img_h: usize,
-) -> Result<(f32, f32, f32)> {
+) -> Result<(f32, f32, f32, f32)> {
     ensure!(!visits.is_empty(), "pass0_argmax_uv requires >= 1 visit");
     let n = gh.checked_mul(gw).context("grid overflow")?;
     ensure!(n > 0, "empty attention grid {gh}x{gw}");
@@ -238,7 +238,7 @@ pub fn pass0_argmax_uv(
     };
     let u = (((c_f + 0.5) * tile as f32) / img_w as f32).clamp(0.0, 1.0);
     let v = (((r_f + 0.5) * tile as f32) / img_h as f32).clamp(0.0, 1.0);
-    Ok((u, v, mass_sum))
+    Ok((u, v, mass_sum, best_s))
 }
 
 /// Normalize a free-form `body intent` string into `(prefix, target_noun, suffix)`
@@ -643,24 +643,27 @@ mod tests {
         // -> u = 140/160 = 0.875, v = 60/80 = 0.75, while mass_sum averages both visits cleanly.
         let v1 = [0.05, 0.01, 0.02, 0.01, 0.01, 0.02, 0.02, 0.36];
         let v2 = [0.02, 0.01, 0.01, 0.01, 0.01, 0.01, 0.03, 0.50];
-        let (u, v, mass_sum) = pass0_argmax_uv(&[&v1, &v2], 2, 4, 40, 160, 80).unwrap();
+        let (u, v, mass_sum, max_patch) = pass0_argmax_uv(&[&v1, &v2], 2, 4, 40, 160, 80).unwrap();
         assert!((u - 0.875).abs() < 1e-6, "u={u}");
         assert!((v - 0.75).abs() < 1e-6, "v={v}");
         assert!((mass_sum - 0.55).abs() < 1e-5, "mass_sum={mass_sum}");
+        assert!((max_patch - 0.43).abs() < 1e-5, "max_patch={max_patch}");
 
         // Partial-tile right/bottom padding (150x70 -> still 2x4 at tile=40): (row 0, col 1)
         // centre is pixel (60, 20) -> u = 60/150 = 0.40, v = 20/70, not 1.5/4 or 0.5/2.
         let v3 = [0.0, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let (up, vp, _) = pass0_argmax_uv(&[&v3], 2, 4, 40, 150, 70).unwrap();
+        let (up, vp, _, mx3) = pass0_argmax_uv(&[&v3], 2, 4, 40, 150, 70).unwrap();
         assert!((up - 0.4).abs() < 1e-6, "up={up}");
         assert!((vp - (20.0 / 70.0)).abs() < 1e-6, "vp={vp}");
+        assert!((mx3 - 0.9).abs() < 1e-6, "mx3={mx3}");
 
         // Equal two-patch horizontal straddle at (row 1, col 1..2) interpolates cleanly to c = 1.5
         // (u = 80/160 = 0.50) while ignoring a distant high distractor at (row 0, col 3).
         let v4 = [0.0, 0.0, 0.0, 0.35, 0.01, 0.40, 0.40, 0.01];
-        let (us, vs, _) = pass0_argmax_uv(&[&v4], 2, 4, 40, 160, 80).unwrap();
+        let (us, vs, _, mx4) = pass0_argmax_uv(&[&v4], 2, 4, 40, 160, 80).unwrap();
         assert!((us - 0.5).abs() < 1e-6, "us={us}");
         assert!((vs - 0.75).abs() < 1e-6, "vs={vs}");
+        assert!((mx4 - 0.4).abs() < 1e-6, "mx4={mx4}");
 
         assert_eq!(format_attention_cue("globe lamp"), "Look at the globe lamp.");
         assert_eq!(

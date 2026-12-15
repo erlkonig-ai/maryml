@@ -83,6 +83,11 @@ struct Args {
     /// Below this threshold, enters zero-motion `HOLD_ATTN` and sends zero gotos.
     #[arg(long)]
     attn_min_mass: Option<f32>,
+    /// Optional minimum Pass-0 peak patch attention mass (`Pass0_max_patch`) for real-room
+    /// absent-target hold (sharpest cluttered-room signal: ~0.055 at 400x240, ~0.037 at 640x360).
+    /// Below this threshold, enters zero-motion `HOLD_ATTN` and sends zero gotos.
+    #[arg(long)]
+    attn_min_peak: Option<f32>,
     /// Linear-FOV horizontal fallback (degrees) when Soma serves no `/camera/calibration`.
     #[arg(long, default_value_t = 75.0)]
     horizontal_fov: f64,
@@ -464,10 +469,11 @@ fn run(a: &Args) -> Result<()> {
             sys_prefix.extend_from_slice(&sys_ids);
             sys_prefix.push(Marker::EndMessage.id());
             eprintln!(
-                "frankenmodel_reflex loaded Pass-0-only Mini in zero-shot attention mode ({}x{}, min_mass={:?}, dry_run={})",
+                "frankenmodel_reflex loaded Pass-0-only Mini in zero-shot attention mode ({}x{}, min_mass={:?}, min_peak={:?}, dry_run={})",
                 a.attn_width,
                 a.attn_height,
                 a.attn_min_mass,
+                a.attn_min_peak,
                 a.dry_run
             );
             GazeBackend::Pass0Attention { lens, sys_prefix }
@@ -1051,7 +1057,7 @@ fn run(a: &Args) -> Result<()> {
                     )?;
                     let slices: Vec<&[f32]> =
                         visits.iter().map(|v| v.mean_head_mass.as_slice()).collect();
-                    let (u_norm, v_norm, mass_sum) = pass0_argmax_uv(
+                    let (u_norm, v_norm, mass_sum, max_patch) = pass0_argmax_uv(
                         &slices,
                         gh,
                         gw,
@@ -1061,7 +1067,9 @@ fn run(a: &Args) -> Result<()> {
                     )?;
                     let infer_ms = t_tick.elapsed().as_secs_f64() * 1000.0;
 
-                    if a.attn_min_mass.is_some_and(|thr| mass_sum < thr) {
+                    if a.attn_min_mass.is_some_and(|thr| mass_sum < thr)
+                        || a.attn_min_peak.is_some_and(|thr| max_patch < thr)
+                    {
                         hold_gate_ticks += 1;
                         emit(
                             a,
@@ -1071,6 +1079,7 @@ fn run(a: &Args) -> Result<()> {
                                 "seq": stamp.1,
                                 "mode": "HOLD_ATTN",
                                 "mass_sum": mass_sum,
+                                "max_patch": max_patch,
                                 "u": u_norm,
                                 "v": v_norm,
                                 "infer_ms": infer_ms,
