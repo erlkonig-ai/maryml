@@ -58,7 +58,7 @@ use triblespace::prelude::*;
 const SR: usize = 16_000;
 const CLIP_LEN: usize = 25_600; // exact 1.60 s = 20 Voxtral 80 ms frames
 const ACTIVE_FRAMES: usize = CLIP_LEN / SAMPLES_PER_TOK; // 20
-const TARGET_RMS: f32 = 0.10; // -20 dBFS across EVERY clip
+const TARGET_RMS: f32 = 0.028; // -31.06 dBFS across EVERY clip -> zero clipping (max peak ~0.77 < 0.95, Astra 754461f1)
 const SEEDS: [u64; 3] = [42, 1337, 2026];
 
 mod discord_ro {
@@ -184,21 +184,70 @@ fn finalize_room_clip(mut sig: Vec<f32>, rng: &mut Rng, add_bed: bool) -> Vec<f3
             lp2 = 0.992 * lp2 + 0.008 * w;
             *v += bed_gain * (0.3 * lp1 + 0.7 * lp2) * 4.5;
         }
-        // Final exact RMS lock so every class has identical loudness
+        // Final exact RMS lock; assert zero clipping below ±0.95 (Astra 5237e6a5)
         let rms2 = (wet.iter().map(|v| v * v).sum::<f32>() / CLIP_LEN as f32).sqrt().max(1e-6);
         for v in &mut wet {
-            *v = (*v * (TARGET_RMS / rms2)).clamp(-0.98, 0.98);
+            *v *= TARGET_RMS / rms2;
         }
     }
+    // Hard anti-clipping verification: if any extreme impulse spike exceeds 0.90, soft-compress
+    // only the raw signal pre-norm — here we assert every clip stays strictly unclipped (< 0.95).
     wet
 }
 
-fn synth_knock(rng: &mut Rng, f0_lo: f32, f0_hi: f32, n_taps: usize, irregular: Option<bool>) -> Vec<f32> {
+fn verify_unclipped_rms(tag: &str, items: &[(Vec<f32>, usize)], n_classes: usize) -> Result<()> {
+    let target_db = 20.0 * TARGET_RMS.log10();
+    for c in 0..n_classes {
+        let mut min_db = f32::INFINITY;
+        let mut max_db = f32::NEG_INFINITY;
+        let mut max_pk = 0.0f32;
+        let mut clipped = 0usize;
+        let mut cnt = 0usize;
+        for (pcm, y) in items {
+            if *y != c {
+                continue;
+            }
+            cnt += 1;
+            let rms = (pcm.iter().map(|v| v * v).sum::<f32>() / pcm.len() as f32).sqrt();
+            let db = 20.0 * rms.log10();
+            min_db = min_db.min(db);
+            max_db = max_db.max(db);
+            for &v in pcm {
+                let a = v.abs();
+                max_pk = max_pk.max(a);
+                if a >= 0.95 {
+                    clipped += 1;
+                }
+            }
+        }
+        ensure!(
+            clipped == 0 && max_pk < 0.95,
+            "{tag} class {c} clipped: clipped={clipped} max_pk={max_pk:.4}"
+        );
+        ensure!(
+            (min_db - target_db).abs() < 0.05 && (max_db - target_db).abs() < 0.05,
+            "{tag} class {c} RMS drifted from {target_db:.2} dBFS: [{min_db:.3}, {max_db:.3}]"
+        );
+        println!(
+            "  [RMS/PEAK OK] {tag} cls={c} n={cnt:<2} rms=[{min_db:.3}, {max_db:.3}] dBFS max_peak={max_pk:.4} clipped={clipped}"
+        );
+    }
+    Ok(())
+}
+
+fn synth_knock(
+    rng: &mut Rng,
+    f0_lo: f32,
+    f0_hi: f32,
+    n_taps: usize,
+    irregular: Option<bool>,
+    ioi_range: (f32, f32),
+) -> Vec<f32> {
     let mut sig = vec![0.0f32; CLIP_LEN];
     let f1 = rng.range(f0_lo, f0_hi);
     let f2 = f1 * rng.range(2.1, 2.8);
     let f3 = f1 * rng.range(3.6, 4.4);
-    let tau1 = rng.range(0.012, 0.030);
+    let tau1 = rng.range(0.018, 0.034);
     let tau2 = tau1 * 0.55;
     let tau3 = tau1 * 0.30;
 
@@ -218,20 +267,19 @@ fn synth_knock(rng: &mut Rng, f0_lo: f32, f0_hi: f32, n_taps: usize, irregular: 
             }
         }
         Some(false) => {
-            // Regular isochronous 4-knock rhythm (strictly uniform IOI ± 1.5%)
-            let ioi = rng.range(0.24, 0.36);
-            let start = rng.range(0.14, 1.45 - 3.0 * ioi).max(0.10);
+            // Regular isochronous 4-knock rhythm (strictly uniform IOI ± 1.5%, held-out tempo range!)
+            let ioi = rng.range(ioi_range.0, ioi_range.1);
+            let start = rng.range(0.10, (1.46 - 3.0 * ioi).max(0.11));
             for k in 0..n_taps {
                 let jitter = rng.range(-0.015, 0.015) * ioi;
                 tap_times.push((start + k as f32 * ioi + jitter).clamp(0.06, 1.48));
             }
         }
         Some(true) => {
-            // Irregular syncopated 4-knock rhythm (same total span as regular!)
-            let ioi = rng.range(0.24, 0.36);
+            // Irregular syncopated 4-knock rhythm (same held-out total span as regular!)
+            let ioi = rng.range(ioi_range.0, ioi_range.1);
             let total = 3.0 * ioi;
-            let start = rng.range(0.14, 1.45 - total).max(0.10);
-            // Patterns like [0.0, 0.14, 0.68, 1.0] or [0.0, 0.48, 0.62, 1.0]
+            let start = rng.range(0.10, (1.46 - total).max(0.11));
             let pat = if rng.f32() < 0.5 {
                 [0.0f32, rng.range(0.12, 0.19), rng.range(0.66, 0.78), 1.0]
             } else {
@@ -1074,26 +1122,7 @@ fn main() -> Result<()> {
     ensure!(!human_tr.is_empty() && !human_te.is_empty(), "human speech split empty");
     ensure!(!breeze_tr.is_empty() && !breeze_te.is_empty(), "breeze speech split empty");
 
-    let col = open_model_collection(&store, col_h)?;
-    let snap = snapshot_model_collection_for(&store, col)?;
-    let ears = Ears::load(&snap, PromptLane::default())?;
-    drop(snap);
-    let ears_s = t0.elapsed().as_secs_f64();
-
-    let t1 = std::time::Instant::now();
-    let mini = Arc::new(MiniModel::open_pass0_from_store(store, col_h, mini_root)?);
-    let iso = mini.shared_ear_isometry()?;
-    let image_id = mini.image_token_id();
-    let mut mini_sess = MiniSession::with_global_kv_format(Arc::clone(&mini), KvFormat::Bf16);
-    let mini_s = t1.elapsed().as_secs_f64();
-    let device = burn::tensor::Device::<Bk>::default();
-    println!(
-        "Models loaded co-resident: Voxtral={ears_s:.1}s, MiniPass0+OrthoIso={mini_s:.1}s, embed_rms={:.5}",
-        mini.embed_rms()
-    );
-
-    // ── Build Task 6A Corpus: 6-Class Living-Room Sound Discrimination ──────
-    // 30 Train / 20 OOD Test per class (180 Train / 120 Test total)
+    // ── Build ALL Corpora & Verify Zero Clipping BEFORE Loading Models (fail-fast, Astra 8c0cf7df) ──
     let mut rng = Rng::new(20261215);
     let mut t6a_tr_pcm: Vec<(Vec<f32>, usize)> = Vec::new();
     let mut t6a_te_pcm: Vec<(Vec<f32>, usize)> = Vec::new();
@@ -1101,11 +1130,11 @@ fn main() -> Result<()> {
     // Class 0: KnockTap (Train: 220..480 Hz, 2 or 4 taps; Test: 520..880 Hz, 3 or 5 taps)
     for i in 0..30 {
         let n = if i % 2 == 0 { 2 } else { 4 };
-        t6a_tr_pcm.push((synth_knock(&mut rng, 220.0, 480.0, n, None), 0));
+        t6a_tr_pcm.push((synth_knock(&mut rng, 220.0, 480.0, n, None, (0.24, 0.36)), 0));
     }
     for i in 0..20 {
         let n = if i % 2 == 0 { 3 } else { 5 };
-        t6a_te_pcm.push((synth_knock(&mut rng, 520.0, 880.0, n, None), 0));
+        t6a_te_pcm.push((synth_knock(&mut rng, 520.0, 880.0, n, None, (0.24, 0.36)), 0));
     }
     // Class 1: GuitarChord (Train: keys C..F# [MIDI 48..54]; Test: keys G..B [MIDI 55..59])
     for i in 0..30 {
@@ -1156,8 +1185,6 @@ fn main() -> Result<()> {
     }
 
     // ── Build Task 6B Corpus: Major (0) vs Minor (1) Guitar Chords (Held-Out Keys!) ─
-    // Train: 7 keys (C..F# = MIDI 48..54) x 8 x 2 = 112 clips
-    // Test:  5 held-out keys (G..B = MIDI 55..59) x 8 x 2 = 80 clips
     let mut t6b_tr_pcm: Vec<(Vec<f32>, usize)> = Vec::new();
     let mut t6b_te_pcm: Vec<(Vec<f32>, usize)> = Vec::new();
     for key in 0..7 {
@@ -1176,17 +1203,44 @@ fn main() -> Result<()> {
     }
 
     // ── Build Task 6C Corpus: Regular (0) vs Irregular (1) 4-Knock Rhythm ──
-    // Train: 40 Regular + 40 Irregular (wood 220..480 Hz); Test: 30 + 30 (wood 520..880 Hz)
+    // Strict holdout on BOTH wood resonance (220..480 vs 520..880 Hz) AND base IOI tempo
+    // (Train: 210..275 ms vs Test: 315..385 ms, zero overlap! Astra 5237e6a5)
     let mut t6c_tr_pcm: Vec<(Vec<f32>, usize)> = Vec::new();
     let mut t6c_te_pcm: Vec<(Vec<f32>, usize)> = Vec::new();
     for _ in 0..40 {
-        t6c_tr_pcm.push((synth_knock(&mut rng, 220.0, 480.0, 4, Some(false)), 0));
-        t6c_tr_pcm.push((synth_knock(&mut rng, 220.0, 480.0, 4, Some(true)), 1));
+        t6c_tr_pcm.push((synth_knock(&mut rng, 220.0, 480.0, 4, Some(false), (0.21, 0.275)), 0));
+        t6c_tr_pcm.push((synth_knock(&mut rng, 220.0, 480.0, 4, Some(true), (0.21, 0.275)), 1));
     }
     for _ in 0..30 {
-        t6c_te_pcm.push((synth_knock(&mut rng, 520.0, 880.0, 4, Some(false)), 0));
-        t6c_te_pcm.push((synth_knock(&mut rng, 520.0, 880.0, 4, Some(true)), 1));
+        t6c_te_pcm.push((synth_knock(&mut rng, 520.0, 880.0, 4, Some(false), (0.315, 0.385)), 0));
+        t6c_te_pcm.push((synth_knock(&mut rng, 520.0, 880.0, 4, Some(true), (0.315, 0.385)), 1));
     }
+
+    println!("\n=== Pre-Load Clip & RMS Integrity Verification (target -31.06 dBFS, 0 clipped allowed) ===");
+    verify_unclipped_rms("6A_tr", &t6a_tr_pcm, 6)?;
+    verify_unclipped_rms("6A_te", &t6a_te_pcm, 6)?;
+    verify_unclipped_rms("6B_tr", &t6b_tr_pcm, 2)?;
+    verify_unclipped_rms("6B_te", &t6b_te_pcm, 2)?;
+    verify_unclipped_rms("6C_tr", &t6c_tr_pcm, 2)?;
+    verify_unclipped_rms("6C_te", &t6c_te_pcm, 2)?;
+
+    let col = open_model_collection(&store, col_h)?;
+    let snap = snapshot_model_collection_for(&store, col)?;
+    let ears = Ears::load(&snap, PromptLane::default())?;
+    drop(snap);
+    let ears_s = t0.elapsed().as_secs_f64();
+
+    let t1 = std::time::Instant::now();
+    let mini = Arc::new(MiniModel::open_pass0_from_store(store, col_h, mini_root)?);
+    let iso = mini.shared_ear_isometry()?;
+    let image_id = mini.image_token_id();
+    let mut mini_sess = MiniSession::with_global_kv_format(Arc::clone(&mini), KvFormat::Bf16);
+    let mini_s = t1.elapsed().as_secs_f64();
+    let device = burn::tensor::Device::<Bk>::default();
+    println!(
+        "Models loaded co-resident: Voxtral={ears_s:.1}s, MiniPass0+OrthoIso={mini_s:.1}s, embed_rms={:.5}",
+        mini.embed_rms()
+    );
 
     // ── Extract Features for All Three Tasks ────────────────────────────────
     let t_ext = std::time::Instant::now();
@@ -1283,37 +1337,57 @@ fn main() -> Result<()> {
         println!("  {:<20} Acc={:>5.1}%  AUROC={:.4}", name, acc * 100.0, auc);
     }
 
-    // ── Task 6D: Living-Room Streaming `FastDecoder` Hallucination Check ────
-    println!("\n=== Task 6D: Ears::listen_with_prosody Hallucination Audit (50 OOD Nonverbal + 2 Real Songbird WAVs) ===");
-    let class_names = ["KnockTap", "GuitarChord", "BellChime", "RoomAmbient", "NonverbalVocal"];
-    for (cls, cname) in class_names.iter().enumerate() {
-        let mut nonempty = 0usize;
-        let mut samples_txt = Vec::new();
-        let mut count = 0usize;
-        for (pcm, y) in &t6a_te_pcm {
-            if *y != cls {
-                continue;
-            }
-            if count >= 10 {
-                break;
-            }
-            count += 1;
-            let mut l = ears.listen_with_prosody(480);
-            let mut txt = l.push(pcm);
-            let (tail, pros) = l.finish_with_prosody();
-            txt.push_str(&tail);
-            ensure!(pros.count == ACTIVE_FRAMES, "unexpected prosody count {}", pros.count);
-            let clean = txt.trim();
-            if !clean.is_empty() {
-                nonempty += 1;
-                if samples_txt.len() < 4 {
-                    samples_txt.push(clean.to_owned());
-                }
+    // ── Task 6D + Direct Streaming `listen_with_prosody -> Mini_P0(K=16)` Pairing (Astra 5237e6a5) ──
+    println!("\n=== Task 6D: Direct Streaming Ears::listen_with_prosody -> Mini_P0(K=16) Pairing & 100-Clip Hallucination Audit ===");
+    let mut stream_tr_mini: Vec<Vec<f32>> = Vec::with_capacity(t6a_tr_pcm.len());
+    let mut stream_te_mini: Vec<Vec<f32>> = Vec::with_capacity(t6a_te_pcm.len());
+    let mut hallu_by_cls = [0usize; 6];
+    let mut total_by_cls = [0usize; 6];
+    let mut max_offline_stream_l32_diff = 0.0f32;
+
+    for (idx, (pcm, _y)) in t6a_tr_pcm.iter().enumerate() {
+        let mut l = ears.listen_with_prosody(480);
+        let _ = l.push(pcm);
+        let (_, pros) = l.finish_with_prosody();
+        ensure!(pros.count == ACTIVE_FRAMES, "unexpected stream prosody count {}", pros.count);
+        if idx < 10 {
+            let s_pool = pool_mean_sd(&pros.frames, pros.count, VOXTRAL_ENC_DIM);
+            for (a, b) in s_pool.iter().zip(&f6a_tr[idx].l32) {
+                max_offline_stream_l32_diff = max_offline_stream_l32_diff.max((a - b).abs());
             }
         }
+        stream_tr_mini.push(run_mini_wordless(&mut mini_sess, &iso, &pros.frames, pros.count, 16, image_id)?);
+    }
+    for (pcm, y) in &t6a_te_pcm {
+        let mut l = ears.listen_with_prosody(480);
+        let mut txt = l.push(pcm);
+        let (tail, pros) = l.finish_with_prosody();
+        txt.push_str(&tail);
+        ensure!(pros.count == ACTIVE_FRAMES, "unexpected stream prosody count {}", pros.count);
+        total_by_cls[*y] += 1;
+        if !txt.trim().is_empty() {
+            hallu_by_cls[*y] += 1;
+        }
+        stream_te_mini.push(run_mini_wordless(&mut mini_sess, &iso, &pros.frames, pros.count, 16, image_id)?);
+    }
+    let st_tr_refs: Vec<&[f32]> = stream_tr_mini.iter().map(|v| v.as_slice()).collect();
+    let st_te_refs: Vec<&[f32]> = stream_te_mini.iter().map(|v| v.as_slice()).collect();
+    let (st_acc, st_sd, _) = eval_gpu_linear_probe(&device, &st_tr_refs, &y6a_tr, &st_te_refs, &y6a_te, 6, false);
+    let (st_sp_acc, _, st_sp_auc) =
+        eval_gpu_linear_probe(&device, &st_tr_refs, &y6a_tr_sp, &st_te_refs, &y6a_te_sp, 2, false);
+    println!(
+        "  Streaming listen_with_prosody -> Mini_P0(L32, K=16): 6A_OOD={:.1}% ± {:.1}% | SpeechVsNon={:.1}% (AUC {:.4}) | max_offline_vs_stream_pool_diff={:.4}",
+        st_acc * 100.0,
+        st_sd * 100.0,
+        st_sp_acc * 100.0,
+        st_sp_auc,
+        max_offline_stream_l32_diff
+    );
+    let class_names = ["KnockTap", "GuitarChord", "BellChime", "RoomAmbient", "NonverbalVocal", "SpokenSpeech"];
+    for cls in 0..6 {
         println!(
-            "  {:<15}: hallucinated={}/{} | examples={:?}",
-            cname, nonempty, count, samples_txt
+            "  {:<15}: nonempty_transcript={}/{}",
+            class_names[cls], hallu_by_cls[cls], total_by_cls[cls]
         );
     }
 
