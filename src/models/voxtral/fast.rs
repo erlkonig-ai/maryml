@@ -1288,11 +1288,16 @@ impl<B: Backend> SttPipeline<B> for RealtimeTranscriber<B> {
         caches: &mut Self::EncCaches,
         tap_layer: usize,
     ) -> (Tensor<B, 3>, Tensor<B, 3>) {
+        assert!(
+            (1..=self.encoder.layers.len()).contains(&tap_layer),
+            "requested FastEncoder tap_layer {tap_layer} out of range 1..={}",
+            self.encoder.layers.len()
+        );
         let (final_h, mut taps) = self.encoder.forward_tapped(embeds, caches, &[tap_layer]);
-        let tapped = taps
+        let (hit_layer, tapped) = taps
             .pop()
-            .map(|(_, t)| t)
-            .unwrap_or_else(|| final_h.clone());
+            .expect("FastEncoder::forward_tapped missing requested tap layer");
+        assert_eq!(hit_layer, tap_layer);
         (final_h, tapped)
     }
     fn project(&self, hidden: Tensor<B, 3>) -> Tensor<B, 3> {

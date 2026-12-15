@@ -157,12 +157,19 @@ impl<B: Backend> AudioEncoder<B> {
 
     /// Like [`Self::forward`], also returning the weightless-RMS'd hidden state
     /// after 1-based `tap_layer` (matching [`super::fast::FastEncoder::forward_tapped`]).
+    /// Panics if `tap_layer` is outside `1..=self.layers.len()` so callers never
+    /// silently receive final-layer activations under a mid-depth tap contract.
     pub fn forward_tapped(
         &self,
         embeds: Tensor<B, 3>,
         caches: &mut EncoderCaches<B>,
         tap_layer: usize,
     ) -> (Tensor<B, 3>, Tensor<B, 3>) {
+        assert!(
+            (1..=self.layers.len()).contains(&tap_layer),
+            "requested AudioEncoder tap_layer {tap_layer} out of range 1..={}",
+            self.layers.len()
+        );
         let l = embeds.dims()[1];
         let offset = caches.0[0].seq_len();
         let (cos, sin) = self.rope.slices(offset, l);
@@ -185,7 +192,7 @@ impl<B: Backend> AudioEncoder<B> {
             }
         }
         let final_h = self.norm.forward(x);
-        let tap = tapped.unwrap_or_else(|| final_h.clone());
+        let tap = tapped.expect("AudioEncoder::forward_tapped missing requested tap layer");
         (final_h, tap)
     }
 

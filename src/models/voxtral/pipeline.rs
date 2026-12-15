@@ -943,6 +943,7 @@ mod prefix_tests {
 
     #[test]
     fn prosody_capture_preserves_tokens_and_trims_to_active_speech() {
+        assert_eq!(PROSODY_TAP_LAYER, 16);
         let warm_probe = Probe::default();
         let mut warm = StreamingTranscriber::new(&warm_probe, 480);
         let seed = warm.prepare_encoder_prefix();
@@ -963,15 +964,14 @@ mod prefix_tests {
         assert_eq!(a1, b1);
         assert_eq!(a2, b2);
         assert_eq!(plain.tokens, with_p.tokens);
+        assert_eq!(with_p.grouped_finishes, 0);
 
         let (frames, count, dim) = with_p.take_prosody_frames(5);
         assert_eq!(count, 5);
         assert_eq!(dim, 1);
         assert_eq!(frames.len(), 5);
         assert!(frames.iter().all(|v| v.is_finite()));
-        // Verify captured frames came from `encode_with_tap` (+1000 shift) across both
-        // single-step `push` and grouped `push_finish`, while `project` still received
-        // the exact unmodified final encoder output on every step.
+        // Short utterances (5 * 1280 samples) stay on the single-step `push` path;
         // `from_encoder_prefix` starts at `k = N_LEFT_PAD_TOKENS - 1`, so projector input 0
         // is the boundary left-pad token (`k = 31`, excluded from active-speech capture) and
         // projector input `i + 1` is active speech frame `i` (`k = N_LEFT_PAD_TOKENS + i`).
@@ -987,5 +987,58 @@ mod prefix_tests {
             );
         }
         assert_eq!(plain.take_prosody_frames(5), (Vec::new(), 0, 0));
+    }
+
+    #[test]
+    fn prosody_capture_covers_grouped_tail_finish_and_matches_tapped_layer() {
+        assert_eq!(PROSODY_TAP_LAYER, 16);
+        let warm_probe = Probe::default();
+        let mut warm = StreamingTranscriber::new(&warm_probe, 480);
+        let seed = warm.prepare_encoder_prefix();
+
+        let speech: Vec<f32> = (0..9 * SAMPLES_PER_TOK)
+            .map(|i| (i / 160 % 13) as f32 / 1024.0 + 0.05)
+            .collect();
+        let tail = tail_samples(speech.len(), 480);
+
+        let plain_probe = Probe::default();
+        let with_p_probe = Probe::default();
+        plain_probe.never_eos.set(true);
+        with_p_probe.never_eos.set(true);
+        let mut plain = StreamingTranscriber::from_encoder_prefix(&plain_probe, 480, &seed);
+        let mut with_p = StreamingTranscriber::from_encoder_prefix(&with_p_probe, 480, &seed);
+        with_p.enable_prosody_capture();
+
+        let a1: Vec<_> = plain.push(&speech).into_iter().map(|t| t.id).collect();
+        let b1: Vec<_> = with_p.push(&speech).into_iter().map(|t| t.id).collect();
+        let before_finish_frames = with_p.prosody_frames.as_ref().map(|v| v.len()).unwrap_or(0);
+        assert_eq!(
+            before_finish_frames, 8,
+            "9 * 1280 samples encode 8 active frames in push(), leaving frame 9 for grouped push_finish()"
+        );
+        let a2: Vec<_> = plain.push_finish(&tail).into_iter().map(|t| t.id).collect();
+        let b2: Vec<_> = with_p.push_finish(&tail).into_iter().map(|t| t.id).collect();
+        assert_eq!(a1, b1);
+        assert_eq!(a2, b2);
+        assert_eq!(plain.tokens, with_p.tokens);
+        assert_eq!(plain.grouped_finishes, 1);
+        assert_eq!(with_p.grouped_finishes, 1);
+        assert_eq!(with_p_probe.encode_rows.borrow().last(), Some(&(18 * DOWNSAMPLE)));
+
+        let (frames, count, dim) = with_p.take_prosody_frames(9);
+        assert_eq!(count, 9);
+        assert_eq!(dim, 1);
+        assert_eq!(frames.len(), 9);
+        let plain_proj = plain_probe.projector_inputs.borrow();
+        let with_p_proj = with_p_probe.projector_inputs.borrow();
+        assert_eq!(*plain_proj, *with_p_proj);
+        for (i, &f) in frames.iter().enumerate() {
+            let expected_final: f32 =
+                with_p_proj[i + 1].iter().sum::<f32>() / with_p_proj[i + 1].len() as f32;
+            assert!(
+                (f - (expected_final + 1000.0)).abs() < 1e-3,
+                "frame {i} should come from tapped layer (+1000), got {f} vs final {expected_final}"
+            );
+        }
     }
 }
