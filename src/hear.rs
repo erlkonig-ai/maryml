@@ -160,6 +160,12 @@ impl Ears {
         stream.enable_prosody_capture();
         Listening::from_stream(stream, &self.stt.tekken, delay_ms)
     }
+
+    /// Borrow the underlying streaming transcriber bundle (`mel`, `encoder`,
+    /// `decoder`, `tekken`) for read-only diagnostic taps.
+    pub fn transcriber(&self) -> &RealtimeTranscriber<Backend> {
+        &self.stt
+    }
 }
 
 /// Active-speech `Vox_L32Pre` encoder frames (`80 ms` per frame) captured from

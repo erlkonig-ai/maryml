@@ -632,7 +632,20 @@ impl MiniModel {
     /// [`MiniSession::pass0_tap_images`], skipping post-core outer layers (`18..23`)
     /// and the `lm_head` unembedding (~2.5 GiB less VRAM and faster cold startup).
     pub fn open_pass0_only(path: &Path, collection: CollectionHandle, root: Id) -> Result<MiniModel> {
-        Self::open_inner(path, collection, root, true)
+        let root = MiniRoot::open(path, collection, root).context("open the Mini model root")?;
+        Self::open_from_root(root, true)
+    }
+
+    /// Like [`Self::open_pass0_only`], reusing an already-open read-only [`PileSnapshot`]
+    /// so co-resident models never pay a second full pile open.
+    pub fn open_pass0_from_store(
+        store: triblespace::core::repo::pile::PileSnapshot,
+        collection: CollectionHandle,
+        root: Id,
+    ) -> Result<MiniModel> {
+        let root = MiniRoot::from_store(store, collection, root)
+            .context("open the Mini model root from snapshot")?;
+        Self::open_from_root(root, true)
     }
 
     /// Whether post-core outer layers and `lm_head` were bound (`false` for `open_pass0_only`).
@@ -647,6 +660,10 @@ impl MiniModel {
         pass0_only: bool,
     ) -> Result<MiniModel> {
         let root = MiniRoot::open(path, collection, root).context("open the Mini model root")?;
+        Self::open_from_root(root, pass0_only)
+    }
+
+    fn open_from_root(root: MiniRoot, pass0_only: bool) -> Result<MiniModel> {
         let cfg =
             Inkling2LoopConfig::from_json(&root.config().context("config facts")?.to_string())
                 .map_err(|e| anyhow!("config: {e}"))?;
@@ -2021,6 +2038,91 @@ impl MiniSession {
                 self.poisoned = true;
                 let why = panic_text(&*cause);
                 Err(anyhow!("pass0_tap_images failed: {why}; the session is poisoned"))
+            }
+        }
+    }
+
+    /// Fast stateless Pass-0 tap accepting pre-projected device-resident rows
+    /// (`[placeholders, hidden]`) at each `image_token_id` slot — zero CPU-GPU
+    /// round-trip when feeding `OrthoIsometry` continuous audio impressions.
+    pub fn pass0_tap_device_rows(
+        &mut self,
+        ids: &[u32],
+        device_rows: Tensor<Bk, 2>,
+    ) -> Result<Tensor<Bk, 2>> {
+        if self.poisoned {
+            bail!("this session failed mid-forward and must be reset and replayed");
+        }
+        ensure!(!ids.is_empty(), "pass0_tap_device_rows needs at least one token");
+        let limit = self.model.embedding_rows();
+        if let Some((i, &id)) = ids
+            .iter()
+            .enumerate()
+            .find(|(_, id)| **id as usize >= limit)
+        {
+            bail!("token {i} is id {id}, the embedding has {limit} rows");
+        }
+        let image_id = self.model.image_token_id();
+        let placeholders = ids.iter().filter(|&&id| id == image_id).count();
+        let [provided, hidden] = device_rows.dims();
+        ensure!(
+            provided == placeholders,
+            "{placeholders} placeholders need {placeholders} rows; got {provided}"
+        );
+        ensure!(
+            hidden == self.model.config().hidden_size,
+            "device rows width {hidden} != model hidden_size {}",
+            self.model.config().hidden_size
+        );
+        self.reset();
+        let model = Arc::clone(&self.model);
+        let caches = &mut self.caches;
+        self.open = 0;
+        self.position = 0;
+        for st in &mut caches.pre {
+            st.record(false);
+        }
+        for l in &model.core.layers {
+            let id = CacheId {
+                layer: l.layer(),
+                pass: 0,
+            };
+            if let Some(st) = caches.core.visits.get_mut(&id) {
+                st.record(false);
+            }
+        }
+        let call = || {
+            let mut x = model.embed_merged_device(ids, Some(device_rows));
+            let mut blocks = Vec::new();
+            for (i, layer) in model.pre.iter().enumerate() {
+                x = layer.forward(x, &mut blocks, &mut caches.pre[i]);
+            }
+            for layer in &model.core.layers {
+                let id = CacheId {
+                    layer: layer.layer(),
+                    pass: 0,
+                };
+                let st = caches
+                    .core
+                    .visits
+                    .get_mut(&id)
+                    .expect("scheduled core pass-0 visit");
+                x = layer.visit_fast(x, &mut blocks, st, 0, None);
+            }
+            caches.check_router();
+            x
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+            Ok(hidden) => {
+                self.position = ids.len();
+                Ok(hidden)
+            }
+            Err(cause) => {
+                self.poisoned = true;
+                let why = panic_text(&*cause);
+                Err(anyhow!(
+                    "pass0_tap_device_rows failed: {why}; the session is poisoned"
+                ))
             }
         }
     }

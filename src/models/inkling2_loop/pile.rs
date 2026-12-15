@@ -115,9 +115,20 @@ impl MiniMetadata {
     /// Open the exact selected model graph read-only, without loading its tensor leaves.
     pub fn open(path: &Path, collection: CollectionHandle, root: Id) -> Result<Self> {
         let store = crate::persist::read_model_pile_snapshot_read_only(path)?;
+        Self::from_store(store, collection, root)
+            .with_context(|| format!("{path:?}: model collection {collection:?}"))
+    }
+
+    /// Open the exact selected model graph from an already-open read-only [`PileSnapshot`],
+    /// avoiding a second pile open when co-hosting multiple models from the same pile.
+    pub fn from_store(
+        store: PileSnapshot,
+        collection: CollectionHandle,
+        root: Id,
+    ) -> Result<Self> {
         let opened = crate::model_collection::open_model_collection(&store, collection)?;
         let snapshot = crate::model_collection::snapshot_model_collection_for(&store, opened)
-            .with_context(|| format!("{path:?}: model collection {collection:?}"))?;
+            .with_context(|| format!("model collection {collection:?}"))?;
         let facts = snapshot.facts().clone();
         ensure!(
             exists!(pattern!(&facts, [{ root @ attrs::member: _?m }])),
@@ -226,6 +237,21 @@ impl MiniRoot {
     /// Resolve every required release member, including the tensor leaves.
     pub fn open(path: &Path, collection: CollectionHandle, root: Id) -> Result<Self> {
         let metadata = MiniMetadata::open(path, collection, root)?;
+        Self::from_metadata(metadata)
+    }
+
+    /// Open the exact selected model root from an already-open read-only [`PileSnapshot`].
+    pub fn from_store(
+        store: PileSnapshot,
+        collection: CollectionHandle,
+        root: Id,
+    ) -> Result<Self> {
+        let metadata = MiniMetadata::from_store(store, collection, root)?;
+        Self::from_metadata(metadata)
+    }
+
+    fn from_metadata(metadata: MiniMetadata) -> Result<Self> {
+        let root = metadata.root;
         let facts = &metadata.facts;
         let store = &metadata.store;
         let model = tensors(facts, store, root)?;
