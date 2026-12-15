@@ -6,9 +6,10 @@
 //!     or uses a literal `--intent` string, enforcing `--intent-ttl-s` expiry and rest words.
 //!   - Default mode (no `--head-pile`, zero trained weights, open-vocabulary cues): runs
 //!     frozen Inkling 2 Mini Pass-0 (`probe_image_attention_pass0`, 18/48 visits: `L5/L11/L17`),
-//!     localizes the target via a `3x3` quarter-max centroid around the `Pass0(3v)` peak,
-//!     gates absent targets on `--attn-min-mass` (`HOLD_ATTN`), and unprojects through Soma's
-//!     `/camera/calibration` (or `--horizontal-fov`/`--vertical-fov` fallback).
+//!     localizes the target via the shared causal-aligned Pass-0 readout
+//!     (`mary::models::inkling2_loop::attention_pointer`, `gaze_default()`),
+//!     gates absent targets on `--attn-min-peak`/`--attn-min-mass` (`HOLD_ATTN`), and unprojects
+//!     through Soma's `/camera/calibration` (or `--horizontal-fov`/`--vertical-fov` fallback).
 //!   - Optional `--head-pile` mode: runs `pass0_tap_images` + 2-fold `CalibUncertaintyGate`
 //!     (`Gate-K4`) + merged `GraftActionHead` (`2`-step Euler flow matching).
 //!
@@ -25,7 +26,7 @@ use burn::tensor::activation::softmax;
 use clap::Parser;
 use control::{
     ActiveIntent, IntentWatcher, Lens, Pose, apply_delta_clamped, classify_intent,
-    classify_literal_intent, pass0_argmax_uv, pose_to_rpy, ray_to_head_delta,
+    classify_literal_intent, pass0_gaze_uv, pose_to_rpy, ray_to_head_delta,
     split_attention_cue, tai_ns_from_unix_s,
 };
 use mary::model_collection::parse_collection_handle;
@@ -1055,10 +1056,21 @@ fn run(a: &Args) -> Result<()> {
                         key_start..key_end,
                         q_start..q_end,
                     )?;
-                    let slices: Vec<&[f32]> =
-                        visits.iter().map(|v| v.mean_head_mass.as_slice()).collect();
-                    let (u_norm, v_norm, mass_sum, max_patch) = pass0_argmax_uv(
-                        &slices,
+                    let mut l5: Option<&[f32]> = None;
+                    let mut l11: Option<&[f32]> = None;
+                    let mut l17: Option<&[f32]> = None;
+                    for v in &visits {
+                        match v.layer {
+                            5 => l5 = Some(v.mean_head_mass.as_slice()),
+                            11 => l11 = Some(v.mean_head_mass.as_slice()),
+                            17 => l17 = Some(v.mean_head_mass.as_slice()),
+                            _ => {}
+                        }
+                    }
+                    let (u_norm, v_norm, mass_sum, max_patch) = pass0_gaze_uv(
+                        l5.context("probe_image_attention_pass0 missing L5 p0 visit")?,
+                        l11.context("probe_image_attention_pass0 missing L11 p0 visit")?,
+                        l17.context("probe_image_attention_pass0 missing L17 p0 visit")?,
                         gh,
                         gw,
                         geom.tile(),

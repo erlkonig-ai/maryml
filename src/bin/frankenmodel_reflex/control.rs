@@ -163,82 +163,34 @@ pub fn ray_to_head_delta(ray: [f64; 3]) -> Result<(f32, f32)> {
 /// Average Pass-0 global attention visits (`[L05_p0, L11_p0, L17_p0]`) over a `gh x gw`
 /// patch grid and return `(u_norm, v_norm, mass_sum, max_patch)`.
 ///
-/// Finds the winning `Pass0(3v)` peak `(r0, c0)` and takes a quarter-max (`>= 0.25 * peak`)
-/// weighted centroid strictly inside its `3x3` neighbourhood, giving smooth sub-patch
-/// tracking across multi-patch objects while ignoring any distant distractors or border
-/// sinks. Maps `(c + 0.5, r + 0.5) * tile` against the unpadded resized dimensions
-/// `(img_w, img_h)` so partial-tile padding never biases the ray.
-pub fn pass0_argmax_uv(
-    visits: &[&[f32]],
+/// Shared Pass-0 gaze readout delegating directly to
+/// [`mary::models::inkling2_loop::attention_pointer::readout_pass0_visits`]
+/// (`AttentionPointerConfig::gaze_default()`, causal lag-1 alignment on `L5`/`L11`
+/// + `L17`, `3x3` quarter-max centroid, unpadded `(img_w, img_h)` mapping).
+pub fn pass0_gaze_uv(
+    l5: &[f32],
+    l11: &[f32],
+    l17: &[f32],
     gh: usize,
     gw: usize,
     tile: usize,
     img_w: usize,
     img_h: usize,
 ) -> Result<(f32, f32, f32, f32)> {
-    ensure!(!visits.is_empty(), "pass0_argmax_uv requires >= 1 visit");
-    let n = gh.checked_mul(gw).context("grid overflow")?;
-    ensure!(n > 0, "empty attention grid {gh}x{gw}");
     ensure!(
         tile > 0 && img_w > 0 && img_h > 0,
         "invalid tile/image geometry tile={tile} {img_w}x{img_h}"
     );
-    let mut avg = vec![0.0f32; n];
-    for v in visits {
-        ensure!(
-            v.len() == n,
-            "visit attention len {} != grid {gh}x{gw} ({n})",
-            v.len()
-        );
-        for (dst, &src) in avg.iter_mut().zip(v.iter()) {
-            *dst += src;
-        }
-    }
-    let inv = 1.0 / visits.len() as f32;
-    let mut best_i = 0usize;
-    let mut best_s = f32::NEG_INFINITY;
-    let mut mass_sum = 0.0f32;
-    for (i, x) in avg.iter_mut().enumerate() {
-        *x *= inv;
-        mass_sum += *x;
-        if *x > best_s {
-            best_s = *x;
-            best_i = i;
-        }
-    }
-    let r0 = best_i / gw;
-    let c0 = best_i % gw;
-    let (r_f, c_f) = if best_s > 0.0 {
-        let thr = 0.25 * best_s;
-        let r_lo = r0.saturating_sub(1);
-        let r_hi = (r0 + 1).min(gh - 1);
-        let c_lo = c0.saturating_sub(1);
-        let c_hi = (c0 + 1).min(gw - 1);
-        let mut w_sum = 0.0f64;
-        let mut r_sum = 0.0f64;
-        let mut c_sum = 0.0f64;
-        for r in r_lo..=r_hi {
-            for c in c_lo..=c_hi {
-                let s = avg[r * gw + c];
-                if s >= thr {
-                    let w = s as f64;
-                    w_sum += w;
-                    r_sum += w * r as f64;
-                    c_sum += w * c as f64;
-                }
-            }
-        }
-        if w_sum > 0.0 {
-            ((r_sum / w_sum) as f32, (c_sum / w_sum) as f32)
-        } else {
-            (r0 as f32, c0 as f32)
-        }
-    } else {
-        (r0 as f32, c0 as f32)
-    };
-    let u = (((c_f + 0.5) * tile as f32) / img_w as f32).clamp(0.0, 1.0);
-    let v = (((r_f + 0.5) * tile as f32) / img_h as f32).clamp(0.0, 1.0);
-    Ok((u, v, mass_sum, best_s))
+    let pt = mary::models::inkling2_loop::attention_pointer::readout_pass0_visits(
+        l5,
+        l11,
+        l17,
+        None,
+        (gh, gw),
+        Some((img_w, img_h, tile)),
+        mary::models::inkling2_loop::attention_pointer::AttentionPointerConfig::gaze_default(),
+    )?;
+    Ok((pt.u, pt.v, pt.total_p0_mass, pt.peak_p0_mass))
 }
 
 /// Normalize a free-form `body intent` string into `(prefix, target_noun, suffix)`
@@ -638,29 +590,33 @@ mod tests {
     }
 
     #[test]
-    fn pass0_argmax_uv_and_cue_formatting_are_exact() {
-        // 2x4 grid at tile=40 over unpadded 160x80: visit mean peaks at (row 1, col 3)
-        // -> u = 140/160 = 0.875, v = 60/80 = 0.75, while mass_sum averages both visits cleanly.
-        let v1 = [0.05, 0.01, 0.02, 0.01, 0.01, 0.02, 0.02, 0.36];
-        let v2 = [0.02, 0.01, 0.01, 0.01, 0.01, 0.01, 0.03, 0.50];
-        let (u, v, mass_sum, max_patch) = pass0_argmax_uv(&[&v1, &v2], 2, 4, 40, 160, 80).unwrap();
-        assert!((u - 0.875).abs() < 1e-6, "u={u}");
+    fn pass0_gaze_uv_and_cue_formatting_are_exact() {
+        // 2x4 grid at tile=40 over unpadded 160x80: target at (row 1, col 1) = idx 5.
+        // L5 & L11 peak one causal raster token later at idx 6; L17 peaks directly at idx 5.
+        let l5 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.30, 0.0];
+        let l11 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.45, 0.0];
+        let l17 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.60, 0.0, 0.0];
+        let (u, v, mass_sum, max_patch) = pass0_gaze_uv(&l5, &l11, &l17, 2, 4, 40, 160, 80).unwrap();
+        // Causal-aligned peak merges constructively onto (row 1, col 1) -> u = 60/160 = 0.375, v = 60/80 = 0.75
+        assert!((u - 0.375).abs() < 1e-6, "u={u}");
         assert!((v - 0.75).abs() < 1e-6, "v={v}");
-        assert!((mass_sum - 0.55).abs() < 1e-5, "mass_sum={mass_sum}");
-        assert!((max_patch - 0.43).abs() < 1e-5, "max_patch={max_patch}");
+        assert!((max_patch - 0.45).abs() < 1e-5, "max_patch={max_patch}");
+        assert!((mass_sum - 0.45).abs() < 1e-5, "mass_sum={mass_sum}");
 
         // Partial-tile right/bottom padding (150x70 -> still 2x4 at tile=40): (row 0, col 1)
-        // centre is pixel (60, 20) -> u = 60/150 = 0.40, v = 20/70, not 1.5/4 or 0.5/2.
-        let v3 = [0.0, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let (up, vp, _, mx3) = pass0_argmax_uv(&[&v3], 2, 4, 40, 150, 70).unwrap();
+        // centre is pixel (60, 20) -> u = 60/150 = 0.40, v = 20/70.
+        let p_early = [0.0, 0.0, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let p_l17 = [0.0, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let (up, vp, _, mx3) = pass0_gaze_uv(&p_early, &p_early, &p_l17, 2, 4, 40, 150, 70).unwrap();
         assert!((up - 0.4).abs() < 1e-6, "up={up}");
         assert!((vp - (20.0 / 70.0)).abs() < 1e-6, "vp={vp}");
         assert!((mx3 - 0.9).abs() < 1e-6, "mx3={mx3}");
 
         // Equal two-patch horizontal straddle at (row 1, col 1..2) interpolates cleanly to c = 1.5
-        // (u = 80/160 = 0.50) while ignoring a distant high distractor at (row 0, col 3).
-        let v4 = [0.0, 0.0, 0.0, 0.35, 0.01, 0.40, 0.40, 0.01];
-        let (us, vs, _, mx4) = pass0_argmax_uv(&[&v4], 2, 4, 40, 160, 80).unwrap();
+        // (u = 80/160 = 0.50) while ignoring a distant distractor at (row 0, col 3).
+        let s_early = [0.0, 0.0, 0.0, 0.0, 0.35, 0.01, 0.40, 0.40];
+        let s_l17 = [0.0, 0.0, 0.0, 0.35, 0.01, 0.40, 0.40, 0.01];
+        let (us, vs, _, mx4) = pass0_gaze_uv(&s_early, &s_early, &s_l17, 2, 4, 40, 160, 80).unwrap();
         assert!((us - 0.5).abs() < 1e-6, "us={us}");
         assert!((vs - 0.75).abs() < 1e-6, "vs={vs}");
         assert!((mx4 - 0.4).abs() < 1e-6, "mx4={mx4}");
