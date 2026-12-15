@@ -2127,6 +2127,79 @@ impl MiniSession {
         }
     }
 
+    /// Fast stateless Pass-0 tap applying additive [`TokenDelta`] rows onto token
+    /// embeddings (`E_mini(ids) + deltas`) without requiring `lm_head` or post-core layers.
+    pub fn pass0_tap_with_token_deltas(
+        &mut self,
+        ids: &[u32],
+        deltas: &[TokenDelta],
+    ) -> Result<Tensor<Bk, 2>> {
+        if self.poisoned {
+            bail!("this session failed mid-forward and must be reset and replayed");
+        }
+        ensure!(!ids.is_empty(), "pass0_tap_with_token_deltas needs at least one token");
+        let limit = self.model.embedding_rows();
+        if let Some((i, &id)) = ids
+            .iter()
+            .enumerate()
+            .find(|(_, id)| **id as usize >= limit)
+        {
+            bail!("token {i} is id {id}, the embedding has {limit} rows");
+        }
+        self.model.check_token_deltas(ids, false, deltas)?;
+        self.reset();
+        let model = Arc::clone(&self.model);
+        let caches = &mut self.caches;
+        self.open = 0;
+        self.position = 0;
+        for st in &mut caches.pre {
+            st.record(false);
+        }
+        for l in &model.core.layers {
+            let id = CacheId {
+                layer: l.layer(),
+                pass: 0,
+            };
+            if let Some(st) = caches.core.visits.get_mut(&id) {
+                st.record(false);
+            }
+        }
+        let call = || {
+            let mut x = model.embed_merged_with_deltas(ids, &[], deltas);
+            let mut blocks = Vec::new();
+            for (i, layer) in model.pre.iter().enumerate() {
+                x = layer.forward(x, &mut blocks, &mut caches.pre[i]);
+            }
+            for layer in &model.core.layers {
+                let id = CacheId {
+                    layer: layer.layer(),
+                    pass: 0,
+                };
+                let st = caches
+                    .core
+                    .visits
+                    .get_mut(&id)
+                    .expect("scheduled core pass-0 visit");
+                x = layer.visit_fast(x, &mut blocks, st, 0, None);
+            }
+            caches.check_router();
+            x
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+            Ok(hidden) => {
+                self.position = ids.len();
+                Ok(hidden)
+            }
+            Err(cause) => {
+                self.poisoned = true;
+                let why = panic_text(&*cause);
+                Err(anyhow!(
+                    "pass0_tap_with_token_deltas failed: {why}; the session is poisoned"
+                ))
+            }
+        }
+    }
+
     /// Stateless test-time recurrent depth probe: runs `pre 0..5` once, loops
     /// the weight-shared core for `num_passes` passes (`pass = 0..num_passes`),
     /// and for each pass returns `(core_end_hidden [seq, H], last_row_logits)`
