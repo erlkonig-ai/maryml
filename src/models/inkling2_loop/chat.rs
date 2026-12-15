@@ -499,6 +499,12 @@ impl ImagePart {
 pub enum Part {
     Text(String),
     Image(ImagePart),
+    /// Spoken text rendered identically to [`Self::Text`], with an opaque
+    /// prosody origin recorded on its encoded token span in [`RenderedPrompt::prosody`].
+    SpokenText {
+        text: String,
+        origin: [u8; 32],
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -573,10 +579,12 @@ pub fn render_opening(system: &str, tools: &Tools, effort: Effort) -> Vec<Segmen
 }
 
 /// Each part its own frame under the same header, as the template renders a
-/// list `content`. Images are collected in order beside the segments.
+/// list `content`. Images and spoken-prosody segment indices are collected in
+/// order beside the segments.
 fn part_frames(
     parts: &mut Vec<Segment>,
     images: &mut Vec<ImagePart>,
+    prosody: &mut Vec<(usize, [u8; 32])>,
     role: Marker,
     header: &str,
     message_parts: &[Part],
@@ -585,6 +593,17 @@ fn part_frames(
     for part in message_parts {
         match part {
             Part::Text(text) => frame(parts, role, header, Marker::ContentText, text),
+            Part::SpokenText { text, origin } => {
+                control(parts, role);
+                content(parts, header);
+                control(parts, Marker::ContentText);
+                if !text.is_empty() {
+                    let idx = parts.len();
+                    parts.push(Segment::Content(text.clone()));
+                    prosody.push((idx, *origin));
+                }
+                control(parts, Marker::EndMessage);
+            }
             Part::Image(image) => {
                 control(parts, role);
                 content(parts, header);
@@ -603,9 +622,14 @@ pub fn render_segments(history: &History, tools: &Tools, effort: Effort) -> Resu
     Ok(render_with_images(history, tools, effort)?.0)
 }
 
-/// The whole prompt as segments, and its images in the order of their
-/// [`Marker::ImagePlaceholder`] segments.
-fn render_with_images(history: &History, tools: &Tools, effort: Effort) -> Result<(Vec<Segment>, Vec<ImagePart>)> {
+/// The whole prompt as segments, its images in the order of their
+/// [`Marker::ImagePlaceholder`] segments, and the segment indices of any
+/// [`Part::SpokenText`] bodies carrying prosody origins.
+fn render_with_images(
+    history: &History,
+    tools: &Tools,
+    effort: Effort,
+) -> Result<(Vec<Segment>, Vec<ImagePart>, Vec<(usize, [u8; 32])>)> {
     let mut parts = match &history.rendered_opening {
         Some(opening) => {
             ensure!(
@@ -620,6 +644,7 @@ fn render_with_images(history: &History, tools: &Tools, effort: Effort) -> Resul
         None => render_opening(&history.system, tools, effort),
     };
     let mut images = Vec::new();
+    let mut prosody = Vec::new();
     for message in &history.messages {
         match message {
             Message::User(text) => frame(&mut parts, Marker::MessageUser, "", Marker::ContentText, text),
@@ -628,11 +653,11 @@ fn render_with_images(history: &History, tools: &Tools, effort: Effort) -> Resul
                 frame(&mut parts, Marker::MessageTool, name, Marker::ContentText, text)
             }
             Message::UserParts(message_parts) => {
-                part_frames(&mut parts, &mut images, Marker::MessageUser, "", message_parts)?
+                part_frames(&mut parts, &mut images, &mut prosody, Marker::MessageUser, "", message_parts)?
             }
             Message::ToolParts { name, parts: message_parts } => {
                 valid_name(name)?;
-                part_frames(&mut parts, &mut images, Marker::MessageTool, name, message_parts)?
+                part_frames(&mut parts, &mut images, &mut prosody, Marker::MessageTool, name, message_parts)?
             }
             Message::Assistant { reasoning, answer, tool_calls } => {
                 if !reasoning.is_empty() {
@@ -655,7 +680,7 @@ fn render_with_images(history: &History, tools: &Tools, effort: Effort) -> Resul
             }
         }
     }
-    Ok((parts, images))
+    Ok((parts, images, prosody))
 }
 
 pub fn segments_text(parts: &[Segment]) -> String {
@@ -707,6 +732,18 @@ pub struct RenderedPrompt {
     pub token_ids: Vec<u32>,
     /// One span per image, in history order.
     pub images: Vec<ImageSpan>,
+    /// One span per [`Part::SpokenText`] body carrying prosody, in history order.
+    pub prosody: Vec<ProsodySpan>,
+}
+
+/// Where one spoken utterance's text tokens lie in [`RenderedPrompt::token_ids`]
+/// (excluding surrounding `<|content_text|>` / `<|end_message|>` markers) and the
+/// opaque origin digest of the prosody frames that modulate them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProsodySpan {
+    pub start: usize,
+    pub len: usize,
+    pub origin: [u8; 32],
 }
 
 /// Where one image's placeholders are in [`RenderedPrompt::token_ids`]:
@@ -860,7 +897,7 @@ impl ChatCodec {
     /// images' placeholder count is checked against the budget before any of
     /// it is allocated, and again, with the text, as it grows.
     pub fn render_within(&self, history: &History, budget: usize) -> Result<RenderedPrompt> {
-        let (parts, images) = render_with_images(history, &self.tools, self.effort)?;
+        let (parts, images, prosody_markers) = render_with_images(history, &self.tools, self.effort)?;
         let image_tokens = images
             .iter()
             .try_fold(0usize, |sum, image| sum.checked_add(image.tokens()))
@@ -877,12 +914,34 @@ impl ChatCodec {
         };
         let mut token_ids = Vec::new();
         let mut spans = Vec::with_capacity(images.len());
+        let mut prosody_spans = Vec::with_capacity(prosody_markers.len());
         let mut images = images.into_iter();
+        let mut prosody_iter = prosody_markers.into_iter().peekable();
         let mut row = 0;
         let mut pending = String::new();
-        for part in &parts {
+        for (idx, part) in parts.iter().enumerate() {
             match part {
-                Segment::Content(text) => pending.push_str(text),
+                Segment::Content(text) => {
+                    if prosody_iter.peek().is_some_and(|(at, _)| *at == idx) {
+                        let (_, origin) = prosody_iter.next().unwrap();
+                        if !pending.is_empty() {
+                            let flushed = self.encode_content(&pending)?;
+                            within(&token_ids, flushed.len())?;
+                            token_ids.extend(flushed);
+                            pending.clear();
+                        }
+                        let encoded = self.encode_content(text)?;
+                        within(&token_ids, encoded.len())?;
+                        let start = token_ids.len();
+                        let len = encoded.len();
+                        token_ids.extend(encoded);
+                        if len > 0 {
+                            prosody_spans.push(ProsodySpan { start, len, origin });
+                        }
+                    } else {
+                        pending.push_str(text);
+                    }
+                }
                 Segment::Control(marker) => {
                     let text = self.encode_content(&pending)?;
                     within(&token_ids, text.len())?;
@@ -906,10 +965,16 @@ impl ChatCodec {
             }
         }
         ensure!(images.next().is_none(), "an image without its placeholder");
+        ensure!(prosody_iter.next().is_none(), "a prosody origin without its segment");
         let text = self.encode_content(&pending)?;
         within(&token_ids, text.len())?;
         token_ids.extend(text);
-        Ok(RenderedPrompt { text: segments_text(&parts), token_ids, images: spans })
+        Ok(RenderedPrompt {
+            text: segments_text(&parts),
+            token_ids,
+            images: spans,
+            prosody: prosody_spans,
+        })
     }
 
     /// The exact bytes of non-control ids, by inverting the byte-level

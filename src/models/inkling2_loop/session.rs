@@ -494,6 +494,8 @@ pub struct MiniModel {
     head: Option<DeviceHead>,
     /// The vision tower, bound by the first [`Self::project_images`].
     vision: Mutex<Option<Arc<VisionTower>>>,
+    /// The shared-ear semi-orthogonal prosody projection, bound on first use.
+    shared_ear: Mutex<Option<Arc<super::shared_ear::OrthoIsometry<Bk>>>>,
 }
 
 /// The output head on the device: [`Head`]'s four steps in its order and at
@@ -686,6 +688,7 @@ impl MiniModel {
             )
         };
         let vision = Mutex::new(None);
+        let shared_ear = Mutex::new(None);
         Ok(MiniModel {
             root,
             cfg,
@@ -699,6 +702,7 @@ impl MiniModel {
             post,
             head,
             vision,
+            shared_ear,
         })
     }
 
@@ -1210,21 +1214,36 @@ impl MiniModel {
         self.embed_rms
     }
 
-    /// Build the canonical GPU-resident Voxtral `L32Pre` (`1280`) -> Mini
-    /// (`hidden_size`) semi-orthogonal `TokAdd_Unif` projection matched to this
-    /// model's [`Self::embed_rms`] on its CUDA device.
-    pub fn shared_ear_isometry(&self) -> Result<super::shared_ear::OrthoIsometry<Bk>> {
-        super::shared_ear::OrthoIsometry::new(
+    /// Return (lazily initializing once on the model's CUDA device) the canonical
+    /// GPU-resident Voxtral `L32Pre` (`1280`) -> Mini (`hidden_size`) semi-orthogonal
+    /// `TokAdd_Unif` projection matched to this model's [`Self::embed_rms`].
+    pub fn shared_ear_isometry(&self) -> Result<Arc<super::shared_ear::OrthoIsometry<Bk>>> {
+        let mut slot = self
+            .shared_ear
+            .lock()
+            .map_err(|_| anyhow!("shared_ear mutex poisoned"))?;
+        if let Some(iso) = slot.as_ref() {
+            return Ok(Arc::clone(iso));
+        }
+        let iso = Arc::new(super::shared_ear::OrthoIsometry::new(
             super::shared_ear::VOXTRAL_ENC_DIM,
             self.config().hidden_size,
             self.embed_rms,
             super::shared_ear::CANONICAL_SEED,
             self.dev.clone(),
-        )
+        )?);
+        *slot = Some(Arc::clone(&iso));
+        Ok(iso)
     }
 
-    fn check_token_deltas(&self, ids_len: usize, deltas: &[TokenDelta]) -> Result<()> {
+    fn check_token_deltas(
+        &self,
+        ids: &[u32],
+        has_images: bool,
+        deltas: &[TokenDelta],
+    ) -> Result<()> {
         let h = self.config().hidden_size;
+        let image_id = self.image_token_id();
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(deltas.len());
         for (idx, d) in deltas.iter().enumerate() {
             let [n, cols] = d.rows.dims();
@@ -1237,11 +1256,18 @@ impl MiniModel {
                 .checked_add(n)
                 .ok_or_else(|| anyhow!("token delta {idx}: span overflow"))?;
             ensure!(
-                end <= ids_len,
+                end <= ids.len(),
                 "token delta {idx}: span {}..{end} exceeds {} ids",
                 d.start,
-                ids_len
+                ids.len()
             );
+            if has_images {
+                ensure!(
+                    !ids[d.start..end].contains(&image_id),
+                    "token delta {idx}: span {}..{end} overlaps an image placeholder",
+                    d.start
+                );
+            }
             if n > 0 {
                 ranges.push((d.start, end));
             }
@@ -1843,6 +1869,20 @@ impl MiniSession {
         rows: Rows,
     ) -> Result<Logits> {
         self.run(ids, None, deltas, rows, None, false)
+    }
+
+    /// [`Self::append_with_image_rows`] combined with [`Self::append_with_token_deltas`]
+    /// in a single forward pass so mixed image + spoken-prosody chunks never need splitting.
+    /// When `image_rows` is empty, behaves identically to [`Self::append_with_token_deltas`].
+    pub fn append_with_images_and_token_deltas(
+        &mut self,
+        ids: &[u32],
+        image_rows: &[f32],
+        deltas: &[TokenDelta],
+        rows: Rows,
+    ) -> Result<Logits> {
+        let img = (!image_rows.is_empty()).then_some(image_rows);
+        self.run(ids, img, deltas, rows, None, false)
     }
 
     /// [`Self::append`], also returning the hidden states at `points`, every
@@ -2543,7 +2583,8 @@ impl MiniSession {
             }
         };
         if !deltas.is_empty() {
-            self.model.check_token_deltas(ids.len(), deltas)?;
+            self.model
+                .check_token_deltas(ids, !image_rows.is_empty(), deltas)?;
         }
         let rows = match rows {
             Rows::Last => 1,

@@ -24,6 +24,26 @@ pub const CANONICAL_SEED: u64 = 0x5EED_0EA2_2026_1215;
 /// draws to `1.0` within `f32` precision directly on the device.
 const NEWTON_SCHULZ_ITERS: usize = 20;
 
+/// Parse little-endian raw `f32` bytes into `(frames, n_frames)` for
+/// [`VOXTRAL_ENC_DIM`]-wide active-speech `Vox_L32Pre` frames, rejecting
+/// empty payloads, misaligned widths, and non-finite values.
+pub fn parse_l32pre_f32_bytes(bytes: &[u8]) -> Result<(Vec<f32>, usize)> {
+    let stride = VOXTRAL_ENC_DIM * 4;
+    ensure!(
+        !bytes.is_empty() && bytes.len() % stride == 0,
+        "Voxtral L32Pre payload of {} bytes is not a non-empty multiple of {stride}",
+        bytes.len()
+    );
+    let n_frames = bytes.len() / stride;
+    let mut frames = Vec::with_capacity(n_frames * VOXTRAL_ENC_DIM);
+    for chunk in bytes.chunks_exact(4) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        ensure!(v.is_finite(), "Voxtral L32Pre payload contains non-finite value");
+        frames.push(v);
+    }
+    Ok((frames, n_frames))
+}
+
 /// Deterministic norm-matched semi-orthogonal linear map `R^{in_dim} -> R^{out_dim}`
 /// (`in_dim <= out_dim`, orthonormal rows `Q Q^T = I_{in_dim}` held on device `B`,
 /// scaled so unit-RMS inputs map to `target_rms` output RMS).
@@ -144,7 +164,33 @@ impl<B: Backend> OrthoIsometry<B> {
         n_tokens: usize,
         alpha: f32,
     ) -> Result<Tensor<B, 2>> {
-        ensure!(n_tokens > 0, "align_and_project requires n_tokens > 0");
+        self.align_and_project_slice(frames, n_frames, n_tokens, 0, n_tokens, alpha)
+    }
+
+    /// Compute rows `slice_start..slice_start + slice_len` of the full
+    /// `total_tokens`-wide `TokAdd_Unif` alignment on `self.device`. Because each
+    /// aligned row depends only on its token index inside `0..total_tokens`,
+    /// splitting a spoken utterance across chunk boundaries or an interrupted
+    /// resume yields the exact same projection as projecting it whole.
+    pub fn align_and_project_slice(
+        &self,
+        frames: &[f32],
+        n_frames: usize,
+        total_tokens: usize,
+        slice_start: usize,
+        slice_len: usize,
+        alpha: f32,
+    ) -> Result<Tensor<B, 2>> {
+        ensure!(total_tokens > 0, "align_and_project_slice requires total_tokens > 0");
+        ensure!(slice_len > 0, "align_and_project_slice requires slice_len > 0");
+        ensure!(
+            slice_start
+                .checked_add(slice_len)
+                .is_some_and(|end| end <= total_tokens),
+            "slice {}..+{} exceeds total_tokens {total_tokens}",
+            slice_start,
+            slice_len
+        );
         ensure!(alpha.is_finite(), "alpha must be finite, got {alpha}");
         ensure!(
             frames.len() == n_frames.saturating_mul(self.in_dim),
@@ -153,7 +199,7 @@ impl<B: Backend> OrthoIsometry<B> {
             self.in_dim
         );
         if alpha == 0.0 || n_frames == 0 {
-            return Ok(Tensor::zeros([n_tokens, self.out_dim], &self.device));
+            return Ok(Tensor::zeros([slice_len, self.out_dim], &self.device));
         }
         ensure!(
             frames.iter().all(|v| v.is_finite()),
@@ -164,20 +210,21 @@ impl<B: Backend> OrthoIsometry<B> {
         // ||x Q||_2 = sqrt(in_dim), so RMS(x Q) = sqrt(in_dim / out_dim).
         // Multiply by target_rms * sqrt(out_dim / in_dim) to match target_rms exactly.
         let scale = alpha * self.target_rms * (self.out_dim as f32 / self.in_dim as f32).sqrt();
-        let mut aligned = vec![0.0f32; n_tokens * self.in_dim];
+        let mut aligned = vec![0.0f32; slice_len * self.in_dim];
 
-        for ti in 0..n_tokens {
-            let pos = if n_tokens == 1 || n_frames == 1 {
+        for local_i in 0..slice_len {
+            let ti = slice_start + local_i;
+            let pos = if total_tokens == 1 || n_frames == 1 {
                 0.0f32
             } else {
-                ti as f32 * (n_frames - 1) as f32 / (n_tokens - 1) as f32
+                ti as f32 * (n_frames - 1) as f32 / (total_tokens - 1) as f32
             };
             let lo = (pos.floor() as usize).min(n_frames - 1);
             let hi = (lo + 1).min(n_frames - 1);
             let w = pos - lo as f32;
             let a = &frames[lo * self.in_dim..(lo + 1) * self.in_dim];
             let b = &frames[hi * self.in_dim..(hi + 1) * self.in_dim];
-            let dst = &mut aligned[ti * self.in_dim..(ti + 1) * self.in_dim];
+            let dst = &mut aligned[local_i * self.in_dim..(local_i + 1) * self.in_dim];
             let mut sq = 0.0f64;
             for j in 0..self.in_dim {
                 let v = a[j] * (1.0 - w) + b[j] * w;
@@ -196,7 +243,7 @@ impl<B: Backend> OrthoIsometry<B> {
         }
 
         let x = Tensor::<B, 2>::from_data(
-            TensorData::new(aligned, [n_tokens, self.in_dim]),
+            TensorData::new(aligned, [slice_len, self.in_dim]),
             &self.device,
         );
         Ok(x.matmul(self.basis.clone()))
@@ -260,6 +307,56 @@ mod tests {
             .unwrap();
         let rms1 = (one.iter().map(|v| v * v).sum::<f32>() / 32.0).sqrt();
         assert!((rms1 - 0.375).abs() < 1e-4, "single rms={rms1}");
+    }
+
+    #[test]
+    fn ortho_isometry_slice_matches_full_projection_exactly() {
+        let dev = NdArrayDevice::Cpu;
+        let iso = OrthoIsometry::<Cpu>::new(16, 32, 0.9, 7, dev).unwrap();
+        let frames: Vec<f32> = (0..7 * 16).map(|i| ((i as f32) * 0.23).cos() + 0.05).collect();
+        let full: Vec<f32> = iso
+            .align_and_project(&frames, 7, 12, 0.5)
+            .unwrap()
+            .into_data()
+            .to_vec()
+            .unwrap();
+        let head: Vec<f32> = iso
+            .align_and_project_slice(&frames, 7, 12, 0, 5, 0.5)
+            .unwrap()
+            .into_data()
+            .to_vec()
+            .unwrap();
+        let tail: Vec<f32> = iso
+            .align_and_project_slice(&frames, 7, 12, 5, 7, 0.5)
+            .unwrap()
+            .into_data()
+            .to_vec()
+            .unwrap();
+        let mut combined = head;
+        combined.extend_from_slice(&tail);
+        assert_eq!(combined.len(), full.len());
+        let max_diff = combined
+            .iter()
+            .zip(&full)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-6, "slice vs full max_diff={max_diff}");
+        assert!(iso.align_and_project_slice(&frames, 7, 12, 8, 5, 0.5).is_err());
+        assert!(iso.align_and_project_slice(&frames, 7, 12, 0, 0, 0.5).is_err());
+    }
+
+    #[test]
+    fn parse_l32pre_f32_bytes_validates_geometry_and_finiteness() {
+        assert!(parse_l32pre_f32_bytes(&[]).is_err());
+        assert!(parse_l32pre_f32_bytes(&[0u8; 16]).is_err());
+        let mut good = vec![0u8; 2 * VOXTRAL_ENC_DIM * 4];
+        good[0..4].copy_from_slice(&1.25f32.to_le_bytes());
+        let (frames, n) = parse_l32pre_f32_bytes(&good).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(frames.len(), 2 * VOXTRAL_ENC_DIM);
+        assert_eq!(frames[0], 1.25);
+        good[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(parse_l32pre_f32_bytes(&good).is_err());
     }
 
     #[test]

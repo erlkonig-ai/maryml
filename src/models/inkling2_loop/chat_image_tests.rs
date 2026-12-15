@@ -239,7 +239,7 @@ fn images_of(history: &History) -> Vec<ImagePart> {
         })
         .filter_map(|part| match part {
             Part::Image(image) => Some(image),
-            Part::Text(_) => None,
+            Part::Text(_) | Part::SpokenText { .. } => None,
         })
         .collect()
 }
@@ -362,6 +362,40 @@ fn literal_image_markers_in_text_stay_text() {
     for marker in [Marker::ContentImage, Marker::ImagePlaceholder] {
         assert!(!rendered.token_ids.contains(&marker.id()), "{marker:?} from text");
     }
+}
+
+#[test]
+fn spoken_text_part_keeps_identical_ids_and_records_prosody_span() {
+    let codec = tiny_codec(Tools::default());
+    let origin = [0x42u8; 32];
+    let plain = History {
+        system: "sys".into(),
+        rendered_opening: None,
+        messages: vec![Message::ToolParts {
+            name: "hear".into(),
+            parts: vec![Part::Text("hi there".into())],
+        }],
+    };
+    let spoken = History {
+        system: "sys".into(),
+        rendered_opening: None,
+        messages: vec![Message::ToolParts {
+            name: "hear".into(),
+            parts: vec![Part::SpokenText { text: "hi there".into(), origin }],
+        }],
+    };
+    let r_plain = codec.render(&plain).unwrap();
+    let r_spoken = codec.render(&spoken).unwrap();
+    assert_eq!(r_plain.text, r_spoken.text);
+    assert_eq!(r_plain.token_ids, r_spoken.token_ids);
+    assert!(r_plain.prosody.is_empty());
+    assert_eq!(r_spoken.prosody.len(), 1);
+    let span = r_spoken.prosody[0];
+    assert_eq!(span.origin, origin);
+    assert_eq!(
+        &r_spoken.token_ids[span.start..span.start + span.len],
+        codec.encode_content("hi there").unwrap().as_slice()
+    );
 }
 
 #[test]
