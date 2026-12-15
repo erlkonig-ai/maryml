@@ -852,6 +852,11 @@ required-features = ["inkling2-session", "smolvla"]
 name = "attention_gaze_probe"
 required-features = ["inkling2-session", "yunet"]
 
+# Zero-shot Pass-0 & 2-stage foveal UI element grounding study on frozen Inkling 2 Mini (63ce11db).
+[[bin]]
+name = "ui_foveal_pointer_probe"
+required-features = ["inkling2-session", "yunet"]
+
 # Zero-oracle Calib-JP-IDK visual epistemic uncertainty (Unique vs Duplicate vs Absent + zero-shot unseen 4th color) on real Inkling 2 Mini taps.
 [[bin]]
 name = "mini_frankenmodel_idk"
