@@ -1227,52 +1227,73 @@ fn eval_real_desk_absent_calibration(
     w: usize,
     h: usize,
 ) -> Result<()> {
-    // Concrete everyday indoor objects guaranteed absent from the 10 historical desk photos.
+    use mary::models::inkling2_loop::attention_pointer::{
+        AttentionPointerConfig, centroid_3x3_local, neutral_subtract_map, readout_pass0_visits,
+    };
+
     let absent_cues = [
         "red fire extinguisher",
         "yellow banana",
         "bicycle helmet",
         "green watering can",
     ];
-    let mut pos_mass = Vec::new();
-    let mut neg_mass = Vec::new();
-    let mut pos_max = Vec::new();
-    let mut neg_max = Vec::new();
-    let mut pos_conc = Vec::new();
-    let mut neg_conc = Vec::new();
-    let mut pos_l17_mass = Vec::new();
-    let mut neg_l17_mass = Vec::new();
-    let mut pos_l17_max = Vec::new();
-    let mut neg_l17_max = Vec::new();
+    let tile_px = geom.tile();
+    let cfg = AttentionPointerConfig::gaze_default();
 
-    let mut argmax_lr = 0usize;
-    let mut cent_lr = 0usize;
-    let mut argmax_degs = Vec::new();
-    let mut cent_degs = Vec::new();
-    let mut gh_out = 0usize;
-    let mut gw_out = 0usize;
-
-    let metrics_of = |visits: &[AttnVisitMass]| -> (f32, f32, f32, f32, f32, Vec<f32>) {
-        let n = visits[0].mean_head_mass.len();
-        let mut avg = vec![0.0f32; n];
+    let extract_l5_11_17 = |visits: &[AttnVisitMass]| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let mut l5 = None;
+        let mut l11 = None;
+        let mut l17 = None;
         for v in visits {
-            for (d, &s) in avg.iter_mut().zip(&v.mean_head_mass) {
-                *d += s;
+            match v.layer {
+                5 => l5 = Some(v.mean_head_mass.clone()),
+                11 => l11 = Some(v.mean_head_mass.clone()),
+                17 => l17 = Some(v.mean_head_mass.clone()),
+                _ => {}
             }
         }
-        let inv = 1.0 / visits.len() as f32;
-        for x in &mut avg {
-            *x *= inv;
-        }
-        let mass: f32 = avg.iter().sum();
-        let max_p: f32 = avg.iter().cloned().fold(0.0f32, f32::max);
-        let mean_p = (mass / n as f32).max(1e-9);
-        let conc = max_p / mean_p;
-        let l17 = &visits.last().unwrap().mean_head_mass;
-        let l17_mass: f32 = l17.iter().sum();
-        let l17_max: f32 = l17.iter().cloned().fold(0.0f32, f32::max);
-        (mass, max_p, conc, l17_mass, l17_max, avg)
+        (l5.unwrap(), l11.unwrap(), l17.unwrap())
     };
+    let mean3 = |a: &[f32], b: &[f32], c: &[f32]| -> Vec<f32> {
+        a.iter().zip(b).zip(c).map(|((&x, &y), &z)| (x + y + z) / 3.0).collect()
+    };
+
+    // Localization arms:
+    // 0: Unaligned_Raw_P0 (frankenmodel_reflex current baseline)
+    // 1: CausalAlign_Raw_P0 (landed attention_pointer, neutral=None)
+    // 2: Unaligned_NSub_P0 (neutral="Describe this room.", unaligned)
+    // 3: CausalAlign_NSub_P0 (landed attention_pointer, neutral="Describe this room.")
+    // 4: Raw_L5, 5: Raw_L11, 6: Raw_L17 (diagnostic signed du bias!)
+    let arm_names = [
+        "Unaligned_Raw_P0",
+        "CausalAlign_Raw_P0",
+        "Unaligned_NSub_P0",
+        "CausalAlign_NSub_P0",
+        "Diag_Raw_L5",
+        "Diag_Raw_L11",
+        "Diag_Raw_L17",
+    ];
+    let mut lr_ok = vec![0usize; arm_names.len()];
+    let mut degs: Vec<Vec<f32>> = vec![Vec::new(); arm_names.len()];
+    let mut du_pxs: Vec<Vec<f32>> = vec![Vec::new(); arm_names.len()];
+    let mut dv_pxs: Vec<Vec<f32>> = vec![Vec::new(); arm_names.len()];
+
+    // Absent-object hold signals (pos vs neg):
+    let sig_names = [
+        "Raw_Pass0_max",
+        "Raw_CausalP0_max",
+        "Raw_L5_max",
+        "Raw_L17_max",
+        "NSub_Pass0_max",
+        "NSub_CausalP0_max",
+        "NSub_L5_max",
+        "NSub_L17_max",
+    ];
+    let mut sig_pos: Vec<Vec<f32>> = vec![Vec::new(); sig_names.len()];
+    let mut sig_neg: Vec<Vec<f32>> = vec![Vec::new(); sig_names.len()];
+
+    let mut gh_out = 0usize;
+    let mut gw_out = 0usize;
 
     for rp in real_photos {
         let rgb_orig = resize_rgb(&rp.rgb_full, rp.w, rp.h, w, h);
@@ -1282,6 +1303,25 @@ fn eval_real_desk_absent_calibration(
             gh_out = f.gh;
             gw_out = f.gw;
             let n_tok = f.gh * f.gw;
+            let grid = (f.gh, f.gw);
+            let img_sz = Some((w, h, tile_px));
+
+            // Neutral room baseline ("Describe this room.")
+            let (vn_base, _) = run_attn_probe(
+                model,
+                sys_prefix,
+                &f.feats,
+                n_tok,
+                "",
+                "Describe this room.",
+                "",
+                false,
+                true,
+            )?;
+            let (nb5, nb11, nb17) = extract_l5_11_17(&vn_base);
+            let nbp0 = mean3(&nb5, &nb11, &nb17);
+
+            // Present cue (exact NounOnly prompt matching frankenmodel_reflex)
             let (vp, _) = run_attn_probe(
                 model,
                 sys_prefix,
@@ -1293,24 +1333,61 @@ fn eval_real_desk_absent_calibration(
                 true,
                 true,
             )?;
-            let (m, mx, cc, lm, lmx, avg) = metrics_of(&vp);
-            pos_mass.push(m);
-            pos_max.push(mx);
-            pos_conc.push(cc);
-            pos_l17_mass.push(lm);
-            pos_l17_max.push(lmx);
+            let (c5, c11, c17) = extract_l5_11_17(&vp);
+            let cp0 = mean3(&c5, &c11, &c17);
+            let d_p0 = neutral_subtract_map(&cp0, &nbp0)?;
+
+            let pt_raw_causal = readout_pass0_visits(&c5, &c11, &c17, None, grid, img_sz, cfg)?;
+            let pt_nsub_causal = readout_pass0_visits(
+                &c5,
+                &c11,
+                &c17,
+                Some((&nb5, &nb11, &nb17)),
+                grid,
+                img_sz,
+                cfg,
+            )?;
+            let (u_ru, v_ru, raw_p0_max, _) =
+                centroid_3x3_local(&cp0, grid, img_sz, cfg.centroid_rel_threshold)?;
+            let (u_nu, v_nu, nsub_p0_max, _) =
+                centroid_3x3_local(&d_p0, grid, img_sz, cfg.centroid_rel_threshold)?;
+            let (u_l5, v_l5, _, _) = centroid_3x3_local(&c5, grid, img_sz, cfg.centroid_rel_threshold)?;
+            let (u_l11, v_l11, _, _) = centroid_3x3_local(&c11, grid, img_sz, cfg.centroid_rel_threshold)?;
+            let (u_l17, v_l17, _, _) = centroid_3x3_local(&c17, grid, img_sz, cfg.centroid_rel_threshold)?;
 
             let true_u = if is_flip { 1.0 - rp.u_norm } else { rp.u_norm };
-            let pa = Readout::Argmax.predict_uv(&avg, f.gh, f.gw);
-            let pc = pass0_centroid3x3_uv(&avg, f.gh, f.gw);
-            if (pa.0 < 0.5) == (true_u < 0.5) {
-                argmax_lr += 1;
+            let true_v = rp.v_norm;
+            let preds = [
+                (u_ru, v_ru),
+                (pt_raw_causal.u, pt_raw_causal.v),
+                (u_nu, v_nu),
+                (pt_nsub_causal.u, pt_nsub_causal.v),
+                (u_l5, v_l5),
+                (u_l11, v_l11),
+                (u_l17, v_l17),
+            ];
+            for (ai, &(pu, pv)) in preds.iter().enumerate() {
+                if (pu < 0.5) == (true_u < 0.5) {
+                    lr_ok[ai] += 1;
+                }
+                degs[ai].push(deg_err(pu, pv, true_u, true_v));
+                du_pxs[ai].push((pu - true_u) * w as f32);
+                dv_pxs[ai].push((pv - true_v) * h as f32);
             }
-            if (pc.0 < 0.5) == (true_u < 0.5) {
-                cent_lr += 1;
+
+            let psigs = [
+                raw_p0_max,
+                pt_raw_causal.peak_p0_mass,
+                pt_raw_causal.peak_l5_mass,
+                pt_raw_causal.peak_l17_mass,
+                nsub_p0_max,
+                pt_nsub_causal.peak_p0_mass,
+                pt_nsub_causal.peak_l5_mass,
+                pt_nsub_causal.peak_l17_mass,
+            ];
+            for (si, &val) in psigs.iter().enumerate() {
+                sig_pos[si].push(val);
             }
-            argmax_degs.push(deg_err(pa.0, pa.1, true_u, rp.v_norm));
-            cent_degs.push(deg_err(pc.0, pc.1, true_u, rp.v_norm));
 
             for &ac in &absent_cues {
                 let (vn, _) = run_attn_probe(
@@ -1324,57 +1401,81 @@ fn eval_real_desk_absent_calibration(
                     true,
                     true,
                 )?;
-                let (m, mx, cc, lm, lmx, _) = metrics_of(&vn);
-                neg_mass.push(m);
-                neg_max.push(mx);
-                neg_conc.push(cc);
-                neg_l17_mass.push(lm);
-                neg_l17_max.push(lmx);
+                let (a5, a11, a17) = extract_l5_11_17(&vn);
+                let ap0 = mean3(&a5, &a11, &a17);
+                let d_ap0 = neutral_subtract_map(&ap0, &nbp0)?;
+                let n_raw_c = readout_pass0_visits(&a5, &a11, &a17, None, grid, img_sz, cfg)?;
+                let n_nsub_c = readout_pass0_visits(
+                    &a5,
+                    &a11,
+                    &a17,
+                    Some((&nb5, &nb11, &nb17)),
+                    grid,
+                    img_sz,
+                    cfg,
+                )?;
+                let nsigs = [
+                    ap0.iter().copied().fold(0.0f32, f32::max),
+                    n_raw_c.peak_p0_mass,
+                    n_raw_c.peak_l5_mass,
+                    n_raw_c.peak_l17_mass,
+                    d_ap0.iter().copied().fold(0.0f32, f32::max),
+                    n_nsub_c.peak_p0_mass,
+                    n_nsub_c.peak_l5_mass,
+                    n_nsub_c.peak_l17_mass,
+                ];
+                for (si, &val) in nsigs.iter().enumerate() {
+                    sig_neg[si].push(val);
+                }
             }
         }
     }
 
     let n2 = (real_photos.len() * 2) as f64;
     println!(
-        "\n=== SUITE 2B: REAL-ROOM PRESENT vs ABSENT CALIBRATION + 3x3 CENTROID ({w}x{h} -> {gh_out}x{gw_out} = {} tok, pos={}, neg={}) ===",
+        "\n=== SUITE 2B CAUSAL-ALIGN CHECK: REAL-ROOM REACHY GAZE ({w}x{h} -> {gh_out}x{gw_out} = {} tok, pos={}, neg={}) ===",
         gh_out * gw_out,
-        pos_mass.len(),
-        neg_mass.len()
+        sig_pos[0].len(),
+        sig_neg[0].len()
     );
     println!(
-        "  Localization (Pass0 NounOnly): Argmax LR={:.1}% DegMn={:.1}° DegMd={:.1}° | Centroid3x3 LR={:.1}% DegMn={:.1}° DegMd={:.1}°",
-        100.0 * argmax_lr as f64 / n2,
-        argmax_degs.iter().map(|&x| x as f64).sum::<f64>() / n2,
-        median_f32(&argmax_degs),
-        100.0 * cent_lr as f64 / n2,
-        cent_degs.iter().map(|&x| x as f64).sum::<f64>() / n2,
-        median_f32(&cent_degs),
+        "  {:<22} | {:>6} | {:>7} | {:>7} | {:>15}",
+        "Localization Arm", "LR%", "DegMn", "DegMd", "Med(du,dv) px"
     );
+    println!("  {}", "-".repeat(68));
+    for (ai, &name) in arm_names.iter().enumerate() {
+        let dmn = degs[ai].iter().map(|&x| x as f64).sum::<f64>() / n2;
+        let dmd = median_f32(&degs[ai]);
+        let mdu = median_f32(&du_pxs[ai]);
+        let mdv = median_f32(&dv_pxs[ai]);
+        println!(
+            "  {:<22} | {:5.1}% | {:6.2}° | {:6.2}° | ({:+5.1}, {:+5.1})",
+            name,
+            100.0 * lr_ok[ai] as f64 / n2,
+            dmn,
+            dmd,
+            mdu,
+            mdv
+        );
+    }
+
     println!(
-        "  {:<18} | {:>7} | {:>8} | {:>19} | {:>19} | {:>8}",
-        "Signal", "AUROC", "R@5%FA", "Present min/med/max", "Absent min/med/max", "Thr@5%FA"
+        "\n  {:<18} | {:>7} | {:>8} | {:>19} | {:>19} | {:>8}",
+        "Absent Hold Signal", "AUROC", "R@5%FA", "Present min/med/max", "Absent min/med/max", "Thr@5%FA"
     );
     println!("  {}", "-".repeat(94));
-    for (name, pos, neg) in [
-        ("Pass0_mass_sum", &pos_mass, &neg_mass),
-        ("Pass0_max_patch", &pos_max, &neg_max),
-        ("Pass0_peak/mean", &pos_conc, &neg_conc),
-        ("L17_mass_sum", &pos_l17_mass, &neg_l17_mass),
-        ("L17_max_patch", &pos_l17_max, &neg_l17_max),
-    ] {
-        // Higher signal = present, so absent is neg (score = -signal for hold, or AUROC(pos, neg))
+    for (si, &name) in sig_names.iter().enumerate() {
+        let pos = &sig_pos[si];
+        let neg = &sig_neg[si];
         let auc = auroc(pos, neg);
-        let r5 = recall_at_5pct_fa(neg, pos); // recall of ABSENT at <=5% false hold on PRESENT? Wait: compute cleanly below
         let mut s_pos = pos.clone();
         s_pos.sort_by(|a, b| a.total_cmp(b));
         let mut s_neg = neg.clone();
         s_neg.sort_by(|a, b| a.total_cmp(b));
-        // Hold when score < thr: FA on present = fraction of pos < thr <= 5%
         let fa_idx = (s_pos.len() as f64 * 0.05).floor() as usize;
         let thr_5fa = s_pos[fa_idx.min(s_pos.len() - 1)];
         let absent_hold_at_5fa =
             s_neg.iter().filter(|&&x| x < thr_5fa).count() as f64 / s_neg.len() as f64;
-        let _ = r5;
         println!(
             "  {:<18} | {:>7.4} | {:>7.1}% | {:>5.3}/{:>5.3}/{:>5.3} | {:>5.3}/{:>5.3}/{:>5.3} | {:>8.4}",
             name,
