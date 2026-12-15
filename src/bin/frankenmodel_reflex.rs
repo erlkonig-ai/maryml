@@ -84,8 +84,8 @@ struct Args {
     /// Below this threshold, enters zero-motion `HOLD_ATTN` and sends zero gotos.
     #[arg(long)]
     attn_min_mass: Option<f32>,
-    /// Optional minimum Pass-0 peak patch attention mass (`Pass0_max_patch`) for real-room
-    /// absent-target hold (sharpest cluttered-room signal: ~0.055 at 400x240, ~0.037 at 640x360).
+    /// Optional minimum causal-aligned Pass-0 peak patch attention mass (`peak_p0_mass`) for
+    /// real-room absent-target hold (calibrate per resolution and room before arming).
     /// Below this threshold, enters zero-motion `HOLD_ATTN` and sends zero gotos.
     #[arg(long)]
     attn_min_peak: Option<f32>,
