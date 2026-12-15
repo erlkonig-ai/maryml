@@ -50,7 +50,7 @@ use mary::{
         inkling2_loop::session::{MiniModel, MiniSession, Rows},
         smolvla::graft::persist_bf16_tensors_to_pile,
         voxtral::{
-            config::{DOWNSAMPLE, ENC_HIDDEN, EOS, MEL_PER_TOK, N_LEFT_PAD_TOKENS, SAMPLES_PER_TOK, delay_tokens},
+            config::{BOS, DOWNSAMPLE, ENC_HIDDEN, EOS, MEL_PER_TOK, N_LEFT_PAD_TOKENS, SAMPLES_PER_TOK, STREAMING_PAD, delay_tokens},
             pipeline::{SttPipeline, pad_audio, prompt_ids},
         },
     },
@@ -125,6 +125,15 @@ struct Args {
     /// Discord voice channel snowflake passed at runtime for `--stage4-human` (never hardcoded).
     #[arg(long)]
     discord_channel_id: Option<String>,
+    /// Run Stage 5: (5A) Zero-training Token-Aligned Additive Prosody (`E_mini(tok) + alpha * Q_iso`)
+    /// and (5B) Decoder-Free FastDecoder-Aligned `SoftVocab` onto Mini's frozen embedding manifold.
+    #[arg(long)]
+    stage5_tokadd: bool,
+    /// Run fast Stage 5B control: (1) Human Mismatched-Audio control for `TokAdd_Unif(a=0.5..1.0)`
+    /// to separate real prosody from noise regularization, and (2) Zero-training 2-Token `[Body, Tail]`
+    /// prosody suffix (`[Text] + [Body_Qiso, Tail_Qiso]`) on Breeze 0st/-5st and real human speech.
+    #[arg(long)]
+    stage5b_ctrl: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -458,6 +467,137 @@ fn extract_voxtral_l32_only(ears: &Ears, samples: &[f32]) -> (Vec<f32>, usize, f
     let h32_all: Vec<f32> = h_l32.into_data().convert::<f32>().to_vec().unwrap();
     let l32_mean = pool4_slice(&h32_all, N_LEFT_PAD_TOKENS, speech_toks, ENC_HIDDEN);
     (l32_mean, speech_toks, enc_ms)
+}
+
+/// Single-pass `FastEncoder` + `FastDecoder` returning `(l32_mean, speech_toks, transcript_raw, char_frame_spans)`
+/// where each `(byte_start, byte_end, frame_idx)` records the exact 80 ms speech frame where
+/// Voxtral's streaming decoder emitted that piece.
+fn extract_voxtral_timed(ears: &Ears, samples: &[f32]) -> (Vec<f32>, usize, String, Vec<(usize, usize, usize)>) {
+    let stt = ears.transcriber();
+    let n_delay = delay_tokens(480);
+    let padded = pad_audio(samples, n_delay);
+    let prompt = prompt_ids(n_delay);
+
+    let mel = stt.mel(&padded, true);
+    let n_tokens = mel.dims()[2] / MEL_PER_TOK;
+    let stem = stt.stem(mel);
+    let mut enc_caches = stt.new_enc_caches();
+    let (h_l32, _) = stt.encoder.forward_tapped(stem, &mut enc_caches, &[]);
+    let audio_embeds = stt.encoder.project(h_l32.clone());
+
+    let speech_toks = ((samples.len() + SAMPLES_PER_TOK - 1) / SAMPLES_PER_TOK)
+        .max(2)
+        .min(n_tokens.saturating_sub(N_LEFT_PAD_TOKENS));
+
+    let ada = stt.ada_scales(n_delay);
+    let mut dec_caches = stt.new_dec_caches();
+    let l = prompt.len();
+    let tok = stt.embed(&prompt);
+    let embeds = tok + audio_embeds.clone().narrow(1, 0, l);
+    let hidden = stt.decode_step(embeds, &ada, &mut dec_caches);
+    let mut next = stt
+        .logits_last(hidden)
+        .argmax(0)
+        .into_data()
+        .iter::<i64>()
+        .next()
+        .unwrap() as u32;
+
+    let mut emitted: Vec<(u32, usize)> = Vec::new();
+    let pos_to_frame = |pos: usize| -> usize {
+        pos.saturating_sub(1 + N_LEFT_PAD_TOKENS + n_delay)
+            .min(speech_toks.saturating_sub(1))
+    };
+    if next != STREAMING_PAD && next != EOS && next != BOS {
+        emitted.push((next, pos_to_frame(l)));
+    }
+    for pos in l + 1..n_tokens {
+        if next == EOS {
+            break;
+        }
+        let tok = stt.embed(&[next]);
+        let embeds = tok + audio_embeds.clone().narrow(1, pos - 1, 1);
+        let hidden = stt.decode_step(embeds, &ada, &mut dec_caches);
+        next = stt
+            .logits_last(hidden)
+            .argmax(0)
+            .into_data()
+            .iter::<i64>()
+            .next()
+            .unwrap() as u32;
+        if next != STREAMING_PAD && next != EOS && next != BOS {
+            emitted.push((next, pos_to_frame(pos)));
+        }
+    }
+
+    let mut raw_text = String::new();
+    let mut spans = Vec::new();
+    for (tid, fr) in emitted {
+        let piece = stt.tekken.decode(&[tid]);
+        if piece.is_empty() {
+            continue;
+        }
+        let start = raw_text.len();
+        raw_text.push_str(&piece);
+        let end = raw_text.len();
+        spans.push((start, end, fr));
+    }
+    let h32_all: Vec<f32> = h_l32.into_data().convert::<f32>().to_vec().unwrap();
+    let l32_mean = pool4_slice(&h32_all, N_LEFT_PAD_TOKENS, speech_toks, ENC_HIDDEN);
+    (l32_mean, speech_toks, raw_text.trim().to_owned(), spans)
+}
+
+/// Map `n_tok` audio frames onto `l_txt` Mini text tokens using either exact
+/// `FastDecoder` byte-to-frame spans (`Some`) or uniform interpolation (`None`).
+fn align_l32_to_tokens(
+    l32_mean: &[f32],
+    n_tok: usize,
+    l_txt: usize,
+    spans_opt: Option<&[(usize, usize, usize)]>,
+) -> Vec<f32> {
+    let d = ENC_HIDDEN;
+    if l_txt == 0 || n_tok == 0 {
+        return Vec::new();
+    }
+    let Some(spans) = spans_opt else {
+        return resample_seq(l32_mean, n_tok, l_txt, d);
+    };
+    if spans.is_empty() {
+        return resample_seq(l32_mean, n_tok, l_txt, d);
+    }
+    let total_bytes = spans.last().map(|s| s.1).unwrap_or(1).max(1);
+    let mut out = vec![0.0f32; l_txt * d];
+    for t in 0..l_txt {
+        let b_lo = (t * total_bytes) / l_txt;
+        let b_hi = (((t + 1) * total_bytes) / l_txt).max(b_lo + 1);
+        let mut count = 0usize;
+        let dst = &mut out[t * d..(t + 1) * d];
+        for &(s0, s1, fr) in spans {
+            if s1 > b_lo && s0 < b_hi {
+                let f = fr.min(n_tok - 1);
+                let src = &l32_mean[f * d..(f + 1) * d];
+                for j in 0..d {
+                    dst[j] += src[j];
+                }
+                count += 1;
+            }
+        }
+        if count > 0 {
+            let inv = 1.0 / (count as f32);
+            for j in 0..d {
+                dst[j] *= inv;
+            }
+        } else {
+            let mid = (b_lo + b_hi) / 2;
+            let best_fr = spans
+                .iter()
+                .min_by_key(|&&(s0, s1, _)| ((s0 + s1) / 2).abs_diff(mid))
+                .map(|s| s.2.min(n_tok - 1))
+                .unwrap_or(0);
+            dst.copy_from_slice(&l32_mean[best_fr * d..(best_fr + 1) * d]);
+        }
+    }
+    out
 }
 
 /// Parse a 16 kHz mono PCM16 WAV strictly in memory (zero files written to disk).
@@ -2293,6 +2433,1058 @@ fn main() -> Result<()> {
         }
 
         println!("\n=== STAGE4_HUMAN_DONE ===");
+        return Ok(());
+    }
+
+    if args.stage5_tokadd {
+        let user_id = args.discord_user_id.as_deref().context("--discord-user-id required for --stage5-tokadd")?;
+        let chan_id = args.discord_channel_id.as_deref().context("--discord-channel-id required for --stage5-tokadd")?;
+        println!("\n==================== STAGE 5: TOKEN-ALIGNED ADDITIVE PROSODY (5A) & DECODER-FREE SOFTVOCAB (5B) ====================");
+
+        // 1. Breeze clips with BOTH FastEncoder L32Pre AND exact FastDecoder 80 ms timestamps (0st + -5st OOD).
+        struct TimedBreeze {
+            meta: ClipMeta,
+            l32_mean: Vec<f32>,
+            n_tok: usize,
+            spans: Vec<(usize, usize, usize)>,
+        }
+        let mut breeze = Vec::with_capacity(metas.len());
+        let mut breeze_m5 = Vec::new();
+        for m in metas {
+            let (samples, sr) = read_pcm16_mono(&m.wav_path);
+            ensure!(sr == 16_000, "expected 16 kHz wav, got {sr}");
+            let (l32_mean, n_tok, _raw, spans) = extract_voxtral_timed(&ears, &samples);
+            if m.split == "test" {
+                let pcm_m5 = shift_pitch_wsola_16k(&samples, -5.0);
+                let (l32_m5, n_m5, _r5, sp5) = extract_voxtral_timed(&ears, &pcm_m5);
+                breeze_m5.push(TimedBreeze { meta: m.clone(), l32_mean: l32_m5, n_tok: n_m5, spans: sp5 });
+            }
+            breeze.push(TimedBreeze { meta: m, l32_mean, n_tok, spans });
+        }
+        println!("[STAGE 5] Extracted timed Breeze corpus: {} orig + {} -5st OOD test", breeze.len(), breeze_m5.len());
+
+        // 2. Read private human Discord voice clips strictly read-only in memory (zero WAVs on disk!).
+        // Keep raw PCM in RAM temporarily only for the timed subset needed by Part 5B, then drop immediately.
+        let cols = mary::model_collection::collections_named_in(&store, "discord")?;
+        ensure!(cols.len() == 1, "expected 1 'discord' collection, found {}", cols.len());
+        let d_snap = snapshot_model_collection_for(&store, cols[0])?;
+        let (d_facts, _d_sup, d_store) = d_snap.into_parts();
+
+        let mut matching_channels = HashSet::<Id>::new();
+        for (chan, cid_h) in find!(
+            (chan: Id, cid_h: Inline<Handle<UTF8String>>),
+            pattern!(&d_facts, [{ ?chan @ discord_ro::channel_id: ?cid_h }])
+        ) {
+            if let Ok(cid) = d_store.get::<anybytes::View<str>, _>(cid_h) {
+                if &*cid == chan_id { matching_channels.insert(chan); }
+            }
+        }
+        let mut matching_users = HashSet::<Id>::new();
+        for (usr, uid_h) in find!(
+            (usr: Id, uid_h: Inline<Handle<UTF8String>>),
+            pattern!(&d_facts, [{ ?usr @ discord_ro::user_id: ?uid_h }])
+        ) {
+            if let Ok(uid) = d_store.get::<anybytes::View<str>, _>(uid_h) {
+                if &*uid == user_id { matching_users.insert(usr); }
+            }
+        }
+        let mut by_utt: HashMap<Id, (i128, String, Inline<Handle<RawBytes>>)> = HashMap::new();
+        for (utt, chan, author, content_h, created_at, audio_h) in find!(
+            (
+                utt: Id, chan: Id, author: Id,
+                content_h: Inline<Handle<UTF8String>>,
+                created_at: Inline<NsTAIInterval>,
+                audio_h: Inline<Handle<RawBytes>>
+            ),
+            pattern!(&d_facts, [{
+                _?obs @
+                metadata::tag: discord_ro::KIND_MESSAGE,
+                discord_ro::message: ?utt,
+                discord_ro::channel: ?chan,
+                discord_ro::author: ?author,
+                discord_ro::content: ?content_h,
+                metadata::created_at: ?created_at,
+                discord_ro::utterance_audio: ?audio_h,
+            }])
+        ) {
+            if !matching_channels.contains(&chan) || !matching_users.contains(&author) { continue; }
+            let Ok((lower_ns, _)): Result<(i128, i128), _> = created_at.try_from_inline() else { continue; };
+            let Ok(text) = d_store.get::<anybytes::View<str>, _>(content_h) else { continue; };
+            by_utt
+                .entry(utt)
+                .and_modify(|cur| { if lower_ns < cur.0 { *cur = (lower_ns, text.trim().to_owned(), audio_h); } })
+                .or_insert_with(|| (lower_ns, text.trim().to_owned(), audio_h));
+        }
+        let mut raw_rows: Vec<(Id, i128, String, Inline<Handle<RawBytes>>)> =
+            by_utt.into_iter().map(|(id, (ns, txt, ah))| (id, ns, txt, ah)).collect();
+        raw_rows.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        struct HumanClip5 {
+            utc_day: i64,
+            transcript_nopunct: String,
+            qs_label: Option<usize>,
+            is_non_wh: bool,
+            l32_mean: Vec<f32>,
+            n_tok: usize,
+            timed_spans: Option<Vec<(usize, usize, usize)>>,
+            timed_text: Option<String>,
+        }
+        let mut human_pcm: Vec<(i64, String, Option<usize>, bool, Vec<f32>)> = Vec::new();
+        for (_utt, created_ns, raw_txt, audio_h) in raw_rows {
+            let nopunct = strip_punct(&raw_txt);
+            if nopunct.split_whitespace().count() < 3 { continue; }
+            let Ok(bytes) = d_store.get::<anybytes::Bytes, RawBytes>(audio_h) else { continue; };
+            let Ok((samples, sr)) = parse_pcm16_mono_bytes(&bytes) else { continue; };
+            if sr != 16_000 { continue; }
+            let dur_s = samples.len() as f32 / 16_000.0;
+            if !(0.5..=20.0).contains(&dur_s) { continue; }
+            let qs_label = if raw_txt.ends_with('?') { Some(1) } else if raw_txt.ends_with('.') { Some(0) } else { None };
+            let utc_day = ((created_ns - 37_000_000_000i128).div_euclid(86_400_000_000_000i128)) as i64;
+            let is_non_wh = is_non_wh_utterance(&nopunct);
+            human_pcm.push((utc_day, nopunct, qs_label, is_non_wh, samples));
+        }
+        drop(d_store);
+        drop(models);
+        drop(store);
+
+        let mut distinct_days: Vec<i64> = human_pcm.iter().map(|r| r.0).collect();
+        distinct_days.sort_unstable();
+        distinct_days.dedup();
+        let target_tr = (human_pcm.len() * 3) / 4;
+        let mut split_day = distinct_days[distinct_days.len() / 2];
+        let mut best_diff = usize::MAX;
+        for &d in &distinct_days[..distinct_days.len().saturating_sub(1)] {
+            let n_tr = human_pcm.iter().filter(|r| r.0 <= d).count();
+            let diff = n_tr.abs_diff(target_tr);
+            if diff < best_diff && n_tr > 0 && n_tr < human_pcm.len() {
+                best_diff = diff;
+                split_day = d;
+            }
+        }
+        // Choose 180 strided Train clips + first 60 unique Future-Test clips for exact FastDecoder timestamps!
+        let tr_indices: Vec<usize> = human_pcm.iter().enumerate().filter(|(_, r)| r.0 <= split_day).map(|(i, _)| i).collect();
+        let tr_texts_set: HashSet<String> = tr_indices.iter().map(|&i| human_pcm[i].1.clone()).collect();
+        let mut timed_set = HashSet::<usize>::new();
+        let n_timed_tr = 180usize.min(tr_indices.len());
+        for k in 0..n_timed_tr {
+            let idx = tr_indices[(k * tr_indices.len()) / n_timed_tr];
+            timed_set.insert(idx);
+        }
+        let mut seen_te_u = HashSet::<String>::new();
+        let mut te_nll_indices = Vec::new();
+        for (i, r) in human_pcm.iter().enumerate() {
+            if r.0 > split_day && !tr_texts_set.contains(&r.1) && seen_te_u.insert(r.1.clone()) {
+                if te_nll_indices.len() < 60 {
+                    te_nll_indices.push(i);
+                    timed_set.insert(i);
+                }
+            }
+        }
+
+        let mut human = Vec::with_capacity(human_pcm.len());
+        for (i, (utc_day, nopunct, qs_label, is_non_wh, samples)) in human_pcm.into_iter().enumerate() {
+            if timed_set.contains(&i) {
+                let (l32_mean, n_tok, raw_dec, spans) = extract_voxtral_timed(&ears, &samples);
+                human.push(HumanClip5 {
+                    utc_day, transcript_nopunct: nopunct, qs_label, is_non_wh,
+                    l32_mean, n_tok, timed_spans: Some(spans), timed_text: Some(strip_punct(&raw_dec)),
+                });
+            } else {
+                let (l32_mean, n_tok, _) = extract_voxtral_l32_only(&ears, &samples);
+                human.push(HumanClip5 {
+                    utc_day, transcript_nopunct: nopunct, qs_label, is_non_wh,
+                    l32_mean, n_tok, timed_spans: None, timed_text: None,
+                });
+            }
+        }
+        println!(
+            "[STAGE 5 HUMAN] total={} | timed_subset={} (tr={}, te={}) | split_day={}",
+            human.len(), timed_set.len(), n_timed_tr, te_nll_indices.len(), split_day
+        );
+
+        // 3. Load Co-Resident Inkling 2 Mini.
+        let mini_root = Id::from_hex(&args.mini_root).context("parse mini_root hex")?;
+        let mini = Arc::new(MiniModel::open(&args.pile, col_handle, mini_root)?);
+        let d_in = ENC_HIDDEN;
+        let image_id = mini.image_token_id();
+        let enc_str = |s: &str| -> Result<Vec<u32>> {
+            Ok(mini.content_tokenizer().encode(s, false).map_err(|e| anyhow::anyhow!("tok: {e}"))?.get_ids().to_vec())
+        };
+        let prompt_tail_ids = enc_str("\nListen carefully to what was said and how it was spoken.")?;
+        let nll_prompt_ids = enc_str("\nRepeat the spoken sentence verbatim: ")?;
+
+        // Compute Train-only mean/std of Vox_L32Pre for Breeze and Human separately (zero test leakage).
+        let compute_frame_stats = |seqs: &[(&[f32], usize)]| -> (Vec<f32>, Vec<f32>) {
+            let mut mean = vec![0.0f64; d_in];
+            let mut total = 0usize;
+            for &(seq, nt) in seqs {
+                for t in 0..nt {
+                    let row = &seq[t * d_in..(t + 1) * d_in];
+                    for j in 0..d_in { mean[j] += row[j] as f64; }
+                }
+                total += nt;
+            }
+            let inv = 1.0 / (total.max(1) as f64);
+            let mean_f: Vec<f32> = mean.iter().map(|&v| (v * inv) as f32).collect();
+            let mut var = vec![0.0f64; d_in];
+            for &(seq, nt) in seqs {
+                for t in 0..nt {
+                    let row = &seq[t * d_in..(t + 1) * d_in];
+                    for j in 0..d_in {
+                        let df = (row[j] - mean_f[j]) as f64;
+                        var[j] += df * df;
+                    }
+                }
+            }
+            let std_f: Vec<f32> = var.iter().map(|&v| ((v * inv).sqrt() as f32).max(1e-5)).collect();
+            (mean_f, std_f)
+        };
+        let b_tr_seqs: Vec<(&[f32], usize)> = breeze.iter().filter(|b| b.meta.split == "train").map(|b| (b.l32_mean.as_slice(), b.n_tok)).collect();
+        let h_tr_seqs: Vec<(&[f32], usize)> = human.iter().filter(|u| u.utc_day <= split_day).map(|u| (u.l32_mean.as_slice(), u.n_tok)).collect();
+        let (b_mean, b_std) = compute_frame_stats(&b_tr_seqs);
+        let (h_mean, h_std) = compute_frame_stats(&h_tr_seqs);
+
+        // Native Mini Layer-0 RMS norm (from Train tokens).
+        let mut rms_acc = 0.0f64;
+        let mut rms_n = 0usize;
+        for b in breeze.iter().filter(|b| b.meta.split == "train") {
+            let ids = enc_str(&b.meta.base_text)?;
+            let emb = mini.decoder_inputs(&ids, &[])?;
+            for row in emb.chunks_exact(MINI_HIDDEN) {
+                rms_acc += (row.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (MINI_HIDDEN as f64)).sqrt();
+                rms_n += 1;
+            }
+        }
+        let target_rms = (rms_acc / rms_n.max(1) as f64) as f32;
+
+        let q_vec = build_semi_ortho_1280_to_2304(20261214);
+        let q_t = Tensor::<Inner, 2>::from_data(TensorData::new(q_vec, [d_in, MINI_HIDDEN]), &dev);
+        let norm_rms = |t: Tensor<Inner, 2>| -> Tensor<Inner, 2> {
+            let r = (t.clone() * t.clone()).mean_dim(1).sqrt().clamp_min(1e-6);
+            (t / r).mul_scalar(target_rms)
+        };
+
+        // Helper: build `E_mini(tok_i) + alpha * NormMatch(Q_iso(z_audio_i))` on device!
+        let build_tokadd_rows = |tok_ids: &[u32], l32: &[f32], n_tok: usize, spans_opt: Option<&[(usize, usize, usize)]>, mn: &[f32], st: &[f32], alpha: f32| -> Result<Tensor<Inner, 2>> {
+            let l_txt = tok_ids.len();
+            let emb = mini.decoder_inputs(tok_ids, &[])?;
+            let e_t = Tensor::<Inner, 2>::from_data(TensorData::new(emb, [l_txt, MINI_HIDDEN]), &dev);
+            if alpha == 0.0 {
+                return Ok(e_t);
+            }
+            let aligned = align_l32_to_tokens(l32, n_tok, l_txt, spans_opt);
+            let mut x_std = Vec::with_capacity(l_txt * d_in);
+            for i in 0..l_txt {
+                let row = &aligned[i * d_in..(i + 1) * d_in];
+                for j in 0..d_in {
+                    x_std.push((row[j] - mn[j]) / st[j]);
+                }
+            }
+            let x_t = Tensor::<Inner, 2>::from_data(TensorData::new(x_std, [l_txt, d_in]), &dev);
+            let delta = norm_rms(x_t.matmul(q_t.clone()));
+            Ok(e_t + delta.mul_scalar(alpha))
+        };
+
+        let mut session = MiniSession::new(Arc::clone(&mini));
+        let score_nll = |sess: &mut MiniSession, prefix_ids: &[u32], rows_opt: Option<&[f32]>, target_ids: &[u32]| -> Result<f32> {
+            sess.reset();
+            let mut full_ids = prefix_ids.to_vec();
+            full_ids.extend_from_slice(target_ids);
+            let want = Rows::Tail(target_ids.len() + 1);
+            let logits = match rows_opt {
+                Some(r) => sess.append_with_image_rows(&full_ids, r, want)?,
+                None => sess.append(&full_ids, want)?,
+            };
+            let mut nll = 0.0f32;
+            for k in 0..target_ids.len() {
+                let row = logits.row(k);
+                let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let lse = max_v + row.iter().map(|&v| (v - max_v).exp()).sum::<f32>().ln();
+                nll += lse - row[target_ids[k] as usize];
+            }
+            Ok(nll / target_ids.len().max(1) as f32)
+        };
+
+        // =====================================================================
+        // PART 5A: ZERO-TRAINING TOKEN-ALIGNED ADDITIVE PROSODY (`TokAdd_Ortho`)
+        // =====================================================================
+        println!("\n--- PART 5A-1: BREEZE MINIMAL PAIRS (0st + -5st OOD) — ZERO EXTRA TOKENS, ZERO TRAINING ---");
+        let b_tr_all: Vec<&TimedBreeze> = breeze.iter().filter(|b| b.meta.split == "train").collect();
+        let b_te_all: Vec<&TimedBreeze> = breeze.iter().filter(|b| b.meta.split == "test").collect();
+        let b_m5_all: Vec<&TimedBreeze> = breeze_m5.iter().collect();
+
+        // Built-in parity check at alpha = 0.0: raw token IDs vs image_id substitution with E_mini!
+        let mut raw_brz_nll = 0.0f32;
+        for b in &b_te_all {
+            let tgt = enc_str(&b.meta.base_text)?;
+            let mut pref = tgt.clone();
+            pref.extend_from_slice(&nll_prompt_ids);
+            raw_brz_nll += score_nll(&mut session, &pref, None, &tgt)?;
+        }
+        raw_brz_nll /= b_te_all.len() as f32;
+        println!("[PARITY ANCHOR] Raw Breeze Oracle_Text 48-visit NLL (rows=None) = {:.4} nats/tok", raw_brz_nll);
+
+        let mut eval_breeze_tokadd = |label: &str, alpha: f32, use_timed: bool, mismatch_prosody: bool| -> Result<()> {
+            let extract_set = |sess: &mut MiniSession, list: &[&TimedBreeze]| -> Result<Vec<Vec<f32>>> {
+                let mut out = Vec::with_capacity(list.len());
+                for (i, b) in list.iter().enumerate() {
+                    let tids = enc_str(&b.meta.base_text)?;
+                    let src = if mismatch_prosody { list[(i + list.len() / 2) % list.len()] } else { *b };
+                    let sp = if use_timed { Some(src.spans.as_slice()) } else { None };
+                    let rows = build_tokadd_rows(&tids, &src.l32_mean, src.n_tok, sp, &b_mean, &b_std, alpha)?;
+                    let mut ids = vec![image_id; tids.len()];
+                    ids.extend_from_slice(&prompt_tail_ids);
+                    let h = sess.pass0_tap_rows(&ids, Some(rows))?;
+                    let hv: Vec<f32> = h.into_data().convert::<f32>().to_vec().unwrap();
+                    out.push(body_tail_pool(&hv, tids.len(), MINI_HIDDEN));
+                }
+                Ok(out)
+            };
+            let f_tr = extract_set(&mut session, &b_tr_all)?;
+            let f_te = extract_set(&mut session, &b_te_all)?;
+            let f_m5 = extract_set(&mut session, &b_m5_all)?;
+
+            // 48-visit Verbatim Repeat NLL on Breeze Test!
+            let mut nll = 0.0f32;
+            for (i, b) in b_te_all.iter().enumerate() {
+                let tgt = enc_str(&b.meta.base_text)?;
+                let src = if mismatch_prosody { b_te_all[(i + b_te_all.len() / 2) % b_te_all.len()] } else { *b };
+                let sp = if use_timed { Some(src.spans.as_slice()) } else { None };
+                let rows = build_tokadd_rows(&tgt, &src.l32_mean, src.n_tok, sp, &b_mean, &b_std, alpha)?;
+                let rh: Vec<f32> = rows.into_data().convert::<f32>().to_vec().unwrap();
+                let mut pref = vec![image_id; tgt.len()];
+                pref.extend_from_slice(&nll_prompt_ids);
+                nll += score_nll(&mut session, &pref, Some(&rh), &tgt)?;
+            }
+            nll /= b_te_all.len() as f32;
+
+            let slice_t = |list: &[&TimedBreeze], feats: &[Vec<f32>], task: &str| {
+                let (mut xs, mut ys, mut sids) = (Vec::new(), Vec::new(), Vec::new());
+                for (i, b) in list.iter().enumerate() {
+                    if b.meta.task == task {
+                        xs.push(feats[i].clone());
+                        ys.push(b.meta.label);
+                        sids.push(b.meta.sentence_id.clone());
+                    }
+                }
+                (xs, ys, sids)
+            };
+            let (qtr, qy_tr, _) = slice_t(&b_tr_all, &f_tr, "qs");
+            let (qte, qy_te, qs_te) = slice_t(&b_te_all, &f_te, "qs");
+            let (qm5, qy_m5, qs_m5) = slice_t(&b_m5_all, &f_m5, "qs");
+            let (ctr, cy_tr, _) = slice_t(&b_tr_all, &f_tr, "cu");
+            let (cte, cy_te, cs_te) = slice_t(&b_te_all, &f_te, "cu");
+            let (cm5, cy_m5, cs_m5) = slice_t(&b_m5_all, &f_m5, "cu");
+
+            let (mut qo, mut qoa, mut qm, mut qma, mut co, mut coa, mut cm, mut cma) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for &sd in &seeds {
+                let (mq, _, w, b, mn, st) = train_binary_probe_gpu(&qtr, &qy_tr, &qte, &qy_te, &qs_te, sd, 200, 3e-3, 5e-2, &dev);
+                let mqm = eval_binary_probe_host(&qm5, &qy_m5, &qs_m5, &w, b, &mn, &st);
+                qo.push(mq.acc); qoa.push(mq.auroc); qm.push(mqm.acc); qma.push(mqm.auroc);
+
+                let (mc, _, w, b, mn, st) = train_binary_probe_gpu(&ctr, &cy_tr, &cte, &cy_te, &cs_te, sd, 200, 3e-3, 5e-2, &dev);
+                let mcm = eval_binary_probe_host(&cm5, &cy_m5, &cs_m5, &w, b, &mn, &st);
+                co.push(mc.acc); coa.push(mc.auroc); cm.push(mcm.acc); cma.push(mcm.auroc);
+            }
+            println!(
+                "{:<28} | NLL={:.4} | QS 0st={:5.1}%({:.3}) -5st={:5.1}%({:.3}) | CU 0st={:5.1}%({:.3}) -5st={:5.1}%({:.3})",
+                label, nll,
+                100.0 * mean_std(&qo).0, mean_std(&qoa).0,
+                100.0 * mean_std(&qm).0, mean_std(&qma).0,
+                100.0 * mean_std(&co).0, mean_std(&coa).0,
+                100.0 * mean_std(&cm).0, mean_std(&cma).0,
+            );
+            Ok(())
+        };
+
+        for &a in &[0.0f32, 0.05, 0.10, 0.20, 0.35, 0.50, 0.75, 1.00] {
+            eval_breeze_tokadd(&format!("TokAdd_Unif  (a={a:.2})"), a, false, false)?;
+        }
+        for &a in &[0.20f32, 0.35, 0.50] {
+            eval_breeze_tokadd(&format!("TokAdd_Timed (a={a:.2})"), a, true, false)?;
+        }
+        eval_breeze_tokadd("CTRL_Mismatch(a=0.35)", 0.35, false, true)?;
+
+        // Part 5A-2: Real Human Chronological Test on TokAdd_Ortho!
+        println!("\n--- PART 5A-2: REAL HUMAN CHRONOLOGICAL TEST ON TokAdd_Ortho (0 EXTRA TOKENS) ---");
+        let h_qs_tr: Vec<&HumanClip5> = human.iter().filter(|u| u.utc_day <= split_day && u.qs_label.is_some()).collect();
+        let h_qs_te: Vec<&HumanClip5> = human.iter().filter(|u| u.utc_day > split_day && u.qs_label.is_some()).collect();
+        let h_qs_tr_y: Vec<usize> = h_qs_tr.iter().map(|u| u.qs_label.unwrap()).collect();
+        let h_qs_te_y: Vec<usize> = h_qs_te.iter().map(|u| u.qs_label.unwrap()).collect();
+        let nwh_te_mask: Vec<bool> = h_qs_te.iter().map(|u| u.is_non_wh).collect();
+        let h_qs_nwh_te_y: Vec<usize> = h_qs_te.iter().filter(|u| u.is_non_wh).map(|u| u.qs_label.unwrap()).collect();
+        let h_nll_list: Vec<&HumanClip5> = te_nll_indices.iter().map(|&i| &human[i]).collect();
+
+        let mut raw_hum_nll = 0.0f32;
+        for u in &h_nll_list {
+            let mut tgt = enc_str(&u.transcript_nopunct)?;
+            if tgt.len() > 48 { tgt.truncate(48); }
+            let mut pref = tgt.clone();
+            pref.extend_from_slice(&nll_prompt_ids);
+            raw_hum_nll += score_nll(&mut session, &pref, None, &tgt)?;
+        }
+        raw_hum_nll /= h_nll_list.len().max(1) as f32;
+        println!("[PARITY ANCHOR] Raw Human Oracle_Text 48-visit NLL (rows=None, n={}) = {:.4} nats/tok", h_nll_list.len(), raw_hum_nll);
+
+        for &a in &[0.0f32, 0.10, 0.20, 0.35, 0.50, 0.75, 1.00] {
+            let mut h_nll = 0.0f32;
+            for u in &h_nll_list {
+                let mut tgt = enc_str(&u.transcript_nopunct)?;
+                if tgt.len() > 48 { tgt.truncate(48); }
+                let rows = build_tokadd_rows(&tgt, &u.l32_mean, u.n_tok, None, &h_mean, &h_std, a)?;
+                let rh: Vec<f32> = rows.into_data().convert::<f32>().to_vec().unwrap();
+                let mut pref = vec![image_id; tgt.len()];
+                pref.extend_from_slice(&nll_prompt_ids);
+                h_nll += score_nll(&mut session, &pref, Some(&rh), &tgt)?;
+            }
+            h_nll /= h_nll_list.len().max(1) as f32;
+
+            let mut xtr = Vec::with_capacity(h_qs_tr.len());
+            for u in &h_qs_tr {
+                let mut tids = enc_str(&u.transcript_nopunct)?;
+                if tids.len() > 64 { tids.truncate(64); }
+                let rows = build_tokadd_rows(&tids, &u.l32_mean, u.n_tok, None, &h_mean, &h_std, a)?;
+                let mut ids = vec![image_id; tids.len()];
+                ids.extend_from_slice(&prompt_tail_ids);
+                let h = session.pass0_tap_rows(&ids, Some(rows))?;
+                let hv: Vec<f32> = h.into_data().convert::<f32>().to_vec().unwrap();
+                xtr.push(body_tail_pool(&hv, tids.len(), MINI_HIDDEN));
+            }
+            let mut xte = Vec::with_capacity(h_qs_te.len());
+            for u in &h_qs_te {
+                let mut tids = enc_str(&u.transcript_nopunct)?;
+                if tids.len() > 64 { tids.truncate(64); }
+                let rows = build_tokadd_rows(&tids, &u.l32_mean, u.n_tok, None, &h_mean, &h_std, a)?;
+                let mut ids = vec![image_id; tids.len()];
+                ids.extend_from_slice(&prompt_tail_ids);
+                let h = session.pass0_tap_rows(&ids, Some(rows))?;
+                let hv: Vec<f32> = h.into_data().convert::<f32>().to_vec().unwrap();
+                xte.push(body_tail_pool(&hv, tids.len(), MINI_HIDDEN));
+            }
+            let (mut aucs, mut bals, mut naucs, mut nbals) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for &sd in &seeds {
+                let (auc, bal, logits, _, _, _, _) = train_binary_probe_balanced_gpu(&xtr, &h_qs_tr_y, &xte, &h_qs_te_y, sd, 200, 3e-3, 5e-2, &dev);
+                aucs.push(auc); bals.push(bal);
+                let nz: Vec<f32> = logits.iter().zip(&nwh_te_mask).filter(|&(_, &m)| m).map(|(&z, _)| z).collect();
+                naucs.push(compute_auroc(&h_qs_nwh_te_y, &nz));
+                nbals.push(compute_balanced_acc(&h_qs_nwh_te_y, &nz, 0.0));
+            }
+            println!(
+                "Human TokAdd_Unif(a={a:.2})  | NLL={:.4} | FutureAll AUC={:.3} Bal={:5.1}% | NonWH AUC={:.3} Bal={:5.1}%",
+                h_nll, mean_std(&aucs).0, 100.0 * mean_std(&bals).0, mean_std(&naucs).0, 100.0 * mean_std(&nbals).0
+            );
+        }
+
+        // =====================================================================
+        // PART 5B: DECODER-FREE FASTDECODER-ALIGNED `SoftVocab` ON MINI'S EMBEDDING MANIFOLD
+        // =====================================================================
+        println!("\n--- PART 5B: DECODER-FREE FASTDECODER-ALIGNED SoftVocab -> FROZEN MINI MANIFOLD ---");
+        // Build per-80ms-frame `(window[-1,0,+1] 3840-dim, mini_token_id_or_blank)` pairs from timed Train clips!
+        let frame_window = |l32: &[f32], n_tok: usize, f: usize| -> Vec<f32> {
+            let mut out = Vec::with_capacity(3 * d_in);
+            for off in [-1isize, 0, 1] {
+                let idx = (f as isize + off).clamp(0, (n_tok - 1) as isize) as usize;
+                let row = &l32[idx * d_in..(idx + 1) * d_in];
+                for j in 0..d_in {
+                    out.push((row[j] - h_mean[j]) / h_std[j]);
+                }
+            }
+            out
+        };
+        let clip_frame_labels = |u: &HumanClip5| -> Result<Vec<(usize, Option<u32>)>> {
+            let Some(spans) = u.timed_spans.as_deref() else { return Ok(Vec::new()); };
+            let txt = u.timed_text.as_deref().unwrap_or(&u.transcript_nopunct);
+            let tids = enc_str(txt)?;
+            if tids.is_empty() || spans.is_empty() { return Ok(Vec::new()); }
+            let total_bytes = spans.last().map(|s| s.1).unwrap_or(1).max(1);
+            let mut frame_tok: Vec<Option<u32>> = vec![None; u.n_tok];
+            for (t, &tid) in tids.iter().enumerate() {
+                let mid = ((2 * t + 1) * total_bytes) / (2 * tids.len());
+                if let Some(best) = spans.iter().min_by_key(|&&(s0, s1, _)| ((s0 + s1) / 2).abs_diff(mid)) {
+                    let f = best.2.min(u.n_tok - 1);
+                    if frame_tok[f].is_none() {
+                        frame_tok[f] = Some(tid);
+                    }
+                }
+            }
+            Ok(frame_tok.into_iter().enumerate().collect())
+        };
+
+        let timed_tr_clips: Vec<&HumanClip5> = human.iter().filter(|u| u.utc_day <= split_day && u.timed_spans.is_some()).collect();
+        let mut tok_counts: HashMap<u32, usize> = HashMap::new();
+        let mut tr_frame_raw: Vec<(Vec<f32>, Option<u32>)> = Vec::new();
+        for u in &timed_tr_clips {
+            for (f, tok_opt) in clip_frame_labels(u)? {
+                if let Some(tid) = tok_opt {
+                    *tok_counts.entry(tid).or_insert(0) += 1;
+                }
+                tr_frame_raw.push((frame_window(&u.l32_mean, u.n_tok, f), tok_opt));
+            }
+        }
+        // Active vocabulary: tokens occurring >= 2 times in Train (class 0 = BLANK, classes 1..=V = active Mini IDs).
+        let mut active_vocab: Vec<u32> = tok_counts.iter().filter(|&(_, &c)| c >= 2).map(|(&tid, _)| tid).collect();
+        active_vocab.sort_unstable();
+        let tok_to_cls: HashMap<u32, usize> = active_vocab.iter().enumerate().map(|(i, &tid)| (tid, i + 1)).collect();
+        let n_cls = active_vocab.len() + 1;
+
+        // Subsample BLANK frames to <= 1x non-blank count so training is fast & balanced.
+        let mut sv_x = Vec::new();
+        let mut sv_y = Vec::new();
+        let mut n_speech_tr = 0usize;
+        for (feat, tok_opt) in &tr_frame_raw {
+            if let Some(tid) = tok_opt {
+                if let Some(&cls) = tok_to_cls.get(tid) {
+                    sv_x.push(feat.clone());
+                    sv_y.push(cls);
+                    n_speech_tr += 1;
+                }
+            }
+        }
+        let mut blank_added = 0usize;
+        let blank_stride = (tr_frame_raw.len().saturating_sub(n_speech_tr) / n_speech_tr.max(1)).max(1);
+        for (idx, (feat, tok_opt)) in tr_frame_raw.iter().enumerate() {
+            if tok_opt.is_none() && idx % blank_stride == 0 && blank_added < n_speech_tr {
+                sv_x.push(feat.clone());
+                sv_y.push(0usize);
+                blank_added += 1;
+            }
+        }
+        println!(
+            "[SoftVocab DATA] timed_tr_clips={} | active_vocab={} (>=2 occ, +BLANK={}) | train_frames={} (speech={}, blank={})",
+            timed_tr_clips.len(), active_vocab.len(), n_cls, sv_x.len(), n_speech_tr, blank_added
+        );
+
+        // Train 2-layer SoftVocab head `[3840 -> 512 -> n_cls]` with mini-batch AdamW on GPU.
+        let sv_in = 3 * d_in;
+        let sv_mid = 512usize;
+        let mut st = 42u64.wrapping_mul(6364136223846793005).wrapping_add(12345);
+        let mut init_m = |r: usize, c: usize| -> Vec<f32> {
+            let sc = (2.0 / (r as f32)).sqrt() * 0.5;
+            (0..r * c).map(|_| {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (((st >> 33) as f32) / (u32::MAX as f32) - 0.5) * 2.0 * sc
+            }).collect()
+        };
+        let mut w1 = Tensor::<AD, 2>::from_data(TensorData::new(init_m(sv_in, sv_mid), [sv_in, sv_mid]), &dev).require_grad();
+        let mut b1 = Tensor::<AD, 2>::zeros([1, sv_mid], &dev).require_grad();
+        let mut w2 = Tensor::<AD, 2>::from_data(TensorData::new(init_m(sv_mid, n_cls), [sv_mid, n_cls]), &dev).require_grad();
+        let mut b2 = Tensor::<AD, 2>::zeros([1, n_cls], &dev).require_grad();
+        let mut mw1 = Tensor::<Inner, 2>::zeros([sv_in, sv_mid], &dev);
+        let mut vw1 = Tensor::<Inner, 2>::zeros([sv_in, sv_mid], &dev);
+        let mut mb1 = Tensor::<Inner, 2>::zeros([1, sv_mid], &dev);
+        let mut vb1 = Tensor::<Inner, 2>::zeros([1, sv_mid], &dev);
+        let mut mw2 = Tensor::<Inner, 2>::zeros([sv_mid, n_cls], &dev);
+        let mut vw2 = Tensor::<Inner, 2>::zeros([sv_mid, n_cls], &dev);
+        let mut mb2 = Tensor::<Inner, 2>::zeros([1, n_cls], &dev);
+        let mut vb2 = Tensor::<Inner, 2>::zeros([1, n_cls], &dev);
+
+        let batch_sz = 256usize.min(sv_x.len());
+        let steps = 320usize;
+        let lr = 2e-3f32;
+        let wd = 1e-2f32;
+        for step in 1..=steps {
+            let mut bx = Vec::with_capacity(batch_sz * sv_in);
+            let mut by = vec![0.0f32; batch_sz * n_cls];
+            for k in 0..batch_sz {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let idx = ((st >> 33) as usize) % sv_x.len();
+                bx.extend_from_slice(&sv_x[idx]);
+                by[k * n_cls + sv_y[idx]] = 1.0;
+            }
+            let xt = Tensor::<AD, 2>::from_data(TensorData::new(bx, [batch_sz, sv_in]), &dev);
+            let yt = Tensor::<AD, 2>::from_data(TensorData::new(by, [batch_sz, n_cls]), &dev);
+            let h = gelu(xt.matmul(w1.clone()) + b1.clone());
+            let logits = h.matmul(w2.clone()) + b2.clone();
+            let loss = (log_softmax(logits, 1) * yt).sum_dim(1).neg().mean();
+            let grads = loss.backward();
+
+            let lr_t = lr * 0.5 * (1.0 + (std::f32::consts::PI * (step as f32) / (steps as f32)).cos());
+            let bc1 = 1.0 - 0.9f32.powi(step as i32);
+            let bc2 = 1.0 - 0.999f32.powi(step as i32);
+            let adam2 = |p: Tensor<AD, 2>, m: &mut Tensor<Inner, 2>, v: &mut Tensor<Inner, 2>, decay: f32| -> Tensor<AD, 2> {
+                let g = p.grad(&grads).unwrap();
+                *m = m.clone().mul_scalar(0.9) + g.clone().mul_scalar(0.1);
+                *v = v.clone().mul_scalar(0.999) + (g.clone() * g).mul_scalar(0.001);
+                let upd = m.clone().div_scalar(bc1) / (v.clone().div_scalar(bc2).sqrt().add_scalar(1e-8));
+                Tensor::<AD, 2>::from_inner(p.inner().mul_scalar(1.0 - lr_t * decay) - upd.mul_scalar(lr_t)).require_grad()
+            };
+            w1 = adam2(w1, &mut mw1, &mut vw1, wd);
+            b1 = adam2(b1, &mut mb1, &mut vb1, 0.0);
+            w2 = adam2(w2, &mut mw2, &mut vw2, wd);
+            b2 = adam2(b2, &mut mb2, &mut vb2, 0.0);
+        }
+        let w1_f = w1.inner();
+        let b1_f = b1.inner();
+        let w2_f = w2.inner();
+        let b2_f = b2.inner();
+
+        // Precompute Mini's own frozen Layer-0 embedding matrix for `active_vocab` (`[V, 2304]`).
+        let e_vocab_flat = mini.decoder_inputs(&active_vocab, &[])?;
+        let e_vocab_t = Tensor::<Inner, 2>::from_data(TensorData::new(e_vocab_flat, [active_vocab.len(), MINI_HIDDEN]), &dev);
+
+        // Evaluate frame-level accuracy + OOV rate on the 60 unseen Future-Day Human Test clips!
+        let (mut te_speech_all, mut te_speech_inv, mut te_top1_inv, mut te_top5_inv) = (0usize, 0usize, 0usize, 0usize);
+        let project_softvocab = |u: &HumanClip5, tau: f32, add_ortho: f32| -> (Vec<f32>, usize) {
+            let n_f = u.n_tok.min(256);
+            let mut x_flat = Vec::with_capacity(n_f * sv_in);
+            for f in 0..n_f { x_flat.extend_from_slice(&frame_window(&u.l32_mean, u.n_tok, f)); }
+            let xt = Tensor::<Inner, 2>::from_data(TensorData::new(x_flat, [n_f, sv_in]), &dev);
+            let logits = gelu(xt.matmul(w1_f.clone()) + b1_f.clone()).matmul(w2_f.clone()) + b2_f.clone();
+            let lv: Vec<f32> = logits.into_data().convert::<f32>().to_vec().unwrap();
+            // Select frames predicted as non-blank (p_blank < 0.5; fallback to stride-2 if none).
+            let mut kept_frames = Vec::new();
+            let mut kept_vlogits = Vec::new();
+            for f in 0..n_f {
+                let row = &lv[f * n_cls..(f + 1) * n_cls];
+                let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exp_sum: f32 = row.iter().map(|&v| (v - max_v).exp()).sum();
+                let p_blank = (row[0] - max_v).exp() / exp_sum;
+                if p_blank < 0.65 && kept_frames.len() < 96 {
+                    kept_frames.push(f);
+                    kept_vlogits.extend_from_slice(&row[1..]);
+                }
+            }
+            if kept_frames.is_empty() {
+                for f in (0..n_f).step_by(2).take(64) {
+                    kept_frames.push(f);
+                    kept_vlogits.extend_from_slice(&lv[f * n_cls + 1..(f + 1) * n_cls]);
+                }
+            }
+            let k = kept_frames.len();
+            let vl_t = Tensor::<Inner, 2>::from_data(TensorData::new(kept_vlogits, [k, active_vocab.len()]), &dev);
+            let probs = burn::tensor::activation::softmax(vl_t.div_scalar(tau), 1);
+            let mut rows = probs.matmul(e_vocab_t.clone());
+            if add_ortho > 0.0 {
+                let mut x_std = Vec::with_capacity(k * d_in);
+                for &f in &kept_frames {
+                    let row = &u.l32_mean[f * d_in..(f + 1) * d_in];
+                    for j in 0..d_in { x_std.push((row[j] - h_mean[j]) / h_std[j]); }
+                }
+                let x0 = Tensor::<Inner, 2>::from_data(TensorData::new(x_std, [k, d_in]), &dev);
+                rows = rows + norm_rms(x0.matmul(q_t.clone())).mul_scalar(add_ortho);
+            }
+            (rows.into_data().convert::<f32>().to_vec().unwrap(), k)
+        };
+
+        for u in &h_nll_list {
+            let n_f = u.n_tok.min(256);
+            let mut x_flat = Vec::with_capacity(n_f * sv_in);
+            for f in 0..n_f { x_flat.extend_from_slice(&frame_window(&u.l32_mean, u.n_tok, f)); }
+            let xt = Tensor::<Inner, 2>::from_data(TensorData::new(x_flat, [n_f, sv_in]), &dev);
+            let logits = gelu(xt.matmul(w1_f.clone()) + b1_f.clone()).matmul(w2_f.clone()) + b2_f.clone();
+            let lv: Vec<f32> = logits.into_data().convert::<f32>().to_vec().unwrap();
+            for (f, tok_opt) in clip_frame_labels(u)? {
+                if f >= n_f { continue; }
+                if let Some(tid) = tok_opt {
+                    te_speech_all += 1;
+                    if let Some(&cls) = tok_to_cls.get(&tid) {
+                        te_speech_inv += 1;
+                        let row = &lv[f * n_cls + 1..(f + 1) * n_cls]; // over active vocab
+                        let mut ord: Vec<usize> = (0..active_vocab.len()).collect();
+                        ord.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
+                        let target_v = cls - 1;
+                        if ord[0] == target_v { te_top1_inv += 1; }
+                        if ord.iter().take(5).any(|&idx| idx == target_v) { te_top5_inv += 1; }
+                    }
+                }
+            }
+        }
+        println!(
+            "[SoftVocab FRAME EVAL on {} Future Human clips] speech_frames={} | in_vocab={} ({:.1}%, OOV={:.1}%) | InVocab Top1={:.1}% Top5={:.1}% | Overall Top1={:.1}%",
+            h_nll_list.len(), te_speech_all, te_speech_inv,
+            100.0 * te_speech_inv as f32 / te_speech_all.max(1) as f32,
+            100.0 * (te_speech_all - te_speech_inv) as f32 / te_speech_all.max(1) as f32,
+            100.0 * te_top1_inv as f32 / te_speech_inv.max(1) as f32,
+            100.0 * te_top5_inv as f32 / te_speech_inv.max(1) as f32,
+            100.0 * te_top1_inv as f32 / te_speech_all.max(1) as f32,
+        );
+
+        for &(label, tau, add_o) in &[
+            ("SoftVocab(tau=1.0)", 1.0f32, 0.0f32),
+            ("SoftVocab_Sharp(tau=0.2)", 0.2f32, 0.0f32),
+            ("SoftVocab(0.2)+0.35*Qiso", 0.2f32, 0.35f32),
+        ] {
+            let (mut nll_ok, mut nll_mis, mut k_sum) = (0.0f32, 0.0f32, 0usize);
+            for (idx, u) in h_nll_list.iter().enumerate() {
+                let mut tgt = enc_str(&u.transcript_nopunct)?;
+                if tgt.len() > 48 { tgt.truncate(48); }
+                let (rh, k) = project_softvocab(u, tau, add_o);
+                k_sum += k;
+                let mut pref = vec![image_id; k]; pref.extend_from_slice(&nll_prompt_ids);
+                nll_ok += score_nll(&mut session, &pref, Some(&rh), &tgt)?;
+
+                let u_mis = h_nll_list[(idx + h_nll_list.len() / 2) % h_nll_list.len()];
+                let (rm, km) = project_softvocab(u_mis, tau, add_o);
+                let mut pm = vec![image_id; km]; pm.extend_from_slice(&nll_prompt_ids);
+                nll_mis += score_nll(&mut session, &pm, Some(&rm), &tgt)?;
+            }
+            println!(
+                "{:<28} | mean_k={:4.1} | HumanNLL={:.3} (Mismatch={:.3}, delta={:+.3}) [Stage4 WordMSE=5.272/5.334, Zero=5.655, Oracle={:.3}]",
+                label, k_sum as f32 / h_nll_list.len().max(1) as f32,
+                nll_ok / h_nll_list.len().max(1) as f32,
+                nll_mis / h_nll_list.len().max(1) as f32,
+                (nll_ok - nll_mis) / h_nll_list.len().max(1) as f32,
+                raw_hum_nll,
+            );
+        }
+
+        println!("\n=== STAGE5_TOKADD_DONE ===");
+        return Ok(());
+    }
+
+    if args.stage5b_ctrl {
+        let user_id = args.discord_user_id.as_deref().context("--discord-user-id required for --stage5b-ctrl")?;
+        let chan_id = args.discord_channel_id.as_deref().context("--discord-channel-id required for --stage5b-ctrl")?;
+        println!("\n==================== STAGE 5B: HUMAN MISMATCH CONTROL & 2-TOKEN PROSODY SUFFIX ====================");
+
+        struct FastBrz5b {
+            meta: ClipMeta,
+            l32_mean: Vec<f32>,
+            n_tok: usize,
+        }
+        let mut breeze = Vec::with_capacity(metas.len());
+        let mut breeze_m5 = Vec::new();
+        for m in metas {
+            let (samples, sr) = read_pcm16_mono(&m.wav_path);
+            ensure!(sr == 16_000, "16k wav");
+            let (l32_mean, n_tok, _) = extract_voxtral_l32_only(&ears, &samples);
+            if m.split == "test" {
+                let pcm_m5 = shift_pitch_wsola_16k(&samples, -5.0);
+                let (l32_m5, n_m5, _) = extract_voxtral_l32_only(&ears, &pcm_m5);
+                breeze_m5.push(FastBrz5b { meta: m.clone(), l32_mean: l32_m5, n_tok: n_m5 });
+            }
+            breeze.push(FastBrz5b { meta: m, l32_mean, n_tok });
+        }
+        let human = load_discord_voice_clips_from_store(&store, &ears, user_id, chan_id)?;
+        drop(models);
+        drop(store);
+
+        let mut distinct_days: Vec<i64> = human.iter().map(|u| u.utc_day).collect();
+        distinct_days.sort_unstable();
+        distinct_days.dedup();
+        let target_tr = (human.len() * 3) / 4;
+        let mut split_day = distinct_days[distinct_days.len() / 2];
+        let mut best_diff = usize::MAX;
+        for &d in &distinct_days[..distinct_days.len().saturating_sub(1)] {
+            let n_tr = human.iter().filter(|u| u.utc_day <= d).count();
+            let diff = n_tr.abs_diff(target_tr);
+            if diff < best_diff && n_tr > 0 && n_tr < human.len() {
+                best_diff = diff;
+                split_day = d;
+            }
+        }
+
+        let mini_root = Id::from_hex(&args.mini_root).context("parse mini_root hex")?;
+        let mini = Arc::new(MiniModel::open(&args.pile, col_handle, mini_root)?);
+        let d_in = ENC_HIDDEN;
+        let image_id = mini.image_token_id();
+        let enc_str = |s: &str| -> Result<Vec<u32>> {
+            Ok(mini.content_tokenizer().encode(s, false).map_err(|e| anyhow::anyhow!("tok: {e}"))?.get_ids().to_vec())
+        };
+        let prompt_tail_ids = enc_str("\nListen carefully to what was said and how it was spoken.")?;
+        let nll_prompt_ids = enc_str("\nRepeat the spoken sentence verbatim: ")?;
+
+        let compute_frame_stats = |seqs: &[(&[f32], usize)]| -> (Vec<f32>, Vec<f32>) {
+            let mut mean = vec![0.0f64; d_in];
+            let mut total = 0usize;
+            for &(seq, nt) in seqs {
+                for t in 0..nt {
+                    let row = &seq[t * d_in..(t + 1) * d_in];
+                    for j in 0..d_in { mean[j] += row[j] as f64; }
+                }
+                total += nt;
+            }
+            let inv = 1.0 / (total.max(1) as f64);
+            let mean_f: Vec<f32> = mean.iter().map(|&v| (v * inv) as f32).collect();
+            let mut var = vec![0.0f64; d_in];
+            for &(seq, nt) in seqs {
+                for t in 0..nt {
+                    let row = &seq[t * d_in..(t + 1) * d_in];
+                    for j in 0..d_in {
+                        let df = (row[j] - mean_f[j]) as f64;
+                        var[j] += df * df;
+                    }
+                }
+            }
+            let std_f: Vec<f32> = var.iter().map(|&v| ((v * inv).sqrt() as f32).max(1e-5)).collect();
+            (mean_f, std_f)
+        };
+        let b_tr_seqs: Vec<(&[f32], usize)> = breeze.iter().filter(|b| b.meta.split == "train").map(|b| (b.l32_mean.as_slice(), b.n_tok)).collect();
+        let h_tr_seqs: Vec<(&[f32], usize)> = human.iter().filter(|u| u.utc_day <= split_day).map(|u| (u.l32_mean.as_slice(), u.n_tok)).collect();
+        let (b_mean, b_std) = compute_frame_stats(&b_tr_seqs);
+        let (h_mean, h_std) = compute_frame_stats(&h_tr_seqs);
+
+        let mut rms_acc = 0.0f64;
+        let mut rms_n = 0usize;
+        for b in breeze.iter().filter(|b| b.meta.split == "train") {
+            let ids = enc_str(&b.meta.base_text)?;
+            let emb = mini.decoder_inputs(&ids, &[])?;
+            for row in emb.chunks_exact(MINI_HIDDEN) {
+                rms_acc += (row.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (MINI_HIDDEN as f64)).sqrt();
+                rms_n += 1;
+            }
+        }
+        let target_rms = (rms_acc / rms_n.max(1) as f64) as f32;
+
+        let q_vec = build_semi_ortho_1280_to_2304(20261214);
+        let q_t = Tensor::<Inner, 2>::from_data(TensorData::new(q_vec, [d_in, MINI_HIDDEN]), &dev);
+        let norm_rms = |t: Tensor<Inner, 2>| -> Tensor<Inner, 2> {
+            let r = (t.clone() * t.clone()).mean_dim(1).sqrt().clamp_min(1e-6);
+            (t / r).mul_scalar(target_rms)
+        };
+
+        let mut session = MiniSession::new(Arc::clone(&mini));
+        let score_nll = |sess: &mut MiniSession, prefix_ids: &[u32], rows_opt: Option<&[f32]>, target_ids: &[u32]| -> Result<f32> {
+            sess.reset();
+            let mut full_ids = prefix_ids.to_vec();
+            full_ids.extend_from_slice(target_ids);
+            let want = Rows::Tail(target_ids.len() + 1);
+            let logits = match rows_opt {
+                Some(r) => sess.append_with_image_rows(&full_ids, r, want)?,
+                None => sess.append(&full_ids, want)?,
+            };
+            let mut nll = 0.0f32;
+            for k in 0..target_ids.len() {
+                let row = logits.row(k);
+                let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let lse = max_v + row.iter().map(|&v| (v - max_v).exp()).sum::<f32>().ln();
+                nll += lse - row[target_ids[k] as usize];
+            }
+            Ok(nll / target_ids.len().max(1) as f32)
+        };
+
+        // Helper: 2-token `[Body_Qiso, Tail_Qiso]` RMS-matched prosody suffix on device (`[2, 2304]`)!
+        let make_2tok_suffix = |l32: &[f32], n_tok: usize, mn: &[f32], st: &[f32]| -> Tensor<Inner, 2> {
+            let bt = body_tail_pool(l32, n_tok, d_in); // [2 * 1280]
+            let mut z = Vec::with_capacity(2 * d_in);
+            for slot in 0..2 {
+                let row = &bt[slot * d_in..(slot + 1) * d_in];
+                for j in 0..d_in { z.push((row[j] - mn[j]) / st[j]); }
+            }
+            let x = Tensor::<Inner, 2>::from_data(TensorData::new(z, [2, d_in]), &dev);
+            norm_rms(x.matmul(q_t.clone()))
+        };
+
+        // =====================================================================
+        // CHECK 1: HUMAN MISMATCH CONTROL ON TokAdd_Unif(a=0.50, 0.75, 1.00)
+        // =====================================================================
+        println!("\n--- CHECK 1: HUMAN TokAdd_Unif MATCHED vs MISMATCHED AUDIO CONTROL (PROSODY vs NOISE REG?) ---");
+        let h_qs_tr: Vec<&HumanUtterance> = human.iter().filter(|u| u.utc_day <= split_day && u.qs_label.is_some()).collect();
+        let h_qs_te: Vec<&HumanUtterance> = human.iter().filter(|u| u.utc_day > split_day && u.qs_label.is_some()).collect();
+        let h_qs_tr_y: Vec<usize> = h_qs_tr.iter().map(|u| u.qs_label.unwrap()).collect();
+        let h_qs_te_y: Vec<usize> = h_qs_te.iter().map(|u| u.qs_label.unwrap()).collect();
+        let nwh_te_mask: Vec<bool> = h_qs_te.iter().map(|u| u.is_non_wh).collect();
+        let h_qs_nwh_te_y: Vec<usize> = h_qs_te.iter().filter(|u| u.is_non_wh).map(|u| u.qs_label.unwrap()).collect();
+
+        let run_human_ctrl = |sess: &mut MiniSession, label: &str, alpha: f32, mismatch: bool| -> Result<()> {
+            let build_one = |s: &mut MiniSession, list: &[&HumanUtterance]| -> Result<Vec<Vec<f32>>> {
+                let mut out = Vec::with_capacity(list.len());
+                for (i, u) in list.iter().enumerate() {
+                    let mut tids = enc_str(&u.transcript_nopunct)?;
+                    if tids.len() > 64 { tids.truncate(64); }
+                    let l_txt = tids.len();
+                    let emb = mini.decoder_inputs(&tids, &[])?;
+                    let e_t = Tensor::<Inner, 2>::from_data(TensorData::new(emb, [l_txt, MINI_HIDDEN]), &dev);
+                    let src = if mismatch { list[(i + list.len() / 2) % list.len()] } else { *u };
+                    let aligned = resample_seq(&src.l32_mean, src.n_tok, l_txt, d_in);
+                    let mut x_std = Vec::with_capacity(l_txt * d_in);
+                    for t in 0..l_txt {
+                        let row = &aligned[t * d_in..(t + 1) * d_in];
+                        for j in 0..d_in { x_std.push((row[j] - h_mean[j]) / h_std[j]); }
+                    }
+                    let x_t = Tensor::<Inner, 2>::from_data(TensorData::new(x_std, [l_txt, d_in]), &dev);
+                    let rows = e_t + norm_rms(x_t.matmul(q_t.clone())).mul_scalar(alpha);
+                    let mut ids = vec![image_id; l_txt];
+                    ids.extend_from_slice(&prompt_tail_ids);
+                    let h = s.pass0_tap_rows(&ids, Some(rows))?;
+                    let hv: Vec<f32> = h.into_data().convert::<f32>().to_vec().unwrap();
+                    out.push(body_tail_pool(&hv, l_txt, MINI_HIDDEN));
+                }
+                Ok(out)
+            };
+            let xtr = build_one(sess, &h_qs_tr)?;
+            let xte = build_one(sess, &h_qs_te)?;
+            let (mut aucs, mut bals, mut naucs, mut nbals) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for &sd in &seeds {
+                let (auc, bal, logits, _, _, _, _) = train_binary_probe_balanced_gpu(&xtr, &h_qs_tr_y, &xte, &h_qs_te_y, sd, 200, 3e-3, 5e-2, &dev);
+                aucs.push(auc); bals.push(bal);
+                let nz: Vec<f32> = logits.iter().zip(&nwh_te_mask).filter(|&(_, &m)| m).map(|(&z, _)| z).collect();
+                naucs.push(compute_auroc(&h_qs_nwh_te_y, &nz));
+                nbals.push(compute_balanced_acc(&h_qs_nwh_te_y, &nz, 0.0));
+            }
+            println!(
+                "{:<32} | FutureAll AUC={:.3} Bal={:5.1}% | NonWH AUC={:.3} Bal={:5.1}%",
+                label, mean_std(&aucs).0, 100.0 * mean_std(&bals).0, mean_std(&naucs).0, 100.0 * mean_std(&nbals).0
+            );
+            Ok(())
+        };
+        for &a in &[0.50f32, 0.75, 1.00] {
+            run_human_ctrl(&mut session, &format!("Human TokAdd MATCHED  (a={a:.2})"), a, false)?;
+            run_human_ctrl(&mut session, &format!("Human TokAdd MISMATCH (a={a:.2})"), a, true)?;
+        }
+
+        // =====================================================================
+        // CHECK 2: 2-TOKEN PROSODY SUFFIX (`[Text] + [Body_Qiso, Tail_Qiso]`, ONLY +2 TOKENS!)
+        // =====================================================================
+        println!("\n--- CHECK 2: 2-TOKEN PROSODY SUFFIX (`[Text] + [Body_Qiso, Tail_Qiso]`, ONLY 2 EXTRA KV TOKENS!) ---");
+        let b_tr_all: Vec<&FastBrz5b> = breeze.iter().filter(|b| b.meta.split == "train").collect();
+        let b_te_all: Vec<&FastBrz5b> = breeze.iter().filter(|b| b.meta.split == "test").collect();
+        let b_m5_all: Vec<&FastBrz5b> = breeze_m5.iter().collect();
+
+        // Check 48-visit NLL with 2-token suffix appended AFTER text!
+        let mut brz_2t_nll = 0.0f32;
+        for b in &b_te_all {
+            let tgt = enc_str(&b.meta.base_text)?;
+            let suf = make_2tok_suffix(&b.l32_mean, b.n_tok, &b_mean, &b_std);
+            let rh: Vec<f32> = suf.into_data().convert::<f32>().to_vec().unwrap();
+            let mut pref = tgt.clone();
+            pref.push(image_id);
+            pref.push(image_id);
+            pref.extend_from_slice(&nll_prompt_ids);
+            brz_2t_nll += score_nll(&mut session, &pref, Some(&rh), &tgt)?;
+        }
+        brz_2t_nll /= b_te_all.len() as f32;
+
+        // Human 48-visit NLL with 2-token suffix!
+        let h_tr_texts: HashSet<String> = human.iter().filter(|u| u.utc_day <= split_day).map(|u| u.transcript_nopunct.clone()).collect();
+        let mut seen_h = HashSet::<String>::new();
+        let h_nll_eval: Vec<&HumanUtterance> = human.iter()
+            .filter(|u| u.utc_day > split_day && !h_tr_texts.contains(&u.transcript_nopunct) && seen_h.insert(u.transcript_nopunct.clone()))
+            .take(60)
+            .collect();
+        let mut hum_2t_nll = 0.0f32;
+        for u in &h_nll_eval {
+            let mut tgt = enc_str(&u.transcript_nopunct)?;
+            if tgt.len() > 48 { tgt.truncate(48); }
+            let suf = make_2tok_suffix(&u.l32_mean, u.n_tok, &h_mean, &h_std);
+            let rh: Vec<f32> = suf.into_data().convert::<f32>().to_vec().unwrap();
+            let mut pref = tgt.clone();
+            pref.push(image_id);
+            pref.push(image_id);
+            pref.extend_from_slice(&nll_prompt_ids);
+            hum_2t_nll += score_nll(&mut session, &pref, Some(&rh), &tgt)?;
+        }
+        hum_2t_nll /= h_nll_eval.len().max(1) as f32;
+        println!(
+            "[2-TOKEN SUFFIX 48-VISIT NLL] Breeze={:.4} (Raw Oracle=2.5686) | Human={:.4} (Raw Oracle=0.8733, n={})",
+            brz_2t_nll, hum_2t_nll, h_nll_eval.len()
+        );
+
+        // Breeze QS & CU (0st + -5st) through frozen Mini Pass-0 on `[Text] + [Body_Qiso, Tail_Qiso]`,
+        // reading (a) ONLY the 2 prosody suffix positions vs (b) full `[Text + 2Tok]` body_tail_pool!
+        let mut eval_breeze_2tok = |label: &str, read_suffix_only: bool, mismatch: bool| -> Result<()> {
+            let extract_s = |sess: &mut MiniSession, list: &[&FastBrz5b]| -> Result<Vec<Vec<f32>>> {
+                let mut out = Vec::with_capacity(list.len());
+                for (i, b) in list.iter().enumerate() {
+                    let tids = enc_str(&b.meta.base_text)?;
+                    let src = if mismatch { list[(i + list.len() / 2) % list.len()] } else { *b };
+                    let suf = make_2tok_suffix(&src.l32_mean, src.n_tok, &b_mean, &b_std);
+                    let mut ids = tids.clone();
+                    let suf_start = ids.len();
+                    ids.push(image_id);
+                    ids.push(image_id);
+                    ids.extend_from_slice(&prompt_tail_ids);
+                    let h = sess.pass0_tap_rows(&ids, Some(suf))?;
+                    let hv: Vec<f32> = h.into_data().convert::<f32>().to_vec().unwrap();
+                    if read_suffix_only {
+                        out.push(hv[suf_start * MINI_HIDDEN..(suf_start + 2) * MINI_HIDDEN].to_vec());
+                    } else {
+                        out.push(body_tail_pool(&hv, suf_start + 2, MINI_HIDDEN));
+                    }
+                }
+                Ok(out)
+            };
+            let f_tr = extract_s(&mut session, &b_tr_all)?;
+            let f_te = extract_s(&mut session, &b_te_all)?;
+            let f_m5 = extract_s(&mut session, &b_m5_all)?;
+            let slice_t = |list: &[&FastBrz5b], feats: &[Vec<f32>], task: &str| {
+                let (mut xs, mut ys, mut sids) = (Vec::new(), Vec::new(), Vec::new());
+                for (i, b) in list.iter().enumerate() {
+                    if b.meta.task == task {
+                        xs.push(feats[i].clone()); ys.push(b.meta.label); sids.push(b.meta.sentence_id.clone());
+                    }
+                }
+                (xs, ys, sids)
+            };
+            let (qtr, qy_tr, _) = slice_t(&b_tr_all, &f_tr, "qs");
+            let (qte, qy_te, qs_te) = slice_t(&b_te_all, &f_te, "qs");
+            let (qm5, qy_m5, qs_m5) = slice_t(&b_m5_all, &f_m5, "qs");
+            let (ctr, cy_tr, _) = slice_t(&b_tr_all, &f_tr, "cu");
+            let (cte, cy_te, cs_te) = slice_t(&b_te_all, &f_te, "cu");
+            let (cm5, cy_m5, cs_m5) = slice_t(&b_m5_all, &f_m5, "cu");
+
+            let (mut qo, mut qoa, mut qm, mut qma, mut co, mut coa, mut cm, mut cma) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for &sd in &seeds {
+                let (mq, _, w, b, mn, st) = train_binary_probe_gpu(&qtr, &qy_tr, &qte, &qy_te, &qs_te, sd, 200, 3e-3, 5e-2, &dev);
+                let mqm = eval_binary_probe_host(&qm5, &qy_m5, &qs_m5, &w, b, &mn, &st);
+                qo.push(mq.acc); qoa.push(mq.auroc); qm.push(mqm.acc); qma.push(mqm.auroc);
+
+                let (mc, _, w, b, mn, st) = train_binary_probe_gpu(&ctr, &cy_tr, &cte, &cy_te, &cs_te, sd, 200, 3e-3, 5e-2, &dev);
+                let mcm = eval_binary_probe_host(&cm5, &cy_m5, &cs_m5, &w, b, &mn, &st);
+                co.push(mc.acc); coa.push(mc.auroc); cm.push(mcm.acc); cma.push(mcm.auroc);
+            }
+            println!(
+                "{:<30} | QS 0st={:5.1}%({:.3}) -5st={:5.1}%({:.3}) | CU 0st={:5.1}%({:.3}) -5st={:5.1}%({:.3})",
+                label,
+                100.0 * mean_std(&qo).0, mean_std(&qoa).0,
+                100.0 * mean_std(&qm).0, mean_std(&qma).0,
+                100.0 * mean_std(&co).0, mean_std(&coa).0,
+                100.0 * mean_std(&cm).0, mean_std(&cma).0,
+            );
+            Ok(())
+        };
+        eval_breeze_2tok("2TokSuffix [SuffixOnly]", true, false)?;
+        eval_breeze_2tok("2TokSuffix [FullPool]", false, false)?;
+        eval_breeze_2tok("2TokSuffix [MismatchCtrl]", true, true)?;
+
+        // Real Human Chronological Test on `[Text] + [Body_Qiso, Tail_Qiso]` (Matched vs Mismatched)!
+        for &(label, read_suf, mismatch) in &[
+            ("Human 2Tok [SuffixOnly] MATCH", true, false),
+            ("Human 2Tok [SuffixOnly] MISM ", true, true),
+            ("Human 2Tok [FullPool]   MATCH", false, false),
+            ("Human 2Tok [FullPool]   MISM ", false, true),
+        ] {
+            let ext_h = |s: &mut MiniSession, list: &[&HumanUtterance]| -> Result<Vec<Vec<f32>>> {
+                let mut out = Vec::with_capacity(list.len());
+                for (i, u) in list.iter().enumerate() {
+                    let mut tids = enc_str(&u.transcript_nopunct)?;
+                    if tids.len() > 64 { tids.truncate(64); }
+                    let src = if mismatch { list[(i + list.len() / 2) % list.len()] } else { *u };
+                    let suf = make_2tok_suffix(&src.l32_mean, src.n_tok, &h_mean, &h_std);
+                    let mut ids = tids;
+                    let suf_start = ids.len();
+                    ids.push(image_id);
+                    ids.push(image_id);
+                    ids.extend_from_slice(&prompt_tail_ids);
+                    let h = s.pass0_tap_rows(&ids, Some(suf))?;
+                    let hv: Vec<f32> = h.into_data().convert::<f32>().to_vec().unwrap();
+                    if read_suf {
+                        out.push(hv[suf_start * MINI_HIDDEN..(suf_start + 2) * MINI_HIDDEN].to_vec());
+                    } else {
+                        out.push(body_tail_pool(&hv, suf_start + 2, MINI_HIDDEN));
+                    }
+                }
+                Ok(out)
+            };
+            let xtr = ext_h(&mut session, &h_qs_tr)?;
+            let xte = ext_h(&mut session, &h_qs_te)?;
+            let (mut aucs, mut bals, mut naucs, mut nbals) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for &sd in &seeds {
+                let (auc, bal, logits, _, _, _, _) = train_binary_probe_balanced_gpu(&xtr, &h_qs_tr_y, &xte, &h_qs_te_y, sd, 200, 3e-3, 5e-2, &dev);
+                aucs.push(auc); bals.push(bal);
+                let nz: Vec<f32> = logits.iter().zip(&nwh_te_mask).filter(|&(_, &m)| m).map(|(&z, _)| z).collect();
+                naucs.push(compute_auroc(&h_qs_nwh_te_y, &nz));
+                nbals.push(compute_balanced_acc(&h_qs_nwh_te_y, &nz, 0.0));
+            }
+            println!(
+                "{:<32} | FutureAll AUC={:.3} Bal={:5.1}% | NonWH AUC={:.3} Bal={:5.1}%",
+                label, mean_std(&aucs).0, 100.0 * mean_std(&bals).0, mean_std(&naucs).0, 100.0 * mean_std(&nbals).0
+            );
+        }
+
+        println!("\n=== STAGE5B_CTRL_DONE ===");
         return Ok(());
     }
 
