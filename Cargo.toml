@@ -852,6 +852,11 @@ required-features = ["inkling2-session", "smolvla"]
 name = "attention_gaze_probe"
 required-features = ["inkling2-session", "yunet"]
 
+# Zero-sampling streaming visual novelty & sparse delta-patch compression study on frozen Inkling 2 Mini (16e4791c / 82065a08).
+[[bin]]
+name = "video_delta_stream_probe"
+required-features = ["inkling2-session", "yunet"]
+
 # Zero-oracle Calib-JP-IDK visual epistemic uncertainty (Unique vs Duplicate vs Absent + zero-shot unseen 4th color) on real Inkling 2 Mini taps.
 [[bin]]
 name = "mini_frankenmodel_idk"
