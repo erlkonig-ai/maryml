@@ -1124,25 +1124,33 @@ pub fn mix_active_snr(bg: &[f32], fg: &[f32], snr_db: f32) -> Vec<f32> {
 }
 
 /// Produce reverberation- and overlap-augmented PCM enrollment corpora (`RIR2VBoth`) from dry
-/// positive speaker clips and generic background clips (`Horizon 16e4791c`, `Goal c609e223`).
+/// positive speaker clips, generic background speech clips, and generic non-speech clips
+/// (`Horizon 16e4791c`, `Goal c609e223`).
 ///
 /// Augments BOTH positives and negatives symmetrically with disjoint shoebox RIRs plus `0 dB`
-/// two-voice reverberant overlaps (`pos(RIR) + bg(RIR)` and `bg1(RIR) + bg2(RIR)`), cancelling
-/// both room-acoustics shortcuts and double-talk nuisance variance inside [`fit_discriminative_voiceprint`]
-/// at zero extra runtime cost (`20 KiB` `VP03`).
+/// two-voice reverberant overlaps (`pos(RIR) + bg_speech(RIR)` and `bg_speech1(RIR) + bg_speech2(RIR)`),
+/// keeping `bg_nonspeech_dry` strictly out of the two-voice speech overlap pairs while including
+/// dry + reverberant copies of `bg_nonspeech_dry` in `bg_out`. Cancels both room-acoustics
+/// shortcuts and double-talk nuisance variance inside [`fit_discriminative_voiceprint`] at zero
+/// extra runtime cost (`20 KiB` `VP03`).
 pub fn augment_living_room_enrollment(
     pos_dry: &[Vec<f32>],
-    bg_dry: &[Vec<f32>],
+    bg_speech_dry: &[Vec<f32>],
+    bg_nonspeech_dry: &[Vec<f32>],
     sample_rate: usize,
 ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
-    ensure!(!pos_dry.is_empty() && bg_dry.len() >= 2, "need >=1 positive and >=2 background clips");
+    ensure!(
+        !pos_dry.is_empty() && bg_speech_dry.len() >= 2,
+        "need >=1 positive and >=2 background speech clips"
+    );
     let rooms = default_enrollment_rooms();
     let rirs: Vec<(Vec<f32>, bool)> = rooms
         .iter()
         .map(|&sp| Ok((synthesize_shoebox_rir(sp, sample_rate)?, sp.mems_eq)))
         .collect::<Result<_>>()?;
 
-    let mut pos_out = Vec::with_capacity(pos_dry.len() * 3 + pos_dry.len().min(24));
+    let n_ovl = pos_dry.len().min(bg_speech_dry.len()).min(24);
+    let mut pos_out = Vec::with_capacity(pos_dry.len() * 3 + n_ovl);
     for (i, p) in pos_dry.iter().enumerate() {
         pos_out.push(p.clone());
         for k in 0..2 {
@@ -1150,25 +1158,27 @@ pub fn augment_living_room_enrollment(
             pos_out.push(convolve_room_rir(p, rir, meq, sample_rate));
         }
     }
-    let mut bg_out = Vec::with_capacity(bg_dry.len() * 2 + bg_dry.len().min(24));
-    for (i, b) in bg_dry.iter().enumerate() {
+    let mut bg_out = Vec::with_capacity((bg_speech_dry.len() + bg_nonspeech_dry.len()) * 2 + n_ovl);
+    for (i, b) in bg_speech_dry.iter().chain(bg_nonspeech_dry.iter()).enumerate() {
         bg_out.push(b.clone());
         let (ref rir, meq) = rirs[i % rirs.len()];
         bg_out.push(convolve_room_rir(b, rir, meq, sample_rate));
     }
 
-    let n_ovl = pos_dry.len().min(bg_dry.len()).min(24);
+    let sp_n = bg_speech_dry.len();
+    let step = if sp_n > 13 { 13 } else { (sp_n / 2).max(1) };
+    let pos_bg_off = if sp_n > 7 { 7 } else { 1 };
     for i in 0..n_ovl {
         let (ref r1, m1) = rirs[i % rirs.len()];
         let (ref r2, m2) = rirs[(i + 1) % rirs.len()];
-        let b1 = convolve_room_rir(&bg_dry[i % bg_dry.len()], r1, m1, sample_rate);
-        let b2 = convolve_room_rir(&bg_dry[(i + bg_dry.len() / 2).max(i + 1) % bg_dry.len()], r2, m2, sample_rate);
+        let b1 = convolve_room_rir(&bg_speech_dry[i % sp_n], r1, m1, sample_rate);
+        let b2 = convolve_room_rir(&bg_speech_dry[(i + step) % sp_n], r2, m2, sample_rate);
         bg_out.push(mix_active_snr(&b1, &b2, 0.0));
 
         let (ref rp1, mp1) = rirs[(i + 2) % rirs.len()];
         let (ref rp2, mp2) = rirs[(i + 3) % rirs.len()];
         let jp = convolve_room_rir(&pos_dry[i % pos_dry.len()], rp1, mp1, sample_rate);
-        let bg = convolve_room_rir(&bg_dry[(i + 7) % bg_dry.len()], rp2, mp2, sample_rate);
+        let bg = convolve_room_rir(&bg_speech_dry[(i + pos_bg_off) % sp_n], rp2, mp2, sample_rate);
         pos_out.push(mix_active_snr(&bg, &jp, 0.0));
     }
 
@@ -1503,12 +1513,20 @@ mod tests {
         let pos: Vec<Vec<f32>> = (0..4)
             .map(|k| (0..1600).map(|i| 0.04 * ((i as f32) * (0.07 + 0.01 * k as f32)).sin()).collect())
             .collect();
-        let bg_clips: Vec<Vec<f32>> = (0..6)
+        let bg_speech: Vec<Vec<f32>> = (0..4)
             .map(|k| (0..1600).map(|i| 0.04 * ((i as f32) * (0.11 + 0.01 * k as f32)).cos()).collect())
             .collect();
-        let (p_aug, b_aug) = augment_living_room_enrollment(&pos, &bg_clips, 16_000).unwrap();
+        // Sentinel non-speech clips with distinct shorter length (800 vs 1600) so any overlap leak is immediately caught!
+        let bg_nonspeech: Vec<Vec<f32>> = (0..3)
+            .map(|k| (0..800).map(|i| 0.03 * ((i as f32) * (0.31 + 0.02 * k as f32)).sin()).collect())
+            .collect();
+        let (p_aug, b_aug) = augment_living_room_enrollment(&pos, &bg_speech, &bg_nonspeech, 16_000).unwrap();
         assert_eq!(p_aug.len(), 4 * 3 + 4);
-        assert_eq!(b_aug.len(), 6 * 2 + 4);
+        assert_eq!(b_aug.len(), (4 + 3) * 2 + 4);
+        // Every 2-voice overlap clip (the final 4 of p_aug and b_aug) must have length 1600 (speech+speech only, never 800-sample non-speech!)
+        for ovl in p_aug[12..].iter().chain(&b_aug[14..]) {
+            assert_eq!(ovl.len(), 1600, "non-speech leaked into 2-voice speech overlap pair!");
+        }
         assert!(p_aug.iter().chain(&b_aug).all(|c| !c.is_empty() && c.iter().all(|v| v.is_finite() && v.abs() <= 0.98)));
     }
 }
