@@ -25,9 +25,9 @@ use burn::tensor::TensorData;
 use burn::tensor::activation::softmax;
 use clap::Parser;
 use control::{
-    ActiveIntent, IntentWatcher, Lens, Pose, apply_delta_clamped, classify_intent,
-    classify_literal_intent, pass0_gaze_uv, pose_to_rpy, ray_to_head_delta,
-    split_attention_cue, tai_ns_from_unix_s,
+    ActiveIntent, IntentWatcher, Lens, NoveltyCheck, NoveltyGate, Pose, apply_delta_clamped,
+    classify_intent, classify_literal_intent, is_visually_settled, pass0_gaze_uv, pose_to_rpy,
+    ray_to_head_delta, split_attention_cue, tai_ns_from_unix_s,
 };
 use mary::model_collection::parse_collection_handle;
 use mary::models::inkling::seam::Bk as Inner;
@@ -89,6 +89,17 @@ struct Args {
     /// Below this threshold, enters zero-motion `HOLD_ATTN` and sends zero gotos.
     #[arg(long)]
     attn_min_peak: Option<f32>,
+    /// Optional exposure-invariant ViT novelty threshold (`max_p (1 - cos(cur_p, ref_p))` in
+    /// `[0, 2]`, reusing `video_stream::patch_cosine_distances` on the already-projected ViT grid).
+    /// When set in Pass-0 attention mode, skips the ~44 ms Pass-0 transformer pass (`HOLD_STATIC`)
+    /// whenever the previous Pass-0 tick settled on target or entered `HOLD_ATTN`, cue & camera
+    /// epoch are unchanged, and max patch cosine distance stays below this threshold.
+    #[arg(long)]
+    novelty_max_cos: Option<f32>,
+    /// Angular deadband (degrees) within which a Pass-0 gaze tick counts as settled on target
+    /// for `--novelty-max-cos` gating (both `|dpitch|` and `|dyaw|` <= this bound).
+    #[arg(long, default_value_t = 5.0)]
+    novelty_settle_deg: f64,
     /// Linear-FOV horizontal fallback (degrees) when Soma serves no `/camera/calibration`.
     #[arg(long, default_value_t = 75.0)]
     horizontal_fov: f64,
@@ -338,6 +349,7 @@ enum GazeBackend {
     Pass0Attention {
         lens: Lens,
         sys_prefix: Vec<u32>,
+        novelty: Option<NoveltyGate>,
     },
     GraftHead {
         session: MiniSession,
@@ -469,15 +481,25 @@ fn run(a: &Args) -> Result<()> {
                 .to_vec();
             sys_prefix.extend_from_slice(&sys_ids);
             sys_prefix.push(Marker::EndMessage.id());
+            let novelty = a
+                .novelty_max_cos
+                .map(|thr| NoveltyGate::new(thr, a.novelty_settle_deg))
+                .transpose()?;
             eprintln!(
-                "frankenmodel_reflex loaded Pass-0-only Mini in zero-shot attention mode ({}x{}, min_mass={:?}, min_peak={:?}, dry_run={})",
+                "frankenmodel_reflex loaded Pass-0-only Mini in zero-shot attention mode ({}x{}, min_mass={:?}, min_peak={:?}, novelty_max_cos={:?}, novelty_settle_deg={:.1}, dry_run={})",
                 a.attn_width,
                 a.attn_height,
                 a.attn_min_mass,
                 a.attn_min_peak,
+                a.novelty_max_cos,
+                a.novelty_settle_deg,
                 a.dry_run
             );
-            GazeBackend::Pass0Attention { lens, sys_prefix }
+            GazeBackend::Pass0Attention {
+                lens,
+                sys_prefix,
+                novelty,
+            }
         }
     };
 
@@ -720,6 +742,7 @@ fn run(a: &Args) -> Result<()> {
         let mut last_sent: Option<u64> = None;
         let mut act_ticks = 0u64;
         let mut hold_gate_ticks = 0u64;
+        let mut hold_static_ticks = 0u64;
         let mut hold_intent_ticks = 0u64;
         let mut hold_torque_ticks = 0u64;
         let mut commands = 0u64;
@@ -779,6 +802,12 @@ fn run(a: &Args) -> Result<()> {
             let cue_text = match active_intent {
                 ActiveIntent::Active { text, .. } => text,
                 ActiveIntent::Hold(reason) => {
+                    if let GazeBackend::Pass0Attention {
+                        novelty: Some(ng), ..
+                    } = &mut backend
+                    {
+                        ng.invalidate();
+                    }
                     hold_intent_ticks += 1;
                     emit(
                         a,
@@ -824,6 +853,12 @@ fn run(a: &Args) -> Result<()> {
             // Soma accepts POST /motion/goto while torque is off and reports done without moving.
             // Hold cleanly (zero gotos) whenever /state reports torque == false on a live run.
             if !current.1.torque && !a.dry_run {
+                if let GazeBackend::Pass0Attention {
+                    novelty: Some(ng), ..
+                } = &mut backend
+                {
+                    ng.invalidate();
+                }
                 hold_torque_ticks += 1;
                 emit(
                     a,
@@ -985,7 +1020,11 @@ fn run(a: &Args) -> Result<()> {
                     let dyaw = ov[last_off + 5] * DEL_SCALE;
                     (dpitch, dyaw, pidk, t_tick.elapsed().as_secs_f64() * 1000.0)
                 }
-                GazeBackend::Pass0Attention { lens, sys_prefix } => {
+                GazeBackend::Pass0Attention {
+                    lens,
+                    sys_prefix,
+                    novelty,
+                } => {
                     let rgb = resize_rgb_bilinear(
                         rgb_full.as_raw(),
                         rgb_full.width() as usize,
@@ -1003,6 +1042,36 @@ fn run(a: &Args) -> Result<()> {
                     )
                     .map_err(|e| anyhow::anyhow!(e))?;
                     let (gh, gw) = im.grid;
+                    let mut projs = mini.project_images(std::slice::from_ref(&im))?;
+                    let proj = projs.pop().context("project_images empty")?;
+                    let hidden = proj.width;
+                    let feats = proj.values;
+
+                    if let Some(ng) = novelty.as_ref() {
+                        if let NoveltyCheck::HoldStatic {
+                            mean_cos_dist,
+                            max_cos_dist,
+                        } = ng.check(&feats, (gh, gw), hidden, frame.header.epoch, &cue_text)?
+                        {
+                            hold_static_ticks += 1;
+                            let infer_ms = t_tick.elapsed().as_secs_f64() * 1000.0;
+                            emit(
+                                a,
+                                serde_json::json!({
+                                    "event": "tick",
+                                    "t_s": start.elapsed().as_secs_f64(),
+                                    "seq": stamp.1,
+                                    "mode": "HOLD_STATIC",
+                                    "mean_cos_dist": mean_cos_dist,
+                                    "max_cos_dist": max_cos_dist,
+                                    "infer_ms": infer_ms,
+                                    "cue": cue_text
+                                }),
+                            );
+                            continue;
+                        }
+                    }
+
                     let (cue_ids, noun_start_rel, noun_end_rel) = match &cached_attn_cue {
                         Some((prev, ids, ns, ne)) if prev == &cue_text => (ids.clone(), *ns, *ne),
                         _ => {
@@ -1048,8 +1117,6 @@ fn run(a: &Args) -> Result<()> {
                     let q_end = text_start + noun_end_rel;
                     ids.push(Marker::EndMessage.id());
 
-                    let mut projs = mini.project_images(std::slice::from_ref(&im))?;
-                    let feats = projs.pop().context("project_images empty")?.values;
                     let visits = mini.probe_image_attention_pass0(
                         &ids,
                         &feats,
@@ -1082,6 +1149,9 @@ fn run(a: &Args) -> Result<()> {
                     if a.attn_min_mass.is_some_and(|thr| mass_sum < thr)
                         || a.attn_min_peak.is_some_and(|thr| max_patch < thr)
                     {
+                        if let Some(ng) = novelty.as_mut() {
+                            ng.record_pass0(feats, (gh, gw), hidden, frame.header.epoch, &cue_text, true);
+                        }
                         hold_gate_ticks += 1;
                         emit(
                             a,
@@ -1108,10 +1178,27 @@ fn run(a: &Args) -> Result<()> {
                     let Some(ray) =
                         lens.head_ray(xy, [frame.header.width, frame.header.height])?
                     else {
+                        if let Some(ng) = novelty.as_mut() {
+                            ng.record_pass0(feats, (gh, gw), hidden, frame.header.epoch, &cue_text, true);
+                        }
                         hold_gate_ticks += 1;
                         continue;
                     };
                     let (dpitch, dyaw) = ray_to_head_delta(ray)?;
+                    if let Some(ng) = novelty.as_mut() {
+                        let stale_now = now_unix_s() - frame.header.capture_unix_ns as f64 * 1e-9
+                            > a.max_frame_age
+                            || last_sent.is_some_and(|sent| frame.header.capture_mono_ns <= sent);
+                        let settled = is_visually_settled(
+                            dpitch,
+                            dyaw,
+                            &cap_pose,
+                            &current.1.head_pose,
+                            ng.settle_deg(),
+                            stale_now,
+                        );
+                        ng.record_pass0(feats, (gh, gw), hidden, frame.header.epoch, &cue_text, settled);
+                    }
                     (dpitch, dyaw, 1.0 - mass_sum.clamp(0.0, 1.0), infer_ms)
                 }
             };
@@ -1227,7 +1314,7 @@ fn run(a: &Args) -> Result<()> {
 
         let reopens = intent_watcher.as_ref().map(|w| w.reopens).unwrap_or(0);
         eprintln!(
-            "frankenmodel_reflex stopped: act={act_ticks} hold_gate={hold_gate_ticks} hold_intent={hold_intent_ticks} hold_torque={hold_torque_ticks} commands={commands} intent_reopens={reopens}"
+            "frankenmodel_reflex stopped: act={act_ticks} hold_gate={hold_gate_ticks} hold_static={hold_static_ticks} hold_intent={hold_intent_ticks} hold_torque={hold_torque_ticks} commands={commands} intent_reopens={reopens}"
         );
         Ok(())
     })();

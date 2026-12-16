@@ -383,6 +383,189 @@ impl IntentWatcher {
     }
 }
 
+pub use mary::models::inkling2_loop::video_stream::patch_cosine_distances;
+
+/// Decision returned by [`NoveltyGate::check`] before launching Pass-0 attention.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NoveltyCheck {
+    /// Run full Pass-0 attention (`probe_image_attention_pass0`) on the already-projected ViT grid.
+    RunPass0 {
+        reason: &'static str,
+        mean_cos_dist: Option<f32>,
+        max_cos_dist: Option<f32>,
+    },
+    /// Scene stayed below the exposure-invariant ViT novelty threshold since the settled
+    /// Pass-0 reference; skip Pass-0 and hold gaze steady without mutating the reference.
+    HoldStatic {
+        mean_cos_dist: f32,
+        max_cos_dist: f32,
+    },
+}
+
+/// Settle-aware exposure-invariant ViT novelty gate for `frankenmodel_reflex`.
+///
+/// Reuses the exact `[gh * gw, hidden]` projected ViT grid produced by `MiniModel::project_images`
+/// right before `probe_image_attention_pass0` (zero second ViT pass, zero extra model weights).
+/// Only skips Pass-0 when the previous Pass-0 tick either settled on target (`|dpitch|, |dyaw| <= settle_deg`)
+/// or abstained on an absent target (`HOLD_ATTN`), AND neither cue nor camera epoch nor grid changed,
+/// AND `max_p (1 - cos(cur_p, ref_p)) < max_cos_threshold`. Never mutates `ref_feats` on `HoldStatic`
+/// so slow motion/drift accumulates cleanly against the settled reference instead of being swallowed.
+#[derive(Clone, Debug)]
+pub struct NoveltyGate {
+    max_cos_threshold: f32,
+    settle_deg: f64,
+    ref_feats: Option<Vec<f32>>,
+    ref_grid: Option<(usize, usize)>,
+    ref_hidden: usize,
+    ref_epoch: Option<u64>,
+    ref_cue: Option<String>,
+    settled: bool,
+}
+
+impl NoveltyGate {
+    pub fn new(max_cos_threshold: f32, settle_deg: f64) -> Result<Self> {
+        ensure!(
+            max_cos_threshold.is_finite() && (0.0..=2.0).contains(&max_cos_threshold),
+            "novelty_max_cos ({max_cos_threshold}) must be finite in [0.0, 2.0]"
+        );
+        ensure!(
+            settle_deg.is_finite() && settle_deg >= 0.0 && settle_deg < 90.0,
+            "novelty_settle_deg ({settle_deg}) must be finite in [0.0, 90.0)"
+        );
+        Ok(Self {
+            max_cos_threshold,
+            settle_deg,
+            ref_feats: None,
+            ref_grid: None,
+            ref_hidden: 0,
+            ref_epoch: None,
+            ref_cue: None,
+            settled: false,
+        })
+    }
+
+    pub fn settle_deg(&self) -> f64 {
+        self.settle_deg
+    }
+
+    /// Clear carried reference (e.g., on `HOLD_INTENT` or `HOLD_TORQUE_OFF`) so the first
+    /// active frame on resume always runs Pass-0.
+    pub fn invalidate(&mut self) {
+        self.ref_feats = None;
+        self.ref_grid = None;
+        self.ref_hidden = 0;
+        self.ref_epoch = None;
+        self.ref_cue = None;
+        self.settled = false;
+    }
+
+    /// Check whether `feats` requires running Pass-0 or can safely hold static.
+    /// Takes `&self` so `HoldStatic` never mutates the carried reference frame.
+    pub fn check(
+        &self,
+        feats: &[f32],
+        grid: (usize, usize),
+        hidden: usize,
+        epoch: u64,
+        cue: &str,
+    ) -> Result<NoveltyCheck> {
+        let Some(ref_feats) = self.ref_feats.as_deref() else {
+            return Ok(NoveltyCheck::RunPass0 {
+                reason: "initial",
+                mean_cos_dist: None,
+                max_cos_dist: None,
+            });
+        };
+        if self.ref_epoch != Some(epoch) {
+            return Ok(NoveltyCheck::RunPass0 {
+                reason: "epoch_changed",
+                mean_cos_dist: None,
+                max_cos_dist: None,
+            });
+        }
+        if self.ref_cue.as_deref() != Some(cue) {
+            return Ok(NoveltyCheck::RunPass0 {
+                reason: "cue_changed",
+                mean_cos_dist: None,
+                max_cos_dist: None,
+            });
+        }
+        if self.ref_grid != Some(grid) || self.ref_hidden != hidden {
+            return Ok(NoveltyCheck::RunPass0 {
+                reason: "grid_changed",
+                mean_cos_dist: None,
+                max_cos_dist: None,
+            });
+        }
+        let (_, mean_cos_dist, max_cos_dist) = patch_cosine_distances(ref_feats, feats, hidden)?;
+        if !self.settled {
+            return Ok(NoveltyCheck::RunPass0 {
+                reason: "unsettled",
+                mean_cos_dist: Some(mean_cos_dist),
+                max_cos_dist: Some(max_cos_dist),
+            });
+        }
+        if max_cos_dist >= self.max_cos_threshold {
+            return Ok(NoveltyCheck::RunPass0 {
+                reason: "motion",
+                mean_cos_dist: Some(mean_cos_dist),
+                max_cos_dist: Some(max_cos_dist),
+            });
+        }
+        Ok(NoveltyCheck::HoldStatic {
+            mean_cos_dist,
+            max_cos_dist,
+        })
+    }
+
+    /// Record the projected grid and settle state after a Pass-0 evaluation.
+    pub fn record_pass0(
+        &mut self,
+        feats: Vec<f32>,
+        grid: (usize, usize),
+        hidden: usize,
+        epoch: u64,
+        cue: &str,
+        settled: bool,
+    ) {
+        self.ref_feats = Some(feats);
+        self.ref_grid = Some(grid);
+        self.ref_hidden = hidden;
+        self.ref_epoch = Some(epoch);
+        self.ref_cue = Some(cue.to_string());
+        self.settled = settled;
+    }
+}
+
+/// Return `true` when the visual error `(dpitch, dyaw)` is within `settle_deg` AND
+/// the robot's measured head pose has not moved significantly (`<= 0.5°` in yaw and pitch)
+/// between frame capture and the latest state read, AND the frame is fresh (`!stale`).
+///
+/// Settlement is therefore established strictly from actual measured vision + measured pose,
+/// never from an issued goto command (which may later go stale, clamp, or be refused).
+pub fn is_visually_settled(
+    dpitch_rad: f32,
+    dyaw_rad: f32,
+    cap_pose: &Pose,
+    current_pose: &Pose,
+    settle_deg: f64,
+    stale: bool,
+) -> bool {
+    if stale || !dpitch_rad.is_finite() || !dyaw_rad.is_finite() {
+        return false;
+    }
+    let vis_ok = (dpitch_rad as f64).to_degrees().abs() <= settle_deg
+        && (dyaw_rad as f64).to_degrees().abs() <= settle_deg;
+    if !vis_ok {
+        return false;
+    }
+    let [_, cap_p, cap_y] = pose_to_rpy(cap_pose);
+    let [_, cur_p, cur_y] = pose_to_rpy(current_pose);
+    let still_deg = 0.5_f64;
+    (cur_p - cap_p).to_degrees().abs() <= still_deg
+        && (cur_y - cap_y).to_degrees().abs() <= still_deg
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,5 +828,83 @@ mod tests {
             classify_literal_intent("hold"),
             ActiveIntent::Hold(HoldReason::RestCommand(_))
         ));
+    }
+
+    #[test]
+    fn novelty_gate_holds_when_settled_accumulates_drift_and_wakes_on_cue_or_epoch() {
+        let mut gate = NoveltyGate::new(0.25, 5.0).unwrap();
+        let grid = (2, 2);
+        let hidden = 4;
+        // 4 orthogonal-ish patch rows
+        let base = vec![
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        // 1. Initial frame always runs Pass-0
+        assert!(matches!(
+            gate.check(&base, grid, hidden, 1, "lamp").unwrap(),
+            NoveltyCheck::RunPass0 { reason: "initial", .. }
+        ));
+        // 2. While unsettled (mid-saccade), even an identical frame MUST run Pass-0
+        gate.record_pass0(base.clone(), grid, hidden, 1, "lamp", false);
+        assert!(matches!(
+            gate.check(&base, grid, hidden, 1, "lamp").unwrap(),
+            NoveltyCheck::RunPass0 { reason: "unsettled", .. }
+        ));
+        // 3. Once settled, identical or small exposure-like perturbation holds static
+        gate.record_pass0(base.clone(), grid, hidden, 1, "lamp", true);
+        let mut mild = base.clone();
+        mild[0] = 0.95;
+        mild[1] = 0.31; // cos ~ 0.95 -> dist ~ 0.05 < 0.25
+        assert!(matches!(
+            gate.check(&mild, grid, hidden, 1, "lamp").unwrap(),
+            NoveltyCheck::HoldStatic { max_cos_dist, .. } if max_cos_dist < 0.10
+        ));
+        // 4. Slow cumulative drift (reference NOT overwritten on HoldStatic) eventually wakes Pass-0
+        let mut drift = base.clone();
+        drift[0] = 0.70;
+        drift[1] = 0.71; // cos ~ 0.70 -> dist ~ 0.30 >= 0.25
+        assert!(matches!(
+            gate.check(&drift, grid, hidden, 1, "lamp").unwrap(),
+            NoveltyCheck::RunPass0 { reason: "motion", max_cos_dist: Some(d), .. } if d >= 0.25
+        ));
+        // 5. Cue change, epoch change, or invalidate forces Pass-0 even on identical frame
+        assert!(matches!(
+            gate.check(&base, grid, hidden, 1, "mug").unwrap(),
+            NoveltyCheck::RunPass0 { reason: "cue_changed", .. }
+        ));
+        assert!(matches!(
+            gate.check(&base, grid, hidden, 2, "lamp").unwrap(),
+            NoveltyCheck::RunPass0 { reason: "epoch_changed", .. }
+        ));
+        gate.invalidate();
+        assert!(matches!(
+            gate.check(&base, grid, hidden, 1, "lamp").unwrap(),
+            NoveltyCheck::RunPass0 { reason: "initial", .. }
+        ));
+
+        // 6. Astra 08f9131e / Sol 4b7c2ba8: settle on A -> rest/torque-off (invalidate) -> active A
+        // with identical image & same epoch MUST re-run Pass-0, whereas A -> A without rest holds static.
+        gate.record_pass0(base.clone(), grid, hidden, 7, "Look at A", true);
+        assert!(matches!(
+            gate.check(&base, grid, hidden, 7, "Look at A").unwrap(),
+            NoveltyCheck::HoldStatic { .. }
+        ));
+        gate.invalidate(); // simulates HOLD_INTENT (rest) or HOLD_TORQUE_OFF
+        assert!(matches!(
+            gate.check(&base, grid, hidden, 7, "Look at A").unwrap(),
+            NoveltyCheck::RunPass0 { reason: "initial", .. }
+        ));
+
+        // 7. Actual-pose stillness + freshness check for settlement (never trust stale/moving pose)
+        let p0 = orient(ID_POSE, [0.1, 0.0]);
+        let p_still = orient(ID_POSE, [0.1 + 0.2_f64.to_radians(), 0.0]);
+        let p_moving = orient(ID_POSE, [0.1 + 2.0_f64.to_radians(), 0.0]);
+        assert!(is_visually_settled(0.02, -0.02, &p0, &p_still, 5.0, false));
+        assert!(!is_visually_settled(0.02, -0.02, &p0, &p_still, 5.0, true), "stale frame cannot settle");
+        assert!(!is_visually_settled(0.02, -0.02, &p0, &p_moving, 5.0, false), "moving head cannot settle");
+        assert!(!is_visually_settled(0.20, 0.0, &p0, &p_still, 5.0, false), "large visual error cannot settle");
     }
 }
