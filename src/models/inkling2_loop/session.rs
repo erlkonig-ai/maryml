@@ -409,6 +409,8 @@ pub struct AttnVisitMass {
     pub mean_head_mass: Vec<f32>,
     /// Max over query heads of each head's mean probability across `query_range` for each key.
     pub max_head_mass: Vec<f32>,
+    /// Per-head mean softmax probability across `query_range` (`[heads][key_range.len()]`).
+    pub per_head_mass: Vec<Vec<f32>>,
 }
 
 /// `[rows, vocab]` softcapped f32 logits. The last row predicts the token at
@@ -1012,7 +1014,7 @@ impl MiniModel {
             for (i, layer) in model.pre.iter().enumerate() {
                 match layer {
                     Outer::Full(fl) => {
-                        let (nx, mean_head_mass, max_head_mass) = fl.visit_fast_with_attn_mass(
+                        let (nx, mean_head_mass, max_head_mass, per_head_mass) = fl.visit_fast_with_attn_mass(
                             x,
                             &mut blocks,
                             &mut pre_st[i],
@@ -1027,6 +1029,7 @@ impl MiniModel {
                             pass: 0,
                             mean_head_mass,
                             max_head_mass,
+                            per_head_mass,
                         });
                     }
                     Outer::Sliding(_) => {
@@ -1047,7 +1050,7 @@ impl MiniModel {
                         .expect("scheduled core attn probe visit");
                     match layer {
                         crate::models::inkling2_loop::loop_core::CoreLayer::Full(fl) => {
-                            let (nx, mean_head_mass, max_head_mass) = fl.visit_fast_with_attn_mass(
+                            let (nx, mean_head_mass, max_head_mass, per_head_mass) = fl.visit_fast_with_attn_mass(
                                 hs,
                                 bs,
                                 st,
@@ -1061,6 +1064,7 @@ impl MiniModel {
                                 pass: id.pass,
                                 mean_head_mass,
                                 max_head_mass,
+                                per_head_mass,
                             });
                             nx
                         }
@@ -1078,7 +1082,7 @@ impl MiniModel {
                 for (i, layer) in model.post.iter().enumerate() {
                     match layer {
                         Outer::Full(fl) => {
-                            let (nx, mean_head_mass, max_head_mass) = fl.visit_fast_with_attn_mass(
+                            let (nx, mean_head_mass, max_head_mass, per_head_mass) = fl.visit_fast_with_attn_mass(
                                 px,
                                 &mut pblocks,
                                 &mut post_st[i],
@@ -1093,6 +1097,7 @@ impl MiniModel {
                                 pass: 0,
                                 mean_head_mass,
                                 max_head_mass,
+                                per_head_mass,
                             });
                         }
                         Outer::Sliding(_) => {

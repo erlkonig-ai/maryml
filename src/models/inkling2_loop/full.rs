@@ -402,7 +402,7 @@ impl FullLayer {
         messages: Option<&Tensor<Bk, 3>>,
         key_range: std::ops::Range<usize>,
         query_range: std::ops::Range<usize>,
-    ) -> (Tensor<Bk, 2>, Vec<f32>, Vec<f32>) {
+    ) -> (Tensor<Bk, 2>, Vec<f32>, Vec<f32>, Vec<Vec<f32>>) {
         use super::visit_rows::VisitRows;
         let d = self.dims;
         let [t, _] = x.dims();
@@ -433,7 +433,7 @@ impl FullLayer {
                 )
             }),
         };
-        let (attn, mean_mass, max_mass) =
+        let (attn, mean_mass, max_mass, per_head_mass) =
             self.attention_with_mass(normed, state, origin, key_range, query_range);
         let residual = if self.is_block_boundary() {
             blocks.push(block_residual);
@@ -457,7 +457,7 @@ impl FullLayer {
         let (acc, _) = state.experts(&self.moe, &mn);
         let out = state.conv_step(&acc, &self.mlp_sconv, d.conv_scale(), Some(&residual), 3);
         state.advance(t);
-        (out, mean_mass, max_mass)
+        (out, mean_mass, max_mass, per_head_mass)
     }
 
     pub(super) fn visit_rows(
@@ -799,7 +799,7 @@ impl FullLayer {
         origin: usize,
         key_range: std::ops::Range<usize>,
         query_range: std::ops::Range<usize>,
-    ) -> (Tensor<Bk, 2>, Vec<f32>, Vec<f32>) {
+    ) -> (Tensor<Bk, 2>, Vec<f32>, Vec<f32>, Vec<Vec<f32>>) {
         use super::visit_rows::VisitRows;
         let d = self.dims;
         let [t, _] = qn.dims();
@@ -879,7 +879,7 @@ impl FullLayer {
             Some((self.log_alpha, self.log_floor)),
             false,
         );
-        let (mean_mass, max_mass) = super::attend::attn_key_mass(
+        let (mean_mass, max_mass, per_head_mass) = super::attend::attn_key_mass(
             &shape,
             &q,
             &rel_bf16,
@@ -901,7 +901,7 @@ impl FullLayer {
             gate_off,
             QUERY_TILE,
         );
-        (linear_bf16(gated_o, &self.wo), mean_mass, max_mass)
+        (linear_bf16(gated_o, &self.wo), mean_mass, max_mass, per_head_mass)
     }
 }
 

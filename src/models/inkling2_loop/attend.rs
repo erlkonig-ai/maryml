@@ -1267,7 +1267,7 @@ pub(crate) fn attn_key_mass(
     kv: &Kv,
     key_range: std::ops::Range<usize>,
     query_range: std::ops::Range<usize>,
-) -> (Vec<f32>, Vec<f32>) {
+) -> (Vec<f32>, Vec<f32>, Vec<Vec<f32>>) {
     let [t, heads, hd] = q.dims();
     let kvh = a.kv_heads;
     let rep = heads / kvh;
@@ -1284,7 +1284,7 @@ pub(crate) fn attn_key_mass(
     );
     let nk = key_range.len();
     if nk == 0 {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), vec![Vec::new(); heads]);
     }
     let tq = query_range.len();
     let dev = q.device();
@@ -1368,11 +1368,13 @@ pub(crate) fn attn_key_mass(
     let inv_h = 1.0 / (heads as f64);
     let mut mean_mass = vec![0.0f32; nk];
     let mut max_head_mass = vec![0.0f32; nk];
+    let mut per_head_mass = vec![vec![0.0f32; nk]; heads];
     for ki in 0..nk {
         let mut sum_h = 0.0f64;
         let mut max_h = 0.0f64;
         for hh in 0..heads {
             let v = head_acc[hh * nk + ki] * inv_tq;
+            per_head_mass[hh][ki] = v as f32;
             sum_h += v;
             if v > max_h {
                 max_h = v;
@@ -1381,7 +1383,7 @@ pub(crate) fn attn_key_mass(
         mean_mass[ki] = (sum_h * inv_h) as f32;
         max_head_mass[ki] = max_h as f32;
     }
-    (mean_mass, max_head_mass)
+    (mean_mass, max_head_mass, per_head_mass)
 }
 
 /// Grouped single-token attention across `owners.len()` independent KV caches,
@@ -2238,7 +2240,7 @@ mod tests {
 
         let key_range = 2..7;
         let query_range = 8..12;
-        let (got_mean, got_max) = attn_key_mass(
+        let (got_mean, got_max, got_per_head) = attn_key_mass(
             &f.a,
             &q,
             &rel_bf16,
@@ -2285,6 +2287,11 @@ mod tests {
             let mut max_h = 0.0f64;
             for hh in 0..h {
                 let v = head_acc[hh * nk + ki] / tq as f64;
+                assert!(
+                    (got_per_head[hh][ki] - v as f32).abs() < 2e-3,
+                    "per_head[{hh}][{ki}]: got={} exp={v}",
+                    got_per_head[hh][ki]
+                );
                 sum_h += v;
                 max_h = max_h.max(v);
             }
