@@ -25,9 +25,10 @@ use burn::tensor::TensorData;
 use burn::tensor::activation::softmax;
 use clap::Parser;
 use control::{
-    ActiveIntent, IntentWatcher, Lens, NoveltyCheck, NoveltyGate, Pose, apply_delta_clamped,
-    classify_intent, classify_literal_intent, is_visually_settled, pass0_gaze_uv, pose_to_rpy,
-    ray_to_head_delta, split_attention_cue, tai_ns_from_unix_s,
+    ActiveIntent, IntentWatcher, Lens, NoveltyCheck, NoveltyGate, Pose, TickPrecheck,
+    apply_delta_clamped, classify_intent, classify_literal_intent, is_visually_settled,
+    pass0_gaze_uv, pose_to_rpy, precheck_tick, ray_to_head_delta, split_attention_cue,
+    tai_ns_from_unix_s,
 };
 use mary::model_collection::parse_collection_handle;
 use mary::models::inkling::seam::Bk as Inner;
@@ -100,6 +101,11 @@ struct Args {
     /// for `--novelty-max-cos` gating (both `|dpitch|` and `|dyaw|` <= this bound).
     #[arg(long, default_value_t = 5.0)]
     novelty_settle_deg: f64,
+    /// Maximum consecutive `HOLD_STATIC` ticks before forcing one periodic Pass-0 recheck (`0`
+    /// disables expiry). Bounds delay on stopped sub-threshold entrances without overwriting the
+    /// anchor reference when the periodic recheck remains settled/`HOLD_ATTN`.
+    #[arg(long, default_value_t = 10)]
+    novelty_max_hold_ticks: u32,
     /// Linear-FOV horizontal fallback (degrees) when Soma serves no `/camera/calibration`.
     #[arg(long, default_value_t = 75.0)]
     horizontal_fov: f64,
@@ -483,16 +489,20 @@ fn run(a: &Args) -> Result<()> {
             sys_prefix.push(Marker::EndMessage.id());
             let novelty = a
                 .novelty_max_cos
-                .map(|thr| NoveltyGate::new(thr, a.novelty_settle_deg))
+                .map(|thr| {
+                    let cap = (a.novelty_max_hold_ticks > 0).then_some(a.novelty_max_hold_ticks);
+                    NoveltyGate::new(thr, a.novelty_settle_deg, cap)
+                })
                 .transpose()?;
             eprintln!(
-                "frankenmodel_reflex loaded Pass-0-only Mini in zero-shot attention mode ({}x{}, min_mass={:?}, min_peak={:?}, novelty_max_cos={:?}, novelty_settle_deg={:.1}, dry_run={})",
+                "frankenmodel_reflex loaded Pass-0-only Mini in zero-shot attention mode ({}x{}, min_mass={:?}, min_peak={:?}, novelty_max_cos={:?}, novelty_settle_deg={:.1}, novelty_max_hold_ticks={:?}, dry_run={})",
                 a.attn_width,
                 a.attn_height,
                 a.attn_min_mass,
                 a.attn_min_peak,
                 a.novelty_max_cos,
                 a.novelty_settle_deg,
+                novelty.as_ref().and_then(|ng| ng.max_hold_ticks()),
                 a.dry_run
             );
             GazeBackend::Pass0Attention {
@@ -833,55 +843,65 @@ fn run(a: &Args) -> Result<()> {
                 (frame, pose, current)
             };
             let stamp = (frame.header.epoch, frame.header.seq);
-            let age = now_unix_s() - frame.header.capture_unix_ns as f64 * 1e-9;
-            if !(0.0..=a.max_frame_age).contains(&age) || now_unix_s() - current.0 > 0.1 || pose.is_none() {
-                emit(
-                    a,
-                    serde_json::json!({
-                        "event": "stale",
-                        "seq": stamp.1,
-                        "frame_age_ms": age * 1000.0
-                    }),
-                );
-                continue;
-            }
-            if consumed == Some(stamp) {
-                continue;
-            }
-            consumed = Some(stamp);
-
-            // Soma accepts POST /motion/goto while torque is off and reports done without moving.
-            // Hold cleanly (zero gotos) whenever /state reports torque == false on a live run.
-            if !current.1.torque && !a.dry_run {
-                if let GazeBackend::Pass0Attention {
+            let now = now_unix_s();
+            let age = now - frame.header.capture_unix_ns as f64 * 1e-9;
+            let state_fresh = now - current.0 <= 0.1;
+            let novelty_opt = match &mut backend {
+                GazeBackend::Pass0Attention {
                     novelty: Some(ng), ..
-                } = &mut backend
-                {
-                    ng.invalidate();
+                } => Some(ng),
+                _ => None,
+            };
+            match precheck_tick(
+                (0.0..=a.max_frame_age).contains(&age),
+                state_fresh,
+                pose.is_some(),
+                current.1.torque,
+                a.dry_run,
+                stamp,
+                &mut consumed,
+                novelty_opt,
+            ) {
+                TickPrecheck::Stale => {
+                    emit(
+                        a,
+                        serde_json::json!({
+                            "event": "stale",
+                            "seq": stamp.1,
+                            "frame_age_ms": age * 1000.0
+                        }),
+                    );
+                    continue;
                 }
-                hold_torque_ticks += 1;
-                emit(
-                    a,
-                    serde_json::json!({
-                        "event": "tick",
-                        "t_s": start.elapsed().as_secs_f64(),
-                        "seq": stamp.1,
-                        "mode": "HOLD_TORQUE_OFF",
-                        "torque": false,
-                        "cue": cue_text
-                    }),
-                );
-                continue;
+                TickPrecheck::Duplicate => continue,
+                TickPrecheck::TorqueOff => {
+                    hold_torque_ticks += 1;
+                    emit(
+                        a,
+                        serde_json::json!({
+                            "event": "tick",
+                            "t_s": start.elapsed().as_secs_f64(),
+                            "seq": stamp.1,
+                            "mode": "HOLD_TORQUE_OFF",
+                            "torque": false,
+                            "cue": cue_text
+                        }),
+                    );
+                    continue;
+                }
+                TickPrecheck::Proceed => {}
             }
 
-            let t_tick = Instant::now();
+            let t_decode = Instant::now();
             let rgb_full =
                 image::load_from_memory_with_format(&frame.jpeg, image::ImageFormat::Jpeg)?
                     .to_rgb8();
+            let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
             ensure!(
                 rgb_full.dimensions() == (frame.header.width, frame.header.height),
                 "camera header/image dimensions differ"
             );
+            let t_tick = Instant::now();
             let cap_pose = pose.unwrap();
             let (dpitch, dyaw, pidk, infer_ms) = match &mut backend {
                 GazeBackend::GraftHead {
@@ -984,6 +1004,7 @@ fn run(a: &Args) -> Result<()> {
                                 "mode": "HOLD",
                                 "p_idk": pidk,
                                 "best_c": best_c,
+                                "decode_ms": decode_ms,
                                 "infer_ms": infer_ms,
                                 "cue": cue_text
                             }),
@@ -1047,28 +1068,38 @@ fn run(a: &Args) -> Result<()> {
                     let hidden = proj.width;
                     let feats = proj.values;
 
-                    if let Some(ng) = novelty.as_ref() {
-                        if let NoveltyCheck::HoldStatic {
-                            mean_cos_dist,
-                            max_cos_dist,
-                        } = ng.check(&feats, (gh, gw), hidden, frame.header.epoch, &cue_text)?
-                        {
-                            hold_static_ticks += 1;
-                            let infer_ms = t_tick.elapsed().as_secs_f64() * 1000.0;
-                            emit(
-                                a,
-                                serde_json::json!({
-                                    "event": "tick",
-                                    "t_s": start.elapsed().as_secs_f64(),
-                                    "seq": stamp.1,
-                                    "mode": "HOLD_STATIC",
-                                    "mean_cos_dist": mean_cos_dist,
-                                    "max_cos_dist": max_cos_dist,
-                                    "infer_ms": infer_ms,
-                                    "cue": cue_text
-                                }),
-                            );
-                            continue;
+                    let mut periodic_recheck = false;
+                    if let Some(ng) = novelty.as_mut() {
+                        match ng.check(&feats, (gh, gw), hidden, frame.header.epoch, &cue_text)? {
+                            NoveltyCheck::HoldStatic {
+                                mean_cos_dist,
+                                max_cos_dist,
+                            } => {
+                                hold_static_ticks += 1;
+                                let infer_ms = t_tick.elapsed().as_secs_f64() * 1000.0;
+                                emit(
+                                    a,
+                                    serde_json::json!({
+                                        "event": "tick",
+                                        "t_s": start.elapsed().as_secs_f64(),
+                                        "seq": stamp.1,
+                                        "mode": "HOLD_STATIC",
+                                        "mean_cos_dist": mean_cos_dist,
+                                        "max_cos_dist": max_cos_dist,
+                                        "decode_ms": decode_ms,
+                                        "infer_ms": infer_ms,
+                                        "cue": cue_text
+                                    }),
+                                );
+                                continue;
+                            }
+                            NoveltyCheck::RunPass0 {
+                                reason: "hold_expired",
+                                ..
+                            } => {
+                                periodic_recheck = true;
+                            }
+                            NoveltyCheck::RunPass0 { .. } => {}
                         }
                     }
 
@@ -1150,7 +1181,15 @@ fn run(a: &Args) -> Result<()> {
                         || a.attn_min_peak.is_some_and(|thr| max_patch < thr)
                     {
                         if let Some(ng) = novelty.as_mut() {
-                            ng.record_pass0(feats, (gh, gw), hidden, frame.header.epoch, &cue_text, true);
+                            ng.record_pass0(
+                                feats,
+                                (gh, gw),
+                                hidden,
+                                frame.header.epoch,
+                                &cue_text,
+                                true,
+                                periodic_recheck,
+                            );
                         }
                         hold_gate_ticks += 1;
                         emit(
@@ -1164,6 +1203,7 @@ fn run(a: &Args) -> Result<()> {
                                 "max_patch": max_patch,
                                 "u": u_norm,
                                 "v": v_norm,
+                                "decode_ms": decode_ms,
                                 "infer_ms": infer_ms,
                                 "cue": cue_text
                             }),
@@ -1179,7 +1219,15 @@ fn run(a: &Args) -> Result<()> {
                         lens.head_ray(xy, [frame.header.width, frame.header.height])?
                     else {
                         if let Some(ng) = novelty.as_mut() {
-                            ng.record_pass0(feats, (gh, gw), hidden, frame.header.epoch, &cue_text, true);
+                            ng.record_pass0(
+                                feats,
+                                (gh, gw),
+                                hidden,
+                                frame.header.epoch,
+                                &cue_text,
+                                true,
+                                periodic_recheck,
+                            );
                         }
                         hold_gate_ticks += 1;
                         continue;
@@ -1197,7 +1245,15 @@ fn run(a: &Args) -> Result<()> {
                             ng.settle_deg(),
                             stale_now,
                         );
-                        ng.record_pass0(feats, (gh, gw), hidden, frame.header.epoch, &cue_text, settled);
+                        ng.record_pass0(
+                            feats,
+                            (gh, gw),
+                            hidden,
+                            frame.header.epoch,
+                            &cue_text,
+                            settled,
+                            periodic_recheck,
+                        );
                     }
                     (dpitch, dyaw, 1.0 - mass_sum.clamp(0.0, 1.0), infer_ms)
                 }
@@ -1233,6 +1289,7 @@ fn run(a: &Args) -> Result<()> {
                         "dp_deg": dpitch.to_degrees(),
                         "dy_deg": dyaw.to_degrees(),
                         "target_deg": target_angles.map(f64::to_degrees),
+                        "decode_ms": decode_ms,
                         "infer_ms": infer_ms,
                         "capture_to_dispatch_ms": capture_age * 1000.0,
                         "cue": cue_text
@@ -1305,6 +1362,7 @@ fn run(a: &Args) -> Result<()> {
                     "dp_deg": dpitch.to_degrees(),
                     "dy_deg": dyaw.to_degrees(),
                     "target_deg": target_angles.map(f64::to_degrees),
+                    "decode_ms": decode_ms,
                     "infer_ms": infer_ms,
                     "capture_to_dispatch_ms": capture_age * 1000.0,
                     "cue": cue_text
