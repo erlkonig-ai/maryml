@@ -575,6 +575,69 @@ pub fn resize_rgb8_bilinear(
     Ok(out)
 }
 
+/// Result of target-blind [`decide_ui_click`] / [`MiniModel::ground_ui_click`].
+/// Always retains the underlying [`AttentionPoint`] (including `(u, v)`) even when
+/// `accepted == false` so callers and audits can inspect abstained destinations.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiClickGround {
+    pub pt: AttentionPoint,
+    pub accepted: bool,
+}
+
+/// Apply `gate` to a grounded Pass-0 [`AttentionPoint`] for a click action.
+pub fn decide_ui_click(pt: AttentionPoint, gate: PresenceGate) -> Result<UiClickGround> {
+    gate.validate()?;
+    let accepted = gate.is_present(&pt);
+    Ok(UiClickGround { pt, accepted })
+}
+
+/// Result of target-blind [`decide_ui_type`] / [`MiniModel::ground_ui_type`].
+///
+/// Consumes [`InputSnap::bbox_px`] strictly: even when `gate` accepts a visible
+/// label at high `L5` (e.g. a removed input field), `bbox_px == None` returns
+/// [`Self::AbstainedNoInputBox`] so the caller emits zero clicks and zero keystrokes
+/// (preventing leaked characters into whatever field currently holds focus).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UiTypeOutcome {
+    /// Presence gate passed AND a concrete horizontal input box was detected (`snap.bbox_px.is_some()`).
+    Target { pt: AttentionPoint, snap: InputSnap },
+    /// Presence gate rejected the cue before running pixel-box snapping.
+    AbstainedPresence { pt: AttentionPoint },
+    /// Presence gate passed, but no horizontal input box was found (`snap.bbox_px == None`).
+    AbstainedNoInputBox { pt: AttentionPoint, snap: InputSnap },
+}
+
+impl UiTypeOutcome {
+    /// Return normalized `(u, v)` click/focus coordinates only when safe to click & type.
+    pub fn target_uv(&self) -> Option<(f32, f32)> {
+        match *self {
+            Self::Target { snap, .. } => Some((snap.u, snap.v)),
+            Self::AbstainedPresence { .. } | Self::AbstainedNoInputBox { .. } => None,
+        }
+    }
+}
+
+/// Apply `gate` and [`snap_label_to_input_box`] to a grounded Pass-0 [`AttentionPoint`]
+/// for a text-entry (`ui_type`) action.
+pub fn decide_ui_type(
+    pt: AttentionPoint,
+    orig_rgb: &[u8],
+    orig_w: usize,
+    orig_h: usize,
+    gate: PresenceGate,
+) -> Result<UiTypeOutcome> {
+    gate.validate()?;
+    if !gate.is_present(&pt) {
+        return Ok(UiTypeOutcome::AbstainedPresence { pt });
+    }
+    let snap = snap_label_to_input_box(orig_rgb, orig_w, orig_h, pt.u, pt.v)?;
+    if snap.bbox_px.is_some() {
+        Ok(UiTypeOutcome::Target { pt, snap })
+    } else {
+        Ok(UiTypeOutcome::AbstainedNoInputBox { pt, snap })
+    }
+}
+
 #[cfg(feature = "inkling2-session")]
 mod gpu {
     use std::sync::Arc;
@@ -582,7 +645,8 @@ mod gpu {
     use anyhow::{Context, Result, anyhow, ensure};
 
     use super::{
-        AttentionPoint, AttentionPointerConfig, Pass0NeutralBaseline,
+        AttentionPoint, AttentionPointerConfig, Pass0NeutralBaseline, PresenceGate,
+        UiClickGround, UiTypeOutcome, decide_ui_click, decide_ui_type,
         readout_pass0_visits_with_head, resize_rgb8_bilinear, target_dims_for_token_budget,
     };
     use crate::models::inkling2_loop::chat::Marker;
@@ -781,6 +845,41 @@ mod gpu {
             );
             self.pass0_neutral_baseline(&toks, rw, rh, neutral_prompt)
         }
+
+        /// Target-blind click grounding on a cached [`Pass0NeutralBaseline`]:
+        /// runs one Pass-0 query and evaluates `gate`, always returning the
+        /// underlying [`AttentionPoint`] alongside `accepted`.
+        pub fn ground_ui_click(
+            self: &Arc<Self>,
+            baseline: &Pass0NeutralBaseline,
+            cue_prompt: &str,
+            cfg: AttentionPointerConfig,
+            gate: PresenceGate,
+        ) -> Result<UiClickGround> {
+            gate.validate()?;
+            let pt = self.pass0_point_with_baseline(baseline, cue_prompt, cfg)?;
+            decide_ui_click(pt, gate)
+        }
+
+        /// Target-blind text-entry (`ui_type`) grounding on a cached [`Pass0NeutralBaseline`]:
+        /// checks `gate` first, then runs [`super::snap_label_to_input_box`] on the native
+        /// `orig_rgb` frame and returns [`UiTypeOutcome::Target`] only when a concrete
+        /// horizontal input box (`snap.bbox_px.is_some()`) is present.
+        #[allow(clippy::too_many_arguments)]
+        pub fn ground_ui_type(
+            self: &Arc<Self>,
+            baseline: &Pass0NeutralBaseline,
+            orig_rgb: &[u8],
+            orig_w: usize,
+            orig_h: usize,
+            cue_prompt: &str,
+            cfg: AttentionPointerConfig,
+            gate: PresenceGate,
+        ) -> Result<UiTypeOutcome> {
+            gate.validate()?;
+            let pt = self.pass0_point_with_baseline(baseline, cue_prompt, cfg)?;
+            decide_ui_type(pt, orig_rgb, orig_w, orig_h, gate)
+        }
     }
 }
 
@@ -977,11 +1076,15 @@ pub fn snap_label_to_input_box(
                 continue;
             }
             let mut samples = Vec::new();
+            let mut chromas = Vec::new();
             let mut yy = iy0;
             while yy <= iy1 {
                 let mut xx = ix0;
                 while xx <= ix1 {
-                    samples.push(luma(xx, yy));
+                    let i = (yy * width + xx) * 3;
+                    let (r, g, b) = (rgb[i], rgb[i + 1], rgb[i + 2]);
+                    samples.push(0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32);
+                    chromas.push(r.max(g).max(b) - r.min(g).min(b));
                     xx += 4;
                 }
                 yy += 2;
@@ -990,6 +1093,12 @@ pub fn snap_label_to_input_box(
                 continue;
             }
             samples.sort_by(|a, b| a.total_cmp(b));
+            chromas.sort_unstable();
+            // Reject saturated colored CTA/primary buttons (e.g. solid blue/green/red buttons);
+            // real text input boxes (light, dark, slate) have neutral low-chroma interiors.
+            if chromas[chromas.len() / 2] > 42 {
+                continue;
+            }
             let l_med = samples[samples.len() / 2];
             let uni_cnt = samples.iter().filter(|&&l| (l - l_med).abs() <= 7.0).count();
             let uniform_frac = uni_cnt as f32 / samples.len() as f32;
@@ -1101,7 +1210,7 @@ pub fn snap_label_to_input_box(
     }
 
     // Step 3: Check Zone A (top-labeled: clean input box directly below in the same column)
-    let max_below_gap = 96.0 * scale;
+    let max_below_gap = 72.0 * scale;
     let col_pad = 28.0 * scale;
     let best_below = boxes
         .iter()
@@ -1500,5 +1609,53 @@ mod tests {
         let s6 = snap_label_to_input_box(&white_rgb, w, h, u_w, v_w).unwrap();
         assert_eq!(s6.outcome, InputSnapOutcome::AlreadyInside);
         assert_eq!((s6.u, s6.v), (u_w, v_w));
+    }
+
+    #[test]
+    fn decide_ui_click_and_decide_ui_type_enforce_presence_and_input_box_abstention() {
+        let (w, h) = (640usize, 360usize);
+        let mut rgb = vec![28u8; w * h * 3];
+        // One real input box at [40, 100, 280, 140]; right side [330..570] has NO input box (removed field!)
+        draw_rect(&mut rgb, w, 40, 100, 280, 140, [36, 36, 36], [56, 56, 56]);
+
+        let gate = PresenceGate::dual_default();
+        let make_pt = |u: f32, v: f32, l5: f32, h01: f32| AttentionPoint {
+            u,
+            v,
+            peak_p0_mass: l5,
+            peak_l5_mass: l5,
+            peak_l11_h01_mass: h01,
+            peak_l17_mass: l5,
+            total_p0_mass: l5,
+            grid: (9, 16),
+        };
+
+        // Click accepted vs abstained preserves coordinates in both cases
+        let pt_present = make_pt(90.0 / w as f32, 65.0 / h as f32, 0.022, 0.030);
+        let pt_absent = make_pt(0.5, 0.5, 0.002, 0.010);
+        let c_ok = decide_ui_click(pt_present, gate).unwrap();
+        assert!(c_ok.accepted);
+        let c_no = decide_ui_click(pt_absent, gate).unwrap();
+        assert!(!c_no.accepted && (c_no.pt.u - 0.5).abs() < 1e-6);
+
+        // Type on present label above box -> Target with snapped coordinates inside [40..280, 100..140]
+        let t_ok = decide_ui_type(pt_present, &rgb, w, h, gate).unwrap();
+        let (tu, tv) = t_ok.target_uv().expect("present input box should target");
+        assert!(tu * w as f32 >= 40.0 && tu * w as f32 <= 280.0);
+        assert!(tv * h as f32 >= 100.0 && tv * h as f32 <= 140.0);
+
+        // Type on absent cue -> AbstainedPresence
+        let t_abs = decide_ui_type(pt_absent, &rgb, w, h, gate).unwrap();
+        assert!(matches!(t_abs, UiTypeOutcome::AbstainedPresence { .. }));
+        assert!(t_abs.target_uv().is_none());
+
+        // Removed-field control (Astra 39800151 / Sol 5d56b2ae): HIGH L5 (0.022) on visible label
+        // whose input box was removed, even with a saturated primary CTA button directly below it
+        // -> MUST return AbstainedNoInputBox with target_uv() == None!
+        draw_rect(&mut rgb, w, 330, 100, 510, 140, [37, 99, 235], [37, 99, 235]);
+        let pt_removed = make_pt(390.0 / w as f32, 65.0 / h as f32, 0.022, 0.030);
+        let t_rem = decide_ui_type(pt_removed, &rgb, w, h, gate).unwrap();
+        assert!(matches!(t_rem, UiTypeOutcome::AbstainedNoInputBox { .. }));
+        assert!(t_rem.target_uv().is_none());
     }
 }
