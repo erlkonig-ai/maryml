@@ -179,6 +179,23 @@ impl PresenceGate {
     }
 }
 
+/// Zero-extra-FLOP 6-head Pass-0 presence/polarity cluster (`(layer, head_idx)` in
+/// `AttnVisitMass::per_head_mass`), selected strictly via 4-fold Leave-One-Icon-Class-Out
+/// (`LOCO`) on minimal-pair Firefox icons (`OOS_AUC = 0.9225`, `961d8e99`) and verified
+/// zero-shot at the fixed `CausalPass0` point on unmodified full-screen apps (`Real7`:
+/// `PA AUC = 0.9738`, `HA AUC = 0.9714` vs `0.9446` global `L5`, `f23520f4`) and `IconOnly`
+/// (`HA AUC = 0.8662` vs `0.7425` global `L5`; `PA AUC = 0.9201` vs `0.9618` at `CP0`).
+/// Exposed as an observation field on [`AttentionPoint`]; thresholds are calibrated separately.
+/// All six heads sit in `L05`/`L11` and share causal lag-1 alignment.
+pub const PASS0_PRESENCE_CLUSTER_HEADS: [(usize, usize); 6] = [
+    (5, 13),
+    (5, 14),
+    (5, 20),
+    (11, 0),
+    (11, 1),
+    (11, 7),
+];
+
 /// Output of one Pass-0 attention pointing step in normalized `[0, 1]^2` image
 /// coordinates (`u`: left->right, `v`: top->bottom) plus absent-target hold signals.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -196,6 +213,10 @@ pub struct AttentionPoint {
     /// theme+phrase-balanced `Toolbar8`, `0.9287` on packed `28x28` `Packed8`). Zero when
     /// constructed from layer-mean maps only without per-head `L11_h01`.
     pub peak_l11_h01_mass: f32,
+    /// Mean `3x3` colocated patch max around `(u, v)` of the six neutral-subtracted,
+    /// lag-1-aligned [`PASS0_PRESENCE_CLUSTER_HEADS`] (`L05_h13/14/20`, `L11_h00/01/07`).
+    /// Zero when constructed without per-head cluster maps.
+    pub coloc_top6_mass: f32,
     /// Peak patch mass (or neutral-subtracted delta peak) on `L17 p0`.
     pub peak_l17_mass: f32,
     /// Sum of patch mass (or positive delta mass) across the active readout map.
@@ -212,8 +233,9 @@ impl AttentionPoint {
 }
 
 /// Cached once-per-frame ViT projection + query-independent Pass-0 neutral
-/// attention maps (`L5 p0`, `L11 p0`, `L11_h01 p0`, `L17 p0`) for fast multi-cue
-/// pointing on the same frame without re-running the ViT or neutral baseline.
+/// attention maps (`L5 p0`, `L11 p0`, `L11_h01 p0`, `L17 p0`, plus the six
+/// [`PASS0_PRESENCE_CLUSTER_HEADS`]) for fast multi-cue pointing on the same
+/// frame without re-running the ViT or neutral baseline.
 #[derive(Clone, Debug)]
 pub struct Pass0NeutralBaseline {
     pub grid: (usize, usize),
@@ -225,6 +247,60 @@ pub struct Pass0NeutralBaseline {
     pub l11_map: Vec<f32>,
     pub l11_h01_map: Vec<f32>,
     pub l17_map: Vec<f32>,
+    pub top6_maps: [Vec<f32>; 6],
+}
+
+/// Maximum value inside the `3x3` patch neighborhood centered on normalized `(u, v)`
+/// on a `grid = (rows, cols)` attention map.
+pub fn coloc_3x3_max(map: &[f32], grid: (usize, usize), u: f32, v: f32) -> Result<f32> {
+    let (rows, cols) = grid;
+    let n = rows
+        .checked_mul(cols)
+        .ok_or_else(|| anyhow::anyhow!("grid {grid:?} overflow"))?;
+    ensure!(
+        n > 0 && map.len() == n,
+        "map len {} must match non-empty grid {grid:?} ({n})",
+        map.len()
+    );
+    ensure!(u.is_finite() && v.is_finite(), "u ({u}) and v ({v}) must be finite");
+    let c0 = (u * cols as f32).floor().clamp(0.0, (cols - 1) as f32) as isize;
+    let r0 = (v * rows as f32).floor().clamp(0.0, (rows - 1) as f32) as isize;
+    let mut best = f32::NEG_INFINITY;
+    for dr in -1..=1 {
+        let r = r0 + dr;
+        if r < 0 || r >= rows as isize {
+            continue;
+        }
+        for dc in -1..=1 {
+            let c = c0 + dc;
+            if c < 0 || c >= cols as isize {
+                continue;
+            }
+            best = best.max(map[(r as usize) * cols + (c as usize)]);
+        }
+    }
+    Ok(best)
+}
+
+/// Mean `3x3` colocated mass at `(u, v)` across the six neutral-subtracted,
+/// lag-1-aligned [`PASS0_PRESENCE_CLUSTER_HEADS`] maps.
+pub fn coloc_cluster_mass(
+    cue_heads: &[&[f32]; 6],
+    neutral_heads: Option<&[&[f32]; 6]>,
+    grid: (usize, usize),
+    u: f32,
+    v: f32,
+) -> Result<f32> {
+    let mut sum = 0.0f32;
+    for i in 0..6 {
+        let sub = match neutral_heads {
+            Some(nh) => neutral_subtract_map(cue_heads[i], nh[i])?,
+            None => cue_heads[i].to_vec(),
+        };
+        let aligned = shift_causal_lag_1(&sub);
+        sum += coloc_3x3_max(&aligned, grid, u, v)?;
+    }
+    Ok(sum / 6.0)
 }
 
 /// Shift a 1D raster-order attention map back by one causal sequence token
@@ -464,6 +540,7 @@ pub fn readout_pass0_visits_with_head(
         peak_p0_mass,
         peak_l5_mass,
         peak_l11_h01_mass,
+        coloc_top6_mass: 0.0,
         peak_l17_mass,
         total_p0_mass,
         grid,
@@ -645,22 +722,32 @@ mod gpu {
     use anyhow::{Context, Result, anyhow, ensure};
 
     use super::{
-        AttentionPoint, AttentionPointerConfig, Pass0NeutralBaseline, PresenceGate,
-        UiClickGround, UiTypeOutcome, decide_ui_click, decide_ui_type,
-        readout_pass0_visits_with_head, resize_rgb8_bilinear, target_dims_for_token_budget,
+        AttentionPoint, AttentionPointerConfig, PASS0_PRESENCE_CLUSTER_HEADS,
+        Pass0NeutralBaseline, PresenceGate, UiClickGround, UiTypeOutcome, coloc_cluster_mass,
+        decide_ui_click, decide_ui_type, readout_pass0_visits_with_head, resize_rgb8_bilinear,
+        target_dims_for_token_budget,
     };
     use crate::models::inkling2_loop::chat::Marker;
     use crate::models::inkling2_loop::session::{AttnVisitMass, MiniModel};
     use crate::models::inkling2_loop::vision_input::ImageTokens;
 
+    struct Pass0ExtractedMaps {
+        l5: Vec<f32>,
+        l11: Vec<f32>,
+        l11_h01: Vec<f32>,
+        l17: Vec<f32>,
+        top6: [Vec<f32>; 6],
+    }
+
     fn split_pass0_visits(
         visits: &[AttnVisitMass],
         n_tok: usize,
-    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+    ) -> Result<Pass0ExtractedMaps> {
         let mut l5 = None;
         let mut l11 = None;
         let mut l11_h01 = None;
         let mut l17 = None;
+        let mut top6: [Option<Vec<f32>>; 6] = Default::default();
         for v in visits {
             ensure!(
                 v.mean_head_mass.len() == n_tok,
@@ -687,13 +774,41 @@ mod gpu {
                 17 => l17 = Some(v.mean_head_mass.clone()),
                 _ => {}
             }
+            for (ci, &(cl, ch)) in PASS0_PRESENCE_CLUSTER_HEADS.iter().enumerate() {
+                if v.layer == cl {
+                    let hm = v
+                        .per_head_mass
+                        .get(ch)
+                        .ok_or_else(|| anyhow!("L{cl} p0 visit missing head {ch}"))?;
+                    ensure!(
+                        hm.len() == n_tok,
+                        "L{cl}_h{ch:02} mass len {} != expected {n_tok}",
+                        hm.len()
+                    );
+                    top6[ci] = Some(hm.clone());
+                }
+            }
         }
-        Ok((
-            l5.ok_or_else(|| anyhow!("probe_image_attention_pass0 missing L5 p0 visit"))?,
-            l11.ok_or_else(|| anyhow!("probe_image_attention_pass0 missing L11 p0 visit"))?,
-            l11_h01.ok_or_else(|| anyhow!("probe_image_attention_pass0 missing L11_h01 visit"))?,
-            l17.ok_or_else(|| anyhow!("probe_image_attention_pass0 missing L17 p0 visit"))?,
-        ))
+        let mut top6_vec = Vec::with_capacity(6);
+        for (i, slot) in top6.into_iter().enumerate() {
+            let (cl, ch) = PASS0_PRESENCE_CLUSTER_HEADS[i];
+            top6_vec.push(
+                slot.ok_or_else(|| {
+                    anyhow!("probe_image_attention_pass0 missing L{cl}_h{ch:02} visit")
+                })?,
+            );
+        }
+        let top6_arr: [Vec<f32>; 6] = top6_vec
+            .try_into()
+            .map_err(|_| anyhow!("expected 6 cluster head maps"))?;
+        Ok(Pass0ExtractedMaps {
+            l5: l5.ok_or_else(|| anyhow!("probe_image_attention_pass0 missing L5 p0 visit"))?,
+            l11: l11.ok_or_else(|| anyhow!("probe_image_attention_pass0 missing L11 p0 visit"))?,
+            l11_h01: l11_h01
+                .ok_or_else(|| anyhow!("probe_image_attention_pass0 missing L11_h01 visit"))?,
+            l17: l17.ok_or_else(|| anyhow!("probe_image_attention_pass0 missing L17 p0 visit"))?,
+            top6: top6_arr,
+        })
     }
 
     fn run_pass0_maps_on_feats(
@@ -701,7 +816,7 @@ mod gpu {
         feats: &[f32],
         n_tok: usize,
         prompt_text: &str,
-    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+    ) -> Result<Pass0ExtractedMaps> {
         let sys_ids = model
             .content_tokenizer()
             .encode("Thinking effort level: 0", false)
@@ -771,25 +886,39 @@ mod gpu {
                 .ok_or_else(|| anyhow!("project_images returned empty"))?
                 .values;
             let n_tok = image.grid.0 * image.grid.1;
-            let (l5_map, l11_map, l11_h01_map, l17_map) =
-                run_pass0_maps_on_feats(self, &feats, n_tok, neutral_prompt)?;
+            let extracted = run_pass0_maps_on_feats(self, &feats, n_tok, neutral_prompt)?;
             Ok(Pass0NeutralBaseline {
                 grid: image.grid,
                 image_width,
                 image_height,
                 tile_px,
                 feats,
-                l5_map,
-                l11_map,
-                l11_h01_map,
-                l17_map,
+                l5_map: extracted.l5,
+                l11_map: extracted.l11,
+                l11_h01_map: extracted.l11_h01,
+                l17_map: extracted.l17,
+                top6_maps: extracted.top6,
             })
+        }
+
+        /// Run one Pass-0 query on a cached [`Pass0NeutralBaseline`] and return the raw
+        /// `(l5, l11, l11_h01, l17)` cue attention maps for diagnostic inspection beside
+        /// [`Self::pass0_point_with_baseline`].
+        pub fn pass0_maps_with_baseline(
+            self: &Arc<Self>,
+            baseline: &Pass0NeutralBaseline,
+            cue_prompt: &str,
+        ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+            let n_tok = baseline.grid.0 * baseline.grid.1;
+            let extracted = run_pass0_maps_on_feats(self, &baseline.feats, n_tok, cue_prompt)?;
+            Ok((extracted.l5, extracted.l11, extracted.l11_h01, extracted.l17))
         }
 
         /// Locate a natural-language cue prompt (e.g. `"Locate the Save button."`)
         /// on a cached [`Pass0NeutralBaseline`] in a single Pass-0 forward pass
-        /// (skipping ViT re-projection, subtracting static register sinks, and
-        /// aligning `L5`/`L11` by one causal raster token onto `L17`).
+        /// (skipping ViT re-projection, subtracting static register sinks, aligning
+        /// `L5`/`L11` by one causal raster token onto `L17`, and populating
+        /// [`AttentionPoint::coloc_top6_mass`] at zero extra FLOPs).
         pub fn pass0_point_with_baseline(
             self: &Arc<Self>,
             baseline: &Pass0NeutralBaseline,
@@ -797,19 +926,23 @@ mod gpu {
             cfg: AttentionPointerConfig,
         ) -> Result<AttentionPoint> {
             let n_tok = baseline.grid.0 * baseline.grid.1;
-            let (l5_map, l11_map, l11_h01_map, l17_map) =
-                run_pass0_maps_on_feats(self, &baseline.feats, n_tok, cue_prompt)?;
-            readout_pass0_visits_with_head(
-                &l5_map,
-                &l11_map,
-                &l17_map,
-                Some(&l11_h01_map),
+            let extracted = run_pass0_maps_on_feats(self, &baseline.feats, n_tok, cue_prompt)?;
+            let mut pt = readout_pass0_visits_with_head(
+                &extracted.l5,
+                &extracted.l11,
+                &extracted.l17,
+                Some(&extracted.l11_h01),
                 Some((&baseline.l5_map, &baseline.l11_map, &baseline.l17_map)),
                 Some(&baseline.l11_h01_map),
                 baseline.grid,
                 Some((baseline.image_width, baseline.image_height, baseline.tile_px)),
                 cfg,
-            )
+            )?;
+            let cue_refs: [&[f32]; 6] = std::array::from_fn(|i| extracted.top6[i].as_slice());
+            let neut_refs: [&[f32]; 6] = std::array::from_fn(|i| baseline.top6_maps[i].as_slice());
+            pt.coloc_top6_mass =
+                coloc_cluster_mass(&cue_refs, Some(&neut_refs), baseline.grid, pt.u, pt.v)?;
+            Ok(pt)
         }
 
         /// Single-pass hard-token-budget screen baseline (`max_tokens`, e.g.
@@ -1625,6 +1758,7 @@ mod tests {
             peak_p0_mass: l5,
             peak_l5_mass: l5,
             peak_l11_h01_mass: h01,
+            coloc_top6_mass: 0.0,
             peak_l17_mass: l5,
             total_p0_mass: l5,
             grid: (9, 16),
@@ -1657,5 +1791,56 @@ mod tests {
         let t_rem = decide_ui_type(pt_removed, &rgb, w, h, gate).unwrap();
         assert!(matches!(t_rem, UiTypeOutcome::AbstainedNoInputBox { .. }));
         assert!(t_rem.target_uv().is_none());
+    }
+
+    #[test]
+    fn coloc_3x3_max_respects_bounds_and_ignores_distant_sinks() {
+        let grid = (5usize, 6usize);
+        let mut map = vec![0.01f32; grid.0 * grid.1];
+        // Distant background sink at (0, 0) (10x stronger than target)
+        map[0] = 0.50;
+        // Real target peak at (2, 4), adjacent to proposed point at (2, 3)
+        map[2 * 6 + 4] = 0.08;
+        let u = 3.5 / 6.0;
+        let v = 2.5 / 5.0;
+        let val = coloc_3x3_max(&map, grid, u, v).unwrap();
+        assert!((val - 0.08).abs() < 1e-6, "expected 0.08 inside 3x3, got {val}");
+        // Corner cell (0, 0) stays in bounds and sees the sink
+        let corner = coloc_3x3_max(&map, grid, 0.01, 0.01).unwrap();
+        assert!((corner - 0.50).abs() < 1e-6);
+        // Invalid grid or NaN fails loudly
+        assert!(coloc_3x3_max(&map, (5, 5), u, v).is_err());
+        assert!(coloc_3x3_max(&map, grid, f32::NAN, v).is_err());
+    }
+
+    #[test]
+    fn coloc_cluster_mass_neutral_subtracts_shifts_and_averages_six_heads() {
+        let grid = (4usize, 5usize);
+        let n = grid.0 * grid.1;
+        // Target cell (2, 2) -> index 12; lag-1 causal peak sits at index 13 before shift!
+        let mut cue_vecs = [
+            vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n],
+            vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n],
+        ];
+        let mut neut_vecs = [
+            vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n],
+            vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n],
+        ];
+        let expected_deltas = [0.02f32, 0.04, 0.06, 0.08, 0.10, 0.12];
+        for i in 0..6 {
+            // Static sink at target cell (index 12+1=13 -> neutral=0.05, cue=0.05+delta)
+            neut_vecs[i][13] = 0.05;
+            cue_vecs[i][13] = 0.05 + expected_deltas[i];
+            // Unrelated background sink far away at (0, 0)
+            neut_vecs[i][0] = 0.90;
+            cue_vecs[i][0] = 0.90;
+        }
+        let c_refs: [&[f32]; 6] = std::array::from_fn(|i| cue_vecs[i].as_slice());
+        let n_refs: [&[f32]; 6] = std::array::from_fn(|i| neut_vecs[i].as_slice());
+        let u = 2.5 / 5.0;
+        let v = 2.5 / 4.0;
+        let got = coloc_cluster_mass(&c_refs, Some(&n_refs), grid, u, v).unwrap();
+        let want: f32 = expected_deltas.iter().sum::<f32>() / 6.0; // 0.07
+        assert!((got - want).abs() < 1e-6, "got {got}, want {want}");
     }
 }
