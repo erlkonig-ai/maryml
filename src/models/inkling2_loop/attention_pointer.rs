@@ -288,6 +288,129 @@ pub fn readout_pass0_visits(
     })
 }
 
+/// Clamped integer crop window in original screen raster pixels for 2-stage
+/// zoomed foveal Pass-0 refinement (`640x360 -> 1280x720`, `20 px` native patch
+/// stride, lifting 7 real GORBIE/Erlkönig/Firefox screens from `84.0%` to
+/// `94.7%` exact BBoxHit / `97.3%` given Stage-1 coverage; `ui-pass1-foveal`
+/// `13728614`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FovealCropRect {
+    pub x0: usize,
+    pub y0: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// Compute a clamped integer crop window of size `(crop_w, crop_h)` centered on
+/// normalized Stage-1 point `(u, v)` inside a `(screen_w, screen_h)` raster.
+pub fn compute_foveal_crop(
+    screen_w: usize,
+    screen_h: usize,
+    stage1_u: f32,
+    stage1_v: f32,
+    crop_w: usize,
+    crop_h: usize,
+) -> Result<FovealCropRect> {
+    ensure!(
+        screen_w > 0 && screen_h > 0 && crop_w > 0 && crop_h > 0,
+        "foveal crop requires non-zero screen ({screen_w}x{screen_h}) and crop ({crop_w}x{crop_h})"
+    );
+    ensure!(
+        stage1_u.is_finite() && stage1_v.is_finite(),
+        "foveal stage-1 coordinates must be finite"
+    );
+    let w = crop_w.min(screen_w);
+    let h = crop_h.min(screen_h);
+    let cx = stage1_u.clamp(0.0, 1.0) * screen_w as f32;
+    let cy = stage1_v.clamp(0.0, 1.0) * screen_h as f32;
+    let x0 = ((cx - w as f32 * 0.5).round() as isize).clamp(0, (screen_w - w) as isize) as usize;
+    let y0 = ((cy - h as f32 * 0.5).round() as isize).clamp(0, (screen_h - h) as isize) as usize;
+    Ok(FovealCropRect {
+        x0,
+        y0,
+        width: w,
+        height: h,
+    })
+}
+
+/// Map a normalized crop-space point `(crop_u, crop_v)` back into normalized
+/// `[0, 1]^2` original screen coordinates using the exact clamped [`FovealCropRect`].
+pub fn map_foveal_point(
+    crop: FovealCropRect,
+    screen_w: usize,
+    screen_h: usize,
+    crop_u: f32,
+    crop_v: f32,
+) -> Result<(f32, f32)> {
+    ensure!(
+        screen_w > 0 && screen_h > 0 && crop.x0 + crop.width <= screen_w && crop.y0 + crop.height <= screen_h,
+        "foveal crop {crop:?} exceeds screen {screen_w}x{screen_h}"
+    );
+    let u = ((crop.x0 as f32 + crop_u.clamp(0.0, 1.0) * crop.width as f32) / screen_w as f32)
+        .clamp(0.0, 1.0);
+    let v = ((crop.y0 as f32 + crop_v.clamp(0.0, 1.0) * crop.height as f32) / screen_h as f32)
+        .clamp(0.0, 1.0);
+    Ok((u, v))
+}
+
+/// Extract [`FovealCropRect`] from an `Rgb8` screen buffer and bilinearly resize
+/// it to `(out_w, out_h)` with zero external image-crate dependency.
+pub fn crop_and_zoom_rgb8(
+    src_rgb: &[u8],
+    screen_w: usize,
+    screen_h: usize,
+    crop: FovealCropRect,
+    out_w: usize,
+    out_h: usize,
+) -> Result<Vec<u8>> {
+    ensure!(
+        src_rgb.len() == screen_w.saturating_mul(screen_h).saturating_mul(3),
+        "src_rgb length {} does not match {}x{}x3",
+        src_rgb.len(),
+        screen_w,
+        screen_h
+    );
+    ensure!(
+        crop.width > 0
+            && crop.height > 0
+            && crop.x0 + crop.width <= screen_w
+            && crop.y0 + crop.height <= screen_h
+            && out_w > 0
+            && out_h > 0,
+        "invalid crop {crop:?} or output {out_w}x{out_h} for {screen_w}x{screen_h}"
+    );
+    let mut out = vec![0u8; out_w * out_h * 3];
+    for oy in 0..out_h {
+        let sy = (((oy as f32 + 0.5) / out_h as f32) * crop.height as f32 - 0.5)
+            .clamp(0.0, (crop.height - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(crop.height - 1);
+        let fy = sy - y0 as f32;
+        let gy0 = crop.y0 + y0;
+        let gy1 = crop.y0 + y1;
+        for ox in 0..out_w {
+            let sx = (((ox as f32 + 0.5) / out_w as f32) * crop.width as f32 - 0.5)
+                .clamp(0.0, (crop.width - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(crop.width - 1);
+            let fx = sx - x0 as f32;
+            let gx0 = crop.x0 + x0;
+            let gx1 = crop.x0 + x1;
+            let dst = (oy * out_w + ox) * 3;
+            let i00 = (gy0 * screen_w + gx0) * 3;
+            let i01 = (gy0 * screen_w + gx1) * 3;
+            let i10 = (gy1 * screen_w + gx0) * 3;
+            let i11 = (gy1 * screen_w + gx1) * 3;
+            for c in 0..3 {
+                let top = src_rgb[i00 + c] as f32 * (1.0 - fx) + src_rgb[i01 + c] as f32 * fx;
+                let bot = src_rgb[i10 + c] as f32 * (1.0 - fx) + src_rgb[i11 + c] as f32 * fx;
+                out[dst + c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(feature = "inkling2-session")]
 mod gpu {
     use std::sync::Arc;
@@ -295,7 +418,8 @@ mod gpu {
     use anyhow::{Context, Result, anyhow, ensure};
 
     use super::{
-        AttentionPoint, AttentionPointerConfig, Pass0NeutralBaseline, readout_pass0_visits,
+        AttentionPoint, AttentionPointerConfig, Pass0NeutralBaseline, compute_foveal_crop,
+        crop_and_zoom_rgb8, map_foveal_point, readout_pass0_visits,
     };
     use crate::models::inkling2_loop::chat::Marker;
     use crate::models::inkling2_loop::session::{AttnVisitMass, MiniModel};
@@ -442,6 +566,54 @@ mod gpu {
                 cfg,
             )
         }
+
+        /// Two-stage `2x`-zoomed foveal Pass-0 UI refinement (`640x360 -> 1280x720`,
+        /// halving native patch stride from `40 -> 20 px` for `20 px` stacked links
+        /// and tiny pills; lifts 7 unmodified real screens `84.0% -> 94.7%` exact
+        /// BBoxHit / `97.3%` given Stage-1 coverage).
+        ///
+        /// Preserves Stage-1's global `peak_l5_mass` absent-target hold signal
+        /// (`0.9638` AbsAUC / `7.1%` FA@90R) on the returned [`AttentionPoint`]: if
+        /// `stage1_min_l5` is `Some(thr)` and `stage1.peak_l5_mass < thr`, Stage-2
+        /// is skipped and the Stage-1 point is returned directly.
+        pub fn pass0_point_foveal_2x(
+            self: &Arc<Self>,
+            stage1_baseline: &Pass0NeutralBaseline,
+            orig_rgb: &[u8],
+            screen_w: usize,
+            screen_h: usize,
+            neutral_prompt: &str,
+            cue_prompt: &str,
+            cfg: AttentionPointerConfig,
+            stage1_min_l5: Option<f32>,
+        ) -> Result<AttentionPoint> {
+            let s1 = self.pass0_point_with_baseline(stage1_baseline, cue_prompt, cfg)?;
+            if let Some(thr) = stage1_min_l5 {
+                if s1.peak_l5_mass < thr {
+                    return Ok(s1);
+                }
+            }
+            let crop = compute_foveal_crop(screen_w, screen_h, s1.u, s1.v, 640, 360)?;
+            let out_w = crop.width * 2;
+            let out_h = crop.height * 2;
+            let zoomed = crop_and_zoom_rgb8(orig_rgb, screen_w, screen_h, crop, out_w, out_h)?;
+            let geom = self.vision_geometry()?;
+            let raster = super::super::vision_input::Raster {
+                width: out_w,
+                height: out_h,
+                pixels: super::super::vision_input::Pixels::Rgb8(&zoomed),
+            };
+            let toks = super::super::vision_input::preprocess(geom, raster)
+                .map_err(|e| anyhow!("foveal preprocess: {e}"))?;
+            let crop_base = self.pass0_neutral_baseline(&toks, out_w, out_h, neutral_prompt)?;
+            let mut s2 = self.pass0_point_with_baseline(&crop_base, cue_prompt, cfg)?;
+            let (u, v) = map_foveal_point(crop, screen_w, screen_h, s2.u, s2.v)?;
+            s2.u = u;
+            s2.v = v;
+            // Preserve Stage-1's sharper global L5 absent-target signal (0.9638 vs 0.9271 AbsAUC).
+            s2.peak_l5_mass = s1.peak_l5_mass;
+            Ok(s2)
+        }
     }
 }
 
@@ -570,5 +742,39 @@ mod tests {
         assert!(neutral_subtract_map(&[1.0], &[1.0, 2.0]).is_err());
         assert!(causal_aligned_pass0_map(&[1.0], &[1.0, 2.0], &[1.0]).is_err());
         assert!(centroid_3x3_local(&[f32::NAN; 4], (2, 2), None, 0.40).is_err());
+        assert!(compute_foveal_crop(0, 720, 0.5, 0.5, 640, 360).is_err());
+        assert!(compute_foveal_crop(1280, 720, f32::NAN, 0.5, 640, 360).is_err());
+    }
+
+    #[test]
+    fn foveal_crop_clamps_corners_and_maps_partial_tile_edges_cleanly() {
+        // Non-multiple Mac raster 944x868 (Sol aa8800f0 corner/partial-tile check)
+        let crop_tl = compute_foveal_crop(944, 868, 0.01, 0.02, 640, 360).unwrap();
+        assert_eq!(crop_tl, FovealCropRect { x0: 0, y0: 0, width: 640, height: 360 });
+        let crop_br = compute_foveal_crop(944, 868, 0.99, 0.98, 640, 360).unwrap();
+        assert_eq!(crop_br, FovealCropRect { x0: 304, y0: 508, width: 640, height: 360 });
+        // Extreme crop_u = 1.0 maps strictly inside [0, 1] without exceeding screen bounds
+        let (u_end, v_end) = map_foveal_point(crop_br, 944, 868, 1.0, 1.0).unwrap();
+        assert!((u_end - 1.0).abs() < 1e-6 && (v_end - 1.0).abs() < 1e-6);
+        let (u_mid, v_mid) = map_foveal_point(crop_br, 944, 868, 0.5, 0.5).unwrap();
+        assert!((u_mid - (304.0 + 320.0) / 944.0).abs() < 1e-5);
+        assert!((v_mid - (508.0 + 180.0) / 868.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn crop_and_zoom_rgb8_preserves_exact_solid_patch_and_dimensions() {
+        let mut src = vec![10u8; 8 * 6 * 3];
+        for y in 2..4 {
+            for x in 4..6 {
+                let i = (y * 8 + x) * 3;
+                src[i..i + 3].copy_from_slice(&[200, 100, 50]);
+            }
+        }
+        let crop = FovealCropRect { x0: 4, y0: 2, width: 2, height: 2 };
+        let zoomed = crop_and_zoom_rgb8(&src, 8, 6, crop, 4, 4).unwrap();
+        assert_eq!(zoomed.len(), 4 * 4 * 3);
+        for px in zoomed.chunks_exact(3) {
+            assert_eq!(px, &[200, 100, 50]);
+        }
     }
 }
