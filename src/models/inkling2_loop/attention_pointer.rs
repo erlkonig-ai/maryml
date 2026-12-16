@@ -1245,6 +1245,213 @@ pub fn snap_label_to_input_box(
     })
 }
 
+/// Parameters for human-like Fitts' law + minimum-jerk pointer trajectories (`63ce11db`).
+#[derive(Clone, Copy, Debug)]
+pub struct HumanPointerConfig {
+    /// Fitts' law intercept `a` (ms).
+    pub fitts_a_ms: f32,
+    /// Fitts' law slope `b` (ms per bit of `log2(1 + D/W)`).
+    pub fitts_b_ms_per_bit: f32,
+    /// Minimum non-zero movement duration (ms).
+    pub min_duration_ms: u64,
+    /// Maximum movement duration (ms).
+    pub max_duration_ms: u64,
+    /// Maximum lateral bow as a fraction of chord length (typical human arc: `0.03..0.07`).
+    pub max_bow_frac: f32,
+    /// Hard cap on lateral bow in viewport pixels.
+    pub max_bow_px: f32,
+    /// Nominal frame interval between discrete pointer moves (ms, `16 ms` ≈ 60 Hz).
+    pub step_interval_ms: u64,
+}
+
+impl Default for HumanPointerConfig {
+    fn default() -> Self {
+        Self {
+            fitts_a_ms: 95.0,
+            fitts_b_ms_per_bit: 75.0,
+            min_duration_ms: 110,
+            max_duration_ms: 650,
+            max_bow_frac: 0.055,
+            max_bow_px: 34.0,
+            step_interval_ms: 16,
+        }
+    }
+}
+
+/// One discrete viewport waypoint along a planned human-like pointer movement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointerWaypoint {
+    pub x: i64,
+    pub y: i64,
+    /// Step duration (ms) to reach `(x, y)` from the previous waypoint.
+    pub dt_ms: u64,
+}
+
+fn lcg_next(state: &mut u64) -> u64 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    *state
+}
+
+fn lcg_unit_f32(state: &mut u64) -> f32 {
+    let bits = (lcg_next(state) >> 40) as u32;
+    (bits as f32) / ((1u32 << 24) as f32)
+}
+
+/// Plan a Fitts' law + minimum-jerk (`10t^3 - 15t^4 + 6t^5`) curved human-like pointer trajectory
+/// from `start` to `end` in viewport pixels (`63ce11db`).
+///
+/// Guarantees:
+/// - Exact landing on `end` at the final waypoint.
+/// - Zero-distance moves (`D < 1 px`) return a single exact waypoint with `dt_ms = 0`.
+/// - Bell-shaped longitudinal velocity peaking in the middle third (`0.35..0.65`) with smooth
+///   zero-velocity start and finish and bounded lateral curvature (`<= max_bow_frac * D`).
+pub fn plan_human_pointer_path(
+    start: (i64, i64),
+    end: (i64, i64),
+    target_width_px: f32,
+    cfg: HumanPointerConfig,
+    seed: u64,
+) -> Vec<PointerWaypoint> {
+    let dx = (end.0 - start.0) as f32;
+    let dy = (end.1 - start.1) as f32;
+    let dist = dx.hypot(dy);
+    if dist < 1.0 {
+        return vec![PointerWaypoint {
+            x: end.0,
+            y: end.1,
+            dt_ms: 0,
+        }];
+    }
+    let mut rng = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let w = target_width_px.max(8.0);
+    let id_bits = (1.0 + dist / w).log2();
+    let jitter = 0.92 + 0.16 * lcg_unit_f32(&mut rng);
+    let raw_ms = (cfg.fitts_a_ms + cfg.fitts_b_ms_per_bit * id_bits) * jitter;
+    let total_ms = (raw_ms.round() as u64).clamp(cfg.min_duration_ms, cfg.max_duration_ms);
+
+    let step_ms = cfg.step_interval_ms.max(8);
+    let steps = ((total_ms + step_ms / 2) / step_ms).clamp(8, 28) as usize;
+
+    // Subtle deterministic lateral bow perpendicular to the chord, tapering to 0 at both ends.
+    let bow_sign = if (lcg_next(&mut rng) & 1) == 0 { 1.0f32 } else { -1.0f32 };
+    let bow_frac = cfg.max_bow_frac * (0.35 + 0.65 * lcg_unit_f32(&mut rng));
+    let bow_px = bow_sign * (dist * bow_frac).min(cfg.max_bow_px);
+    let perp_x = -dy / dist;
+    let perp_y = dx / dist;
+
+    let mut out = Vec::with_capacity(steps);
+    let mut elapsed = 0u64;
+    for k in 1..=steps {
+        let tau = (k as f32) / (steps as f32);
+        let s = tau * tau * tau * (10.0 + tau * (-15.0 + 6.0 * tau)); // exact minimum-jerk
+        let target_elapsed = ((total_ms as f64) * (k as f64) / (steps as f64)).round() as u64;
+        let dt_ms = target_elapsed.saturating_sub(elapsed).max(1);
+        elapsed = target_elapsed;
+        if k == steps {
+            out.push(PointerWaypoint {
+                x: end.0,
+                y: end.1,
+                dt_ms,
+            });
+        } else {
+            let lat = bow_px * (std::f32::consts::PI * s).sin();
+            let px = (start.0 as f32) + dx * s + perp_x * lat;
+            let py = (start.1 as f32) + dy * s + perp_y * lat;
+            out.push(PointerWaypoint {
+                x: px.round() as i64,
+                y: py.round() as i64,
+                dt_ms,
+            });
+        }
+    }
+    out
+}
+
+/// Parameters for human-like inter-keystroke timing (`63ce11db`).
+#[derive(Clone, Copy, Debug)]
+pub struct HumanTypingConfig {
+    /// Base inter-keystroke interval for lowercase letters (ms).
+    pub base_iki_ms: u64,
+    /// Symmetric random jitter half-width around `base_iki_ms` (ms).
+    pub jitter_ms: u64,
+    /// Extra pause on uppercase / shift transitions (ms).
+    pub shift_extra_ms: u64,
+    /// Extra pause on punctuation or symbol keys (ms).
+    pub symbol_extra_ms: u64,
+    /// Speedup on repeated identical characters (ms).
+    pub repeat_discount_ms: u64,
+    /// Base key-down hold duration (ms).
+    pub base_hold_ms: u64,
+}
+
+impl Default for HumanTypingConfig {
+    fn default() -> Self {
+        Self {
+            base_iki_ms: 70,
+            jitter_ms: 18,
+            shift_extra_ms: 28,
+            symbol_extra_ms: 36,
+            repeat_discount_ms: 14,
+            base_hold_ms: 34,
+        }
+    }
+}
+
+/// Planned timing for one keystroke in a human-like typing sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeystrokeTiming {
+    pub ch: char,
+    /// Delay before pressing `ch` after the previous keyUp (ms; `0` for first character).
+    pub pre_delay_ms: u64,
+    /// Key-down hold duration before keyUp (ms).
+    pub hold_ms: u64,
+}
+
+/// Plan human-like per-character keystroke cadence for `text` (`63ce11db`).
+pub fn plan_human_keystroke_delays(
+    text: &str,
+    cfg: HumanTypingConfig,
+    seed: u64,
+) -> Vec<KeystrokeTiming> {
+    let mut rng = seed ^ 0xD1B5_4A32_D192_ED03;
+    let mut out = Vec::new();
+    let mut prev: Option<char> = None;
+    for ch in text.chars() {
+        let pre_delay_ms = if let Some(p) = prev {
+            let mut d = cfg.base_iki_ms as i64;
+            let span = (2 * cfg.jitter_ms + 1) as i64;
+            let j = ((lcg_next(&mut rng) % (span as u64)) as i64) - (cfg.jitter_ms as i64);
+            d += j;
+            if p == ch {
+                d -= cfg.repeat_discount_ms as i64;
+            }
+            if ch.is_ascii_uppercase() && !p.is_ascii_uppercase() {
+                d += cfg.shift_extra_ms as i64;
+            }
+            if !ch.is_ascii_alphanumeric() && !ch.is_ascii_whitespace() {
+                d += cfg.symbol_extra_ms as i64;
+            }
+            if p.is_ascii_whitespace() {
+                d += 14;
+            }
+            d.max(24) as u64
+        } else {
+            0
+        };
+        let hold_j = (lcg_next(&mut rng) % 19) as i64 - 9;
+        let hold_ms = (cfg.base_hold_ms as i64 + hold_j).max(16) as u64;
+        out.push(KeystrokeTiming {
+            ch,
+            pre_delay_ms,
+            hold_ms,
+        });
+        prev = Some(ch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1657,5 +1864,62 @@ mod tests {
         let t_rem = decide_ui_type(pt_removed, &rgb, w, h, gate).unwrap();
         assert!(matches!(t_rem, UiTypeOutcome::AbstainedNoInputBox { .. }));
         assert!(t_rem.target_uv().is_none());
+    }
+
+    #[test]
+    fn human_pointer_path_obeys_fitts_minimum_jerk_and_exact_endpoint() {
+        let cfg = HumanPointerConfig::default();
+        // 1. Exact zero-distance degenerate case
+        let p0 = plan_human_pointer_path((300, 200), (300, 200), 40.0, cfg, 42);
+        assert_eq!(p0, vec![PointerWaypoint { x: 300, y: 200, dt_ms: 0 }]);
+
+        // 2. Fitts' law monotonicity in distance and inverse target width (fixed seed -> fixed jitter)
+        let p_short = plan_human_pointer_path((100, 100), (220, 100), 80.0, cfg, 7);
+        let p_long = plan_human_pointer_path((100, 100), (950, 580), 80.0, cfg, 7);
+        let p_narrow = plan_human_pointer_path((100, 100), (950, 580), 24.0, cfg, 7);
+        let dur = |pts: &[PointerWaypoint]| pts.iter().map(|w| w.dt_ms).sum::<u64>();
+        assert!(dur(&p_long) > dur(&p_short), "long {} <= short {}", dur(&p_long), dur(&p_short));
+        assert!(dur(&p_narrow) > dur(&p_long), "narrow {} <= wide {}", dur(&p_narrow), dur(&p_long));
+
+        // 3. Exact endpoint landing, bell-shaped minimum-jerk speed (middle > 1.8x ends), bounded bow
+        let last = p_long.last().unwrap();
+        assert_eq!((last.x, last.y), (950, 580));
+        let mut prev = (100i64, 100i64);
+        let mut speeds = Vec::new();
+        let dx_tot = 850.0f32;
+        let dy_tot = 480.0f32;
+        let chord = dx_tot.hypot(dy_tot);
+        let mut max_perp = 0.0f32;
+        for w in &p_long {
+            let step_d = ((w.x - prev.0) as f32).hypot((w.y - prev.1) as f32);
+            speeds.push(step_d / (w.dt_ms.max(1) as f32));
+            let perp = (((w.x - 100) as f32) * (-dy_tot) + ((w.y - 100) as f32) * dx_tot).abs() / chord;
+            if perp > max_perp {
+                max_perp = perp;
+            }
+            prev = (w.x, w.y);
+        }
+        let mid_v = speeds[speeds.len() / 2];
+        let edge_v = 0.5 * (speeds[0] + *speeds.last().unwrap());
+        assert!(mid_v > 1.8 * edge_v, "not bell-shaped: mid={mid_v:.3} vs edge={edge_v:.3}");
+        assert!(max_perp > 2.0 && max_perp <= cfg.max_bow_px + 2.0, "unexpected lateral bow {max_perp:.2} px");
+    }
+
+    #[test]
+    fn human_typing_delays_reflect_punctuation_shift_and_repeats() {
+        let cfg = HumanTypingConfig::default();
+        let plain = plan_human_keystroke_delays("aaaaaaaa", cfg, 11);
+        let mixed = plan_human_keystroke_delays("https://erlkonig.ai", cfg, 11);
+        assert_eq!(plain[0].pre_delay_ms, 0);
+        assert_eq!(mixed[0].pre_delay_ms, 0);
+        assert_eq!(mixed.len(), "https://erlkonig.ai".len());
+        let mean_plain = plain[1..].iter().map(|k| k.pre_delay_ms as f64).sum::<f64>() / 7.0;
+        let sym_delays: Vec<u64> = mixed
+            .iter()
+            .filter(|k| matches!(k.ch, ':' | '/' | '.'))
+            .map(|k| k.pre_delay_ms)
+            .collect();
+        let mean_sym = sym_delays.iter().map(|&d| d as f64).sum::<f64>() / sym_delays.len() as f64;
+        assert!(mean_sym > mean_plain + 25.0, "symbols ({mean_sym:.1} ms) not slower than repeats ({mean_plain:.1} ms)");
     }
 }
