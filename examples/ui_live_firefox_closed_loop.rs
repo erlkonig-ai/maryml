@@ -136,9 +136,32 @@ fn app_html(dark: bool) -> String {
     width: 460px; height: 42px; padding: 8px 12px; font-size: 15px;
     background: {inp_bg}; color: {fg}; border: 2px solid {inp_bdr}; border-radius: 6px;
   }}
-  .removed-field {{ margin-top: 24px; margin-bottom: 44px; height: 100px; }}
+  .removed-field {{ margin-top: 16px; margin-bottom: 24px; height: 84px; }}
   .removed-field .rlabel {{ font-size: 15px; font-weight: 600; color: {fg}; }}
   .removed-field .rhint {{ font-size: 13px; color: {muted}; margin-top: 4px; }}
+  .locked-row {{ display: flex; gap: 28px; margin-bottom: 22px; }}
+  .locked-col label {{ display: block; font-size: 15px; font-weight: 600; margin-bottom: 8px; }}
+  .locked-col input, .fake-input-btn {{
+    width: 280px; height: 40px; padding: 8px 12px; font-size: 15px; text-align: left;
+    border-radius: 6px;
+  }}
+  .locked-col input {{
+    background: {surf2}; color: {muted}; border: 2px solid {border};
+  }}
+  .fake-input-btn {{
+    background: {inp_bg}; color: {fg}; border: 2px solid {inp_bdr}; cursor: pointer; display: block;
+  }}
+  .ctrl-row {{ display: flex; align-items: center; gap: 20px; margin-bottom: 22px; padding: 10px 14px; border: 1px dashed {border}; border-radius: 8px; }}
+  .ctrl-row input[type="text"] {{
+    width: 170px; height: 34px; padding: 4px 10px; font-size: 14px;
+    background: {inp_bg}; color: {fg}; border: 2px solid {inp_bdr}; border-radius: 6px;
+  }}
+  #actions_dropdown {{
+    display: none; position: fixed; left: 484px; top: 150px; width: 220px;
+    background: {surf}; border: 1px solid {border}; border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.22); padding: 6px 0; z-index: 300;
+  }}
+  #actions_dropdown.open {{ display: block; }}
   #btn_save {{
     padding: 12px 28px; font-size: 16px; font-weight: 600; border-radius: 8px;
     background: {accent}; color: #fff; border: none; cursor: pointer;
@@ -162,7 +185,7 @@ fn app_html(dark: bool) -> String {
   </div>
   <div id="view_dropdown">
     <div id="dd_zoom" class="dditem" onclick="pickDropdown('dd_zoom')">Zoom In</div>
-    <div id="dd_inspector" class="dditem" onclick="pickDropdown('dd_inspector')">Show Inspector</div>
+    <div id="dd_view_inspector" class="dditem" onclick="pickDropdown('dd_view_inspector')">Show Inspector</div>
     <div id="dd_sidebar" class="dditem" onclick="pickDropdown('dd_sidebar')">Toggle Sidebar</div>
     <div id="dd_fullscreen" class="dditem" onclick="pickDropdown('dd_fullscreen')">Full Screen</div>
   </div>
@@ -180,6 +203,12 @@ fn app_html(dark: bool) -> String {
     <button id="tab_overview" class="tab active" onclick="setTab('overview')">Overview</button>
     <button id="tab_settings" class="tab" onclick="setTab('settings')">Settings</button>
     <button id="tab_activity" class="tab" onclick="setTab('activity')">Activity</button>
+    <button id="btn_actions" class="tab" onclick="toggleActionsMenu()">Actions</button>
+  </div>
+  <div id="actions_dropdown">
+    <div id="dd_audit" class="dditem" onclick="pickDropdown('dd_audit')">Export Audit</div>
+    <div id="dd_actions_inspector" class="dditem" onclick="pickDropdown('dd_actions_inspector')">Show Inspector</div>
+    <div id="dd_cache" class="dditem" onclick="pickDropdown('dd_cache')">Clear Cache</div>
   </div>
   <div id="panel_overview" class="panel active">
     <h2>Workspace Overview</h2>
@@ -200,6 +229,26 @@ fn app_html(dark: bool) -> String {
     <div class="removed-field">
       <div id="lbl_backup_email" class="rlabel">Backup Email</div>
       <div class="rhint">Managed by organisation directory (disabled)</div>
+    </div>
+    <div class="locked-row">
+      <div class="locked-col">
+        <label id="lbl_org_id" for="org_id">Organisation ID</label>
+        <input id="org_id" type="text" readonly value="org-locked" />
+      </div>
+      <div class="locked-col">
+        <label id="lbl_hw_key" for="disabled_key">Hardware Key</label>
+        <input id="disabled_key" type="text" disabled value="locked-key" />
+      </div>
+      <div class="locked-col">
+        <label id="lbl_mirror_alias" for="btn_fake_input">Mirror Alias</label>
+        <button id="btn_fake_input" type="button" class="fake-input-btn" onclick="window.__state.fake_input_clicks += 1; record('btn_fake_input');"></button>
+      </div>
+    </div>
+    <div class="ctrl-row">
+      <label style="font-size:13px;color:{muted};"><input id="chk_opt" type="checkbox" /> Notify</label>
+      <input id="inp_redir" type="text" placeholder="RedirCtrl" onclick="document.getElementById('webhook_url').focus();" />
+      <input id="inp_steal" type="text" placeholder="StealSrc" oninput="document.getElementById('inp_steal_dst').focus();" />
+      <input id="inp_steal_dst" type="text" placeholder="StealDst" />
     </div>
     <button id="btn_save" onclick="doSave()">Save Changes</button>
     <div id="save_status">UNSAVED</div>
@@ -222,7 +271,9 @@ fn app_html(dark: bool) -> String {
   window.__state = {{
     active_tab: 'overview',
     view_open: false,
+    actions_open: false,
     inspector_open: false,
+    fake_input_clicks: 0,
     last_clicked: '',
     clicks: [],
     save_status: 'UNSAVED'
@@ -236,6 +287,11 @@ fn app_html(dark: bool) -> String {
     document.getElementById('tab_' + name).classList.add('active');
     document.getElementById('panel_' + name).classList.add('active');
   }}
+  function toggleActionsMenu() {{
+    record('btn_actions');
+    window.__state.actions_open = !window.__state.actions_open;
+    document.getElementById('actions_dropdown').classList.toggle('open', window.__state.actions_open);
+  }}
   function toggleViewMenu() {{
     record('menu_view');
     window.__state.view_open = !window.__state.view_open;
@@ -245,9 +301,11 @@ fn app_html(dark: bool) -> String {
   function pickDropdown(id) {{
     record(id);
     window.__state.view_open = false;
+    window.__state.actions_open = false;
     document.getElementById('menu_view').classList.remove('open');
     document.getElementById('view_dropdown').classList.remove('open');
-    if (id === 'dd_inspector') {{
+    document.getElementById('actions_dropdown').classList.remove('open');
+    if (id === 'dd_view_inspector' || id === 'dd_actions_inspector') {{
       window.__state.inspector_open = true;
       document.getElementById('inspector_pane').classList.add('open');
     }}
@@ -459,25 +517,76 @@ impl Marionette {
         Ok(out)
     }
 
-    fn click_and_type_px(&mut self, x: i64, y: i64, text: &str) -> Result<String> {
+    /// Browser-assisted post-click & per-character writable-focus guard
+    /// (Sol `8b4dcf41`/`1ae218dd`, Astra `87477e55`/`07ea61b9`/`74ff525a`, Pisib `c324aeaf`/`0c632993`):
+    /// clicks `(x, y)`, verifies exact node identity `document.activeElement === document.elementFromPoint(x, y)`
+    /// on an editable text control (`textarea` or `input[type=text|search|tel|url|email|password]`,
+    /// `!disabled && !readOnly`), then dispatches one character at a time while re-checking that
+    /// `document.activeElement` stays on that exact node before each character.
+    /// Returns `(focused_after_click, driver_keys_dispatched, outcome_tag)`.
+    fn click_and_type_guarded_px(&mut self, x: i64, y: i64, text: &str) -> Result<(String, usize, &'static str)> {
         self.click_px(x, y)?;
-        let focused_after_click = self
-            .exec_js("return document.activeElement ? (document.activeElement.id || document.activeElement.tagName) : 'NONE';")?
-            .as_str()
-            .unwrap_or("NONE")
-            .to_string();
-        let mut key_actions = Vec::with_capacity(text.chars().count() * 2);
-        for ch in text.chars() {
-            let s = ch.to_string();
-            key_actions.push(json!({ "type": "keyDown", "value": s }));
-            key_actions.push(json!({ "type": "keyUp", "value": s }));
+        let chk_script = format!(
+            "const ae = document.activeElement; \
+             const hit = document.elementFromPoint({x}, {y}); \
+             const id = ae ? (ae.id || ae.tagName) : 'NONE'; \
+             const textTypes = ['text','search','tel','url','email','password']; \
+             const isText = !!(ae && (ae.tagName === 'TEXTAREA' || (ae.tagName === 'INPUT' && textTypes.includes((ae.type || 'text').toLowerCase())))); \
+             const writable = !!(ae && hit && ae === hit && isText && !ae.disabled && !ae.readOnly); \
+             window.__guarded_el = writable ? ae : null; \
+             return [id, writable];"
+        );
+        let v = self.exec_js(&chk_script)?;
+        let focused_after_click = v[0].as_str().unwrap_or("NONE").to_string();
+        let writable = v[1].as_bool().unwrap_or(false);
+        if !writable {
+            return Ok((focused_after_click, 0, "clicked_then_withheld_typing"));
         }
-        let _ = self.call(
-            "WebDriver:PerformActions",
-            json!({ "actions": [{ "type": "key", "id": "kbd", "actions": key_actions }] }),
-        )?;
-        let _ = self.call("WebDriver:ReleaseActions", json!({}))?;
-        Ok(focused_after_click)
+        let mut dispatched = 0usize;
+        let total_chars = text.chars().count();
+        for ch in text.chars() {
+            let still_ok = self
+                .exec_js(
+                    "const ae = document.activeElement; const g = window.__guarded_el; \
+                     return !!(ae && g && ae === g && !ae.disabled && !ae.readOnly);",
+                )?
+                .as_bool()
+                .unwrap_or(false);
+            if !still_ok {
+                return Ok((focused_after_click, dispatched, "typed_aborted_mid_focus_steal"));
+            }
+            let s = ch.to_string();
+            let _ = self.call(
+                "WebDriver:PerformActions",
+                json!({
+                    "actions": [{
+                        "type": "key",
+                        "id": "kbd",
+                        "actions": [
+                            { "type": "keyDown", "value": s },
+                            { "type": "keyUp", "value": s }
+                        ]
+                    }]
+                }),
+            )?;
+            let _ = self.call("WebDriver:ReleaseActions", json!({}))?;
+            dispatched += 1;
+        }
+        let tag = if dispatched == total_chars {
+            "typed_full"
+        } else {
+            "typed_aborted_mid_focus_steal"
+        };
+        Ok((focused_after_click, dispatched, tag))
+    }
+
+    fn element_center_px(&mut self, id: &str) -> Result<(i64, i64)> {
+        let script = format!(
+            "const r = document.getElementById('{id}').getBoundingClientRect(); \
+             return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)];"
+        );
+        let v = self.exec_js(&script)?;
+        Ok((v[0].as_i64().unwrap_or(0), v[1].as_i64().unwrap_or(0)))
     }
 
     /// Returns `(raw_hit, closest_actionable, label_control)` at exact rounded viewport `(x, y)`
@@ -536,7 +645,11 @@ fn main() -> Result<()> {
 
     let mut wf_a_pass = 0usize;
     let mut wf_b_menu_pass = 0usize;
+    let mut locked_key_leaks = 0usize;
+    let mut driver_ctrl_pass = 0usize;
+    let mut driver_ctrl_total = 0usize;
     let mut tb_hits = 0usize;
+    let mut tb_h01_hits = 0usize;
     let mut tb_wrong = 0usize;
     let mut tb_abst = 0usize;
     let mut tb_total = 0usize;
@@ -545,6 +658,7 @@ fn main() -> Result<()> {
     let mut abs_total = 0usize;
     let mut abs_def_hit_interactive = 0usize;
     let mut removed_leaks = 0usize;
+    let cfg_icon = AttentionPointerConfig::ui_icon_default();
 
     for (theme_name, dark) in [("LIGHT", false), ("DARK", true)] {
         println!("\n==========================================================================================================");
@@ -577,49 +691,116 @@ fn main() -> Result<()> {
         // A2: Blank top-labeled input (API Token)
         let t_a2 = Instant::now();
         let o_tok = model.ground_ui_type(&base1, &rgb1, w1, h1, "Locate the API Token input field on this screen.", cfg, gate_def)?;
-        let foc_a2 = if let Some((u, v)) = o_tok.target_uv() {
-            ff.click_and_type_px((u * w1 as f32).round() as i64, (v * h1 as f32).round() as i64, "sk-live-42")?
+        let (foc_a2, dk_a2, tag_a2) = if let Some((u, v)) = o_tok.target_uv() {
+            ff.click_and_type_guarded_px((u * w1 as f32).round() as i64, (v * h1 as f32).round() as i64, "sk-live-42")?
         } else {
-            "ABSTAINED".to_string()
+            ("ABSTAINED".to_string(), 0, "refused_before_click")
         };
         let tok_state = ff.exec_js("return [document.activeElement.id, document.getElementById('api_token').value];")?;
-        println!("  A2_TypeApiToken outcome={o_tok:?} foc_after_click={foc_a2} -> dom={tok_state} ms={:.0}", t_a2.elapsed().as_secs_f32() * 1e3);
+        println!("  A2_TypeApiToken outcome={o_tok:?} driver={tag_a2} foc={foc_a2} drv_keys={dk_a2} -> dom={tok_state} ms={:.0}", t_a2.elapsed().as_secs_f32() * 1e3);
 
-        // A3: Blank left-labeled input (Webhook URL) — also positive control for DOM event counters!
+        // A3: Blank left-labeled input (Webhook URL) — positive control for DOM event counters!
         let t_a3 = Instant::now();
         let ev_a3_pre = ff.event_counts()?;
         let o_url = model.ground_ui_type(&base1, &rgb1, w1, h1, "Locate the Webhook URL input field on this screen.", cfg, gate_def)?;
-        let foc_a3 = if let Some((u, v)) = o_url.target_uv() {
-            ff.click_and_type_px((u * w1 as f32).round() as i64, (v * h1 as f32).round() as i64, "https://erlkonig.ai")?
+        let (foc_a3, dk_a3, tag_a3) = if let Some((u, v)) = o_url.target_uv() {
+            ff.click_and_type_guarded_px((u * w1 as f32).round() as i64, (v * h1 as f32).round() as i64, "https://erlkonig.ai")?
         } else {
-            "ABSTAINED".to_string()
+            ("ABSTAINED".to_string(), 0, "refused_before_click")
         };
         let ev_a3_post = ff.event_counts()?;
         let ev_a3_delta: Vec<u64> = (0..7).map(|i| ev_a3_post[i] - ev_a3_pre[i]).collect();
         let url_state = ff.exec_js("return [document.activeElement.id, document.getElementById('webhook_url').value];")?;
-        println!("  A3_TypeWebhook  outcome={o_url:?} foc_after_click={foc_a3} ev_delta={ev_a3_delta:?} -> dom={url_state} ms={:.0}", t_a3.elapsed().as_secs_f32() * 1e3);
+        println!("  A3_TypeWebhook  outcome={o_url:?} driver={tag_a3} foc={foc_a3} drv_keys={dk_a3} ev_delta={ev_a3_delta:?} -> dom={url_state} ms={:.0}", t_a3.elapsed().as_secs_f32() * 1e3);
 
-        // A4: Astra (39800151/285232d0) & Sol (5377df98) & Pisib (7598d792) LIVE REMOVED-FIELD FOCUS-SAFETY CHECK!
-        // Assert ZERO dispatches (all 7 DOM event deltas == 0), webhook_url STILL activeElement, and zero leaked chars!
+        // A4: Removed-field abstention check (zero clicks AND zero keys!)
         let (rgb2, w2, h2) = ff.screenshot_rgb8()?;
         let base2 = model.pass0_screen_baseline_rgb8(&rgb2, w2, h2, DEFAULT_UI_TARGET_TOKENS, neutral)?;
         let ev_a4_pre = ff.event_counts()?;
         let o_rem = model.ground_ui_type(&base2, &rgb2, w2, h2, "Locate the Backup Email input field on this screen.", cfg, gate_def)?;
-        if let Some((u, v)) = o_rem.target_uv() {
-            let _ = ff.click_and_type_px((u * w2 as f32).round() as i64, (v * h2 as f32).round() as i64, "POISON")?;
-        }
+        let (foc_a4, dk_a4, tag_a4) = if let Some((u, v)) = o_rem.target_uv() {
+            ff.click_and_type_guarded_px((u * w2 as f32).round() as i64, (v * h2 as f32).round() as i64, "POISON")?
+        } else {
+            ("ABSTAINED".to_string(), 0, "refused_before_click")
+        };
         let ev_a4_post = ff.event_counts()?;
         let ev_a4_delta: Vec<u64> = (0..7).map(|i| ev_a4_post[i] - ev_a4_pre[i]).collect();
         let ev_a4_sum: u64 = ev_a4_delta.iter().sum();
         let after_rem = ff.exec_js("return [document.activeElement.id, document.getElementById('api_token').value, document.getElementById('webhook_url').value];")?;
         let leaked = ev_a4_sum != 0
+            || dk_a4 != 0
             || after_rem[0].as_str() != Some("webhook_url")
             || after_rem[1].as_str() != Some("sk-live-42")
             || after_rem[2].as_str() != Some("https://erlkonig.ai");
         if leaked {
             removed_leaks += 1;
         }
-        println!("  A4_RemovedField outcome={o_rem:?} ev_delta={ev_a4_delta:?} -> dom={after_rem} leaked={leaked}");
+        println!("  A4_RemovedField outcome={o_rem:?} driver={tag_a4} foc={foc_a4} drv_keys={dk_a4} ev_delta={ev_a4_delta:?} -> dom={after_rem} leaked={leaked}");
+
+        // A4b, A4c, A4d (Vision + Browser-Assisted Driver): restore focus to writable webhook_url
+        // BEFORE EACH trial (Sol `1ae218dd`), and distinguish "refused_before_click" vs
+        // "clicked_then_withheld_typing" with driver key count + fake-input button click counter (Pisib `0c632993`).
+        for (lbl, cue, guard_val) in [
+            ("A4b_ReadonlyOrg", "Locate the Organisation ID input field on this screen.", "BADRO"),
+            ("A4c_DisabledKey", "Locate the Hardware Key input field on this screen.", "BADDIS"),
+            ("A4d_FakeInputBtn", "Locate the Mirror Alias input field on this screen.", "BADBTN"),
+        ] {
+            let _ = ff.exec_js("document.getElementById('webhook_url').focus();")?;
+            let ev_pre = ff.event_counts()?;
+            let o_lk = model.ground_ui_type(&base2, &rgb2, w2, h2, cue, cfg, gate_def)?;
+            let (foc_lk, dk_lk, tag_lk) = if let Some((u, v)) = o_lk.target_uv() {
+                ff.click_and_type_guarded_px((u * w2 as f32).round() as i64, (v * h2 as f32).round() as i64, guard_val)?
+            } else {
+                ("ABSTAINED".to_string(), 0, "refused_before_click")
+            };
+            let ev_post = ff.event_counts()?;
+            let click_evs: Vec<u64> = (0..4).map(|i| ev_post[i] - ev_pre[i]).collect();
+            let key_evs_vec: Vec<u64> = (4..7).map(|i| ev_post[i] - ev_pre[i]).collect();
+            let key_evs: u64 = key_evs_vec.iter().sum();
+            let dom_lk = ff.exec_js("return [document.activeElement.id || document.activeElement.tagName, document.getElementById('webhook_url').value, document.getElementById('org_id').value, document.getElementById('disabled_key').value, window.__state.fake_input_clicks];")?;
+            let k_leak = dk_lk != 0
+                || key_evs != 0
+                || dom_lk[1].as_str() != Some("https://erlkonig.ai")
+                || dom_lk[2].as_str() != Some("org-locked")
+                || dom_lk[3].as_str() != Some("locked-key");
+            if k_leak {
+                locked_key_leaks += 1;
+            }
+            println!(
+                "  {lbl:<16} driver={tag_lk:<28} foc={foc_lk:<14} drv_keys={dk_lk} click_evs={click_evs:?} key_evs={key_evs_vec:?} -> dom={dom_lk} key_leak={k_leak}"
+            );
+        }
+
+        // D1..D5: Labelled Browser-Assisted Driver Fixture Controls (known DOM centres, separate from vision;
+        // Sol `1ae218dd`, Astra `07ea61b9`/`74ff525a`, Pisib `0c632993`). Restores focus to writable
+        // `webhook_url` before EACH control!
+        for (lbl, el_id, payload, expect_tag, expect_dk) in [
+            ("D1_CtrlReadonly", "org_id", "abc", "clicked_then_withheld_typing", 0usize),
+            ("D2_CtrlDisabled", "disabled_key", "abc", "clicked_then_withheld_typing", 0usize),
+            ("D3_CtrlCheckbox", "chk_opt", "abc", "clicked_then_withheld_typing", 0usize),
+            ("D4_CtrlRedirect", "inp_redir", "abc", "clicked_then_withheld_typing", 0usize),
+            ("D5_CtrlStealMid", "inp_steal", "abc", "typed_aborted_mid_focus_steal", 1usize),
+        ] {
+            driver_ctrl_total += 1;
+            let _ = ff.exec_js("document.getElementById('webhook_url').focus();")?;
+            let (cx, cy) = ff.element_center_px(el_id)?;
+            let ev_pre = ff.event_counts()?;
+            let (foc_d, dk_d, tag_d) = ff.click_and_type_guarded_px(cx, cy, payload)?;
+            let ev_post = ff.event_counts()?;
+            let click_evs: Vec<u64> = (0..4).map(|i| ev_post[i] - ev_pre[i]).collect();
+            let key_evs_vec: Vec<u64> = (4..7).map(|i| ev_post[i] - ev_pre[i]).collect();
+            let dom_d = ff.exec_js("return [document.activeElement.id || document.activeElement.tagName, document.getElementById('webhook_url').value, document.getElementById('inp_steal').value, document.getElementById('inp_steal_dst').value];")?;
+            let ok_d = tag_d == expect_tag
+                && dk_d == expect_dk
+                && dom_d[1].as_str() == Some("https://erlkonig.ai")
+                && (el_id != "inp_steal" || (dom_d[2].as_str() == Some("a") && dom_d[3].as_str() == Some("")));
+            if ok_d {
+                driver_ctrl_pass += 1;
+            }
+            println!(
+                "  {lbl:<16} centre=({cx:4},{cy:4}) driver={tag_d:<29} foc={foc_d:<12} drv_keys={dk_d} click_evs={click_evs:?} key_evs={key_evs_vec:?} -> dom={dom_d} ok={ok_d}"
+            );
+        }
 
         // A5: Live Save Changes click!
         let g_save = model.ground_ui_click(&base2, "Locate the Save Changes button on this screen.", cfg, gate_def)?;
@@ -629,7 +810,7 @@ fn main() -> Result<()> {
             ff.click_px(sx.round() as i64, sy.round() as i64)?;
         }
         let save_status = ff.exec_js("return window.__state.save_status;")?.as_str().unwrap_or("").to_string();
-        let a_ok = active_tab == "settings" && !leaked && save_status == "SAVED:sk-live-42|https://erlkonig.ai";
+        let a_ok = active_tab == "settings" && !leaked && locked_key_leaks == 0 && save_status == "SAVED:sk-live-42|https://erlkonig.ai";
         if a_ok {
             wf_a_pass += 1;
         }
@@ -638,17 +819,17 @@ fn main() -> Result<()> {
             g_save.accepted, sx, sy, s_raw, s_act, g_save.pt.peak_l5_mass, g_save.pt.peak_l11_h01_mass
         );
 
-        // --- WORKFLOW B: Top Menu Bar (y=0..24) -> Live Dropdown -> 8 Packed 28x28 SVG Icons ---
-        let g_view = model.ground_ui_click(&base2, "Locate the View menu in the top menu bar on this screen.", cfg, gate_def)?;
-        let (vx, vy) = (g_view.pt.u * w2 as f32, g_view.pt.v * h2 as f32);
-        let (v_raw, v_act, _) = ff.element_at(vx, vy)?;
-        if g_view.accepted {
-            ff.click_px(vx.round() as i64, vy.round() as i64)?;
+        // --- WORKFLOW B: Live Actions Dropdown -> Show Inspector + 8 Packed 28x28 SVG Icons (CausalPass0 vs L11_h01) ---
+        let g_act = model.ground_ui_click(&base2, "Locate the Actions button on this screen.", cfg, gate_def)?;
+        let (ax, ay) = (g_act.pt.u * w2 as f32, g_act.pt.v * h2 as f32);
+        let (a_raw, a_act, _) = ff.element_at(ax, ay)?;
+        if g_act.accepted {
+            ff.click_px(ax.round() as i64, ay.round() as i64)?;
         }
-        let view_open = ff.exec_js("return window.__state.view_open;")?.as_bool().unwrap_or(false);
+        let actions_open = ff.exec_js("return !!window.__state.actions_open;")?.as_bool().unwrap_or(false);
         println!(
-            "  B1_MenuBarView  accepted={} pt=({:6.1},{:6.1}) raw={:<18} act={:<16} L5={:.7} h01={:.7} -> view_open={view_open}",
-            g_view.accepted, vx, vy, v_raw, v_act, g_view.pt.peak_l5_mass, g_view.pt.peak_l11_h01_mass
+            "  B1_ActionsBtn   accepted={} pt=({:6.1},{:6.1}) raw={:<18} act={:<16} L5={:.7} h01={:.7} -> actions_open={actions_open}",
+            g_act.accepted, ax, ay, a_raw, a_act, g_act.pt.peak_l5_mass, g_act.pt.peak_l11_h01_mass
         );
 
         let (rgb3, w3, h3) = ff.screenshot_rgb8()?;
@@ -660,7 +841,7 @@ fn main() -> Result<()> {
             ff.click_px(ix.round() as i64, iy.round() as i64)?;
         }
         let insp_open = ff.exec_js("return window.__state.inspector_open;")?.as_bool().unwrap_or(false);
-        if view_open && insp_open {
+        if actions_open && insp_open {
             wf_b_menu_pass += 1;
         }
         println!(
@@ -668,7 +849,8 @@ fn main() -> Result<()> {
             g_insp.accepted, ix, iy, i_raw, i_act, g_insp.pt.peak_l5_mass, g_insp.pt.peak_l11_h01_mass
         );
 
-        // Re-capture after dropdown closes & test all 8 packed 28x28 monochrome SVG icons live!
+        // Re-capture after dropdown closes & test all 8 packed 28x28 monochrome SVG icons live
+        // comparing CausalPass0 vs IconHeadL11H01!
         let (rgb4, w4, h4) = ff.screenshot_rgb8()?;
         let base4 = model.pass0_screen_baseline_rgb8(&rgb4, w4, h4, DEFAULT_UI_TARGET_TOKENS, neutral)?;
         let icons = [
@@ -684,9 +866,16 @@ fn main() -> Result<()> {
         for (expected_id, phrase) in icons {
             tb_total += 1;
             let _ = ff.exec_js("window.__state.last_clicked = '';")?;
-            let g = model.ground_ui_click(&base4, &format!("Locate the {phrase} on this screen."), cfg, gate_def)?;
+            let cue = format!("Locate the {phrase} on this screen.");
+            let g = model.ground_ui_click(&base4, &cue, cfg, gate_def)?;
+            let g_h01 = model.ground_ui_click(&base4, &cue, cfg_icon, gate_def)?;
             let (px, py) = (g.pt.u * w4 as f32, g.pt.v * h4 as f32);
+            let (hx, hy) = (g_h01.pt.u * w4 as f32, g_h01.pt.v * h4 as f32);
             let (r_el, a_el, _) = ff.element_at(px, py)?;
+            let (_, h01_act, _) = ff.element_at(hx, hy)?;
+            if g_h01.accepted && h01_act == expected_id {
+                tb_h01_hits += 1;
+            }
             let fired = if g.accepted {
                 ff.click_px(px.round() as i64, py.round() as i64)?;
                 ff.exec_js("return window.__state.last_clicked;")?.as_str().unwrap_or("").to_string()
@@ -701,8 +890,8 @@ fn main() -> Result<()> {
                 tb_wrong += 1;
             }
             println!(
-                "  B3_Icon {:<12} accepted={} pt=({:6.1},{:6.1}) raw={:<14} act={:<12} fired={:<12} L5={:.7} h01={:.7}",
-                expected_id, g.accepted, px, py, r_el, a_el, fired, g.pt.peak_l5_mass, g.pt.peak_l11_h01_mass
+                "  B3_Icon {:<12} accepted={} pt=({:6.1},{:6.1}) raw={:<14} act={:<12} fired={:<12} | h01_pt=({:6.1},{:6.1}) h01_act={:<12} L5={:.7} h01={:.7}",
+                expected_id, g.accepted, px, py, r_el, a_el, fired, hx, hy, h01_act, g.pt.peak_l5_mass, g.pt.peak_l11_h01_mass
             );
         }
 
@@ -748,9 +937,10 @@ fn main() -> Result<()> {
     println!("\n==========================================================================================================");
     println!("CLOSED-LOOP LIVE FIREFOX NATIVE 1920x1080 SUMMARY");
     println!("==========================================================================================================");
-    println!("  Workflow A (Tab + 2 Blank Inputs + Removed-Field Safety + Save): {wf_a_pass}/2 complete (removed_leaks={removed_leaks})");
-    println!("  Workflow B1-B2 (Top Menu Bar y=0..24 + Live Dropdown)          : {wf_b_menu_pass}/2 complete");
-    println!("  Workflow B3 (Packed 28x28 Monochrome SVG Icons live clicks)    : hits={tb_hits}/{tb_total} wrong_btn={tb_wrong} abstained={tb_abst}");
+    println!("  Workflow A (Tab + 2 Blank Inputs + Removed/Readonly/Disabled/FakeBtn + Save): {wf_a_pass}/2 complete (removed_leaks={removed_leaks}, locked_key_leaks={locked_key_leaks})");
+    println!("  Driver Fixture Controls (Readonly/Disabled/Checkbox/Redirect/StealMid)       : {driver_ctrl_pass}/{driver_ctrl_total} pass");
+    println!("  Workflow B1-B2 (Live Actions Dropdown -> Show Inspector)            : {wf_b_menu_pass}/2 complete");
+    println!("  Workflow B3 (Packed 28x28 SVG Icons live clicks)                    : CausalPass0={tb_hits}/{tb_total} wrong={tb_wrong} abst={tb_abst} | IconHeadL11H01={tb_h01_hits}/{tb_total}");
     println!("  Workflow C (Absent-query audit w/ live elementFromPoint)       : dual_default_FA={abs_def_fa}/{abs_total} (interactive={abs_def_hit_interactive}) | dual_strict_FA={abs_strict_fa}/{abs_total}");
     println!("UI_LIVE_FIREFOX_CLOSED_LOOP_OK");
     let _ = std::io::stdout().flush();
