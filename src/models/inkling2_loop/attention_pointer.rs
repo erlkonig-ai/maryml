@@ -617,6 +617,357 @@ mod gpu {
     }
 }
 
+/// Outcome of [`snap_label_to_input_box`] for `ui_type`-style callers targeting an input field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputSnapOutcome {
+    /// Query point already lay inside a detected horizontal input box — returned unchanged.
+    AlreadyInside,
+    /// Query point landed on a text label above a clean horizontal input box — snapped to box centre.
+    SnappedBelowLabel,
+    /// Query point landed on a text label to the left of a clean horizontal input box — snapped to box centre.
+    SnappedRightOfLabel,
+    /// No qualifying horizontal input box found nearby — returned unchanged.
+    Unchanged,
+}
+
+/// Result of [`snap_label_to_input_box`] in normalized `[0, 1]^2` coordinates plus detected pixel box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InputSnap {
+    pub u: f32,
+    pub v: f32,
+    pub outcome: InputSnapOutcome,
+    /// Detected horizontal input box `[x0, y0, x1, y1]` in full-screen pixel coordinates, if any.
+    pub bbox_px: Option<[usize; 4]>,
+}
+
+/// Pure-Rust, theme-agnostic (light & dark) pixel-geometry snapper for callers explicitly
+/// targeting a text input field (e.g., `ui_type(label, text)`).
+///
+/// Frozen Pass-0 attention (`MiniModel::pass0_point_foveal_2x`) already hits filled or
+/// placeholder-labeled inputs directly (`7/7` on `Real7`), but on completely blank unlabeled
+/// inputs it attends to the external text label sitting directly above or to the left of the
+/// empty rectangle. This helper inspects only the local RGB raster around `(u, v)`:
+/// 1. If `(u, v)` is already inside a detected horizontal input box, it returns `(u, v)` unchanged.
+/// 2. Otherwise, it checks for a clean, uniform-interior horizontal input box directly to the
+///    right (same row: left-labeled forms) or directly below (same column: top-labeled &
+///    helper-subtext forms) and snaps to the box centre.
+///
+/// Intended ONLY for input-field actions (`ui_type`), never blindly for generic links/buttons.
+pub fn snap_label_to_input_box(
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    u: f32,
+    v: f32,
+) -> Result<InputSnap> {
+    ensure!(width > 0 && height > 0, "image dimensions must be non-zero");
+    ensure!(
+        rgb.len() == width * height * 3,
+        "rgb buffer length {} does not match {}x{}x3",
+        rgb.len(),
+        width,
+        height
+    );
+    ensure!(u.is_finite() && v.is_finite(), "coordinates ({u}, {v}) must be finite");
+
+    let px = (u.clamp(0.0, 1.0) * (width - 1) as f32) as f64;
+    let py = (v.clamp(0.0, 1.0) * (height - 1) as f32) as f64;
+    // Scale geometric windows gracefully for HiDPI / 2x rasters (`1.0` at <=1280px, `1.5` at 1920px, `2.0` at 2560px)
+    let scale = (width.max(height) as f64 / 1280.0).clamp(1.0, 2.5);
+    let win_up = (96.0 * scale).round() as isize;
+    let win_dn = (160.0 * scale).round() as isize;
+
+    let y_win_lo = (py as isize - win_up).max(1) as usize;
+    let y_win_hi = ((py as isize + win_dn).min(height as isize - 2)).max(y_win_lo as isize) as usize;
+    if y_win_hi <= y_win_lo + 20 {
+        return Ok(InputSnap { u, v, outcome: InputSnapOutcome::Unchanged, bbox_px: None });
+    }
+
+    let luma = |x: usize, y: usize| -> f32 {
+        let i = (y * width + x) * 3;
+        0.299 * rgb[i] as f32 + 0.587 * rgb[i + 1] as f32 + 0.114 * rgb[i + 2] as f32
+    };
+
+    // 1. Collect contiguous horizontal luminance-edge runs (`len >= 80 px`, gap tolerance <= 3 px)
+    let mut raw_runs: Vec<(usize, usize, usize)> = Vec::new(); // (y, x0, x1)
+    for y in y_win_lo..y_win_hi {
+        let mut in_run = false;
+        let mut x_start = 0usize;
+        let mut last_hit = 0usize;
+        for x in 1..(width - 1) {
+            let l_prev = luma(x, y - 1);
+            let l_cur = luma(x, y);
+            let l_next = luma(x, y + 1);
+            let is_edge = (l_cur - l_prev).abs() >= 4.0 || (l_next - l_prev).abs() >= 5.0;
+            if is_edge {
+                if !in_run {
+                    in_run = true;
+                    x_start = x;
+                }
+                last_hit = x;
+            } else if in_run && x - last_hit > 3 {
+                if last_hit >= x_start + 80 {
+                    raw_runs.push((y, x_start, last_hit));
+                }
+                in_run = false;
+            }
+        }
+        if in_run && last_hit >= x_start + 80 {
+            raw_runs.push((y, x_start, last_hit));
+        }
+    }
+
+    // Deduplicate adjacent 1-2 px double-fired border rows with matching [x0, x1]
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    for (y, x0, x1) in raw_runs {
+        if let Some(prev) = runs
+            .iter_mut()
+            .rev()
+            .take(12)
+            .find(|p| {
+                y <= p.0 + 2 && x0.abs_diff(p.1) <= 10 && x1.abs_diff(p.2) <= 10
+            })
+        {
+            // Keep the wider span on the earlier row
+            if x1 - x0 > prev.2 - prev.1 {
+                prev.1 = x0;
+                prev.2 = x1;
+            }
+        } else {
+            runs.push((y, x0, x1));
+        }
+    }
+
+    // 2. Pair matching horizontal runs into closed horizontal input rectangles `[x0, y0, x1, y1]`
+    #[derive(Clone, Copy)]
+    struct CandBox {
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+        uniform_frac: f32,
+    }
+    let min_box_h = (20.0 * scale).round() as usize;
+    let max_box_h = (88.0 * scale).round() as usize;
+    let min_box_w = (90.0 * scale).round() as usize;
+    let max_x_jitter = (16.0 * scale).round() as usize;
+    let mut boxes: Vec<CandBox> = Vec::new();
+    for i in 0..runs.len() {
+        let (y0, x0a, x1a) = runs[i];
+        for &(y1, x0b, x1b) in &runs[(i + 1)..] {
+            if y1 <= y0 + min_box_h {
+                continue;
+            }
+            if y1 > y0 + max_box_h {
+                break;
+            }
+            if x0a.abs_diff(x0b) > max_x_jitter || x1a.abs_diff(x1b) > max_x_jitter {
+                continue;
+            }
+            let x0 = x0a.min(x0b);
+            let x1 = x1a.max(x1b);
+            let w_box = x1 - x0;
+            let h_box = y1 - y0;
+            if w_box < min_box_w || (w_box as f32) < 2.0 * (h_box as f32) {
+                continue;
+            }
+
+            // Left & right vertical edge verification (allowing rounded corners up to 18 px)
+            let y_in_lo = y0 + (h_box / 4).clamp(4, 10);
+            let y_in_hi = y1.saturating_sub((h_box / 4).clamp(4, 10));
+            if y_in_hi <= y_in_lo + 4 {
+                continue;
+            }
+            let mut left_hits = 0usize;
+            let mut right_hits = 0usize;
+            let mut rows_chk = 0usize;
+            for yy in y_in_lo..=y_in_hi {
+                rows_chk += 1;
+                let lx_lo = x0.saturating_sub(14).max(1);
+                let lx_hi = (x0 + 8).min(width - 2);
+                if (lx_lo..=lx_hi).any(|xx| (luma(xx + 1, yy) - luma(xx - 1, yy)).abs() >= 4.0) {
+                    left_hits += 1;
+                }
+                let rx_lo = x1.saturating_sub(8).max(1);
+                let rx_hi = (x1 + 14).min(width - 2);
+                if (rx_lo..=rx_hi).any(|xx| (luma(xx + 1, yy) - luma(xx - 1, yy)).abs() >= 4.0) {
+                    right_hits += 1;
+                }
+            }
+            if (left_hits as f32) < 0.55 * rows_chk as f32
+                || (right_hits as f32) < 0.55 * rows_chk as f32
+            {
+                continue;
+            }
+
+            // Interior uniformity check (sample on a coarse 4x2 grid inside [x0+10..x1-10, y0+5..y1-5])
+            let ix0 = (x0 + 10).min(x1);
+            let ix1 = x1.saturating_sub(10).max(ix0);
+            let iy0 = (y0 + 5).min(y1);
+            let iy1 = y1.saturating_sub(5).max(iy0);
+            if ix1 <= ix0 + 8 || iy1 <= iy0 + 4 {
+                continue;
+            }
+            let mut samples = Vec::new();
+            let mut yy = iy0;
+            while yy <= iy1 {
+                let mut xx = ix0;
+                while xx <= ix1 {
+                    samples.push(luma(xx, yy));
+                    xx += 4;
+                }
+                yy += 2;
+            }
+            if samples.len() < 16 {
+                continue;
+            }
+            samples.sort_by(|a, b| a.total_cmp(b));
+            let l_med = samples[samples.len() / 2];
+            let uni_cnt = samples.iter().filter(|&&l| (l - l_med).abs() <= 7.0).count();
+            let uniform_frac = uni_cnt as f32 / samples.len() as f32;
+            if uniform_frac < 0.65 {
+                continue;
+            }
+
+            // Distinctness check: interior fill differs from outside OR visible top & bottom borders
+            let mut out_samples = Vec::new();
+            let mut bord_top_diff = 0usize;
+            let mut bord_bot_diff = 0usize;
+            let mut bx_cnt = 0usize;
+            let mut xx = ix0;
+            while xx <= ix1 {
+                bx_cnt += 1;
+                if y0 >= 5 {
+                    out_samples.push(luma(xx, y0 - 5));
+                }
+                if y1 + 5 < height {
+                    out_samples.push(luma(xx, y1 + 5));
+                }
+                let bt = (luma(xx, y0) - l_med)
+                    .abs()
+                    .max((luma(xx, y0.saturating_sub(1)) - l_med).abs())
+                    .max((luma(xx, (y0 + 1).min(height - 1)) - l_med).abs());
+                let bb = (luma(xx, y1) - l_med)
+                    .abs()
+                    .max((luma(xx, y1.saturating_sub(1)) - l_med).abs())
+                    .max((luma(xx, (y1 + 1).min(height - 1)) - l_med).abs());
+                if bt >= 5.0 {
+                    bord_top_diff += 1;
+                }
+                if bb >= 5.0 {
+                    bord_bot_diff += 1;
+                }
+                xx += 6;
+            }
+            out_samples.sort_by(|a, b| a.total_cmp(b));
+            let l_out = if out_samples.is_empty() {
+                l_med
+            } else {
+                out_samples[out_samples.len() / 2]
+            };
+            let fill_distinct = (l_med - l_out).abs() >= 3.0;
+            let borders_distinct = bx_cnt > 0
+                && (bord_top_diff as f32) >= 0.70 * bx_cnt as f32
+                && (bord_bot_diff as f32) >= 0.70 * bx_cnt as f32;
+            if !fill_distinct && !borders_distinct {
+                continue;
+            }
+
+            // Deduplicate nested/nearly identical candidates (keep higher uniformity / tighter height)
+            if let Some(prev) = boxes.iter_mut().find(|b| {
+                b.x0.abs_diff(x0) <= 18
+                    && b.x1.abs_diff(x1) <= 18
+                    && b.y0.abs_diff(y0) <= 8
+                    && b.y1.abs_diff(y1) <= 8
+            }) {
+                if uniform_frac > prev.uniform_frac {
+                    *prev = CandBox { x0, y0, x1, y1, uniform_frac };
+                }
+            } else {
+                boxes.push(CandBox { x0, y0, x1, y1, uniform_frac });
+            }
+        }
+    }
+
+    // Step 1: If `(px, py)` already lies inside a detected input box, leave it untouched!
+    if let Some(b) = boxes.iter().find(|b| {
+        px >= b.x0 as f64 - 2.0
+            && px <= b.x1 as f64 + 2.0
+            && py >= b.y0 as f64 - 2.0
+            && py <= b.y1 as f64 + 2.0
+    }) {
+        return Ok(InputSnap {
+            u,
+            v,
+            outcome: InputSnapOutcome::AlreadyInside,
+            bbox_px: Some([b.x0, b.y0, b.x1, b.y1]),
+        });
+    }
+
+    // Step 2: Check Zone B (left-labeled: clean input box directly to the right on the exact same row)
+    let max_right_gap = 260.0 * scale;
+    let row_pad = 4.0 * scale;
+    let best_right = boxes
+        .iter()
+        .filter(|b| {
+            b.uniform_frac >= 0.72
+                && (b.x0 as f64) > px
+                && (b.x0 as f64) - px <= max_right_gap
+                && py >= b.y0 as f64 - row_pad
+                && py <= b.y1 as f64 + row_pad
+        })
+        .min_by(|a, b| {
+            let da = (a.x0 as f64 - px).abs();
+            let db = (b.x0 as f64 - px).abs();
+            da.total_cmp(&db)
+        });
+    if let Some(b) = best_right {
+        let su = ((0.5 * (b.x0 + b.x1) as f64) / (width - 1).max(1) as f64).clamp(0.0, 1.0) as f32;
+        let sv = ((0.5 * (b.y0 + b.y1) as f64) / (height - 1).max(1) as f64).clamp(0.0, 1.0) as f32;
+        return Ok(InputSnap {
+            u: su,
+            v: sv,
+            outcome: InputSnapOutcome::SnappedRightOfLabel,
+            bbox_px: Some([b.x0, b.y0, b.x1, b.y1]),
+        });
+    }
+
+    // Step 3: Check Zone A (top-labeled: clean input box directly below in the same column)
+    let max_below_gap = 96.0 * scale;
+    let col_pad = 28.0 * scale;
+    let best_below = boxes
+        .iter()
+        .filter(|b| {
+            b.uniform_frac >= 0.72
+                && (b.y0 as f64) > py
+                && (b.y0 as f64) - py <= max_below_gap
+                && px >= b.x0 as f64 - col_pad
+                && px <= b.x1 as f64 + col_pad
+        })
+        .min_by(|a, b| {
+            let da = a.y0 as f64 - py;
+            let db = b.y0 as f64 - py;
+            da.total_cmp(&db)
+        });
+    if let Some(b) = best_below {
+        let su = ((0.5 * (b.x0 + b.x1) as f64) / (width - 1).max(1) as f64).clamp(0.0, 1.0) as f32;
+        let sv = ((0.5 * (b.y0 + b.y1) as f64) / (height - 1).max(1) as f64).clamp(0.0, 1.0) as f32;
+        return Ok(InputSnap {
+            u: su,
+            v: sv,
+            outcome: InputSnapOutcome::SnappedBelowLabel,
+            bbox_px: Some([b.x0, b.y0, b.x1, b.y1]),
+        });
+    }
+
+    Ok(InputSnap {
+        u,
+        v,
+        outcome: InputSnapOutcome::Unchanged,
+        bbox_px: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,5 +1127,68 @@ mod tests {
         for px in zoomed.chunks_exact(3) {
             assert_eq!(px, &[200, 100, 50]);
         }
+    }
+
+    fn draw_rect(rgb: &mut [u8], w: usize, x0: usize, y0: usize, x1: usize, y1: usize, fill: [u8; 3], border: [u8; 3]) {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let on_b = x == x0 || x == x1 || y == y0 || y == y1;
+                let col = if on_b { border } else { fill };
+                let i = (y * w + x) * 3;
+                rgb[i..i + 3].copy_from_slice(&col);
+            }
+        }
+    }
+
+    #[test]
+    fn snap_label_to_input_box_handles_top_left_already_inside_twocol_and_empty_controls() {
+        let (w, h) = (640usize, 360usize);
+        // Dark-mode two-column + left-labeled synthetic screen
+        let mut rgb = vec![28u8; w * h * 3];
+        // Left-column top-labeled input: [40, 100, 280, 140]
+        draw_rect(&mut rgb, w, 40, 100, 280, 140, [36, 36, 36], [56, 56, 56]);
+        // Right-column top-labeled input: [330, 100, 570, 140]
+        draw_rect(&mut rgb, w, 330, 100, 570, 140, [36, 36, 36], [56, 56, 56]);
+        // Left-labeled input: label at x=60, y=240; box at [190, 220, 540, 260]
+        draw_rect(&mut rgb, w, 190, 220, 540, 260, [36, 36, 36], [56, 56, 56]);
+
+        // 1. Top-labeled left column snaps cleanly into left column (never crosses to right!)
+        let s1 = snap_label_to_input_box(&rgb, w, h, 90.0 / w as f32, 65.0 / h as f32).unwrap();
+        assert_eq!(s1.outcome, InputSnapOutcome::SnappedBelowLabel);
+        assert!(s1.u * w as f32 >= 40.0 && s1.u * w as f32 <= 280.0);
+        assert!(s1.v * h as f32 >= 100.0 && s1.v * h as f32 <= 140.0);
+
+        // 2. Top-labeled right column snaps cleanly into right column
+        let s2 = snap_label_to_input_box(&rgb, w, h, 390.0 / w as f32, 65.0 / h as f32).unwrap();
+        assert_eq!(s2.outcome, InputSnapOutcome::SnappedBelowLabel);
+        assert!(s2.u * w as f32 >= 330.0 && s2.u * w as f32 <= 570.0);
+
+        // 3. Left-labeled snaps rightward on the same row
+        let s3 = snap_label_to_input_box(&rgb, w, h, 65.0 / w as f32, 240.0 / h as f32).unwrap();
+        assert_eq!(s3.outcome, InputSnapOutcome::SnappedRightOfLabel);
+        assert!(s3.u * w as f32 >= 190.0 && s3.u * w as f32 <= 540.0);
+        assert!(s3.v * h as f32 >= 220.0 && s3.v * h as f32 <= 260.0);
+
+        // 4. Already inside a box stays completely unchanged!
+        let (u_in, v_in) = (110.0 / w as f32, 118.0 / h as f32);
+        let s4 = snap_label_to_input_box(&rgb, w, h, u_in, v_in).unwrap();
+        assert_eq!(s4.outcome, InputSnapOutcome::AlreadyInside);
+        assert_eq!((s4.u, s4.v), (u_in, v_in));
+
+        // 5. No box nearby -> Unchanged
+        let (u_far, v_far) = (50.0 / w as f32, 320.0 / h as f32);
+        let s5 = snap_label_to_input_box(&rgb, w, h, u_far, v_far).unwrap();
+        assert_eq!(s5.outcome, InputSnapOutcome::Unchanged);
+        assert_eq!((s5.u, s5.v), (u_far, v_far));
+
+        // 6. Pure-white-on-pure-white 1-px bordered modal input (07_browser_modal_overlap regression):
+        //    point inside must classify AlreadyInside, not fall through to a footer bar below!
+        let mut white_rgb = vec![255u8; w * h * 3];
+        draw_rect(&mut white_rgb, w, 100, 120, 500, 158, [255, 255, 255], [185, 192, 200]);
+        draw_rect(&mut white_rgb, w, 80, 210, 520, 260, [249, 250, 251], [229, 231, 235]);
+        let (u_w, v_w) = (180.0 / (w - 1) as f32, 139.0 / (h - 1) as f32);
+        let s6 = snap_label_to_input_box(&white_rgb, w, h, u_w, v_w).unwrap();
+        assert_eq!(s6.outcome, InputSnapOutcome::AlreadyInside);
+        assert_eq!((s6.u, s6.v), (u_w, v_w));
     }
 }
