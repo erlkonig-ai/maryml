@@ -96,34 +96,59 @@ impl AttentionPointerConfig {
     }
 }
 
-/// 10-fold grouped out-of-sample CV (`Real7` + `Toolbar8` + `Packed8`, matched `<= 5%` train FA)
-/// median `L5` threshold for [`Stage1PresenceGate::dual_default`].
-pub const DEFAULT_DUAL_PRESENCE_L5: f32 = 0.0058;
-/// 10-fold grouped out-of-sample CV (`Real7` + `Toolbar8` + `Packed8`, matched `<= 5%` train FA)
-/// median `L11_h01` threshold for [`Stage1PresenceGate::dual_default`].
-pub const DEFAULT_DUAL_PRESENCE_L11_H01: f32 = 0.0778;
+/// Hard visual-token budget for single-pass desktop UI grounding (`27x48 = 1,296`
+/// tiles = `1920x1080` at `16:9` with `40 px` tiles). Replaces 2-stage foveal cropping
+/// with higher localization accuracy (`206/219` direct native, `100%` on `Toolbar8` &
+/// `MenuBar2`, `90.6%` on packed `28x28` toolbars), zero Stage-2 `row=0` sinks, and
+/// ~`1.9x` lower multi-query latency (`~505 ms` fresh 1Q, `~150 ms` per extra query).
+pub const DEFAULT_UI_TARGET_TOKENS: usize = 1_296;
 
-/// Optional Stage-1 target-presence gate applied before Stage-2 foveal zoom in
-/// [`MiniModel::pass0_point_foveal_2x`].
+/// 10-fold & 8-fold set-grouped CV (`<= 5%` train FA, hard `<= 1,296`-token budget)
+/// median `L5` threshold for [`PresenceGate::dual_default`].
+pub const DEFAULT_DUAL_PRESENCE_L5: f32 = 0.008_848_0;
+/// 10-fold & 8-fold set-grouped CV (`<= 5%` train FA, hard `<= 1,296`-token budget)
+/// median `L11_h01` threshold for [`PresenceGate::dual_default`].
+pub const DEFAULT_DUAL_PRESENCE_L11_H01: f32 = 0.059_096_9;
+/// 10-fold & 8-fold set-grouped CV (`<= 3%` train FA, hard `<= 1,296`-token budget)
+/// median `L5` threshold for [`PresenceGate::dual_strict`].
+pub const STRICT_DUAL_PRESENCE_L5: f32 = 0.011_414_9;
+/// 10-fold & 8-fold set-grouped CV (`<= 3%` train FA, hard `<= 1,296`-token budget)
+/// median `L11_h01` threshold for [`PresenceGate::dual_strict`].
+pub const STRICT_DUAL_PRESENCE_L11_H01: f32 = 0.072_263_4;
+
+/// Target-presence gate evaluated on an [`AttentionPoint`] returned by single-pass
+/// Pass-0 pointing (zero extra FLOPs).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Stage1PresenceGate {
-    /// Always run Stage-2 foveal refinement.
+pub enum PresenceGate {
+    /// Always accept the returned point (localization-only mode).
     None,
-    /// Skip Stage-2 when Stage-1 `peak_l5_mass < min_l5` (text-labeled screens).
+    /// Accept when `peak_l5_mass >= min_l5` (text-labeled controls).
     MinL5(f32),
-    /// Skip Stage-2 when BOTH `peak_l5_mass < min_l5` AND `peak_l11_h01_mass < min_l11_h01`.
-    /// Covers both text-labeled controls (`L5`) and unlabeled monochrome icons (`L11_h01`) in one
-    /// zero-extra-FLOP pass (`63.5%`–`72.4%` pooled out-of-sample gated hits at `5.4%` FA vs
-    /// `38.9%`–`45.3%` at `7.6%` FA for `L5` alone).
+    /// Accept when `peak_l5_mass >= min_l5 || peak_l11_h01_mass >= min_l11_h01`.
+    /// Covers both text-labeled controls (`L5`) and unlabeled monochrome icons (`L11_h01`)
+    /// in one zero-extra-FLOP Pass-0 run (`180/203 = 88.7%` 10-fold & 8-fold CV gated hits
+    /// with `0` wrong-button clicks at `<= 5%` train FA; `16/16` held-out `MenuBar2` at
+    /// `0/8` FA).
     Dual { min_l5: f32, min_l11_h01: f32 },
 }
 
-impl Stage1PresenceGate {
-    /// Out-of-sample 10-fold CV `<= 5%`-FA dual preset (`L5 >= 0.0058 || L11_h01 >= 0.0778`).
+impl PresenceGate {
+    /// High-availability `<= 1,296`-token dual preset (`<= 5%` train FA CV median:
+    /// `L5 >= 0.0088480 || L11_h01 >= 0.0590969`; `88.7%` CV gated hits, `0` GWB).
     pub const fn dual_default() -> Self {
         Self::Dual {
             min_l5: DEFAULT_DUAL_PRESENCE_L5,
             min_l11_h01: DEFAULT_DUAL_PRESENCE_L11_H01,
+        }
+    }
+
+    /// Strict low-FA `<= 1,296`-token dual preset (`<= 3%` train FA CV median:
+    /// `L5 >= 0.0114149 || L11_h01 >= 0.0722634`; `4.3%` held-out FA in both 10-fold
+    /// and strict 8-fold set-grouped CV, `0` GWB).
+    pub const fn dual_strict() -> Self {
+        Self::Dual {
+            min_l5: STRICT_DUAL_PRESENCE_L5,
+            min_l11_h01: STRICT_DUAL_PRESENCE_L11_H01,
         }
     }
 
@@ -445,119 +470,101 @@ pub fn readout_pass0_visits_with_head(
     })
 }
 
-/// Clamped integer crop window in original screen raster pixels for 2-stage
-/// zoomed foveal Pass-0 refinement (`640x360 -> 1280x720`, `20 px` native patch
-/// stride, lifting 7 real GORBIE/Erlkönig/Firefox screens from `84.0%` to
-/// `94.7%` exact BBoxHit / `97.3%` given Stage-1 coverage; `ui-pass1-foveal`
-/// `13728614`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FovealCropRect {
-    pub x0: usize,
-    pub y0: usize,
-    pub width: usize,
-    pub height: usize,
-}
-
-/// Compute a clamped integer crop window of size `(crop_w, crop_h)` centered on
-/// normalized Stage-1 point `(u, v)` inside a `(screen_w, screen_h)` raster.
-pub fn compute_foveal_crop(
-    screen_w: usize,
-    screen_h: usize,
-    stage1_u: f32,
-    stage1_v: f32,
-    crop_w: usize,
-    crop_h: usize,
-) -> Result<FovealCropRect> {
+/// Aspect-preserving hard-budget scaler: finds the largest scale `<= max_scale`
+/// over integer tile row counts `r` (`c = max_tokens / r`) such that
+/// `ceil(out_w / tile_px) * ceil(out_h / tile_px) <= max_tokens` strictly.
+pub fn target_dims_for_token_budget(
+    orig_w: usize,
+    orig_h: usize,
+    tile_px: usize,
+    max_tokens: usize,
+    max_scale: f64,
+) -> Result<(usize, usize)> {
     ensure!(
-        screen_w > 0 && screen_h > 0 && crop_w > 0 && crop_h > 0,
-        "foveal crop requires non-zero screen ({screen_w}x{screen_h}) and crop ({crop_w}x{crop_h})"
+        orig_w > 0 && orig_h > 0 && tile_px > 0 && max_tokens > 0,
+        "token-budget scaling requires non-zero dims ({orig_w}x{orig_h}), tile_px ({tile_px}), and max_tokens ({max_tokens})"
     );
     ensure!(
-        stage1_u.is_finite() && stage1_v.is_finite(),
-        "foveal stage-1 coordinates must be finite"
+        max_scale.is_finite() && max_scale > 0.0,
+        "max_scale ({max_scale}) must be finite and > 0"
     );
-    let w = crop_w.min(screen_w);
-    let h = crop_h.min(screen_h);
-    let cx = stage1_u.clamp(0.0, 1.0) * screen_w as f32;
-    let cy = stage1_v.clamp(0.0, 1.0) * screen_h as f32;
-    let x0 = ((cx - w as f32 * 0.5).round() as isize).clamp(0, (screen_w - w) as isize) as usize;
-    let y0 = ((cy - h as f32 * 0.5).round() as isize).clamp(0, (screen_h - h) as isize) as usize;
-    Ok(FovealCropRect {
-        x0,
-        y0,
-        width: w,
-        height: h,
+    let mut best_scale = 0.0f64;
+    let mut best_dims = None;
+    for r in 1..=max_tokens {
+        let c = max_tokens / r;
+        if c == 0 {
+            continue;
+        }
+        let max_h = (r * tile_px) as f64;
+        let max_w = (c * tile_px) as f64;
+        let s = (max_w / orig_w as f64)
+            .min(max_h / orig_h as f64)
+            .min(max_scale);
+        if s > best_scale {
+            let w = ((orig_w as f64 * s).floor() as usize).clamp(1, c * tile_px);
+            let h = ((orig_h as f64 * s).floor() as usize).clamp(1, r * tile_px);
+            if w.div_ceil(tile_px) * h.div_ceil(tile_px) <= max_tokens {
+                best_scale = s;
+                best_dims = Some((w, h));
+            }
+        }
+    }
+    best_dims.ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot fit {orig_w}x{orig_h} into max_tokens={max_tokens} at tile_px={tile_px}"
+        )
     })
 }
 
-/// Map a normalized crop-space point `(crop_u, crop_v)` back into normalized
-/// `[0, 1]^2` original screen coordinates using the exact clamped [`FovealCropRect`].
-pub fn map_foveal_point(
-    crop: FovealCropRect,
-    screen_w: usize,
-    screen_h: usize,
-    crop_u: f32,
-    crop_v: f32,
-) -> Result<(f32, f32)> {
-    ensure!(
-        screen_w > 0 && screen_h > 0 && crop.x0 + crop.width <= screen_w && crop.y0 + crop.height <= screen_h,
-        "foveal crop {crop:?} exceeds screen {screen_w}x{screen_h}"
-    );
-    let u = ((crop.x0 as f32 + crop_u.clamp(0.0, 1.0) * crop.width as f32) / screen_w as f32)
-        .clamp(0.0, 1.0);
-    let v = ((crop.y0 as f32 + crop_v.clamp(0.0, 1.0) * crop.height as f32) / screen_h as f32)
-        .clamp(0.0, 1.0);
-    Ok((u, v))
-}
-
-/// Extract [`FovealCropRect`] from an `Rgb8` screen buffer and bilinearly resize
-/// it to `(out_w, out_h)` with zero external image-crate dependency.
-pub fn crop_and_zoom_rgb8(
+/// Bilinearly resize a full `Rgb8` screen buffer from `(src_w, src_h)` to
+/// `(out_w, out_h)` with zero external image-crate dependency.
+pub fn resize_rgb8_bilinear(
     src_rgb: &[u8],
-    screen_w: usize,
-    screen_h: usize,
-    crop: FovealCropRect,
+    src_w: usize,
+    src_h: usize,
     out_w: usize,
     out_h: usize,
 ) -> Result<Vec<u8>> {
     ensure!(
-        src_rgb.len() == screen_w.saturating_mul(screen_h).saturating_mul(3),
+        src_w > 0 && src_h > 0 && out_w > 0 && out_h > 0,
+        "resize requires non-zero dimensions ({src_w}x{src_h} -> {out_w}x{out_h})"
+    );
+    let expected = src_w
+        .checked_mul(src_h)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| anyhow::anyhow!("source dimensions {src_w}x{src_h} overflow"))?;
+    ensure!(
+        src_rgb.len() == expected,
         "src_rgb length {} does not match {}x{}x3",
         src_rgb.len(),
-        screen_w,
-        screen_h
+        src_w,
+        src_h
     );
-    ensure!(
-        crop.width > 0
-            && crop.height > 0
-            && crop.x0 + crop.width <= screen_w
-            && crop.y0 + crop.height <= screen_h
-            && out_w > 0
-            && out_h > 0,
-        "invalid crop {crop:?} or output {out_w}x{out_h} for {screen_w}x{screen_h}"
-    );
-    let mut out = vec![0u8; out_w * out_h * 3];
+    if out_w == src_w && out_h == src_h {
+        return Ok(src_rgb.to_vec());
+    }
+    let out_len = out_w
+        .checked_mul(out_h)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| anyhow::anyhow!("output dimensions {out_w}x{out_h} overflow"))?;
+    let mut out = vec![0u8; out_len];
     for oy in 0..out_h {
-        let sy = (((oy as f32 + 0.5) / out_h as f32) * crop.height as f32 - 0.5)
-            .clamp(0.0, (crop.height - 1) as f32);
+        let sy = (((oy as f32 + 0.5) / out_h as f32) * src_h as f32 - 0.5)
+            .clamp(0.0, (src_h - 1) as f32);
         let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(crop.height - 1);
+        let y1 = (y0 + 1).min(src_h - 1);
         let fy = sy - y0 as f32;
-        let gy0 = crop.y0 + y0;
-        let gy1 = crop.y0 + y1;
         for ox in 0..out_w {
-            let sx = (((ox as f32 + 0.5) / out_w as f32) * crop.width as f32 - 0.5)
-                .clamp(0.0, (crop.width - 1) as f32);
+            let sx = (((ox as f32 + 0.5) / out_w as f32) * src_w as f32 - 0.5)
+                .clamp(0.0, (src_w - 1) as f32);
             let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(crop.width - 1);
+            let x1 = (x0 + 1).min(src_w - 1);
             let fx = sx - x0 as f32;
-            let gx0 = crop.x0 + x0;
-            let gx1 = crop.x0 + x1;
             let dst = (oy * out_w + ox) * 3;
-            let i00 = (gy0 * screen_w + gx0) * 3;
-            let i01 = (gy0 * screen_w + gx1) * 3;
-            let i10 = (gy1 * screen_w + gx0) * 3;
-            let i11 = (gy1 * screen_w + gx1) * 3;
+            let i00 = (y0 * src_w + x0) * 3;
+            let i01 = (y0 * src_w + x1) * 3;
+            let i10 = (y1 * src_w + x0) * 3;
+            let i11 = (y1 * src_w + x1) * 3;
             for c in 0..3 {
                 let top = src_rgb[i00 + c] as f32 * (1.0 - fx) + src_rgb[i01 + c] as f32 * fx;
                 let bot = src_rgb[i10 + c] as f32 * (1.0 - fx) + src_rgb[i11 + c] as f32 * fx;
@@ -575,8 +582,8 @@ mod gpu {
     use anyhow::{Context, Result, anyhow, ensure};
 
     use super::{
-        AttentionPoint, AttentionPointerConfig, Pass0NeutralBaseline, Stage1PresenceGate,
-        compute_foveal_crop, crop_and_zoom_rgb8, map_foveal_point, readout_pass0_visits_with_head,
+        AttentionPoint, AttentionPointerConfig, Pass0NeutralBaseline,
+        readout_pass0_visits_with_head, resize_rgb8_bilinear, target_dims_for_token_budget,
     };
     use crate::models::inkling2_loop::chat::Marker;
     use crate::models::inkling2_loop::session::{AttnVisitMass, MiniModel};
@@ -741,50 +748,38 @@ mod gpu {
             )
         }
 
-        /// Two-stage `2x`-zoomed foveal Pass-0 UI refinement (`640x360 -> 1280x720`,
-        /// halving native patch stride from `40 -> 20 px`).
-        ///
-        /// Preserves Stage-1's global `peak_l5_mass` and `peak_l11_h01_mass` presence
-        /// signals on the returned [`AttentionPoint`]: if `stage1_gate` rejects Stage-1,
-        /// Stage-2 is skipped and the Stage-1 point is returned directly.
-        #[allow(clippy::too_many_arguments)]
-        pub fn pass0_point_foveal_2x(
+        /// Single-pass hard-token-budget screen baseline (`max_tokens`, e.g.
+        /// [`super::DEFAULT_UI_TARGET_TOKENS`] = `1,296`, `~1920x1080` at `16:9`):
+        /// scales `orig_rgb` directly from native screen pixels without `1280`
+        /// pre-downscaling, preprocesses, and captures the once-per-screen ViT
+        /// projection + query-independent neutral Pass-0 baseline for reuse
+        /// across multiple [`Self::pass0_point_with_baseline`] queries.
+        pub fn pass0_screen_baseline_rgb8(
             self: &Arc<Self>,
-            stage1_baseline: &Pass0NeutralBaseline,
             orig_rgb: &[u8],
-            screen_w: usize,
-            screen_h: usize,
+            orig_w: usize,
+            orig_h: usize,
+            max_tokens: usize,
             neutral_prompt: &str,
-            cue_prompt: &str,
-            cfg: AttentionPointerConfig,
-            stage1_gate: Stage1PresenceGate,
-        ) -> Result<AttentionPoint> {
-            stage1_gate.validate()?;
-            let s1 = self.pass0_point_with_baseline(stage1_baseline, cue_prompt, cfg)?;
-            if !stage1_gate.is_present(&s1) {
-                return Ok(s1);
-            }
-            let crop = compute_foveal_crop(screen_w, screen_h, s1.u, s1.v, 640, 360)?;
-            let out_w = crop.width * 2;
-            let out_h = crop.height * 2;
-            let zoomed = crop_and_zoom_rgb8(orig_rgb, screen_w, screen_h, crop, out_w, out_h)?;
+        ) -> Result<Pass0NeutralBaseline> {
             let geom = self.vision_geometry()?;
+            let tile_px = geom.tile();
+            let (rw, rh) = target_dims_for_token_budget(orig_w, orig_h, tile_px, max_tokens, 2.0)?;
+            let scaled = resize_rgb8_bilinear(orig_rgb, orig_w, orig_h, rw, rh)?;
             let raster = super::super::vision_input::Raster {
-                width: out_w,
-                height: out_h,
-                pixels: super::super::vision_input::Pixels::Rgb8(&zoomed),
+                width: rw,
+                height: rh,
+                pixels: super::super::vision_input::Pixels::Rgb8(&scaled),
             };
             let toks = super::super::vision_input::preprocess(geom, raster)
-                .map_err(|e| anyhow!("foveal preprocess: {e}"))?;
-            let crop_base = self.pass0_neutral_baseline(&toks, out_w, out_h, neutral_prompt)?;
-            let mut s2 = self.pass0_point_with_baseline(&crop_base, cue_prompt, cfg)?;
-            let (u, v) = map_foveal_point(crop, screen_w, screen_h, s2.u, s2.v)?;
-            s2.u = u;
-            s2.v = v;
-            // Preserve Stage-1's sharper global presence signals (`L5` + `L11_h01`).
-            s2.peak_l5_mass = s1.peak_l5_mass;
-            s2.peak_l11_h01_mass = s1.peak_l11_h01_mass;
-            Ok(s2)
+                .map_err(|e| anyhow!("screen preprocess: {e}"))?;
+            let n_tok = toks.grid.0 * toks.grid.1;
+            ensure!(
+                n_tok <= max_tokens,
+                "preprocessed grid {:?} ({n_tok} tokens) exceeded max_tokens ({max_tokens})",
+                toks.grid
+            );
+            self.pass0_neutral_baseline(&toks, rw, rh, neutral_prompt)
         }
     }
 }
@@ -815,7 +810,8 @@ pub struct InputSnap {
 /// Pure-Rust, theme-agnostic (light & dark) pixel-geometry snapper for callers explicitly
 /// targeting a text input field (e.g., `ui_type(label, text)`).
 ///
-/// Frozen Pass-0 attention (`MiniModel::pass0_point_foveal_2x`) already hits filled or
+/// Frozen Pass-0 attention ([`MiniModel::pass0_screen_baseline_rgb8`] +
+/// [`MiniModel::pass0_point_with_baseline`]) already hits filled or
 /// placeholder-labeled inputs directly (`7/7` on `Real7`), but on completely blank unlabeled
 /// inputs it attends to the external text label sitting directly above or to the left of the
 /// empty rectangle. This helper inspects only the local RGB raster around `(u, v)`:
@@ -1269,13 +1265,15 @@ mod tests {
             .validate()
             .is_err()
         );
-        assert!(Stage1PresenceGate::MinL5(-0.01).validate().is_err());
-        assert!(Stage1PresenceGate::Dual { min_l5: f32::NAN, min_l11_h01: 0.05 }.validate().is_err());
+        assert!(PresenceGate::MinL5(-0.01).validate().is_err());
+        assert!(PresenceGate::Dual { min_l5: f32::NAN, min_l11_h01: 0.05 }.validate().is_err());
         assert!(neutral_subtract_map(&[1.0], &[1.0, 2.0]).is_err());
         assert!(causal_aligned_pass0_map(&[1.0], &[1.0, 2.0], &[1.0]).is_err());
         assert!(centroid_3x3_local(&[f32::NAN; 4], (2, 2), None, 0.40).is_err());
-        assert!(compute_foveal_crop(0, 720, 0.5, 0.5, 640, 360).is_err());
-        assert!(compute_foveal_crop(1280, 720, f32::NAN, 0.5, 640, 360).is_err());
+        assert!(target_dims_for_token_budget(0, 720, 40, DEFAULT_UI_TARGET_TOKENS, 2.0).is_err());
+        assert!(target_dims_for_token_budget(1280, 720, 40, 0, 2.0).is_err());
+        assert!(target_dims_for_token_budget(1280, 720, 40, 1296, f64::NAN).is_err());
+        assert!(resize_rgb8_bilinear(&[0u8; 10], 4, 4, 2, 2).is_err());
     }
 
     #[test]
@@ -1315,14 +1313,17 @@ mod tests {
         assert!((pt_icon.peak_l5_mass - 0.003).abs() < 1e-5);
         assert!((pt_icon.peak_l11_h01_mass - 0.120).abs() < 1e-5);
 
-        let gate_l5 = Stage1PresenceGate::MinL5(DEFAULT_DUAL_PRESENCE_L5);
-        let gate_dual = Stage1PresenceGate::dual_default();
+        let gate_l5 = PresenceGate::MinL5(DEFAULT_DUAL_PRESENCE_L5);
+        let gate_dual = PresenceGate::dual_default();
+        let gate_strict = PresenceGate::dual_strict();
         gate_dual.validate().unwrap();
-        // L5 alone misses the unlabeled icon; dual accepts it cleanly
+        gate_strict.validate().unwrap();
+        // L5 alone misses the unlabeled icon; both dual presets accept it cleanly
         assert!(!gate_l5.is_present(&pt_icon));
         assert!(gate_dual.is_present(&pt_icon));
+        assert!(gate_strict.is_present(&pt_icon));
 
-        // Text-only case: L5 strong (0.012), h01 weak (0.030) -> both L5 and dual accept
+        // Text-only case: L5 strong (0.012), h01 weak (0.030) -> L5, dual_default, and dual_strict accept
         let mut l5_txt = neut.clone();
         let mut h01_txt = neut.clone();
         l5_txt[25] = 0.014;
@@ -1341,8 +1342,29 @@ mod tests {
         .unwrap();
         assert!(gate_l5.is_present(&pt_txt));
         assert!(gate_dual.is_present(&pt_txt));
+        assert!(gate_strict.is_present(&pt_txt));
 
-        // Absent case: both weak -> dual abstains cleanly
+        // Borderline case: L5 = 0.010, h01 = 0.065 -> accepted by dual_default, held by dual_strict
+        let mut l5_mid = neut.clone();
+        let mut h01_mid = neut.clone();
+        l5_mid[25] = 0.012;
+        h01_mid[25] = 0.067;
+        let pt_mid = readout_pass0_visits_with_head(
+            &l5_mid,
+            &l11,
+            &l17,
+            Some(&h01_mid),
+            Some((&neut, &neut, &neut)),
+            Some(&neut),
+            grid,
+            None,
+            AttentionPointerConfig::ui_default(),
+        )
+        .unwrap();
+        assert!(gate_dual.is_present(&pt_mid));
+        assert!(!gate_strict.is_present(&pt_mid));
+
+        // Absent case: both weak -> both dual gates abstain cleanly
         let pt_abs = readout_pass0_visits_with_head(
             &l5,
             &l11,
@@ -1356,36 +1378,63 @@ mod tests {
         )
         .unwrap();
         assert!(!gate_dual.is_present(&pt_abs));
+        assert!(!gate_strict.is_present(&pt_abs));
     }
 
     #[test]
-    fn foveal_crop_clamps_corners_and_maps_partial_tile_edges_cleanly() {
-        // Non-multiple Mac raster 944x868 (Sol aa8800f0 corner/partial-tile check)
-        let crop_tl = compute_foveal_crop(944, 868, 0.01, 0.02, 640, 360).unwrap();
-        assert_eq!(crop_tl, FovealCropRect { x0: 0, y0: 0, width: 640, height: 360 });
-        let crop_br = compute_foveal_crop(944, 868, 0.99, 0.98, 640, 360).unwrap();
-        assert_eq!(crop_br, FovealCropRect { x0: 304, y0: 508, width: 640, height: 360 });
-        // Extreme crop_u = 1.0 maps strictly inside [0, 1] without exceeding screen bounds
-        let (u_end, v_end) = map_foveal_point(crop_br, 944, 868, 1.0, 1.0).unwrap();
-        assert!((u_end - 1.0).abs() < 1e-6 && (v_end - 1.0).abs() < 1e-6);
-        let (u_mid, v_mid) = map_foveal_point(crop_br, 944, 868, 0.5, 0.5).unwrap();
-        assert!((u_mid - (304.0 + 320.0) / 944.0).abs() < 1e-5);
-        assert!((v_mid - (508.0 + 180.0) / 868.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn crop_and_zoom_rgb8_preserves_exact_solid_patch_and_dimensions() {
-        let mut src = vec![10u8; 8 * 6 * 3];
-        for y in 2..4 {
-            for x in 4..6 {
-                let i = (y * 8 + x) * 3;
-                src[i..i + 3].copy_from_slice(&[200, 100, 50]);
-            }
+    fn hard_token_budget_scaler_respects_bound_across_aspect_ratios() {
+        // Exact 16:9 standard & HiDPI screens land cleanly at 1920x1080 (27x48 = 1,296 tokens)
+        assert_eq!(
+            target_dims_for_token_budget(1280, 720, 40, DEFAULT_UI_TARGET_TOKENS, 2.0).unwrap(),
+            (1920, 1080)
+        );
+        assert_eq!(
+            target_dims_for_token_budget(3840, 2160, 40, DEFAULT_UI_TARGET_TOKENS, 2.0).unwrap(),
+            (1920, 1080)
+        );
+        // All Real7 aspect ratios + ultra-wide / portrait stay strictly <= 1,296 tokens
+        for &(ow, oh) in &[
+            (1316, 858),
+            (1584, 816),
+            (944, 868),
+            (768, 1219),
+            (1280, 720),
+            (2560, 1440),
+            (3440, 1440),
+            (1080, 2400),
+            (10000, 10),
+        ] {
+            let (rw, rh) =
+                target_dims_for_token_budget(ow, oh, 40, DEFAULT_UI_TARGET_TOKENS, 2.0).unwrap();
+            let toks = rw.div_ceil(40) * rh.div_ceil(40);
+            assert!(
+                toks <= DEFAULT_UI_TARGET_TOKENS,
+                "{ow}x{oh} -> {rw}x{rh} used {toks} > {}",
+                DEFAULT_UI_TARGET_TOKENS
+            );
+            assert!(rw >= 1 && rh >= 1);
         }
-        let crop = FovealCropRect { x0: 4, y0: 2, width: 2, height: 2 };
-        let zoomed = crop_and_zoom_rgb8(&src, 8, 6, crop, 4, 4).unwrap();
-        assert_eq!(zoomed.len(), 4 * 4 * 3);
-        for px in zoomed.chunks_exact(3) {
+    }
+
+    #[test]
+    fn resize_rgb8_bilinear_preserves_identity_and_solid_color() {
+        let mut src = vec![0u8; 4 * 3 * 3];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i * 17 % 251) as u8;
+        }
+        // Identity dimensions return exact input bytes
+        assert_eq!(resize_rgb8_bilinear(&src, 4, 3, 4, 3).unwrap(), src);
+
+        // Solid color stays exact under upscaling and downscaling
+        let solid: Vec<u8> = std::iter::repeat_n([200u8, 100, 50], 6 * 4).flatten().collect();
+        let up = resize_rgb8_bilinear(&solid, 6, 4, 15, 10).unwrap();
+        assert_eq!(up.len(), 15 * 10 * 3);
+        for px in up.chunks_exact(3) {
+            assert_eq!(px, &[200, 100, 50]);
+        }
+        let dn = resize_rgb8_bilinear(&up, 15, 10, 3, 2).unwrap();
+        assert_eq!(dn.len(), 3 * 2 * 3);
+        for px in dn.chunks_exact(3) {
             assert_eq!(px, &[200, 100, 50]);
         }
     }
