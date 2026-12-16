@@ -23,6 +23,8 @@
 //! - `top25_cos`: mean cosine similarity of the top 25% best-matching active
 //!   centered frames.
 
+use std::collections::VecDeque;
+
 use anyhow::{Result, ensure};
 
 /// Default relative frame-RMS threshold (`frame_rms >= 0.35 * clip_rms`) used to
@@ -346,6 +348,35 @@ impl SpeakerVoiceprint {
         self.dim
     }
 
+    /// Score a single `dim`-wide `80 ms` encoder frame against this voiceprint's
+    /// centered `frame_dir` (zero heap allocation; `< 2 us` for `dim = 1280`).
+    pub fn score_frame(&self, frame: &[f32]) -> Result<f32> {
+        ensure!(
+            frame.len() == self.dim,
+            "score_frame len {} != dim ({})",
+            frame.len(),
+            self.dim
+        );
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for d in 0..self.dim {
+            let v = frame[d];
+            ensure!(v.is_finite(), "score_frame contains non-finite value");
+            let c = v as f64 - self.frame_bg_mean[d] as f64;
+            let w = self.frame_dir[d] as f64;
+            dot += c * w;
+            na += c * c;
+            nb += w * w;
+        }
+        let denom = (na * nb).sqrt();
+        if denom < 1e-12 {
+            Ok(0.0)
+        } else {
+            Ok((dot / denom) as f32)
+        }
+    }
+
     /// Score `[count, dim]` row-major `f32` frames against this voiceprint.
     pub fn score(
         &self,
@@ -425,6 +456,378 @@ impl SpeakerVoiceprint {
             frame_bg_mean: floats[d2..d2 + dim].to_vec(),
             frame_dir: floats[d2 + dim..d2 + 2 * dim].to_vec(),
         })
+    }
+}
+
+/// One enrolled speaker inside a [`SpeakerBank`] (Goal `c609e223`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpeakerEntry {
+    /// Caller-chosen opaque speaker identifier (e.g. Relations persona label or ID).
+    pub speaker: String,
+    /// Enrolled [`SpeakerVoiceprint`] (`VP03`).
+    pub voiceprint: SpeakerVoiceprint,
+    /// Minimum calibrated `top15_cos` score required to identify this speaker.
+    pub min_score: f32,
+}
+
+/// Configuration for open-set multi-speaker attribution with explicit `Unknown` abstention.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttributionConfig {
+    /// Minimum margin (`top_score - runner_up_score`) required when `>= 2` speakers are enrolled.
+    /// Prevents ambiguous close-margin overlaps from triggering familiar address (`c609e223` `872a8919`).
+    pub min_margin: f32,
+}
+
+impl Default for AttributionConfig {
+    fn default() -> Self {
+        Self { min_margin: 0.04 }
+    }
+}
+
+/// Reason a [`SpeakerBank`] abstained as [`AttributionDecision::Unknown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnknownReason {
+    EmptyBank,
+    BelowThreshold,
+    AmbiguousMargin,
+}
+
+/// Explicit open-set attribution outcome: never conflates an unknown or ambiguous
+/// speaker with an enrolled person (`c609e223` `872a8919`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum AttributionDecision {
+    Identified {
+        speaker: String,
+        score: f32,
+        runner_up_score: Option<f32>,
+        margin: f32,
+    },
+    Unknown {
+        top_speaker: Option<String>,
+        top_score: f32,
+        margin: f32,
+        reason: UnknownReason,
+    },
+}
+
+/// Multi-speaker bank over [`SpeakerVoiceprint`]s with explicit `Unknown` abstention.
+#[derive(Clone, Debug)]
+pub struct SpeakerBank {
+    dim: usize,
+    entries: Vec<SpeakerEntry>,
+}
+
+impl SpeakerBank {
+    pub fn new(dim: usize) -> Result<Self> {
+        ensure!(dim > 0, "SpeakerBank requires dim > 0");
+        Ok(Self {
+            dim,
+            entries: Vec::new(),
+        })
+    }
+
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entries(&self) -> &[SpeakerEntry] {
+        &self.entries
+    }
+
+    /// Enroll one speaker voiceprint with its calibrated `min_score` threshold.
+    pub fn push(&mut self, speaker: impl Into<String>, voiceprint: SpeakerVoiceprint, min_score: f32) -> Result<()> {
+        let speaker = speaker.into();
+        ensure!(!speaker.is_empty(), "SpeakerBank speaker id must be non-empty");
+        ensure!(
+            voiceprint.dim() == self.dim,
+            "voiceprint dim {} != bank dim {}",
+            voiceprint.dim(),
+            self.dim
+        );
+        ensure!(min_score.is_finite(), "min_score must be finite");
+        self.entries.push(SpeakerEntry {
+            speaker,
+            voiceprint,
+            min_score,
+        });
+        Ok(())
+    }
+
+    /// Attribute a clip (`[count, dim]` frames) using `top15_cos` against every enrolled speaker.
+    pub fn attribute(
+        &self,
+        frames: &[f32],
+        count: usize,
+        active: Option<&[bool]>,
+        cfg: AttributionConfig,
+    ) -> Result<AttributionDecision> {
+        validate_frames(frames, count, self.dim, active)?;
+        let mut scores = Vec::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            let sc = entry.voiceprint.score(frames, count, active)?;
+            scores.push(sc.top15_cos);
+        }
+        Ok(self.decide_from_scores(&scores, cfg))
+    }
+
+    /// Apply threshold and runner-up margin rules to precomputed per-entry scores.
+    pub fn decide_from_scores(&self, scores: &[f32], cfg: AttributionConfig) -> AttributionDecision {
+        if self.entries.is_empty() || scores.len() != self.entries.len() {
+            return AttributionDecision::Unknown {
+                top_speaker: None,
+                top_score: f32::NEG_INFINITY,
+                margin: 0.0,
+                reason: UnknownReason::EmptyBank,
+            };
+        }
+        let mut best_i = 0usize;
+        let mut best_s = scores[0];
+        let mut second_s = f32::NEG_INFINITY;
+        for (i, &s) in scores.iter().enumerate().skip(1) {
+            if s > best_s {
+                second_s = best_s;
+                best_s = s;
+                best_i = i;
+            } else if s > second_s {
+                second_s = s;
+            }
+        }
+        let entry = &self.entries[best_i];
+        let runner_up = (self.entries.len() >= 2).then_some(second_s);
+        let margin = runner_up.map_or(f32::INFINITY, |r| best_s - r);
+        if !(best_s >= entry.min_score) {
+            return AttributionDecision::Unknown {
+                top_speaker: Some(entry.speaker.clone()),
+                top_score: best_s,
+                margin,
+                reason: UnknownReason::BelowThreshold,
+            };
+        }
+        if let Some(r) = runner_up {
+            if !(best_s - r >= cfg.min_margin) {
+                return AttributionDecision::Unknown {
+                    top_speaker: Some(entry.speaker.clone()),
+                    top_score: best_s,
+                    margin: best_s - r,
+                    reason: UnknownReason::AmbiguousMargin,
+                };
+            }
+        }
+        AttributionDecision::Identified {
+            speaker: entry.speaker.clone(),
+            score: best_s,
+            runner_up_score: runner_up,
+            margin,
+        }
+    }
+}
+
+/// Configuration for continuous sliding-window `80 ms` streaming speaker attribution
+/// (`Horizon 16e4791c` & `Goal c609e223`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamingConfig {
+    /// Sliding window length in `80 ms` frames (e.g. `12` = `0.96 s`).
+    pub window_frames: usize,
+    /// Minimum active speech-energy frames inside the window before evaluating attribution.
+    pub min_active_frames: usize,
+    /// Relative frame RMS threshold inside the window (`DEFAULT_ACTIVE_REL_RMS = 0.35`).
+    pub rel_rms_threshold: f32,
+    /// Absolute RMS silence floor (frames below this never count as active speech).
+    pub min_abs_rms: f32,
+    /// Consecutive sliding-window identifications of the same speaker required to trigger
+    /// (rejects single-frame glitches; e.g. `2`–`3` frames = `160`–`240 ms`).
+    pub sustain_frames: usize,
+    /// Refractory cooldown in `80 ms` frames after a trigger (prevents multi-firing on one remark).
+    pub cooldown_frames: usize,
+    /// Open-set threshold & margin config.
+    pub attribution: AttributionConfig,
+}
+
+impl Default for StreamingConfig {
+    fn default() -> Self {
+        Self {
+            window_frames: 12,
+            min_active_frames: 4,
+            rel_rms_threshold: DEFAULT_ACTIVE_REL_RMS,
+            min_abs_rms: 0.004,
+            sustain_frames: 2,
+            cooldown_frames: 25, // 2.0 s @ 80 ms/frame
+            attribution: AttributionConfig::default(),
+        }
+    }
+}
+
+/// Confirmed streaming speaker attribution event emitted by [`StreamingAttributionGate`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamTrigger {
+    /// Zero-based `80 ms` frame index when the trigger fired.
+    pub frame_idx: usize,
+    pub speaker: String,
+    pub score: f32,
+    pub margin: f32,
+}
+
+/// Stateful continuous-stream `80 ms` sliding-window attribution gate over a [`SpeakerBank`].
+///
+/// Consumes one `Vox_L16` frame and its PCM RMS at a time, scores every enrolled speaker in
+/// `O(n_speakers * dim)` without retaining raw PCM, requires `sustain_frames` consecutive
+/// identifications above threshold + margin, and enters a `cooldown_frames` refractory period
+/// after each emitted [`StreamTrigger`].
+#[derive(Clone, Debug)]
+pub struct StreamingAttributionGate {
+    bank: SpeakerBank,
+    cfg: StreamingConfig,
+    ring: VecDeque<(f32, Vec<f32>)>,
+    frame_idx: usize,
+    cooldown_left: usize,
+    sustain_speaker: Option<String>,
+    sustain_count: usize,
+}
+
+impl StreamingAttributionGate {
+    pub fn new(bank: SpeakerBank, cfg: StreamingConfig) -> Result<Self> {
+        ensure!(cfg.window_frames > 0, "window_frames must be > 0");
+        ensure!(cfg.min_active_frames > 0, "min_active_frames must be > 0");
+        ensure!(
+            cfg.min_active_frames <= cfg.window_frames,
+            "min_active_frames ({}) > window_frames ({})",
+            cfg.min_active_frames,
+            cfg.window_frames
+        );
+        ensure!(cfg.sustain_frames > 0, "sustain_frames must be > 0");
+        Ok(Self {
+            bank,
+            cfg,
+            ring: VecDeque::with_capacity(cfg.window_frames + 1),
+            frame_idx: 0,
+            cooldown_left: 0,
+            sustain_speaker: None,
+            sustain_count: 0,
+        })
+    }
+
+    pub fn frame_idx(&self) -> usize {
+        self.frame_idx
+    }
+
+    pub fn bank(&self) -> &SpeakerBank {
+        &self.bank
+    }
+
+    pub fn reset(&mut self) {
+        self.ring.clear();
+        self.frame_idx = 0;
+        self.cooldown_left = 0;
+        self.sustain_speaker = None;
+        self.sustain_count = 0;
+    }
+
+    /// Advance the continuous stream by one `80 ms` `Vox_L16` frame and its PCM RMS.
+    pub fn push_frame(&mut self, frame: &[f32], frame_rms: f32) -> Result<Option<StreamTrigger>> {
+        ensure!(frame_rms.is_finite() && frame_rms >= 0.0, "invalid frame_rms");
+        let mut frame_scores = Vec::with_capacity(self.bank.len());
+        for entry in self.bank.entries() {
+            frame_scores.push(entry.voiceprint.score_frame(frame)?);
+        }
+        let cur_idx = self.frame_idx;
+        self.frame_idx += 1;
+
+        if self.cooldown_left > 0 {
+            self.cooldown_left -= 1;
+            self.ring.clear();
+            self.sustain_speaker = None;
+            self.sustain_count = 0;
+            return Ok(None);
+        }
+        if self.ring.len() == self.cfg.window_frames {
+            self.ring.pop_front();
+        }
+        self.ring.push_back((frame_rms, frame_scores));
+        if self.bank.is_empty() || self.ring.len() < self.cfg.min_active_frames {
+            return Ok(None);
+        }
+
+        let win_rms = (self
+            .ring
+            .iter()
+            .map(|(r, _)| (*r as f64) * (*r as f64))
+            .sum::<f64>()
+            / self.ring.len() as f64)
+            .sqrt() as f32;
+        let cutoff = (self.cfg.rel_rms_threshold * win_rms).max(self.cfg.min_abs_rms);
+
+        let active_idx: Vec<usize> = self
+            .ring
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (r, _))| (*r >= cutoff).then_some(i))
+            .collect();
+        if active_idx.len() < self.cfg.min_active_frames {
+            self.sustain_speaker = None;
+            self.sustain_count = 0;
+            return Ok(None);
+        }
+
+        let mut win_scores = Vec::with_capacity(self.bank.len());
+        let mut buf = Vec::with_capacity(active_idx.len());
+        // Require at least `sustain_frames` top active frames (never a single glitch frame!)
+        // so one isolated spike inside the ring buffer cannot trigger across consecutive steps.
+        let top_k = ((active_idx.len() as f32 * 0.15).ceil() as usize)
+            .max(self.cfg.sustain_frames)
+            .min(active_idx.len());
+        for s_idx in 0..self.bank.len() {
+            buf.clear();
+            for &i in &active_idx {
+                buf.push(self.ring[i].1[s_idx]);
+            }
+            buf.sort_by(|a, b| b.total_cmp(a));
+            let s: f32 = buf.iter().take(top_k).sum::<f32>() / top_k as f32;
+            win_scores.push(s);
+        }
+
+        match self.bank.decide_from_scores(&win_scores, self.cfg.attribution) {
+            AttributionDecision::Identified {
+                speaker,
+                score,
+                margin,
+                ..
+            } => {
+                if self.sustain_speaker.as_deref() == Some(speaker.as_str()) {
+                    self.sustain_count += 1;
+                } else {
+                    self.sustain_speaker = Some(speaker.clone());
+                    self.sustain_count = 1;
+                }
+                if self.sustain_count >= self.cfg.sustain_frames {
+                    self.sustain_speaker = None;
+                    self.sustain_count = 0;
+                    self.cooldown_left = self.cfg.cooldown_frames;
+                    if self.cfg.cooldown_frames > 0 {
+                        self.ring.clear();
+                    }
+                    return Ok(Some(StreamTrigger {
+                        frame_idx: cur_idx,
+                        speaker,
+                        score,
+                        margin,
+                    }));
+                }
+                Ok(None)
+            }
+            AttributionDecision::Unknown { .. } => {
+                self.sustain_speaker = None;
+                self.sustain_count = 0;
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -734,5 +1137,112 @@ mod tests {
         bad[4..8].copy_from_slice(&2u32.to_le_bytes());
         bad[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(SpeakerVoiceprint::from_le_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn score_frame_matches_single_frame_score_and_bank_enforces_unknown_and_margin() {
+        let mut acc_a = VoiceprintAccumulator::new(4).unwrap();
+        acc_a.observe(&[1.0, 0.0, 0.0, 0.0, 0.9, 0.1, 0.0, 0.0], 2, None).unwrap();
+        let vp_a = acc_a.finish().unwrap();
+
+        let mut acc_b = VoiceprintAccumulator::new(4).unwrap();
+        acc_b.observe(&[0.0, 1.0, 0.0, 0.0, 0.1, 0.9, 0.0, 0.0], 2, None).unwrap();
+        let vp_b = acc_b.finish().unwrap();
+
+        let probe_a = [0.98f32, 0.05, 0.0, 0.0];
+        let sf = vp_a.score_frame(&probe_a).unwrap();
+        let sc = vp_a.score(&probe_a, 1, None).unwrap().top15_cos;
+        assert!((sf - sc).abs() < 1e-6, "score_frame {sf} != score {sc}");
+
+        let mut bank = SpeakerBank::new(4).unwrap();
+        bank.push("alice", vp_a, 0.65).unwrap();
+        bank.push("bob", vp_b, 0.65).unwrap();
+        let cfg = AttributionConfig { min_margin: 0.10 };
+
+        // Clear match -> Identified("alice")
+        match bank.attribute(&probe_a, 1, None, cfg).unwrap() {
+            AttributionDecision::Identified { speaker, score, margin, .. } => {
+                assert_eq!(speaker, "alice");
+                assert!(score > 0.95 && margin > 0.80);
+            }
+            other => panic!("expected Identified(alice), got {other:?}"),
+        }
+
+        // Unseen orthogonal speaker -> Unknown(BelowThreshold)
+        let stranger = [0.0f32, 0.0, 1.0, 0.0];
+        match bank.attribute(&stranger, 1, None, cfg).unwrap() {
+            AttributionDecision::Unknown { reason, .. } => assert_eq!(reason, UnknownReason::BelowThreshold),
+            other => panic!("expected Unknown(BelowThreshold), got {other:?}"),
+        }
+
+        // Equal mixture of Alice + Bob -> above 0.65 threshold (~0.71 each) but margin ~0 -> Unknown(AmbiguousMargin)!
+        let mixed = [0.71f32, 0.70, 0.0, 0.0];
+        match bank.attribute(&mixed, 1, None, cfg).unwrap() {
+            AttributionDecision::Unknown { reason, .. } => assert_eq!(reason, UnknownReason::AmbiguousMargin),
+            other => panic!("expected Unknown(AmbiguousMargin), got {other:?}"),
+        }
+
+        // Non-finite score must fail closed to Unknown, never Identified
+        match bank.decide_from_scores(&[f32::NAN, 0.1], cfg) {
+            AttributionDecision::Unknown { reason, .. } => assert_eq!(reason, UnknownReason::BelowThreshold),
+            other => panic!("expected Unknown on NaN score, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_gate_rejects_silence_and_glitches_triggers_once_and_respects_cooldown() {
+        let mut acc = VoiceprintAccumulator::new(4).unwrap();
+        acc.observe(&[1.0, 0.0, 0.0, 0.0], 1, None).unwrap();
+        let vp = acc.finish().unwrap();
+
+        let mut bank = SpeakerBank::new(4).unwrap();
+        bank.push("jp", vp, 0.60).unwrap();
+        let cfg = StreamingConfig {
+            window_frames: 6,
+            min_active_frames: 2,
+            rel_rms_threshold: 0.35,
+            min_abs_rms: 0.01,
+            sustain_frames: 2,
+            cooldown_frames: 5,
+            attribution: AttributionConfig { min_margin: 0.05 },
+        };
+        let mut gate = StreamingAttributionGate::new(bank, cfg).unwrap();
+
+        // 1. Silence with matching vector must NEVER trigger (below min_abs_rms)
+        for _ in 0..8 {
+            assert!(gate.push_frame(&[1.0, 0.0, 0.0, 0.0], 0.001).unwrap().is_none());
+        }
+        // 2. Background chatter must NEVER trigger
+        for _ in 0..10 {
+            assert!(gate.push_frame(&[0.0, 1.0, 0.0, 0.0], 0.05).unwrap().is_none());
+        }
+        // 3. Single-frame glitch followed by background must NEVER trigger (top_k >= sustain_frames = 2!)
+        assert!(gate.push_frame(&[0.95, 0.05, 0.0, 0.0], 0.05).unwrap().is_none());
+        for _ in 0..8 {
+            assert!(gate.push_frame(&[0.0, 1.0, 0.0, 0.0], 0.05).unwrap().is_none());
+        }
+        // 4. Real multi-frame utterance triggers ONCE and enters cooldown
+        let mut triggers = Vec::new();
+        for _ in 0..6 {
+            if let Some(tr) = gate.push_frame(&[0.95, 0.05, 0.0, 0.0], 0.05).unwrap() {
+                triggers.push(tr);
+            }
+        }
+        assert_eq!(triggers.len(), 1, "expected exactly 1 trigger during 6-frame utterance, got {triggers:?}");
+        assert_eq!(triggers[0].speaker, "jp");
+
+        // Flush ring with background beyond cooldown (5 + 6 = 11 frames) -> zero extra triggers
+        for _ in 0..12 {
+            assert!(gate.push_frame(&[0.0, 1.0, 0.0, 0.0], 0.05).unwrap().is_none());
+        }
+
+        // Second remark -> fires a 2nd clean trigger!
+        let mut triggers2 = Vec::new();
+        for _ in 0..5 {
+            if let Some(tr) = gate.push_frame(&[0.95, 0.05, 0.0, 0.0], 0.05).unwrap() {
+                triggers2.push(tr);
+            }
+        }
+        assert_eq!(triggers2.len(), 1, "expected 2nd trigger after cooldown, got {triggers2:?}");
     }
 }
