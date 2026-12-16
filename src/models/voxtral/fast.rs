@@ -763,6 +763,179 @@ impl<B: Backend> FastAttention<B> {
         let out = probs.matmul(v).swap_dims(1, 2).reshape([b, l, h * d]);
         self.output(out)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_rope_intervened(
+        &self,
+        x: Tensor<B, 3>,
+        cos: &Tensor<B, 4>,
+        sin: &Tensor<B, 4>,
+        mask: Option<&Tensor<B, 2, Bool>>,
+        cache: &mut FastKv<B>,
+        spec: &RopeFlipSpec,
+        decomp_tail: Option<(usize, usize)>,
+    ) -> (Tensor<B, 3>, Option<AttnDecompCapture>) {
+        let [b, l, _] = x.dims();
+        let (h, hkv, d) = (self.heads, self.kv_heads, self.head_dim);
+        let hh = h + hkv;
+        assert!(b == 1 && h == hkv && l > 1 && cache.pos == 0, "single-shot MHA encoder only");
+        let dev = x.device();
+
+        let mut qkv = self.qkv.forward(x, "QKV");
+        if let Some(bias) = &self.qkv_bias {
+            qkv = qkv + bias.clone();
+        }
+        let heads = |t: Tensor<B, 3>, n: usize| t.reshape([b, l, n, d]).swap_dims(1, 2);
+        let qk = heads(qkv.clone().narrow(2, 0, hh * d), hh);
+        let (qkr, v_start) = match self.layout {
+            QkvLayout::RotatedWeights => (heads(qkv.clone().narrow(2, hh * d, hh * d), hh), 2 * hh * d),
+            QkvLayout::Compact => (rotate_half(qk.clone()), hh * d),
+        };
+        let v = heads(qkv.narrow(2, v_start, hkv * d), hkv);
+
+        let roped0 = qk.clone().mul(cos.clone()) + qkr.clone().mul(sin.clone());
+        let q0 = roped0.clone().narrow(1, 0, h);
+        let k0 = roped0.narrow(1, h, hkv);
+
+        let apply_mask = |scores: Tensor<B, 4>| match mask {
+            Some(m) => scores.mask_fill(
+                m.clone().reshape([1, 1, l, l]).expand([b, h, l, l]),
+                f32::MIN,
+            ),
+            None => scores,
+        };
+
+        let scores0_raw = q0.clone().matmul(k0.clone().swap_dims(2, 3));
+        let probs0 = softmax(apply_mask(scores0_raw.clone()), 3);
+
+        let (scores1_raw, g_vec): (Tensor<B, 4>, Vec<f32>) = match spec {
+            RopeFlipSpec::None => (scores0_raw, vec![0.0; l]),
+            RopeFlipSpec::FlipTailPos { pair, flip_from, .. } => {
+                let half = d / 2;
+                let mut s = vec![1.0f32; l * d];
+                for p in (*flip_from)..l {
+                    s[p * d + *pair] = -1.0;
+                    s[p * d + half + *pair] = -1.0;
+                }
+                let sign_t = Tensor::<B, 1>::from_floats(s.as_slice(), &dev).reshape([1, 1, l, d]);
+                let roped1 = qk.mul(cos.clone().mul(sign_t.clone()))
+                    + qkr.mul(sin.clone().mul(sign_t));
+                let q1 = roped1.clone().narrow(1, 0, h);
+                let k1 = roped1.narrow(1, h, hkv);
+                let g: Vec<f32> = (0..l).map(|p| if p < *flip_from { 1.0 } else { 0.0 }).collect();
+                (q1.matmul(k1.swap_dims(2, 3)), g)
+            }
+            RopeFlipSpec::FlipPrefixKeysForTail { pair, join_padded, key_mask, .. } => {
+                assert_eq!(key_mask.len(), l, "key_mask length must match sequence length");
+                let half = d / 2;
+                let mut ks = vec![1.0f32; l * d];
+                let mut g = vec![0.0f32; l];
+                for p in 0..l {
+                    if key_mask[p] {
+                        ks[p * d + *pair] = -1.0;
+                        ks[p * d + half + *pair] = -1.0;
+                        g[p] = 1.0;
+                    }
+                }
+                let k_sign_t = Tensor::<B, 1>::from_floats(ks.as_slice(), &dev).reshape([1, 1, l, d]);
+                let k_flip = k0.clone().mul(k_sign_t);
+                let scores_flip_raw = q0.matmul(k_flip.swap_dims(2, 3));
+                let combined = if *join_padded == 0 {
+                    scores_flip_raw
+                } else if *join_padded >= l {
+                    scores0_raw
+                } else {
+                    Tensor::cat(
+                        vec![
+                            scores0_raw.narrow(2, 0, *join_padded),
+                            scores_flip_raw.narrow(2, *join_padded, l - *join_padded),
+                        ],
+                        2,
+                    )
+                };
+                (combined, g)
+            }
+        };
+
+        let (_, v) = cache.update(k0, v);
+        let probs1 = softmax(apply_mask(scores1_raw), 3);
+
+        let has_g = g_vec.iter().any(|&x| x > 0.5);
+        let decomp = if let (Some((tail_start, tail_len)), true) = (decomp_tail, has_g) {
+            let p0_sub = probs0.narrow(2, tail_start, tail_len);
+            let p1_sub = probs1.clone().narrow(2, tail_start, tail_len);
+            let u_vec: Vec<f32> = g_vec.iter().map(|&x| 1.0 - x).collect();
+            let g_t = Tensor::<B, 1>::from_floats(g_vec.as_slice(), &dev).reshape([1, 1, 1, l]);
+            let u_t = Tensor::<B, 1>::from_floats(u_vec.as_slice(), &dev).reshape([1, 1, 1, l]);
+
+            let p0_g = p0_sub.clone().mul(g_t.clone());
+            let p1_g = p1_sub.clone().mul(g_t);
+            let p0_u = p0_sub.clone().mul(u_t.clone());
+            let p1_u = p1_sub.clone().mul(u_t);
+
+            let to_vec = |t: Tensor<B, 4>| t.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+            Some(AttnDecompCapture {
+                n_heads: h,
+                head_dim: d,
+                tail_start,
+                tail_len,
+                p0: to_vec(p0_g.clone().sum_dim(3)),
+                p1: to_vec(p1_g.clone().sum_dim(3)),
+                q0: to_vec(p0_u.clone().sum_dim(3)),
+                q1: to_vec(p1_u.clone().sum_dim(3)),
+                u0_num: to_vec(p0_g.matmul(v.clone())),
+                u1_num: to_vec(p1_g.matmul(v.clone())),
+                v0_num: to_vec(p0_u.matmul(v.clone())),
+                v1_num: to_vec(p1_u.matmul(v.clone())),
+                out0_gpu: to_vec(p0_sub.matmul(v.clone())),
+                out1_gpu: to_vec(p1_sub.matmul(v.clone())),
+            })
+        } else {
+            None
+        };
+
+        let out = probs1.matmul(v).swap_dims(1, 2).reshape([b, l, h * d]);
+        (self.output(out), decomp)
+    }
+}
+
+/// Causal RoPE pair sign-flip intervention specification for encoder probing (82065a08).
+#[derive(Clone, Debug)]
+pub enum RopeFlipSpec {
+    None,
+    /// Astra 25663b5e: negate cos & sin at (pair, pair + head_dim/2) for all pos >= flip_from.
+    FlipTailPos {
+        layer_1based: usize,
+        pair: usize,
+        flip_from: usize,
+    },
+    /// Sol e7c95313: for query pos >= join_padded only, negate K coordinates (pair, pair + head_dim/2)
+    /// on keys where `key_mask[k]` is true, leaving prefix queries < join_padded unchanged.
+    FlipPrefixKeysForTail {
+        layer_1based: usize,
+        pair: usize,
+        join_padded: usize,
+        key_mask: Vec<bool>,
+    },
+}
+
+/// Pre-output-projection attention decomposition tensors captured at the intervened layer (Astra 7caf8d5b).
+#[derive(Clone, Debug)]
+pub struct AttnDecompCapture {
+    pub n_heads: usize,
+    pub head_dim: usize,
+    pub tail_start: usize,
+    pub tail_len: usize,
+    pub p0: Vec<f32>,
+    pub p1: Vec<f32>,
+    pub q0: Vec<f32>,
+    pub q1: Vec<f32>,
+    pub u0_num: Vec<f32>,
+    pub u1_num: Vec<f32>,
+    pub v0_num: Vec<f32>,
+    pub v1_num: Vec<f32>,
+    pub out0_gpu: Vec<f32>,
+    pub out1_gpu: Vec<f32>,
 }
 
 /// SwiGLU MLP with fused gate‖up; `down` optionally biased (encoder).
@@ -951,6 +1124,56 @@ impl<B: Backend> FastEncoder<B> {
             }
         }
         (rms(x, EPS), taps)
+    }
+
+    /// Like [`Self::forward_tapped`], applying a single-layer causal RoPE sign-flip intervention
+    /// (`RopeFlipSpec`) and optionally capturing pre-output-projection attention decomposition
+    /// tensors (`AttnDecompCapture`) over `decomp_tail = Some((tail_start, tail_len))`.
+    pub fn forward_rope_intervened(
+        &self,
+        embeds: Tensor<B, 3>,
+        caches: &mut FastCaches<B>,
+        tap_layers: &[usize],
+        spec: &RopeFlipSpec,
+        decomp_tail: Option<(usize, usize)>,
+    ) -> (Tensor<B, 3>, Vec<(usize, Tensor<B, 3>)>, Option<AttnDecompCapture>) {
+        let l = embeds.dims()[1];
+        let pos = caches.0[0].pos;
+        let (cos, sin) = self.rope.slices(pos, l);
+        let mask = build_mask::<B>(l, caches.0[0].next_lk(l), pos, ENC_WINDOW, &embeds.device());
+        let mut x = embeds;
+        let mut taps = Vec::with_capacity(tap_layers.len());
+        let mut decomp = None;
+        let target_layer = match spec {
+            RopeFlipSpec::None => 0,
+            RopeFlipSpec::FlipTailPos { layer_1based, .. }
+            | RopeFlipSpec::FlipPrefixKeysForTail { layer_1based, .. } => *layer_1based,
+        };
+        for (idx, ((attn, mlp), cache)) in self.layers.iter().zip(caches.0.iter_mut()).enumerate() {
+            let layer_1based = idx + 1;
+            let att = if layer_1based == target_layer {
+                let (a, cap) = attn.forward_rope_intervened(
+                    rms(x.clone(), EPS),
+                    &cos,
+                    &sin,
+                    mask.as_ref(),
+                    cache,
+                    spec,
+                    decomp_tail,
+                );
+                decomp = cap;
+                a
+            } else {
+                attn.forward(rms(x.clone(), EPS), &cos, &sin, mask.as_ref(), cache)
+            };
+            let x1 = x + att;
+            let m = mlp.forward(rms(x1.clone(), EPS));
+            x = x1 + m;
+            if tap_layers.contains(&layer_1based) {
+                taps.push((layer_1based, rms(x.clone(), EPS)));
+            }
+        }
+        (rms(x, EPS), taps, decomp)
     }
 
     /// Weightless-normed hidden `[1, l, 1280]` (l multiple of 4) → audio
