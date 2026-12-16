@@ -327,6 +327,10 @@ pub struct StreamingTranscriber<'a, B: Backend, O: SttPipeline<B>> {
     /// captured on the device for active speech steps (`k >= N_LEFT_PAD_TOKENS`)
     /// with zero per-step GPU-to-CPU sync. `None` on ordinary transcription.
     prosody_frames: Option<Vec<Tensor<B, 2>>>,
+    /// Number of active-speech prosody frames already drained mid-stream via
+    /// [`Self::drain_prosody_frames`], so [`Self::take_prosody_frames`] preserves the
+    /// exact total `max_frames` truncation even after incremental drains.
+    prosody_drained: usize,
     #[cfg(test)]
     encoder_calls: usize,
     #[cfg(test)]
@@ -358,6 +362,7 @@ impl<'a, B: Backend, O: SttPipeline<B>> StreamingTranscriber<'a, B, O> {
             tokens: Vec::new(),
             finished: false,
             prosody_frames: None,
+            prosody_drained: 0,
             #[cfg(test)]
             encoder_calls: 0,
             #[cfg(test)]
@@ -412,18 +417,43 @@ impl<'a, B: Backend, O: SttPipeline<B>> StreamingTranscriber<'a, B, O> {
         }
     }
 
-    /// Consume up to `max_frames` captured active-speech `Vox_L16` frames
-    /// (`[count, dim]` flat f32, single device readback).
+    /// Incrementally drain all newly captured active-speech `Vox_L16` frames so far
+    /// (`[count, dim]` flat f32, single device readback) while keeping prosody capture
+    /// active for subsequent [`Self::push`] calls.
+    pub fn drain_prosody_frames(&mut self) -> (Vec<f32>, usize, usize) {
+        let Some(pf) = self.prosody_frames.as_mut() else {
+            return (Vec::new(), 0, 0);
+        };
+        if pf.is_empty() {
+            return (Vec::new(), 0, 0);
+        }
+        let frames = std::mem::take(pf);
+        let dim = frames[0].dims()[1];
+        let count = frames.len();
+        self.prosody_drained += count;
+        let cat = Tensor::cat(frames, 0);
+        let data: Vec<f32> = cat
+            .into_data()
+            .convert::<f32>()
+            .to_vec()
+            .expect("prosody frames drain readback");
+        (data, count, dim)
+    }
+
+    /// Consume remaining captured active-speech `Vox_L16` frames up to `max_frames`
+    /// total across the stream (`[count, dim]` flat f32, single device readback).
     pub fn take_prosody_frames(&mut self, max_frames: usize) -> (Vec<f32>, usize, usize) {
         let Some(mut frames) = self.prosody_frames.take() else {
             return (Vec::new(), 0, 0);
         };
-        frames.truncate(max_frames);
+        let keep = max_frames.saturating_sub(self.prosody_drained);
+        frames.truncate(keep);
         if frames.is_empty() {
             return (Vec::new(), 0, 0);
         }
         let dim = frames[0].dims()[1];
         let count = frames.len();
+        self.prosody_drained += count;
         let cat = Tensor::cat(frames, 0);
         let data: Vec<f32> = cat
             .into_data()
@@ -1040,5 +1070,84 @@ mod prefix_tests {
                 "frame {i} should come from tapped layer (+1000), got {f} vs final {expected_final}"
             );
         }
+    }
+
+    #[test]
+    fn prosody_mid_stream_drain_plus_finish_matches_single_take_exactly() {
+        let warm_probe = Probe::default();
+        let mut warm = StreamingTranscriber::new(&warm_probe, 480);
+        let seed = warm.prepare_encoder_prefix();
+
+        let speech: Vec<f32> = (0..9 * SAMPLES_PER_TOK)
+            .map(|i| (i / 160 % 13) as f32 / 1024.0 + 0.05)
+            .collect();
+        let tail = tail_samples(speech.len(), 480);
+
+        let batch_probe = Probe::default();
+        let drain_probe = Probe::default();
+        batch_probe.never_eos.set(true);
+        drain_probe.never_eos.set(true);
+        let mut batch = StreamingTranscriber::from_encoder_prefix(&batch_probe, 480, &seed);
+        let mut drain = StreamingTranscriber::from_encoder_prefix(&drain_probe, 480, &seed);
+        batch.enable_prosody_capture();
+        drain.enable_prosody_capture();
+
+        // Batch: push whole speech then finish, take all 9 active frames at once
+        let _ = batch.push(&speech);
+        let _ = batch.push_finish(&tail);
+        let (batch_frames, batch_count, batch_dim) = batch.take_prosody_frames(9);
+        assert_eq!(batch_count, 9);
+
+        // Incremental: push in 3-frame chunks and drain after every push, then take tail on finish
+        let mut inc_frames = Vec::new();
+        let mut inc_count = 0usize;
+        let mut inc_dim = 0usize;
+        for chunk in speech.chunks(3 * SAMPLES_PER_TOK) {
+            let _ = drain.push(chunk);
+            let (f, c, d) = drain.drain_prosody_frames();
+            if c > 0 {
+                inc_dim = d;
+                inc_count += c;
+                inc_frames.extend_from_slice(&f);
+            }
+        }
+        assert_eq!(inc_count, 8, "expected 8 frames drained mid-stream before finish");
+        // Calling drain again before new samples yields empty with zero readback
+        assert_eq!(drain.drain_prosody_frames(), (Vec::new(), 0, 0));
+
+        let _ = drain.push_finish(&tail);
+        let (tail_f, tail_c, tail_d) = drain.take_prosody_frames(9);
+        assert_eq!(tail_c, 1, "expected exactly 1 remaining active frame (9 - 8) after finish");
+        assert_eq!(tail_d, batch_dim);
+        inc_count += tail_c;
+        inc_frames.extend_from_slice(&tail_f);
+
+        assert_eq!(inc_count, batch_count);
+        assert_eq!(inc_dim, batch_dim);
+        assert_eq!(inc_frames, batch_frames);
+
+        // Non-multiple-of-1280 trailing short chunk (5 * 1280 + 420 -> 6 active tokens):
+        // trailing silence flush must NEVER manufacture a 7th active frame!
+        let short_speech: Vec<f32> = (0..5 * SAMPLES_PER_TOK + 420)
+            .map(|i| (i / 160 % 11) as f32 / 1024.0 + 0.04)
+            .collect();
+        let short_tail = tail_samples(short_speech.len(), 480);
+        let short_probe = Probe::default();
+        short_probe.never_eos.set(true);
+        let mut short_st = StreamingTranscriber::from_encoder_prefix(&short_probe, 480, &seed);
+        short_st.enable_prosody_capture();
+        let _ = short_st.push(&short_speech[..3 * SAMPLES_PER_TOK]);
+        let (_, c1, _) = short_st.drain_prosody_frames();
+        let _ = short_st.push(&short_speech[3 * SAMPLES_PER_TOK..]);
+        let (_, c2, _) = short_st.drain_prosody_frames();
+        let _ = short_st.push_finish(&short_tail);
+        let active_tokens = short_speech.len().div_ceil(SAMPLES_PER_TOK);
+        assert_eq!(active_tokens, 6);
+        let (_, c3, _) = short_st.take_prosody_frames(active_tokens);
+        assert_eq!(
+            c1 + c2 + c3,
+            active_tokens,
+            "short trailing chunk must yield exact {active_tokens} active frames (got {c1}+{c2}+{c3})"
+        );
     }
 }

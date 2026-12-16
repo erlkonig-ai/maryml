@@ -15,6 +15,8 @@
 //! The model and its GPU state are not shared across threads here: keep
 //! `Ears` and its `Listening`s on one thread and send samples to it.
 
+use std::collections::VecDeque;
+
 use crate::model_collection::ModelSnapshot;
 use crate::models::voxtral::VoxtralNvfp4;
 use crate::models::voxtral::config::{
@@ -23,7 +25,10 @@ use crate::models::voxtral::config::{
 use crate::models::voxtral::fast::{FastCaches, LoadOptions, PromptLane, RealtimeTranscriber, Weights};
 use crate::models::voxtral::pipeline::{EncoderPrefix, StreamingTranscriber};
 use crate::models::voxtral::tokenizer::Tekken;
-use crate::models::voxtral::voiceprint::{SpeakerVoiceprint, VoiceprintScore};
+use crate::models::voxtral::voiceprint::{
+    AttributionConfig, AttributionDecision, SpeakerBank, SpeakerVoiceprint, StreamTrigger,
+    StreamingAttributionGate, VoiceprintScore,
+};
 use crate::nn::backend::hear;
 
 /// The backend the ears run on, always the folded f16 layout. On CUDA it is
@@ -159,7 +164,9 @@ impl Ears {
         let mut stream =
             StreamingTranscriber::from_encoder_prefix(&self.stt, delay_ms, &self.prefix);
         stream.enable_prosody_capture();
-        Listening::from_stream(stream, &self.stt.tekken, delay_ms)
+        let mut listening = Listening::from_stream(stream, &self.stt.tekken, delay_ms);
+        listening.prosody_enabled = true;
+        listening
     }
 }
 
@@ -188,13 +195,24 @@ impl ProsodyFrames {
         out
     }
 
-    /// Score these captured `Vox_L16` frames against a positive-only [`SpeakerVoiceprint`].
+    /// Score these captured `Vox_L16` frames against a [`SpeakerVoiceprint`].
     pub fn score_voiceprint(
         &self,
         voiceprint: &SpeakerVoiceprint,
         active: Option<&[bool]>,
     ) -> anyhow::Result<VoiceprintScore> {
         voiceprint.score(&self.frames, self.count, active)
+    }
+
+    /// Open-set multi-speaker attribution over these captured `Vox_L16` frames using a
+    /// calibrated [`SpeakerBank`] (`Goal c609e223`).
+    pub fn attribute_speaker(
+        &self,
+        bank: &SpeakerBank,
+        active: Option<&[bool]>,
+        cfg: AttributionConfig,
+    ) -> anyhow::Result<AttributionDecision> {
+        bank.attribute(&self.frames, self.count, active, cfg)
     }
 }
 
@@ -208,6 +226,11 @@ pub struct Listening<'a> {
     /// Samples this stream accepts before its positions run out.
     budget: usize,
     n_delay: usize,
+    /// Per-80ms-frame PCM RMS tracking, enabled only when started via [`Ears::listen_with_prosody`].
+    prosody_enabled: bool,
+    frame_rms: VecDeque<f32>,
+    rms_accum_sq: f64,
+    rms_accum_n: usize,
 }
 
 impl Listening<'_> {
@@ -216,7 +239,85 @@ impl Listening<'_> {
     pub fn push(&mut self, samples: &[f32]) -> String {
         let samples = &samples[..samples.len().min(self.room())];
         self.accepted += samples.len();
+        if self.prosody_enabled {
+            for &s in samples {
+                self.rms_accum_sq += (s as f64) * (s as f64);
+                self.rms_accum_n += 1;
+                if self.rms_accum_n == SAMPLES_PER_TOK {
+                    self.frame_rms
+                        .push_back((self.rms_accum_sq / SAMPLES_PER_TOK as f64).sqrt() as f32);
+                    self.rms_accum_sq = 0.0;
+                    self.rms_accum_n = 0;
+                }
+            }
+        }
         self.feed(samples)
+    }
+
+    /// Incrementally drain newly encoded `80 ms` `Vox_L16` frames and their exact matching
+    /// `80 ms` PCM RMS values mid-stream (empty unless started via [`Ears::listen_with_prosody`]).
+    pub fn drain_prosody_with_rms(&mut self) -> (ProsodyFrames, Vec<f32>) {
+        if !self.prosody_enabled {
+            return (ProsodyFrames { frames: Vec::new(), count: 0, dim: 0 }, Vec::new());
+        }
+        let (frames, count, dim) = self.stream.drain_prosody_frames();
+        let mut rms = Vec::with_capacity(count);
+        for _ in 0..count {
+            rms.push(self.pop_frame_rms());
+        }
+        (ProsodyFrames { frames, count, dim }, rms)
+    }
+
+    /// Feed 16 kHz mono samples into live transcription AND advance a [`StreamingAttributionGate`]
+    /// on every newly encoded `80 ms` `Vox_L16` frame from the same single encoder pass
+    /// (`Goal c609e223` & `Horizon 16e4791c`). Requires [`Ears::listen_with_prosody`].
+    pub fn push_with_speaker_gate(
+        &mut self,
+        samples: &[f32],
+        gate: &mut StreamingAttributionGate,
+    ) -> anyhow::Result<(String, Vec<StreamTrigger>)> {
+        let text = self.push(samples);
+        let (pf, rms) = self.drain_prosody_with_rms();
+        let mut triggers = Vec::new();
+        for i in 0..pf.count {
+            let row = &pf.frames[i * pf.dim..(i + 1) * pf.dim];
+            if let Some(tr) = gate.push_frame(row, rms[i])? {
+                triggers.push(tr);
+            }
+        }
+        Ok((text, triggers))
+    }
+
+    /// Finish the stream, flushing any final active `Vox_L16` frames through `gate`.
+    pub fn finish_with_speaker_gate(
+        mut self,
+        gate: &mut StreamingAttributionGate,
+    ) -> anyhow::Result<(String, Vec<StreamTrigger>)> {
+        let text = self.finish_inner();
+        let active_tokens = self.accepted.div_ceil(SAMPLES_PER_TOK);
+        let (frames, count, dim) = self.stream.take_prosody_frames(active_tokens);
+        let mut triggers = Vec::new();
+        for i in 0..count {
+            let rms = self.pop_frame_rms();
+            let row = &frames[i * dim..(i + 1) * dim];
+            if let Some(tr) = gate.push_frame(row, rms)? {
+                triggers.push(tr);
+            }
+        }
+        Ok((text, triggers))
+    }
+
+    fn pop_frame_rms(&mut self) -> f32 {
+        if let Some(r) = self.frame_rms.pop_front() {
+            r
+        } else if self.rms_accum_n > 0 {
+            let r = (self.rms_accum_sq / self.rms_accum_n as f64).sqrt() as f32;
+            self.rms_accum_sq = 0.0;
+            self.rms_accum_n = 0;
+            r
+        } else {
+            0.0
+        }
     }
 
     /// Stream the trailing silence the delayed tokens need (alignment to a
@@ -286,7 +387,18 @@ impl<'a> Listening<'a> {
         let n_delay = delay_tokens(delay_ms);
         let tail = (n_delay + 1 + OFFLINE_BUFFER_TOKENS) * SAMPLES_PER_TOK + SAMPLES_PER_TOK;
         let budget = (MAX_TOKENS - N_LEFT_PAD_TOKENS - 1) * SAMPLES_PER_TOK - tail - N_FFT;
-        Self { stream, tekken, pending: Vec::new(), accepted: 0, budget, n_delay }
+        Self {
+            stream,
+            tekken,
+            pending: Vec::new(),
+            accepted: 0,
+            budget,
+            n_delay,
+            prosody_enabled: false,
+            frame_rms: VecDeque::new(),
+            rms_accum_sq: 0.0,
+            rms_accum_n: 0,
+        }
     }
 }
 
