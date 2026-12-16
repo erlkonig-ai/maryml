@@ -1383,6 +1383,167 @@ fn main() -> Result<()> {
     let bg_room_a_orig = convolve_rir(&bg_dry_orig, &rir_a_tv, false, TARGET_RMS);
     let (slots_orig, spans_orig, st_unk0_orig, st_jp0_orig, st_jpm3_orig) = build_slots_and_streams("ORIG_3342eb66", &bg_room_a_orig);
 
+    if std::env::args().any(|a| a == "--only-4684") {
+        println!("\n==========================================================================================================");
+        println!("FRAME-4684 DECISIVE DISCRIMINATOR (Sol 9ec4b191, Astra 95fb6e5d, Pisib 8983bb7c) — CHUNK 18 (4500..4750)");
+        println!("==========================================================================================================");
+        let c0_tok = 4500usize;
+        let c1_tok = 4750usize;
+        let c0_smp = c0_tok * SAMPLES_PER_TOK;
+        let c1_smp = c1_tok * SAMPLES_PER_TOK;
+        let enc_neg_c = encode_long_stream_multi(&mel_ex, &encoder, &device, &bg_room_a_orig[c0_smp..c1_smp]);
+        let enc_u0_c = encode_long_stream_multi(&mel_ex, &encoder, &device, &st_unk0_orig[c0_smp..c1_smp]);
+        let enc_j0_c = encode_long_stream_multi(&mel_ex, &encoder, &device, &st_jp0_orig[c0_smp..c1_smp]);
+        let enc_jm3_c = encode_long_stream_multi(&mel_ex, &encoder, &device, &st_jpm3_orig[c0_smp..c1_smp]);
+        let sc_neg = frame_scores_of(&vp_l16, &enc_neg_c.l16, enc_neg_c.n_f)?;
+        let sc_u0 = frame_scores_of(&vp_l16, &enc_u0_c.l16, enc_u0_c.n_f)?;
+        let sc_j0 = frame_scores_of(&vp_l16, &enc_j0_c.l16, enc_j0_c.n_f)?;
+        let sc_jm3 = frame_scores_of(&vp_l16, &enc_jm3_c.l16, enc_jm3_c.n_f)?;
+
+        let (start_smp_19, used_len_19) = slots_orig[19];
+        let jp_raw_end_19 = (start_smp_19 + jp_rev_a[19].len()) / SAMPLES_PER_TOK;
+        let unk_raw_end_19 = (start_smp_19 + un_rev_a[19].len()) / SAMPLES_PER_TOK;
+        println!(
+            "  Slot 19: span={:?} start_smp={} used_end={} jp_raw_end={} unk_raw_end={} thr_l16={:.6}",
+            spans_orig[19], start_smp_19, (start_smp_19 + used_len_19) / SAMPLES_PER_TOK, jp_raw_end_19, unk_raw_end_19, thr_l16
+        );
+
+        let mut max_d_u0 = 0.0f32;
+        let mut max_d_j0 = 0.0f32;
+        let mut max_d_jm3 = 0.0f32;
+        let mut max_rms_diff = 0.0f32;
+        println!("  frame | rms(Neg/U0/J0)       | sc_Neg   sc_U0    sc_J0    sc_Jm3   | d_U0      d_J0      d_Jm3");
+        for tf in 4650..=4688 {
+            let k = tf - c0_tok;
+            let du = (sc_u0[k] - sc_neg[k]).abs();
+            let dj = (sc_j0[k] - sc_neg[k]).abs();
+            let dm = (sc_jm3[k] - sc_neg[k]).abs();
+            if tf >= 4674 {
+                max_d_u0 = max_d_u0.max(du);
+                max_d_j0 = max_d_j0.max(dj);
+                max_d_jm3 = max_d_jm3.max(dm);
+                max_rms_diff = max_rms_diff
+                    .max((enc_u0_c.rms[k] - enc_neg_c.rms[k]).abs())
+                    .max((enc_j0_c.rms[k] - enc_neg_c.rms[k]).abs())
+                    .max((enc_jm3_c.rms[k] - enc_neg_c.rms[k]).abs());
+            }
+            println!(
+                "  {:5} | {:.4}/{:.4}/{:.4} | {:+.5} {:+.5} {:+.5} {:+.5} | {:+.6} {:+.6} {:+.6}",
+                tf,
+                enc_neg_c.rms[k], enc_u0_c.rms[k], enc_j0_c.rms[k],
+                sc_neg[k], sc_u0[k], sc_j0[k], sc_jm3[k],
+                sc_u0[k] - sc_neg[k], sc_j0[k] - sc_neg[k], sc_jm3[k] - sc_neg[k]
+            );
+        }
+        println!(
+            "  POST_COOLDOWN_DIFF (t=4674..4688): max|d_U0|={max_d_u0:.6e} max|d_J0|={max_d_j0:.6e} max|d_Jm3|={max_d_jm3:.6e} max|d_rms|={max_rms_diff:.6e}"
+        );
+
+        let run_custom_gate = |scores: &[f32], rms: &[f32], clear_through: Option<usize>, keep_rms_ring: bool, cd: usize| -> (Vec<usize>, Vec<f32>) {
+            let win_n = 15usize;
+            let min_act = 3usize;
+            let sustain = 3usize;
+            let rel_rms = 0.35f32;
+            let min_abs = 0.004f32;
+            let mut ring: VecDeque<(f32, f32)> = VecDeque::with_capacity(win_n);
+            let mut rms_ring: VecDeque<f32> = VecDeque::with_capacity(win_n);
+            let mut cd_left = 0usize;
+            let mut sus = 0usize;
+            let mut trigs = Vec::new();
+            let mut ws_out = vec![f32::NEG_INFINITY; scores.len()];
+            let mut buf = Vec::with_capacity(win_n);
+            for (k, (&sc, &r)) in scores.iter().zip(rms.iter()).enumerate() {
+                let tf = c0_tok + k;
+                if rms_ring.len() == win_n { rms_ring.pop_front(); }
+                rms_ring.push_back(r);
+                if clear_through.is_some_and(|ct| tf <= ct) {
+                    ring.clear();
+                    sus = 0;
+                    continue;
+                }
+                if cd_left > 0 {
+                    cd_left -= 1;
+                    ring.clear();
+                    sus = 0;
+                    continue;
+                }
+                if ring.len() == win_n { ring.pop_front(); }
+                ring.push_back((r, sc));
+                if ring.len() < min_act { continue; }
+                let win_rms = if keep_rms_ring {
+                    (rms_ring.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / rms_ring.len() as f64).sqrt() as f32
+                } else {
+                    (ring.iter().map(|(x, _)| (*x as f64) * (*x as f64)).sum::<f64>() / ring.len() as f64).sqrt() as f32
+                };
+                let cutoff = (rel_rms * win_rms).max(min_abs);
+                buf.clear();
+                for &(x, s) in &ring {
+                    if x >= cutoff { buf.push(s); }
+                }
+                if buf.len() < min_act { sus = 0; continue; }
+                let top_k = ((buf.len() as f32 * 0.15).ceil() as usize).max(sustain).min(buf.len());
+                buf.sort_by(|a, b| b.total_cmp(a));
+                let ws: f32 = buf.iter().take(top_k).sum::<f32>() / top_k as f32;
+                ws_out[k] = ws;
+                if ws >= thr_l16 {
+                    sus += 1;
+                    if sus >= sustain {
+                        sus = 0;
+                        cd_left = cd;
+                        if cd > 0 { ring.clear(); }
+                        trigs.push(tf);
+                    }
+                } else {
+                    sus = 0;
+                }
+            }
+            (trigs, ws_out)
+        };
+
+        let show_arm = |lbl: &str, trigs: &[usize], ws: &[f32]| {
+            let slice: Vec<String> = (4680..=4686)
+                .map(|tf| format!("{}:{:+.4}", tf, ws[tf - c0_tok]))
+                .collect();
+            println!("  {:<42} trigs={:?} | ws[4680..4686]=[{}]", lbl, trigs, slice.join(" "));
+        };
+
+        let (t, w) = run_custom_gate(&sc_neg, &enc_neg_c.rms, None, false, 18);
+        show_arm("1a. PureNeg (normal, no clear)", &t, &w);
+        let (t, w) = run_custom_gate(&sc_u0, &enc_u0_c.rms, None, false, 18);
+        show_arm("1b. Unk@0dB (normal, cd=18)", &t, &w);
+        let (t, w) = run_custom_gate(&sc_j0, &enc_j0_c.rms, None, false, 18);
+        show_arm("1c. JP@0dB  (normal, cd=18)", &t, &w);
+        let (t, w) = run_custom_gate(&sc_jm3, &enc_jm3_c.rms, None, false, 18);
+        show_arm("1d. JP@-3dB (normal, cd=18)", &t, &w);
+
+        // Sol's exact discriminator: PureNeg untouched scores & RMS, forced ring clear through 4673 / 4674
+        let (t, w) = run_custom_gate(&sc_neg, &enc_neg_c.rms, Some(4673), false, 18);
+        show_arm("2a. PureNeg + forced clear <=4673 (Sol)", &t, &w);
+        let (t, w) = run_custom_gate(&sc_neg, &enc_neg_c.rms, Some(4674), false, 18);
+        show_arm("2b. PureNeg + forced clear <=4674 (Sol)", &t, &w);
+
+        // Opposite control: Overlay streams starting at 4659 (no Slot-19 trigger / no ring clear at 4673..4674)
+        let (t, w) = run_custom_gate(&sc_u0, &enc_u0_c.rms, Some(4658), false, 18);
+        show_arm("3a. Unk@0dB starting 4659 (no cd clear)", &t, &w);
+        let (t, w) = run_custom_gate(&sc_j0, &enc_j0_c.rms, Some(4658), false, 18);
+        show_arm("3b. JP@0dB  starting 4659 (no cd clear)", &t, &w);
+        let (t, w) = run_custom_gate(&sc_jm3, &enc_jm3_c.rms, Some(4658), false, 18);
+        show_arm("3c. JP@-3dB starting 4659 (no cd clear)", &t, &w);
+
+        // Fix candidate: keep full 15-frame RMS history across cooldown while still clearing score ring!
+        let (t, w) = run_custom_gate(&sc_u0, &enc_u0_c.rms, None, true, 18);
+        show_arm("4a. Unk@0dB + keep_rms_ring (cd=18)", &t, &w);
+        let (t, w) = run_custom_gate(&sc_j0, &enc_j0_c.rms, None, true, 18);
+        show_arm("4b. JP@0dB  + keep_rms_ring (cd=18)", &t, &w);
+        let (t, w) = run_custom_gate(&sc_jm3, &enc_jm3_c.rms, None, true, 18);
+        show_arm("4c. JP@-3dB + keep_rms_ring (cd=18)", &t, &w);
+        let (t, w) = run_custom_gate(&sc_neg, &enc_neg_c.rms, Some(4674), true, 18);
+        show_arm("4d. PureNeg + clear<=4674 + keep_rms_ring", &t, &w);
+
+        println!("FRAME_4684_DISCRIMINATOR_OK");
+        return Ok(());
+    }
+
     let enc_neg_orig = encode_long_stream_multi(&mel_ex, &encoder, &device, &bg_room_a_orig);
     let enc_unk0_orig = encode_long_stream_multi(&mel_ex, &encoder, &device, &st_unk0_orig);
     let enc_jp0_orig = encode_long_stream_multi(&mel_ex, &encoder, &device, &st_jp0_orig);
@@ -1429,12 +1590,12 @@ fn main() -> Result<()> {
                 println!("  slot | kind  | uRate | s0..s1 (used/jpRaw/unkRaw) | peakW(Neg/Unk0/JP0/JP-3) | trig_Unk0(dtEnd/dtJRaw/dtURaw) | trig_JP0(dtEnd) | trig_JP-3(dtEnd) | 0dB_pair | bg_under");
                 for i in 0..30 {
                     let (s0, s1) = spans_orig[i];
-                    let (_, used_len) = slots_orig[i];
+                    let (start_smp, used_len) = slots_orig[i];
                     let used_toks = used_len / SAMPLES_PER_TOK;
                     let jp_raw_toks = jp_rev_a[i].len() / SAMPLES_PER_TOK;
                     let unk_raw_toks = un_rev_a[i].len() / SAMPLES_PER_TOK;
-                    let jp_raw_end = s0 + jp_raw_toks;
-                    let unk_raw_end = s0 + unk_raw_toks;
+                    let jp_raw_end = (start_smp + jp_rev_a[i].len()) / SAMPLES_PER_TOK;
+                    let unk_raw_end = (start_smp + un_rev_a[i].len()) / SAMPLES_PER_TOK;
                     let w_end = (s1 + 12).min(enc_neg_orig.n_f.saturating_sub(1));
                     let pk = |ws: &[f32]| -> f32 {
                         ws[s0..=w_end].iter().copied().fold(f32::NEG_INFINITY, f32::max)
@@ -1497,8 +1658,9 @@ fn main() -> Result<()> {
                             if d.abs() < best_d.abs() { best_d = d; best_i = i; }
                         }
                         let (s0, s1) = spans_orig[best_i];
-                        let jp_raw_end = s0 + jp_rev_a[best_i].len() / SAMPLES_PER_TOK;
-                        let unk_raw_end = s0 + un_rev_a[best_i].len() / SAMPLES_PER_TOK;
+                        let (start_smp, _) = slots_orig[best_i];
+                        let jp_raw_end = (start_smp + jp_rev_a[best_i].len()) / SAMPLES_PER_TOK;
+                        let unk_raw_end = (start_smp + un_rev_a[best_i].len()) / SAMPLES_PER_TOK;
                         println!(
                             "  OUTSIDE_TRIG [{name}]: frame={tf} nearest_slot={best_i} ({s0}..{s1}) dt_end={:+} dt_jpRaw={:+} dt_unkRaw={:+} bg={}",
                             tf as isize - s1 as isize,
