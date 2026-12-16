@@ -402,18 +402,64 @@ pub enum NoveltyCheck {
     },
 }
 
+/// Outcome of tick precheck ordering state-observation invalidation BEFORE frame staleness or
+/// duplicate-sequence filtering (`91d23058`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TickPrecheck {
+    Stale,
+    Duplicate,
+    TorqueOff,
+    Proceed,
+}
+
+/// Apply state-observation `NoveltyGate` invalidation BEFORE frame staleness or duplicate-sequence
+/// filtering so a fresh `/state` reading with `torque == false` (when `!dry_run`) always clears
+/// carried settlement even if the camera is still serving a duplicate or stale frame.
+#[allow(clippy::too_many_arguments)]
+pub fn precheck_tick(
+    frame_age_ok: bool,
+    state_fresh: bool,
+    has_pose: bool,
+    torque_on: bool,
+    dry_run: bool,
+    stamp: (u64, u64),
+    consumed: &mut Option<(u64, u64)>,
+    novelty: Option<&mut NoveltyGate>,
+) -> TickPrecheck {
+    if state_fresh && !torque_on && !dry_run {
+        if let Some(ng) = novelty {
+            ng.invalidate();
+        }
+    }
+    if !frame_age_ok || !state_fresh || !has_pose {
+        return TickPrecheck::Stale;
+    }
+    if *consumed == Some(stamp) {
+        return TickPrecheck::Duplicate;
+    }
+    *consumed = Some(stamp);
+    if !torque_on && !dry_run {
+        return TickPrecheck::TorqueOff;
+    }
+    TickPrecheck::Proceed
+}
+
 /// Settle-aware exposure-invariant ViT novelty gate for `frankenmodel_reflex`.
 ///
 /// Reuses the exact `[gh * gw, hidden]` projected ViT grid produced by `MiniModel::project_images`
 /// right before `probe_image_attention_pass0` (zero second ViT pass, zero extra model weights).
 /// Only skips Pass-0 when the previous Pass-0 tick either settled on target (`|dpitch|, |dyaw| <= settle_deg`)
 /// or abstained on an absent target (`HOLD_ATTN`), AND neither cue nor camera epoch nor grid changed,
-/// AND `max_p (1 - cos(cur_p, ref_p)) < max_cos_threshold`. Never mutates `ref_feats` on `HoldStatic`
-/// so slow motion/drift accumulates cleanly against the settled reference instead of being swallowed.
+/// AND `max_p (1 - cos(cur_p, ref_p)) < max_cos_threshold`, AND `consecutive_skips < max_hold_ticks`
+/// (when `max_hold_ticks` is `Some`). Never mutates `ref_feats` on `HoldStatic` or on a periodic
+/// `hold_expired` recheck that remains settled/`HOLD_ATTN`, so slow motion/drift accumulates cleanly
+/// against the original anchor while stopped sub-threshold entrances are bounded to `<= max_hold_ticks`.
 #[derive(Clone, Debug)]
 pub struct NoveltyGate {
     max_cos_threshold: f32,
     settle_deg: f64,
+    max_hold_ticks: Option<u32>,
+    consecutive_skips: u32,
     ref_feats: Option<Vec<f32>>,
     ref_grid: Option<(usize, usize)>,
     ref_hidden: usize,
@@ -423,7 +469,11 @@ pub struct NoveltyGate {
 }
 
 impl NoveltyGate {
-    pub fn new(max_cos_threshold: f32, settle_deg: f64) -> Result<Self> {
+    pub fn new(
+        max_cos_threshold: f32,
+        settle_deg: f64,
+        max_hold_ticks: Option<u32>,
+    ) -> Result<Self> {
         ensure!(
             max_cos_threshold.is_finite() && (0.0..=2.0).contains(&max_cos_threshold),
             "novelty_max_cos ({max_cos_threshold}) must be finite in [0.0, 2.0]"
@@ -435,6 +485,8 @@ impl NoveltyGate {
         Ok(Self {
             max_cos_threshold,
             settle_deg,
+            max_hold_ticks: max_hold_ticks.filter(|&n| n > 0),
+            consecutive_skips: 0,
             ref_feats: None,
             ref_grid: None,
             ref_hidden: 0,
@@ -448,9 +500,14 @@ impl NoveltyGate {
         self.settle_deg
     }
 
+    pub fn max_hold_ticks(&self) -> Option<u32> {
+        self.max_hold_ticks
+    }
+
     /// Clear carried reference (e.g., on `HOLD_INTENT` or `HOLD_TORQUE_OFF`) so the first
     /// active frame on resume always runs Pass-0.
     pub fn invalidate(&mut self) {
+        self.consecutive_skips = 0;
         self.ref_feats = None;
         self.ref_grid = None;
         self.ref_hidden = 0;
@@ -460,9 +517,10 @@ impl NoveltyGate {
     }
 
     /// Check whether `feats` requires running Pass-0 or can safely hold static.
-    /// Takes `&self` so `HoldStatic` never mutates the carried reference frame.
+    /// Increments `consecutive_skips` on `HoldStatic` without mutating `ref_feats`; forces a
+    /// periodic `hold_expired` Pass-0 recheck once `consecutive_skips >= max_hold_ticks`.
     pub fn check(
-        &self,
+        &mut self,
         feats: &[f32],
         grid: (usize, usize),
         hidden: usize,
@@ -512,6 +570,17 @@ impl NoveltyGate {
                 max_cos_dist: Some(max_cos_dist),
             });
         }
+        if self
+            .max_hold_ticks
+            .is_some_and(|cap| self.consecutive_skips >= cap)
+        {
+            return Ok(NoveltyCheck::RunPass0 {
+                reason: "hold_expired",
+                mean_cos_dist: Some(mean_cos_dist),
+                max_cos_dist: Some(max_cos_dist),
+            });
+        }
+        self.consecutive_skips = self.consecutive_skips.saturating_add(1);
         Ok(NoveltyCheck::HoldStatic {
             mean_cos_dist,
             max_cos_dist,
@@ -519,6 +588,10 @@ impl NoveltyGate {
     }
 
     /// Record the projected grid and settle state after a Pass-0 evaluation.
+    ///
+    /// When `preserve_existing_anchor` is true (periodic `hold_expired` recheck that remained
+    /// settled or `HOLD_ATTN`), resets `consecutive_skips = 0` WITHOUT overwriting `ref_feats`
+    /// so slow gradual drift keeps accumulating against the original anchor.
     pub fn record_pass0(
         &mut self,
         feats: Vec<f32>,
@@ -527,7 +600,20 @@ impl NoveltyGate {
         epoch: u64,
         cue: &str,
         settled: bool,
+        preserve_existing_anchor: bool,
     ) {
+        self.consecutive_skips = 0;
+        if preserve_existing_anchor
+            && settled
+            && self.ref_feats.is_some()
+            && self.ref_grid == Some(grid)
+            && self.ref_hidden == hidden
+            && self.ref_epoch == Some(epoch)
+            && self.ref_cue.as_deref() == Some(cue)
+        {
+            self.settled = true;
+            return;
+        }
         self.ref_feats = Some(feats);
         self.ref_grid = Some(grid);
         self.ref_hidden = hidden;
@@ -832,7 +918,7 @@ mod tests {
 
     #[test]
     fn novelty_gate_holds_when_settled_accumulates_drift_and_wakes_on_cue_or_epoch() {
-        let mut gate = NoveltyGate::new(0.25, 5.0).unwrap();
+        let mut gate = NoveltyGate::new(0.25, 5.0, None).unwrap();
         let grid = (2, 2);
         let hidden = 4;
         // 4 orthogonal-ish patch rows
@@ -848,13 +934,13 @@ mod tests {
             NoveltyCheck::RunPass0 { reason: "initial", .. }
         ));
         // 2. While unsettled (mid-saccade), even an identical frame MUST run Pass-0
-        gate.record_pass0(base.clone(), grid, hidden, 1, "lamp", false);
+        gate.record_pass0(base.clone(), grid, hidden, 1, "lamp", false, false);
         assert!(matches!(
             gate.check(&base, grid, hidden, 1, "lamp").unwrap(),
             NoveltyCheck::RunPass0 { reason: "unsettled", .. }
         ));
         // 3. Once settled, identical or small exposure-like perturbation holds static
-        gate.record_pass0(base.clone(), grid, hidden, 1, "lamp", true);
+        gate.record_pass0(base.clone(), grid, hidden, 1, "lamp", true, false);
         let mut mild = base.clone();
         mild[0] = 0.95;
         mild[1] = 0.31; // cos ~ 0.95 -> dist ~ 0.05 < 0.25
@@ -885,20 +971,80 @@ mod tests {
             NoveltyCheck::RunPass0 { reason: "initial", .. }
         ));
 
-        // 6. Astra 08f9131e / Sol 4b7c2ba8: settle on A -> rest/torque-off (invalidate) -> active A
-        // with identical image & same epoch MUST re-run Pass-0, whereas A -> A without rest holds static.
-        gate.record_pass0(base.clone(), grid, hidden, 7, "Look at A", true);
+        // 6. Astra 91d23058: fresh torque=false observed while frame is duplicate OR stale must
+        // invalidate BEFORE the early return so identical A at seq 11 runs Pass-0.
+        let mut consumed = Some((7u64, 10u64));
+        gate.record_pass0(base.clone(), grid, hidden, 7, "Look at A", true, false);
+        // Control: duplicate seq 10 with torque=true does NOT invalidate
+        assert_eq!(
+            precheck_tick(true, true, true, true, false, (7, 10), &mut consumed, Some(&mut gate)),
+            TickPrecheck::Duplicate
+        );
         assert!(matches!(
             gate.check(&base, grid, hidden, 7, "Look at A").unwrap(),
             NoveltyCheck::HoldStatic { .. }
         ));
-        gate.invalidate(); // simulates HOLD_INTENT (rest) or HOLD_TORQUE_OFF
+        // Duplicate seq 10 with fresh torque=false MUST invalidate before returning Duplicate
+        assert_eq!(
+            precheck_tick(true, true, true, false, false, (7, 10), &mut consumed, Some(&mut gate)),
+            TickPrecheck::Duplicate
+        );
+        // Torque returns on seq 11 with identical A, same epoch -> must run Pass-0 ("initial")
+        assert_eq!(
+            precheck_tick(true, true, true, true, false, (7, 11), &mut consumed, Some(&mut gate)),
+            TickPrecheck::Proceed
+        );
+        assert!(matches!(
+            gate.check(&base, grid, hidden, 7, "Look at A").unwrap(),
+            NoveltyCheck::RunPass0 { reason: "initial", .. }
+        ));
+        // Same check when frame is stale while fresh state sees torque=false
+        gate.record_pass0(base.clone(), grid, hidden, 7, "Look at A", true, false);
+        assert_eq!(
+            precheck_tick(false, true, true, false, false, (7, 11), &mut consumed, Some(&mut gate)),
+            TickPrecheck::Stale
+        );
+        assert_eq!(
+            precheck_tick(true, true, true, true, false, (7, 12), &mut consumed, Some(&mut gate)),
+            TickPrecheck::Proceed
+        );
         assert!(matches!(
             gate.check(&base, grid, hidden, 7, "Look at A").unwrap(),
             NoveltyCheck::RunPass0 { reason: "initial", .. }
         ));
 
-        // 7. Actual-pose stillness + freshness check for settlement (never trust stale/moving pose)
+        // 7. Pisib b83a9cde / Sol 6a14c101: stopped sub-threshold partial entrance (d = 0.1644 < 0.25,
+        // e.g. bookshelf 6ddb5c15 stopped at 8 px) must NOT become an indefinite miss under
+        // max_hold_ticks, AND a negative periodic recheck must preserve the anchor so gradual
+        // drift still accumulates without reference creep.
+        let mut bounded = NoveltyGate::new(0.25, 5.0, Some(3)).unwrap();
+        bounded.record_pass0(base.clone(), grid, hidden, 1, "bookshelf", true, false);
+        let mut partial_8px = base.clone();
+        partial_8px[0] = 0.8356;
+        partial_8px[1] = (1.0_f32 - 0.8356_f32 * 0.8356_f32).sqrt(); // cos = 0.8356 -> dist = 0.1644
+        for _ in 0..3 {
+            assert!(matches!(
+                bounded.check(&partial_8px, grid, hidden, 1, "bookshelf").unwrap(),
+                NoveltyCheck::HoldStatic { max_cos_dist, .. } if (max_cos_dist - 0.1644).abs() < 1e-3
+            ));
+        }
+        // 4th consecutive tick expires the hold -> runs Pass-0 even though d = 0.1644 < 0.25
+        assert!(matches!(
+            bounded.check(&partial_8px, grid, hidden, 1, "bookshelf").unwrap(),
+            NoveltyCheck::RunPass0 { reason: "hold_expired", max_cos_dist: Some(d), .. } if (d - 0.1644).abs() < 1e-3
+        ));
+        // If periodic recheck still returns HOLD_ATTN, preserve_existing_anchor keeps `base` (not `partial_8px`)!
+        bounded.record_pass0(partial_8px.clone(), grid, hidden, 1, "bookshelf", true, true);
+        // A slightly further drift (0.26 from `base`, only ~0.04 from `partial_8px`) still wakes via "motion"!
+        let mut further = base.clone();
+        further[0] = 0.74;
+        further[1] = (1.0_f32 - 0.74_f32 * 0.74_f32).sqrt(); // dist from base = 0.26 >= 0.25
+        assert!(matches!(
+            bounded.check(&further, grid, hidden, 1, "bookshelf").unwrap(),
+            NoveltyCheck::RunPass0 { reason: "motion", max_cos_dist: Some(d), .. } if d >= 0.25
+        ));
+
+        // 8. Actual-pose stillness + freshness check for settlement (never trust stale/moving pose)
         let p0 = orient(ID_POSE, [0.1, 0.0]);
         let p_still = orient(ID_POSE, [0.1 + 0.2_f64.to_radians(), 0.0]);
         let p_moving = orient(ID_POSE, [0.1 + 2.0_f64.to_radians(), 0.0]);

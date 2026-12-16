@@ -28,13 +28,29 @@
 
 use anyhow::{Result, ensure};
 
-/// Configuration for [`readout_pass0_visits`] and [`MiniModel::pass0_point_with_baseline`].
+/// Readout head selection for [`readout_pass0_visits_with_head`] and
+/// [`MiniModel::pass0_point_with_baseline`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttentionReadout {
+    /// Equal-thirds causal-aligned Pass-0 mean `(shift(L5) + shift(L11) + L17) / 3`.
+    /// Default for text-labeled UI controls (`Real7` `93.3%` in `Fov2x`) and physical gaze.
+    CausalPass0,
+    /// Single visual-semantic super-head `shift(L11_h01)` (zero extra FLOPs).
+    /// Specialized for unlabeled monochrome SVG icon toolbars (`Toolbar8` `92.2%` single-pass /
+    /// `95.3%` `Fov2x` with `0` wrong-button clicks; `9035cc2d`).
+    IconHeadL11H01,
+}
+
+/// Configuration for [`readout_pass0_visits`], [`readout_pass0_visits_with_head`], and
+/// [`MiniModel::pass0_point_with_baseline`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AttentionPointerConfig {
     /// Relative peak floor in `(0.0, 1.0]` for the `3x3` local centroid around
     /// the maximum patch (`0.40` for UI buttons/controls; `0.25` for broad
     /// physical gaze targets; `1.0` for pure argmax).
     pub centroid_rel_threshold: f32,
+    /// Which Pass-0 attention map drives `(u, v)` localization (`CausalPass0` by default).
+    pub readout: AttentionReadout,
 }
 
 impl Default for AttentionPointerConfig {
@@ -48,6 +64,15 @@ impl AttentionPointerConfig {
     pub const fn ui_default() -> Self {
         Self {
             centroid_rel_threshold: 0.40,
+            readout: AttentionReadout::CausalPass0,
+        }
+    }
+
+    /// Unlabeled monochrome SVG icon preset (`0.40x max` `3x3` local centroid on `L11_h01`).
+    pub const fn ui_icon_default() -> Self {
+        Self {
+            centroid_rel_threshold: 0.40,
+            readout: AttentionReadout::IconHeadL11H01,
         }
     }
 
@@ -55,6 +80,7 @@ impl AttentionPointerConfig {
     pub const fn gaze_default() -> Self {
         Self {
             centroid_rel_threshold: 0.25,
+            readout: AttentionReadout::CausalPass0,
         }
     }
 
@@ -70,30 +96,99 @@ impl AttentionPointerConfig {
     }
 }
 
+/// 10-fold grouped out-of-sample CV (`Real7` + `Toolbar8` + `Packed8`, matched `<= 5%` train FA)
+/// median `L5` threshold for [`Stage1PresenceGate::dual_default`].
+pub const DEFAULT_DUAL_PRESENCE_L5: f32 = 0.0058;
+/// 10-fold grouped out-of-sample CV (`Real7` + `Toolbar8` + `Packed8`, matched `<= 5%` train FA)
+/// median `L11_h01` threshold for [`Stage1PresenceGate::dual_default`].
+pub const DEFAULT_DUAL_PRESENCE_L11_H01: f32 = 0.0778;
+
+/// Optional Stage-1 target-presence gate applied before Stage-2 foveal zoom in
+/// [`MiniModel::pass0_point_foveal_2x`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stage1PresenceGate {
+    /// Always run Stage-2 foveal refinement.
+    None,
+    /// Skip Stage-2 when Stage-1 `peak_l5_mass < min_l5` (text-labeled screens).
+    MinL5(f32),
+    /// Skip Stage-2 when BOTH `peak_l5_mass < min_l5` AND `peak_l11_h01_mass < min_l11_h01`.
+    /// Covers both text-labeled controls (`L5`) and unlabeled monochrome icons (`L11_h01`) in one
+    /// zero-extra-FLOP pass (`63.5%`–`72.4%` pooled out-of-sample gated hits at `5.4%` FA vs
+    /// `38.9%`–`45.3%` at `7.6%` FA for `L5` alone).
+    Dual { min_l5: f32, min_l11_h01: f32 },
+}
+
+impl Stage1PresenceGate {
+    /// Out-of-sample 10-fold CV `<= 5%`-FA dual preset (`L5 >= 0.0058 || L11_h01 >= 0.0778`).
+    pub const fn dual_default() -> Self {
+        Self::Dual {
+            min_l5: DEFAULT_DUAL_PRESENCE_L5,
+            min_l11_h01: DEFAULT_DUAL_PRESENCE_L11_H01,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        match *self {
+            Self::None => Ok(()),
+            Self::MinL5(t) => {
+                ensure!(t.is_finite() && t >= 0.0, "min_l5 ({t}) must be finite and >= 0");
+                Ok(())
+            }
+            Self::Dual { min_l5, min_l11_h01 } => {
+                ensure!(
+                    min_l5.is_finite() && min_l5 >= 0.0 && min_l11_h01.is_finite() && min_l11_h01 >= 0.0,
+                    "dual thresholds ({min_l5}, {min_l11_h01}) must be finite and >= 0"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Return `true` if `pt` satisfies this presence gate.
+    pub fn is_present(&self, pt: &AttentionPoint) -> bool {
+        match *self {
+            Self::None => true,
+            Self::MinL5(min_l5) => pt.peak_l5_mass >= min_l5,
+            Self::Dual { min_l5, min_l11_h01 } => pt.is_present_dual(min_l5, min_l11_h01),
+        }
+    }
+}
+
 /// Output of one Pass-0 attention pointing step in normalized `[0, 1]^2` image
 /// coordinates (`u`: left->right, `v`: top->bottom) plus absent-target hold signals.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AttentionPoint {
     pub u: f32,
     pub v: f32,
-    /// Peak patch mass (or neutral-subtracted delta peak) on the causal-aligned
-    /// `Pass0(3v)` map (`0.9976–1.0000` AUROC on dense labeled UIs).
+    /// Peak patch mass (or neutral-subtracted delta peak) on the active readout map
+    /// (`CausalPass0` or `IconHeadL11H01`).
     pub peak_p0_mass: f32,
-    /// Peak patch mass (or neutral-subtracted delta peak) on `L5 p0` — the
-    /// sharpest absent-target hold signal on cluttered real apps/browsers
-    /// (`0.9638` AUROC / `7.1%` FA\@90R).
+    /// Peak patch mass (or neutral-subtracted delta peak) on `L5 p0` — sharp
+    /// absent-target hold signal on text-labeled real apps/browsers (`0.9638`–`0.9824` AUROC).
     pub peak_l5_mass: f32,
+    /// Peak patch mass (or neutral-subtracted delta peak) on single head `L11_h01` — sharp
+    /// absent-target hold signal on unlabeled monochrome SVG icons (`0.9912` AUROC on
+    /// theme+phrase-balanced `Toolbar8`, `0.9287` on packed `28x28` `Packed8`). Zero when
+    /// constructed from layer-mean maps only without per-head `L11_h01`.
+    pub peak_l11_h01_mass: f32,
     /// Peak patch mass (or neutral-subtracted delta peak) on `L17 p0`.
     pub peak_l17_mass: f32,
-    /// Sum of patch mass (or positive delta mass) across the causal-aligned
-    /// `Pass0(3v)` map.
+    /// Sum of patch mass (or positive delta mass) across the active readout map.
     pub total_p0_mass: f32,
     pub grid: (usize, usize),
 }
 
+impl AttentionPoint {
+    /// Zero-extra-FLOP dual presence test (`peak_l5_mass >= min_l5 || peak_l11_h01_mass >= min_l11_h01`)
+    /// combining early lexical/OCR presence (`L5`) with visual-semantic glyph presence (`L11_h01`).
+    pub fn is_present_dual(&self, min_l5: f32, min_l11_h01: f32) -> bool {
+        self.peak_l5_mass >= min_l5 || self.peak_l11_h01_mass >= min_l11_h01
+    }
+}
+
 /// Cached once-per-frame ViT projection + query-independent Pass-0 neutral
-/// attention maps (`L5 p0`, `L11 p0`, `L17 p0`) for fast multi-cue pointing on
-/// the same frame without re-running the ViT or neutral baseline.
+/// attention maps (`L5 p0`, `L11 p0`, `L11_h01 p0`, `L17 p0`) for fast multi-cue
+/// pointing on the same frame without re-running the ViT or neutral baseline.
 #[derive(Clone, Debug)]
 pub struct Pass0NeutralBaseline {
     pub grid: (usize, usize),
@@ -103,6 +198,7 @@ pub struct Pass0NeutralBaseline {
     pub feats: Vec<f32>,
     pub l5_map: Vec<f32>,
     pub l11_map: Vec<f32>,
+    pub l11_h01_map: Vec<f32>,
     pub l17_map: Vec<f32>,
 }
 
@@ -252,6 +348,37 @@ pub fn readout_pass0_visits(
     image_size: Option<(usize, usize, usize)>,
     cfg: AttentionPointerConfig,
 ) -> Result<AttentionPoint> {
+    readout_pass0_visits_with_head(
+        l5_map,
+        l11_map,
+        l17_map,
+        None,
+        neutral_maps,
+        None,
+        grid,
+        image_size,
+        cfg,
+    )
+}
+
+/// Pure readout from `(l5_map, l11_map, l17_map)` plus optional single super-head `l11_h01_map`
+/// (and optional neutral baselines) into an [`AttentionPoint`].
+///
+/// Populates `peak_l11_h01_mass` whenever `l11_h01_map` is supplied (zero extra FLOPs from
+/// `AttnVisitMass::per_head_mass[1]`), and routes `(u, v)` through `L11_h01` when
+/// `cfg.readout == AttentionReadout::IconHeadL11H01`.
+#[allow(clippy::too_many_arguments)]
+pub fn readout_pass0_visits_with_head(
+    l5_map: &[f32],
+    l11_map: &[f32],
+    l17_map: &[f32],
+    l11_h01_map: Option<&[f32]>,
+    neutral_maps: Option<(&[f32], &[f32], &[f32])>,
+    neutral_l11_h01: Option<&[f32]>,
+    grid: (usize, usize),
+    image_size: Option<(usize, usize, usize)>,
+    cfg: AttentionPointerConfig,
+) -> Result<AttentionPoint> {
     cfg.validate()?;
     let n = grid.0.saturating_mul(grid.1);
     ensure!(
@@ -271,17 +398,47 @@ pub fn readout_pass0_visits(
         None => (l5_map.to_vec(), l11_map.to_vec(), l17_map.to_vec()),
     };
 
+    let eff_h01_shifted = match l11_h01_map {
+        Some(h01) => {
+            ensure!(
+                h01.len() == n,
+                "l11_h01_map length {} must match grid {grid:?} ({n})",
+                h01.len()
+            );
+            let sub = match neutral_l11_h01 {
+                Some(nh01) => neutral_subtract_map(h01, nh01)?,
+                None => h01.to_vec(),
+            };
+            Some(shift_causal_lag_1(&sub))
+        }
+        None => {
+            ensure!(
+                cfg.readout != AttentionReadout::IconHeadL11H01,
+                "IconHeadL11H01 readout requires l11_h01_map"
+            );
+            None
+        }
+    };
+
     let peak_l5_mass = eff_l5.iter().copied().fold(0.0f32, f32::max);
     let peak_l17_mass = eff_l17.iter().copied().fold(0.0f32, f32::max);
-    let causal_p0 = causal_aligned_pass0_map(&eff_l5, &eff_l11, &eff_l17)?;
+    let peak_l11_h01_mass = eff_h01_shifted
+        .as_deref()
+        .map_or(0.0f32, |m| m.iter().copied().fold(0.0f32, f32::max));
+
+    let active_map = match cfg.readout {
+        AttentionReadout::CausalPass0 => causal_aligned_pass0_map(&eff_l5, &eff_l11, &eff_l17)?,
+        AttentionReadout::IconHeadL11H01 => eff_h01_shifted.unwrap(),
+    };
     let (u, v, peak_p0_mass, total_p0_mass) =
-        centroid_3x3_local(&causal_p0, grid, image_size, cfg.centroid_rel_threshold)?;
+        centroid_3x3_local(&active_map, grid, image_size, cfg.centroid_rel_threshold)?;
 
     Ok(AttentionPoint {
         u,
         v,
         peak_p0_mass,
         peak_l5_mass,
+        peak_l11_h01_mass,
         peak_l17_mass,
         total_p0_mass,
         grid,
@@ -418,8 +575,8 @@ mod gpu {
     use anyhow::{Context, Result, anyhow, ensure};
 
     use super::{
-        AttentionPoint, AttentionPointerConfig, Pass0NeutralBaseline, compute_foveal_crop,
-        crop_and_zoom_rgb8, map_foveal_point, readout_pass0_visits,
+        AttentionPoint, AttentionPointerConfig, Pass0NeutralBaseline, Stage1PresenceGate,
+        compute_foveal_crop, crop_and_zoom_rgb8, map_foveal_point, readout_pass0_visits_with_head,
     };
     use crate::models::inkling2_loop::chat::Marker;
     use crate::models::inkling2_loop::session::{AttnVisitMass, MiniModel};
@@ -428,9 +585,10 @@ mod gpu {
     fn split_pass0_visits(
         visits: &[AttnVisitMass],
         n_tok: usize,
-    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
         let mut l5 = None;
         let mut l11 = None;
+        let mut l11_h01 = None;
         let mut l17 = None;
         for v in visits {
             ensure!(
@@ -442,7 +600,19 @@ mod gpu {
             );
             match v.layer {
                 5 => l5 = Some(v.mean_head_mass.clone()),
-                11 => l11 = Some(v.mean_head_mass.clone()),
+                11 => {
+                    l11 = Some(v.mean_head_mass.clone());
+                    let h01 = v
+                        .per_head_mass
+                        .get(1)
+                        .ok_or_else(|| anyhow!("L11 p0 visit missing head 1"))?;
+                    ensure!(
+                        h01.len() == n_tok,
+                        "L11_h01 mass len {} != expected {n_tok}",
+                        h01.len()
+                    );
+                    l11_h01 = Some(h01.clone());
+                }
                 17 => l17 = Some(v.mean_head_mass.clone()),
                 _ => {}
             }
@@ -450,6 +620,7 @@ mod gpu {
         Ok((
             l5.ok_or_else(|| anyhow!("probe_image_attention_pass0 missing L5 p0 visit"))?,
             l11.ok_or_else(|| anyhow!("probe_image_attention_pass0 missing L11 p0 visit"))?,
+            l11_h01.ok_or_else(|| anyhow!("probe_image_attention_pass0 missing L11_h01 visit"))?,
             l17.ok_or_else(|| anyhow!("probe_image_attention_pass0 missing L17 p0 visit"))?,
         ))
     }
@@ -459,7 +630,7 @@ mod gpu {
         feats: &[f32],
         n_tok: usize,
         prompt_text: &str,
-    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
         let sys_ids = model
             .content_tokenizer()
             .encode("Thinking effort level: 0", false)
@@ -529,7 +700,7 @@ mod gpu {
                 .ok_or_else(|| anyhow!("project_images returned empty"))?
                 .values;
             let n_tok = image.grid.0 * image.grid.1;
-            let (l5_map, l11_map, l17_map) =
+            let (l5_map, l11_map, l11_h01_map, l17_map) =
                 run_pass0_maps_on_feats(self, &feats, n_tok, neutral_prompt)?;
             Ok(Pass0NeutralBaseline {
                 grid: image.grid,
@@ -539,6 +710,7 @@ mod gpu {
                 feats,
                 l5_map,
                 l11_map,
+                l11_h01_map,
                 l17_map,
             })
         }
@@ -554,13 +726,15 @@ mod gpu {
             cfg: AttentionPointerConfig,
         ) -> Result<AttentionPoint> {
             let n_tok = baseline.grid.0 * baseline.grid.1;
-            let (l5_map, l11_map, l17_map) =
+            let (l5_map, l11_map, l11_h01_map, l17_map) =
                 run_pass0_maps_on_feats(self, &baseline.feats, n_tok, cue_prompt)?;
-            readout_pass0_visits(
+            readout_pass0_visits_with_head(
                 &l5_map,
                 &l11_map,
                 &l17_map,
+                Some(&l11_h01_map),
                 Some((&baseline.l5_map, &baseline.l11_map, &baseline.l17_map)),
+                Some(&baseline.l11_h01_map),
                 baseline.grid,
                 Some((baseline.image_width, baseline.image_height, baseline.tile_px)),
                 cfg,
@@ -568,14 +742,12 @@ mod gpu {
         }
 
         /// Two-stage `2x`-zoomed foveal Pass-0 UI refinement (`640x360 -> 1280x720`,
-        /// halving native patch stride from `40 -> 20 px` for `20 px` stacked links
-        /// and tiny pills; lifts 7 unmodified real screens `84.0% -> 94.7%` exact
-        /// BBoxHit / `97.3%` given Stage-1 coverage).
+        /// halving native patch stride from `40 -> 20 px`).
         ///
-        /// Preserves Stage-1's global `peak_l5_mass` absent-target hold signal
-        /// (`0.9638` AbsAUC / `7.1%` FA@90R) on the returned [`AttentionPoint`]: if
-        /// `stage1_min_l5` is `Some(thr)` and `stage1.peak_l5_mass < thr`, Stage-2
-        /// is skipped and the Stage-1 point is returned directly.
+        /// Preserves Stage-1's global `peak_l5_mass` and `peak_l11_h01_mass` presence
+        /// signals on the returned [`AttentionPoint`]: if `stage1_gate` rejects Stage-1,
+        /// Stage-2 is skipped and the Stage-1 point is returned directly.
+        #[allow(clippy::too_many_arguments)]
         pub fn pass0_point_foveal_2x(
             self: &Arc<Self>,
             stage1_baseline: &Pass0NeutralBaseline,
@@ -585,13 +757,12 @@ mod gpu {
             neutral_prompt: &str,
             cue_prompt: &str,
             cfg: AttentionPointerConfig,
-            stage1_min_l5: Option<f32>,
+            stage1_gate: Stage1PresenceGate,
         ) -> Result<AttentionPoint> {
+            stage1_gate.validate()?;
             let s1 = self.pass0_point_with_baseline(stage1_baseline, cue_prompt, cfg)?;
-            if let Some(thr) = stage1_min_l5 {
-                if s1.peak_l5_mass < thr {
-                    return Ok(s1);
-                }
+            if !stage1_gate.is_present(&s1) {
+                return Ok(s1);
             }
             let crop = compute_foveal_crop(screen_w, screen_h, s1.u, s1.v, 640, 360)?;
             let out_w = crop.width * 2;
@@ -610,8 +781,9 @@ mod gpu {
             let (u, v) = map_foveal_point(crop, screen_w, screen_h, s2.u, s2.v)?;
             s2.u = u;
             s2.v = v;
-            // Preserve Stage-1's sharper global L5 absent-target signal (0.9638 vs 0.9271 AbsAUC).
+            // Preserve Stage-1's sharper global presence signals (`L5` + `L11_h01`).
             s2.peak_l5_mass = s1.peak_l5_mass;
+            s2.peak_l11_h01_mass = s1.peak_l11_h01_mass;
             Ok(s2)
         }
     }
@@ -1089,12 +1261,101 @@ mod tests {
 
     #[test]
     fn invalid_inputs_are_rejected() {
-        assert!(AttentionPointerConfig { centroid_rel_threshold: 0.0 }.validate().is_err());
+        assert!(
+            AttentionPointerConfig {
+                centroid_rel_threshold: 0.0,
+                readout: AttentionReadout::CausalPass0,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(Stage1PresenceGate::MinL5(-0.01).validate().is_err());
+        assert!(Stage1PresenceGate::Dual { min_l5: f32::NAN, min_l11_h01: 0.05 }.validate().is_err());
         assert!(neutral_subtract_map(&[1.0], &[1.0, 2.0]).is_err());
         assert!(causal_aligned_pass0_map(&[1.0], &[1.0, 2.0], &[1.0]).is_err());
         assert!(centroid_3x3_local(&[f32::NAN; 4], (2, 2), None, 0.40).is_err());
         assert!(compute_foveal_crop(0, 720, 0.5, 0.5, 640, 360).is_err());
         assert!(compute_foveal_crop(1280, 720, f32::NAN, 0.5, 640, 360).is_err());
+    }
+
+    #[test]
+    fn icon_head_readout_and_dual_presence_gate_cover_both_text_and_icons() {
+        let grid = (6, 10);
+        let n = 60;
+        let neut = vec![0.002f32; n];
+        // Unlabeled icon case: L5/L11/L17 weak everywhere (0.003 delta), L11_h01 peaks sharply at (row=3, col=6) [lag-1 idx 37]
+        let mut l5 = neut.clone();
+        let mut l11 = neut.clone();
+        let mut l17 = neut.clone();
+        let mut h01 = neut.clone();
+        l5[11] = 0.005; // weak noise near top
+        l11[11] = 0.005;
+        l17[10] = 0.005;
+        h01[37] = 0.122; // delta = 0.120 at lag-1 -> aligned onto idx 36 = (row=3, col=6)
+
+        // IconHeadL11H01 without h01 map must fail loudly
+        assert!(
+            readout_pass0_visits(&l5, &l11, &l17, Some((&neut, &neut, &neut)), grid, None, AttentionPointerConfig::ui_icon_default()).is_err()
+        );
+
+        let pt_icon = readout_pass0_visits_with_head(
+            &l5,
+            &l11,
+            &l17,
+            Some(&h01),
+            Some((&neut, &neut, &neut)),
+            Some(&neut),
+            grid,
+            None,
+            AttentionPointerConfig::ui_icon_default(),
+        )
+        .unwrap();
+        assert!((pt_icon.u - 0.65).abs() < 1e-4, "expected u=0.65, got {}", pt_icon.u);
+        assert!((pt_icon.v - (3.5 / 6.0)).abs() < 1e-4, "expected v=0.5833, got {}", pt_icon.v);
+        assert!((pt_icon.peak_l5_mass - 0.003).abs() < 1e-5);
+        assert!((pt_icon.peak_l11_h01_mass - 0.120).abs() < 1e-5);
+
+        let gate_l5 = Stage1PresenceGate::MinL5(DEFAULT_DUAL_PRESENCE_L5);
+        let gate_dual = Stage1PresenceGate::dual_default();
+        gate_dual.validate().unwrap();
+        // L5 alone misses the unlabeled icon; dual accepts it cleanly
+        assert!(!gate_l5.is_present(&pt_icon));
+        assert!(gate_dual.is_present(&pt_icon));
+
+        // Text-only case: L5 strong (0.012), h01 weak (0.030) -> both L5 and dual accept
+        let mut l5_txt = neut.clone();
+        let mut h01_txt = neut.clone();
+        l5_txt[25] = 0.014;
+        h01_txt[25] = 0.032;
+        let pt_txt = readout_pass0_visits_with_head(
+            &l5_txt,
+            &l11,
+            &l17,
+            Some(&h01_txt),
+            Some((&neut, &neut, &neut)),
+            Some(&neut),
+            grid,
+            None,
+            AttentionPointerConfig::ui_default(),
+        )
+        .unwrap();
+        assert!(gate_l5.is_present(&pt_txt));
+        assert!(gate_dual.is_present(&pt_txt));
+
+        // Absent case: both weak -> dual abstains cleanly
+        let pt_abs = readout_pass0_visits_with_head(
+            &l5,
+            &l11,
+            &l17,
+            Some(&h01_txt),
+            Some((&neut, &neut, &neut)),
+            Some(&neut),
+            grid,
+            None,
+            AttentionPointerConfig::ui_default(),
+        )
+        .unwrap();
+        assert!(!gate_dual.is_present(&pt_abs));
     }
 
     #[test]
