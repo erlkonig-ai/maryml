@@ -280,6 +280,12 @@ impl BreezeResident {
         &self.load_report
     }
 
+    /// Update the sampling RNG seed used by subsequent resident synthesis calls
+    /// without reloading weights or reference codes.
+    pub fn set_seed(&mut self, seed: u64) {
+        self.options.seed = seed;
+    }
+
     /// One fresh generator KV/sampling state; the line's PCM goes to `on_pcm`
     /// hop by hop while it is generated (see [`pipeline::stream`]). Resident
     /// model tensors and the encoded reference are reused. The configured

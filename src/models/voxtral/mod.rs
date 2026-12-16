@@ -255,6 +255,7 @@ mod norm_cuda;
 pub mod pipeline;
 #[cfg(feature = "voxtral-cuda")]
 mod swiglu_cuda;
+pub mod register;
 pub mod tokenizer;
 pub mod voiceprint;
 
