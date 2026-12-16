@@ -40,10 +40,10 @@ const SR: usize = 16_000;
 const CLIP_LEN: usize = 38_400; // exact 2.40 s = 30 x 80 ms tokens
 const TARGET_RMS: f32 = 0.050;  // -26 dBFS, zero clipping
 
-const REP_NAMES: [&str; 8] = [
-    "RawLogMel", "Stem", "L04", "L08", "L16", "L24", "L32Pre", "PostProj",
+const REP_NAMES: [&str; 9] = [
+    "RawLogMel", "Stem", "L04", "L08", "L16", "L24", "L32Pre", "PostProj", "FuseEq[S+24+32]",
 ];
-const REP_DIMS: [usize; 8] = [128, 1280, 1280, 1280, 1280, 1280, 1280, 3072];
+const REP_DIMS: [usize; 9] = [128, 1280, 1280, 1280, 1280, 1280, 1280, 3072, 3840];
 
 #[derive(Clone)]
 struct Rng(u64);
@@ -356,6 +356,37 @@ fn synth_meter_clip(timbre: usize, triple: bool, rng: &mut Rng) -> Vec<f32> {
     lock_rms_and_room(buf, rng)
 }
 
+/// Pisib b31ccab1 crossed-rate tempo-invariant meter grouping dataset:
+/// 2 meters (Duple 2/4 vs Triple 3/4) x 3 note spacings (200, 250, 300 ms).
+/// Crucially, `Duple @ 300 ms` and `Triple @ 200 ms` share the EXACT same `600 ms` accent period
+/// and exact same `4` accent count (breaking single-rate accent-period shortcuts!), while
+/// `Duple/Triple @ 200 ms` and `Duple/Triple @ 300 ms` share exact note rates.
+fn synth_meter_crossed_clip(timbre: usize, step_s: f32, triple: bool, rng: &mut Rng) -> Vec<f32> {
+    let mut buf = vec![0.0f32; CLIP_LEN];
+    let phase_s = rng.range(0.06, 0.22);
+    let root = rng.range(50.0, 62.0).round();
+    let hz = midi_to_hz(root);
+    let f_wood = rng.range(360.0, 520.0);
+    let mut k = 0usize;
+    loop {
+        let t_s = phase_s + k as f32 * step_s;
+        if t_s > 2.22 {
+            break;
+        }
+        let st = (t_s * SR as f32) as usize;
+        let accented = if triple { k % 3 == 0 } else { k % 2 == 0 };
+        let amp = if accented { 1.0 } else { 0.42 };
+        let decay = (step_s * 0.85).min(0.26);
+        match timbre {
+            0 => add_guitar_note(&mut buf, st, hz, amp, 0.990, rng),
+            1 => add_piano_note(&mut buf, st, hz, amp, decay, rng),
+            _ => add_wood_knock(&mut buf, st, f_wood, amp, rng),
+        }
+        k += 1;
+    }
+    lock_rms_and_room(buf, rng)
+}
+
 fn get_rep<'a>(cf: &'a ClipFeats, pool_idx: usize, r: usize) -> &'a [f32] {
     match pool_idx {
         0 => &cf.mean[r],
@@ -367,11 +398,11 @@ fn get_rep<'a>(cf: &'a ClipFeats, pool_idx: usize, r: usize) -> &'a [f32] {
 }
 
 struct ClipFeats {
-    mean: [Vec<f32>; 8],
-    msd: [Vec<f32>; 8],      // [mean, std, mean(|dx|)] in true temporal order
-    shuf_msd: [Vec<f32>; 8], // Sol 83e6e2bb timing control: identical frames with interior 1..n-1 shuffled before |dx|
-    lag: [Vec<f32>; 8],      // 24-dim multi-lag (80..960 ms) energy + cosine autocorrelation (for Pisib 056d6a55 Meter 2v3!)
-    shuf_lag: [Vec<f32>; 8], // Shuffled-frame control on the exact same 24-dim multi-lag autocorrelation
+    mean: [Vec<f32>; 9],
+    msd: [Vec<f32>; 9],      // [mean, std, mean(|dx|)] in true temporal order
+    shuf_msd: [Vec<f32>; 9], // Sol 83e6e2bb timing control: identical frames with interior 1..n-1 shuffled before |dx|
+    lag: [Vec<f32>; 9],      // 24-dim multi-lag (80..960 ms) energy + cosine autocorrelation (72-dim for FuseEq)
+    shuf_lag: [Vec<f32>; 9], // Shuffled-frame control on the exact same multi-lag autocorrelation
 }
 
 fn lag_autocorr(frames: &[f32], perm: &[usize], dim: usize) -> Vec<f32> {
@@ -572,11 +603,11 @@ fn extract_all_reps(
         (l32_f, n_tok, 1280),
         (proj_f, n_tok, 3072),
     ];
-    let mut means: Vec<Vec<f32>> = Vec::with_capacity(8);
-    let mut msds: Vec<Vec<f32>> = Vec::with_capacity(8);
-    let mut smsds: Vec<Vec<f32>> = Vec::with_capacity(8);
-    let mut lags: Vec<Vec<f32>> = Vec::with_capacity(8);
-    let mut slags: Vec<Vec<f32>> = Vec::with_capacity(8);
+    let mut means: Vec<Vec<f32>> = Vec::with_capacity(9);
+    let mut msds: Vec<Vec<f32>> = Vec::with_capacity(9);
+    let mut smsds: Vec<Vec<f32>> = Vec::with_capacity(9);
+    let mut lags: Vec<Vec<f32>> = Vec::with_capacity(9);
+    let mut slags: Vec<Vec<f32>> = Vec::with_capacity(9);
     let seed = (pcm[0].to_bits() as u64) ^ ((pcm[1000].to_bits() as u64) << 17) ^ 0x51A7;
     for (f, nt, dim) in raw_list {
         let (m, ms, sms, lg, slg) = pool_frames(&f, nt, dim, seed);
@@ -586,6 +617,19 @@ fn extract_all_reps(
         lags.push(lg);
         slags.push(slg);
     }
+    // Rep 8: FuseEq[Stem(1) + L24(5) + L32Pre(6)] — directly tests Sol's d1fdcffb combined-tap question!
+    let concat3 = |arr: &[Vec<f32>]| -> Vec<f32> {
+        let mut v = Vec::with_capacity(arr[1].len() + arr[5].len() + arr[6].len());
+        v.extend_from_slice(&arr[1]);
+        v.extend_from_slice(&arr[5]);
+        v.extend_from_slice(&arr[6]);
+        v
+    };
+    means.push(concat3(&means));
+    msds.push(concat3(&msds));
+    smsds.push(concat3(&smsds));
+    lags.push(concat3(&lags));
+    slags.push(concat3(&slags));
     ClipFeats {
         mean: means.try_into().unwrap(),
         msd: msds.try_into().unwrap(),
@@ -746,6 +790,202 @@ fn fit_predict_dual_ridge(
     preds
 }
 
+/// Inner train-only LOO multi-tap kernel ridge over `[Stem(1), L24(5), L32Pre(6)]`:
+/// selects both simplex tap weights `(w_stem, w_l24, w_l32)` and `lambda` strictly on the
+/// training fold's closed-form LOO MSE (zero test leakage; tests Sol's d1fdcffb tap-combination hypothesis).
+fn fit_predict_multi_tap_loo(
+    x_tr_3: [&[&[f32]]; 3],
+    y_tr: &[Vec<f64>],
+    x_te_3: [&[&[f32]]; 3],
+) -> Vec<Vec<f64>> {
+    let n_tr = x_tr_3[0].len();
+    let n_te = x_te_3[0].len();
+    let n_out = y_tr[0].len();
+
+    let build_gram = |x_tr: &[&[f32]], x_te: &[&[f32]]| -> (Vec<f64>, Vec<f64>) {
+        let d = x_tr[0].len();
+        let mut mu = vec![0.0f64; d];
+        for r in x_tr { for j in 0..d { mu[j] += r[j] as f64; } }
+        for j in 0..d { mu[j] /= n_tr as f64; }
+        let mut inv_std = vec![0.0f64; d];
+        for r in x_tr { for j in 0..d { let df = r[j] as f64 - mu[j]; inv_std[j] += df * df; } }
+        for j in 0..d {
+            let s = (inv_std[j] / n_tr as f64).sqrt();
+            inv_std[j] = if s > 1e-6 { 1.0 / s } else { 0.0 };
+        }
+        let z_tr: Vec<Vec<f64>> = x_tr.iter().map(|r| (0..d).map(|j| (r[j] as f64 - mu[j]) * inv_std[j]).collect()).collect();
+        let z_te: Vec<Vec<f64>> = x_te.iter().map(|r| (0..d).map(|j| (r[j] as f64 - mu[j]) * inv_std[j]).collect()).collect();
+        let inv_d = 1.0 / d as f64;
+        let mut k_tr = vec![0.0f64; n_tr * n_tr];
+        for i in 0..n_tr {
+            for j in 0..=i {
+                let mut dot = 0.0;
+                for f in 0..d { dot += z_tr[i][f] * z_tr[j][f]; }
+                let v = dot * inv_d;
+                k_tr[i * n_tr + j] = v;
+                k_tr[j * n_tr + i] = v;
+            }
+        }
+        let mut k_te = vec![0.0f64; n_te * n_tr];
+        for i in 0..n_te {
+            for j in 0..n_tr {
+                let mut dot = 0.0;
+                for f in 0..d { dot += z_te[i][f] * z_tr[j][f]; }
+                k_te[i * n_tr + j] = dot * inv_d;
+            }
+        }
+        (k_tr, k_te)
+    };
+
+    let (kt0, ke0) = build_gram(x_tr_3[0], x_te_3[0]);
+    let (kt1, ke1) = build_gram(x_tr_3[1], x_te_3[1]);
+    let (kt2, ke2) = build_gram(x_tr_3[2], x_te_3[2]);
+
+    let weights: [[f64; 3]; 10] = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.5, 0.5, 0.0],
+        [0.5, 0.0, 0.5],
+        [0.0, 0.5, 0.5],
+        [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+        [0.5, 0.25, 0.25],
+        [0.25, 0.5, 0.25],
+        [0.25, 0.25, 0.5],
+    ];
+    let lambdas = [1e-3, 1e-2, 1e-1, 1.0, 10.0];
+    let mut best_loo = f64::INFINITY;
+    let mut best_alpha = vec![vec![0.0f64; n_out]; n_tr];
+    let mut best_w = weights[6];
+
+    for &w in &weights {
+        let mut k_tr = vec![0.0f64; n_tr * n_tr];
+        for idx in 0..(n_tr * n_tr) {
+            k_tr[idx] = w[0] * kt0[idx] + w[1] * kt1[idx] + w[2] * kt2[idx] + 1.0;
+        }
+        for &lam in &lambdas {
+            let mut a = k_tr.clone();
+            for i in 0..n_tr { a[i * n_tr + i] += lam; }
+            let a_inv = cholesky_inv(&a, n_tr);
+            let mut alpha = vec![vec![0.0f64; n_out]; n_tr];
+            let mut loo_mse = 0.0;
+            for i in 0..n_tr {
+                let diag = a_inv[i * n_tr + i].max(1e-12);
+                for o in 0..n_out {
+                    let mut s = 0.0;
+                    for j in 0..n_tr { s += a_inv[i * n_tr + j] * y_tr[j][o]; }
+                    alpha[i][o] = s;
+                    let e_loo = s / diag;
+                    loo_mse += e_loo * e_loo;
+                }
+            }
+            if loo_mse < best_loo {
+                best_loo = loo_mse;
+                best_alpha = alpha;
+                best_w = w;
+            }
+        }
+    }
+
+    let mut preds = vec![vec![0.0f64; n_out]; n_te];
+    for i in 0..n_te {
+        for o in 0..n_out {
+            let mut s = 0.0;
+            for j in 0..n_tr {
+                let idx = i * n_tr + j;
+                let k = best_w[0] * ke0[idx] + best_w[1] * ke1[idx] + best_w[2] * ke2[idx] + 1.0;
+                s += k * best_alpha[j][o];
+            }
+            preds[i][o] = s;
+        }
+    }
+    preds
+}
+
+/// RBF-kernel ridge over 24-dim multi-lag autocorrelation (train-only LOO over gamma & lambda)
+/// to test whether tempo-invariant duple-vs-triple ratio (`2:1` vs `3:1`) is encoded nonlinearly
+/// in `Lag24` while still collapsing to chance on Sol's shuffled control!
+fn fit_predict_rbf_ridge(
+    x_tr: &[&[f32]],
+    y_tr: &[Vec<f64>],
+    x_te: &[&[f32]],
+) -> Vec<Vec<f64>> {
+    let n_tr = x_tr.len();
+    let n_te = x_te.len();
+    let d = x_tr[0].len();
+    let n_out = y_tr[0].len();
+    let mut mu = vec![0.0f64; d];
+    for r in x_tr { for j in 0..d { mu[j] += r[j] as f64; } }
+    for j in 0..d { mu[j] /= n_tr as f64; }
+    let mut inv_std = vec![0.0f64; d];
+    for r in x_tr { for j in 0..d { let df = r[j] as f64 - mu[j]; inv_std[j] += df * df; } }
+    for j in 0..d {
+        let s = (inv_std[j] / n_tr as f64).sqrt();
+        inv_std[j] = if s > 1e-6 { 1.0 / s } else { 0.0 };
+    }
+    let z_tr: Vec<Vec<f64>> = x_tr.iter().map(|r| (0..d).map(|j| (r[j] as f64 - mu[j]) * inv_std[j]).collect()).collect();
+    let z_te: Vec<Vec<f64>> = x_te.iter().map(|r| (0..d).map(|j| (r[j] as f64 - mu[j]) * inv_std[j]).collect()).collect();
+    let inv_d = 1.0 / d as f64;
+    let mut d2_tr = vec![0.0f64; n_tr * n_tr];
+    for i in 0..n_tr {
+        for j in 0..=i {
+            let mut s = 0.0;
+            for f in 0..d { let df = z_tr[i][f] - z_tr[j][f]; s += df * df; }
+            d2_tr[i * n_tr + j] = s * inv_d;
+            d2_tr[j * n_tr + i] = s * inv_d;
+        }
+    }
+    let mut d2_te = vec![0.0f64; n_te * n_tr];
+    for i in 0..n_te {
+        for j in 0..n_tr {
+            let mut s = 0.0;
+            for f in 0..d { let df = z_te[i][f] - z_tr[j][f]; s += df * df; }
+            d2_te[i * n_tr + j] = s * inv_d;
+        }
+    }
+    let gammas = [0.25, 0.5, 1.0, 2.0];
+    let lambdas = [1e-3, 1e-2, 1e-1, 1.0];
+    let mut best_loo = f64::INFINITY;
+    let mut best_alpha = vec![vec![0.0f64; n_out]; n_tr];
+    let mut best_gamma = 0.5;
+    for &g in &gammas {
+        let k_tr: Vec<f64> = d2_tr.iter().map(|&d2| (-g * d2).exp()).collect();
+        for &lam in &lambdas {
+            let mut a = k_tr.clone();
+            for i in 0..n_tr { a[i * n_tr + i] += lam; }
+            let a_inv = cholesky_inv(&a, n_tr);
+            let mut alpha = vec![vec![0.0f64; n_out]; n_tr];
+            let mut loo_mse = 0.0;
+            for i in 0..n_tr {
+                let diag = a_inv[i * n_tr + i].max(1e-12);
+                for o in 0..n_out {
+                    let mut s = 0.0;
+                    for j in 0..n_tr { s += a_inv[i * n_tr + j] * y_tr[j][o]; }
+                    alpha[i][o] = s;
+                    let e_loo = s / diag;
+                    loo_mse += e_loo * e_loo;
+                }
+            }
+            if loo_mse < best_loo {
+                best_loo = loo_mse;
+                best_alpha = alpha;
+                best_gamma = g;
+            }
+        }
+    }
+    let mut preds = vec![vec![0.0f64; n_out]; n_te];
+    for i in 0..n_te {
+        for o in 0..n_out {
+            let mut s = 0.0;
+            for j in 0..n_tr {
+                s += (-best_gamma * d2_te[i * n_tr + j]).exp() * best_alpha[j][o];
+            }
+            preds[i][o] = s;
+        }
+    }
+    preds
+}
+
 fn r2_and_mae(y_true: &[f64], y_pred: &[f64]) -> (f64, f64) {
     let n = y_true.len() as f64;
     let mean = y_true.iter().sum::<f64>() / n;
@@ -889,6 +1129,26 @@ fn main() -> Result<()> {
     }
 
     // =========================================================================
+    // 4B2. CROSSED-RATE TEMPO-INVARIANT METER GROUPING (Pisib b31ccab1):
+    // 3 timbres x 3 note rates (200, 250, 300 ms) x 2 meters x 8 seeds = 144
+    // Matched 600 ms accent-period pair: Duple @ 300 ms (2x300) vs Triple @ 200 ms (3x200)!
+    // =========================================================================
+    struct MeterCrossEx { timbre: usize, rate_idx: usize, triple: bool, feats: ClipFeats }
+    let cross_steps = [0.200f32, 0.250, 0.300];
+    let mut meter_cross_ds = Vec::new();
+    for timbre in 0..3 {
+        for (ri, &step_s) in cross_steps.iter().enumerate() {
+            for triple in [false, true] {
+                for _seed in 0..8 {
+                    let pcm = synth_meter_crossed_clip(timbre, step_s, triple, &mut rng);
+                    let feats = run_ext(&pcm);
+                    meter_cross_ds.push(MeterCrossEx { timbre, rate_idx: ri, triple, feats });
+                }
+            }
+        }
+    }
+
+    // =========================================================================
     // 4C. 5-WAY NON-SPEECH ROOM ACOUSTICS: 5 classes x 20 clips = 100
     // =========================================================================
     struct RoomEx { cls: usize, is_test: bool, feats: ClipFeats }
@@ -941,9 +1201,9 @@ fn main() -> Result<()> {
         }
     }
 
-    let n_clips = pitch_ds.len() + harm_ds.len() + art_ds.len() + tempo_ds.len() + meter_ds.len() + room_ds.len();
+    let n_clips = pitch_ds.len() + harm_ds.len() + art_ds.len() + tempo_ds.len() + meter_ds.len() + meter_cross_ds.len() + room_ds.len();
     println!(
-        "EXTRACTED {n_clips} clips x 8 reps in {:.1}s ({:.1} ms/clip)\n",
+        "EXTRACTED {n_clips} clips x 9 reps in {:.1}s ({:.1} ms/clip)\n",
         t_ext.elapsed().as_secs_f64(),
         t_ext.elapsed().as_secs_f64() * 1e3 / n_clips as f64
     );
@@ -965,17 +1225,33 @@ fn main() -> Result<()> {
         );
         println!("  {}", "-".repeat(124));
 
-        for r in 0..8 {
+        for r in 0..10 {
+            let is_loo_fuse = r == 9;
+            let eval_ridge = |x_tr_f: &[&ClipFeats], y_tr: &[Vec<f64>], x_te_f: &[&ClipFeats]| -> Vec<Vec<f64>> {
+                if is_loo_fuse {
+                    let tr0: Vec<&[f32]> = x_tr_f.iter().map(|c| get_rep(c, pool_idx, 1)).collect();
+                    let tr1: Vec<&[f32]> = x_tr_f.iter().map(|c| get_rep(c, pool_idx, 5)).collect();
+                    let tr2: Vec<&[f32]> = x_tr_f.iter().map(|c| get_rep(c, pool_idx, 6)).collect();
+                    let te0: Vec<&[f32]> = x_te_f.iter().map(|c| get_rep(c, pool_idx, 1)).collect();
+                    let te1: Vec<&[f32]> = x_te_f.iter().map(|c| get_rep(c, pool_idx, 5)).collect();
+                    let te2: Vec<&[f32]> = x_te_f.iter().map(|c| get_rep(c, pool_idx, 6)).collect();
+                    fit_predict_multi_tap_loo([&tr0, &tr1, &tr2], y_tr, [&te0, &te1, &te2])
+                } else {
+                    let tr: Vec<&[f32]> = x_tr_f.iter().map(|c| get_rep(c, pool_idx, r)).collect();
+                    let te: Vec<&[f32]> = x_te_f.iter().map(|c| get_rep(c, pool_idx, r)).collect();
+                    fit_predict_dual_ridge(&tr, y_tr, &te)
+                }
+            };
             // 1. Pitch 3-fold Leave-One-Timbre-Out + 12-way Chroma
             let mut p_true = Vec::new();
             let mut p_pred = Vec::new();
             let mut chr_ok = 0usize;
             for held_t in 0..3 {
-                let x_tr: Vec<&[f32]> = pitch_ds.iter().filter(|e| e.timbre != held_t).map(|e| get_rep(&e.feats, pool_idx, r)).collect();
+                let x_tr: Vec<&ClipFeats> = pitch_ds.iter().filter(|e| e.timbre != held_t).map(|e| &e.feats).collect();
                 let y_tr: Vec<Vec<f64>> = pitch_ds.iter().filter(|e| e.timbre != held_t).map(|e| vec![e.midi]).collect();
-                let x_te: Vec<&[f32]> = pitch_ds.iter().filter(|e| e.timbre == held_t).map(|e| get_rep(&e.feats, pool_idx, r)).collect();
+                let x_te: Vec<&ClipFeats> = pitch_ds.iter().filter(|e| e.timbre == held_t).map(|e| &e.feats).collect();
                 let y_te: Vec<f64> = pitch_ds.iter().filter(|e| e.timbre == held_t).map(|e| e.midi).collect();
-                let pr = fit_predict_dual_ridge(&x_tr, &y_tr, &x_te);
+                let pr = eval_ridge(&x_tr, &y_tr, &x_te);
                 p_true.extend(y_te);
                 p_pred.extend(pr.into_iter().map(|v| v[0]));
 
@@ -985,7 +1261,7 @@ fn main() -> Result<()> {
                     oh
                 }).collect();
                 let chr_te: Vec<usize> = pitch_ds.iter().filter(|e| e.timbre == held_t).map(|e| e.chroma).collect();
-                let pr_c = fit_predict_dual_ridge(&x_tr, &y_chr_tr, &x_te);
+                let pr_c = eval_ridge(&x_tr, &y_chr_tr, &x_te);
                 for (t_c, sc) in chr_te.iter().zip(&pr_c) {
                     let best = sc.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
                     if best == *t_c { chr_ok += 1; }
@@ -995,38 +1271,38 @@ fn main() -> Result<()> {
             let chr_acc = 100.0 * chr_ok as f64 / pitch_ds.len() as f64;
 
             // 2A. Harmony Major/Minor (held-out keys 8..12 across all 3 timbres)
-            let x_h_tr: Vec<&[f32]> = harm_ds.iter().filter(|e| e.key < 8).map(|e| get_rep(&e.feats, pool_idx, r)).collect();
+            let x_h_tr: Vec<&ClipFeats> = harm_ds.iter().filter(|e| e.key < 8).map(|e| &e.feats).collect();
             let y_h_tr: Vec<Vec<f64>> = harm_ds.iter().filter(|e| e.key < 8).map(|e| vec![if e.minor { 1.0 } else { -1.0 }]).collect();
-            let x_h_te: Vec<&[f32]> = harm_ds.iter().filter(|e| e.key >= 8).map(|e| get_rep(&e.feats, pool_idx, r)).collect();
+            let x_h_te: Vec<&ClipFeats> = harm_ds.iter().filter(|e| e.key >= 8).map(|e| &e.feats).collect();
             let y_h_te: Vec<bool> = harm_ds.iter().filter(|e| e.key >= 8).map(|e| e.minor).collect();
-            let pr_h: Vec<f64> = fit_predict_dual_ridge(&x_h_tr, &y_h_tr, &x_h_te).into_iter().map(|v| v[0]).collect();
+            let pr_h: Vec<f64> = eval_ridge(&x_h_tr, &y_h_tr, &x_h_te).into_iter().map(|v| v[0]).collect();
             let (h_acc, h_auc) = auroc_binary(&y_h_te, &pr_h);
 
             // 2B. Harmony Major/Minor (held-out keys 8..12 AND held-out timbre 2 = Reed)
-            let x_h2_tr: Vec<&[f32]> = harm_ds.iter().filter(|e| e.key < 8 && e.timbre < 2).map(|e| get_rep(&e.feats, pool_idx, r)).collect();
+            let x_h2_tr: Vec<&ClipFeats> = harm_ds.iter().filter(|e| e.key < 8 && e.timbre < 2).map(|e| &e.feats).collect();
             let y_h2_tr: Vec<Vec<f64>> = harm_ds.iter().filter(|e| e.key < 8 && e.timbre < 2).map(|e| vec![if e.minor { 1.0 } else { -1.0 }]).collect();
-            let x_h2_te: Vec<&[f32]> = harm_ds.iter().filter(|e| e.key >= 8 && e.timbre == 2).map(|e| get_rep(&e.feats, pool_idx, r)).collect();
+            let x_h2_te: Vec<&ClipFeats> = harm_ds.iter().filter(|e| e.key >= 8 && e.timbre == 2).map(|e| &e.feats).collect();
             let y_h2_te: Vec<bool> = harm_ds.iter().filter(|e| e.key >= 8 && e.timbre == 2).map(|e| e.minor).collect();
-            let pr_h2: Vec<f64> = fit_predict_dual_ridge(&x_h2_tr, &y_h2_tr, &x_h2_te).into_iter().map(|v| v[0]).collect();
+            let pr_h2: Vec<f64> = eval_ridge(&x_h2_tr, &y_h2_tr, &x_h2_te).into_iter().map(|v| v[0]).collect();
             let (h2_acc, h2_auc) = auroc_binary(&y_h2_te, &pr_h2);
 
             // 3. Guitar Picked vs Strummed (held-out keys 8..12, incl. 2-strum energy control)
-            let x_a_tr: Vec<&[f32]> = art_ds.iter().filter(|e| e.key < 8).map(|e| get_rep(&e.feats, pool_idx, r)).collect();
+            let x_a_tr: Vec<&ClipFeats> = art_ds.iter().filter(|e| e.key < 8).map(|e| &e.feats).collect();
             let y_a_tr: Vec<Vec<f64>> = art_ds.iter().filter(|e| e.key < 8).map(|e| vec![if e.picked { 1.0 } else { -1.0 }]).collect();
-            let x_a_te: Vec<&[f32]> = art_ds.iter().filter(|e| e.key >= 8).map(|e| get_rep(&e.feats, pool_idx, r)).collect();
+            let x_a_te: Vec<&ClipFeats> = art_ds.iter().filter(|e| e.key >= 8).map(|e| &e.feats).collect();
             let y_a_te: Vec<bool> = art_ds.iter().filter(|e| e.key >= 8).map(|e| e.picked).collect();
-            let pr_a: Vec<f64> = fit_predict_dual_ridge(&x_a_tr, &y_a_tr, &x_a_te).into_iter().map(|v| v[0]).collect();
+            let pr_a: Vec<f64> = eval_ridge(&x_a_tr, &y_a_tr, &x_a_te).into_iter().map(|v| v[0]).collect();
             let (a_acc, a_auc) = auroc_binary(&y_a_te, &pr_a);
 
             // 4A. Note-Rate BPM (held-out even tempos + held-out timbre, 3-fold LOTO!)
             let mut t_true = Vec::new();
             let mut t_pred = Vec::new();
             for held_t in 0..3 {
-                let x_t_tr: Vec<&[f32]> = tempo_ds.iter().filter(|e| e.timbre != held_t && e.bpm_idx % 2 == 1).map(|e| get_rep(&e.feats, pool_idx, r)).collect();
+                let x_t_tr: Vec<&ClipFeats> = tempo_ds.iter().filter(|e| e.timbre != held_t && e.bpm_idx % 2 == 1).map(|e| &e.feats).collect();
                 let y_t_tr: Vec<Vec<f64>> = tempo_ds.iter().filter(|e| e.timbre != held_t && e.bpm_idx % 2 == 1).map(|e| vec![e.bpm]).collect();
-                let x_t_te: Vec<&[f32]> = tempo_ds.iter().filter(|e| e.timbre == held_t && e.bpm_idx % 2 == 0).map(|e| get_rep(&e.feats, pool_idx, r)).collect();
+                let x_t_te: Vec<&ClipFeats> = tempo_ds.iter().filter(|e| e.timbre == held_t && e.bpm_idx % 2 == 0).map(|e| &e.feats).collect();
                 let y_t_te: Vec<f64> = tempo_ds.iter().filter(|e| e.timbre == held_t && e.bpm_idx % 2 == 0).map(|e| e.bpm).collect();
-                let pr_t = fit_predict_dual_ridge(&x_t_tr, &y_t_tr, &x_t_te);
+                let pr_t = eval_ridge(&x_t_tr, &y_t_tr, &x_t_te);
                 t_true.extend(y_t_te);
                 t_pred.extend(pr_t.into_iter().map(|v| v[0]));
             }
@@ -1036,40 +1312,115 @@ fn main() -> Result<()> {
             let mut m_true = Vec::new();
             let mut m_pred = Vec::new();
             for held_t in 0..3 {
-                let x_m_tr: Vec<&[f32]> = meter_ds.iter().filter(|e| e.timbre != held_t).map(|e| get_rep(&e.feats, pool_idx, r)).collect();
+                let x_m_tr: Vec<&ClipFeats> = meter_ds.iter().filter(|e| e.timbre != held_t).map(|e| &e.feats).collect();
                 let y_m_tr: Vec<Vec<f64>> = meter_ds.iter().filter(|e| e.timbre != held_t).map(|e| vec![if e.triple { 1.0 } else { -1.0 }]).collect();
-                let x_m_te: Vec<&[f32]> = meter_ds.iter().filter(|e| e.timbre == held_t).map(|e| get_rep(&e.feats, pool_idx, r)).collect();
+                let x_m_te: Vec<&ClipFeats> = meter_ds.iter().filter(|e| e.timbre == held_t).map(|e| &e.feats).collect();
                 let y_m_te: Vec<bool> = meter_ds.iter().filter(|e| e.timbre == held_t).map(|e| e.triple).collect();
-                let pr_m = fit_predict_dual_ridge(&x_m_tr, &y_m_tr, &x_m_te);
+                let pr_m = eval_ridge(&x_m_tr, &y_m_tr, &x_m_te);
                 m_true.extend(y_m_te);
                 m_pred.extend(pr_m.into_iter().map(|v| v[0]));
             }
             let (m_acc, m_auc) = auroc_binary(&m_true, &m_pred);
 
             // 4C. 5-way Non-Speech Room Acoustics
-            let x_r_tr: Vec<&[f32]> = room_ds.iter().filter(|e| !e.is_test).map(|e| get_rep(&e.feats, pool_idx, r)).collect();
+            let x_r_tr: Vec<&ClipFeats> = room_ds.iter().filter(|e| !e.is_test).map(|e| &e.feats).collect();
             let y_r_tr: Vec<Vec<f64>> = room_ds.iter().filter(|e| !e.is_test).map(|e| {
                 let mut oh = vec![0.0; 5];
                 oh[e.cls] = 1.0;
                 oh
             }).collect();
-            let x_r_te: Vec<&[f32]> = room_ds.iter().filter(|e| e.is_test).map(|e| get_rep(&e.feats, pool_idx, r)).collect();
+            let x_r_te: Vec<&ClipFeats> = room_ds.iter().filter(|e| e.is_test).map(|e| &e.feats).collect();
             let y_r_te: Vec<usize> = room_ds.iter().filter(|e| e.is_test).map(|e| e.cls).collect();
-            let pr_r = fit_predict_dual_ridge(&x_r_tr, &y_r_tr, &x_r_te);
+            let pr_r = eval_ridge(&x_r_tr, &y_r_tr, &x_r_te);
             let r_ok = y_r_te.iter().zip(&pr_r).filter(|&(&c, sc)| {
                 sc.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 == c
             }).count();
             let r_acc = 100.0 * r_ok as f64 / y_r_te.len() as f64;
 
-            let dim_disp = match pool_idx {
-                0 => REP_DIMS[r],
-                1 | 2 => 3 * REP_DIMS[r],
-                _ => 24,
+            let label = if is_loo_fuse {
+                let d_base = match pool_idx { 0 => 3840, 1 | 2 => 11520, _ => 72 };
+                format!("FuseLOO({d_base})")
+            } else {
+                let dim_disp = match pool_idx {
+                    0 => REP_DIMS[r],
+                    1 | 2 => 3 * REP_DIMS[r],
+                    _ => if r == 8 { 72 } else { 24 },
+                };
+                format!("{}({})", REP_NAMES[r], dim_disp)
             };
             println!(
-                "  {:<15} | R2={:+.2} {:4.2}st | {:5.1}%   | {:5.1}% ({:.3}) | {:5.1}% ({:.3}) | {:5.1}% ({:.3}) | R2={:+.2} {:4.1}b | {:5.1}% ({:.3}) | {:5.1}%",
-                format!("{}({})", REP_NAMES[r], dim_disp),
+                "  {:<22} | R2={:+.2} {:4.2}st | {:5.1}%   | {:5.1}% ({:.3}) | {:5.1}% ({:.3}) | {:5.1}% ({:.3}) | R2={:+.2} {:4.1}b | {:5.1}% ({:.3}) | {:5.1}%",
+                label,
                 p_r2, p_mae, chr_acc, h_acc, h_auc, h2_acc, h2_auc, a_acc, a_auc, t_r2, t_mae, m_acc, m_auc, r_acc
+            );
+        }
+        println!();
+    }
+
+    // =========================================================================
+    // PART 2: PISIB b31ccab1 CROSSED-RATE TEMPO-INVARIANT METER GROUPING
+    //   M1: 3-fold LOTO across all 3 rates {200, 250, 300 ms} + matched-600ms subset (2x300 vs 3x200)
+    //   M2: Zero-shot held-out intermediate rate (train {200, 300 ms} -> test blind 250 ms + unseen timbre!)
+    //   Evaluated with BOTH Linear Lag24 AND RBF Lag24, paired with Sol's interior-shuffled control!
+    // =========================================================================
+    println!("==============================================================================================================================");
+    println!("PISIB b31ccab1 CROSSED-RATE TEMPO-INVARIANT METER GROUPING (Duple 2/4 vs Triple 3/4 across 200/250/300 ms; 2x300 vs 3x200 = 600ms matched!)");
+    println!("==============================================================================================================================");
+    for (p_idx, p_lbl) in [(3usize, "TRUE ORDER Lag24"), (4usize, "SHUFFLED CONTROL Lag24")] {
+        println!("  --- {p_lbl} ---");
+        println!(
+            "  {:<22} | {:>15} | {:>17} | {:>15} | {:>17} | {:>17}",
+            "Rep", "M1 Lin All(144)", "M1 Lin 600ms(48)", "M2 Lin 250ms(48)", "M1 RBF 600ms(48)", "M2 RBF 250ms(48)"
+        );
+        println!("  {}", "-".repeat(118));
+        for r in 0..9 {
+            // M1: 3-fold LOTO across all 3 rates
+            let (mut y_all, mut p_lin_all, mut p_rbf_all) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut y_600, mut p_lin_600, mut p_rbf_600) = (Vec::new(), Vec::new(), Vec::new());
+            for held_t in 0..3 {
+                let x_tr: Vec<&[f32]> = meter_cross_ds.iter().filter(|e| e.timbre != held_t).map(|e| get_rep(&e.feats, p_idx, r)).collect();
+                let y_tr: Vec<Vec<f64>> = meter_cross_ds.iter().filter(|e| e.timbre != held_t).map(|e| vec![if e.triple { 1.0 } else { -1.0 }]).collect();
+                let te_items: Vec<&MeterCrossEx> = meter_cross_ds.iter().filter(|e| e.timbre == held_t).collect();
+                let x_te: Vec<&[f32]> = te_items.iter().map(|e| get_rep(&e.feats, p_idx, r)).collect();
+                let pr_l: Vec<f64> = fit_predict_dual_ridge(&x_tr, &y_tr, &x_te).into_iter().map(|v| v[0]).collect();
+                let pr_r: Vec<f64> = fit_predict_rbf_ridge(&x_tr, &y_tr, &x_te).into_iter().map(|v| v[0]).collect();
+                for ((ex, &sl), &sr) in te_items.iter().zip(&pr_l).zip(&pr_r) {
+                    y_all.push(ex.triple);
+                    p_lin_all.push(sl);
+                    p_rbf_all.push(sr);
+                    // Matched 600 ms accent-period subset: Duple@300ms (rate_idx==2, !triple) vs Triple@200ms (rate_idx==0, triple)!
+                    if (ex.rate_idx == 2 && !ex.triple) || (ex.rate_idx == 0 && ex.triple) {
+                        y_600.push(ex.triple);
+                        p_lin_600.push(sl);
+                        p_rbf_600.push(sr);
+                    }
+                }
+            }
+            let (a_all, auc_all) = auroc_binary(&y_all, &p_lin_all);
+            let (a_600l, auc_600l) = auroc_binary(&y_600, &p_lin_600);
+            let (a_600r, auc_600r) = auroc_binary(&y_600, &p_rbf_600);
+            let _ = &p_rbf_all;
+
+            // M2: Zero-shot held-out intermediate rate 250 ms (rate_idx == 1) + unseen timbre!
+            let (mut y_250, mut p_lin_250, mut p_rbf_250) = (Vec::new(), Vec::new(), Vec::new());
+            for held_t in 0..3 {
+                let x_tr: Vec<&[f32]> = meter_cross_ds.iter().filter(|e| e.timbre != held_t && e.rate_idx != 1).map(|e| get_rep(&e.feats, p_idx, r)).collect();
+                let y_tr: Vec<Vec<f64>> = meter_cross_ds.iter().filter(|e| e.timbre != held_t && e.rate_idx != 1).map(|e| vec![if e.triple { 1.0 } else { -1.0 }]).collect();
+                let te_items: Vec<&MeterCrossEx> = meter_cross_ds.iter().filter(|e| e.timbre == held_t && e.rate_idx == 1).collect();
+                let x_te: Vec<&[f32]> = te_items.iter().map(|e| get_rep(&e.feats, p_idx, r)).collect();
+                let pr_l: Vec<f64> = fit_predict_dual_ridge(&x_tr, &y_tr, &x_te).into_iter().map(|v| v[0]).collect();
+                let pr_r: Vec<f64> = fit_predict_rbf_ridge(&x_tr, &y_tr, &x_te).into_iter().map(|v| v[0]).collect();
+                for ((ex, &sl), &sr) in te_items.iter().zip(&pr_l).zip(&pr_r) {
+                    y_250.push(ex.triple);
+                    p_lin_250.push(sl);
+                    p_rbf_250.push(sr);
+                }
+            }
+            let (a_250l, auc_250l) = auroc_binary(&y_250, &p_lin_250);
+            let (a_250r, auc_250r) = auroc_binary(&y_250, &p_rbf_250);
+            println!(
+                "  {:<22} | {:5.1}% ({:.3})  | {:5.1}% ({:.3})    | {:5.1}% ({:.3})  | {:5.1}% ({:.3})    | {:5.1}% ({:.3})",
+                REP_NAMES[r], a_all, auc_all, a_600l, auc_600l, a_250l, auc_250l, a_600r, auc_600r, a_250r, auc_250r
             );
         }
         println!();
