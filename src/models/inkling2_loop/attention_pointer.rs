@@ -786,6 +786,19 @@ mod gpu {
             })
         }
 
+        /// Run one Pass-0 query on a cached [`Pass0NeutralBaseline`] and return the raw
+        /// `(l5, l11, l11_h01, l17)` cue attention maps alongside the neutral-subtracted
+        /// `(l5_delta, l11_delta, l11_h01_delta, l17_delta)` maps (zero extra forward passes
+        /// when inspecting per-map peak locations beside the combined [`AttentionPoint`]).
+        pub fn pass0_maps_with_baseline(
+            self: &Arc<Self>,
+            baseline: &Pass0NeutralBaseline,
+            cue_prompt: &str,
+        ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+            let n_tok = baseline.grid.0 * baseline.grid.1;
+            run_pass0_maps_on_feats(self, &baseline.feats, n_tok, cue_prompt)
+        }
+
         /// Locate a natural-language cue prompt (e.g. `"Locate the Save button."`)
         /// on a cached [`Pass0NeutralBaseline`] in a single Pass-0 forward pass
         /// (skipping ViT re-projection, subtracting static register sinks, and
