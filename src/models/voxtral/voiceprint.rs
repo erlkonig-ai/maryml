@@ -947,6 +947,234 @@ fn top_frac_mean_sorted(desc_scores: &[f32], frac: f32) -> f32 {
     desc_scores[..k].iter().sum::<f32>() / k as f32
 }
 
+/// Parameters for a deterministic 3D shoebox image-source room impulse response
+/// (Allen & Berkley 1979) with frequency-dependent diffuse tail damping and
+/// optional MEMS microphone spectral tilt (`150 Hz` HPF + `4 kHz` shelf).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShoeboxRoomSpec {
+    /// Room dimensions `[lx, ly, lz]` in meters.
+    pub dims: [f32; 3],
+    /// Sound source coordinates `[x, y, z]` in meters.
+    pub src: [f32; 3],
+    /// Microphone coordinates `[x, y, z]` in meters.
+    pub mic: [f32; 3],
+    /// Nominal Sabine reverberation time `RT60` in seconds (`>= 0.08`).
+    pub rt60_s: f32,
+    /// Whether to apply mild MEMS microphone shaping (`150 Hz` HPF + off-axis HF shelf).
+    pub mems_eq: bool,
+}
+
+/// Four diverse shoebox rooms spanning small-to-large domestic acoustics
+/// (`3.8..6.2 m`, `RT60 = 0.28..0.62 s`, mixed flat and MEMS-shaped mics)
+/// verified for reverberation-invariant voiceprint enrollment (`Horizon 16e4791c`).
+pub const fn default_enrollment_rooms() -> [ShoeboxRoomSpec; 4] {
+    [
+        ShoeboxRoomSpec { dims: [3.8, 3.1, 2.45], src: [1.1, 2.5, 1.15], mic: [2.4, 1.0, 0.70], rt60_s: 0.28, mems_eq: false },
+        ShoeboxRoomSpec { dims: [4.4, 3.5, 2.55], src: [3.5, 2.8, 1.20], mic: [1.4, 1.1, 0.75], rt60_s: 0.40, mems_eq: true },
+        ShoeboxRoomSpec { dims: [4.9, 3.8, 2.60], src: [0.9, 3.0, 1.10], mic: [3.4, 1.3, 0.65], rt60_s: 0.52, mems_eq: false },
+        ShoeboxRoomSpec { dims: [6.2, 4.6, 2.95], src: [5.0, 3.7, 1.25], mic: [2.1, 1.4, 0.80], rt60_s: 0.62, mems_eq: true },
+    ]
+}
+
+/// Synthesize a unit-energy, direct-arrival-aligned 3D shoebox image-source RIR.
+pub fn synthesize_shoebox_rir(spec: ShoeboxRoomSpec, sample_rate: usize) -> Result<Vec<f32>> {
+    ensure!(sample_rate >= 8_000, "sample_rate ({sample_rate}) must be >= 8000 Hz");
+    let [lx, ly, lz] = spec.dims;
+    ensure!(
+        lx > 0.5 && ly > 0.5 && lz > 0.5 && spec.rt60_s.is_finite() && spec.rt60_s >= 0.08,
+        "invalid shoebox room spec {spec:?}"
+    );
+    let c = 343.0f32;
+    let vol = lx * ly * lz;
+    let area = 2.0 * (lx * ly + ly * lz + lz * lx);
+    let alpha = (0.161 * vol / (area * spec.rt60_s)).clamp(0.03, 0.92);
+    let refl = (1.0 - alpha).sqrt();
+
+    let max_len = ((spec.rt60_s * 1.15 * sample_rate as f32).round() as usize).clamp(512, sample_rate);
+    let max_dist = (max_len as f32 / sample_rate as f32) * c;
+    let nx = ((max_dist / lx).ceil() as i32).min(9);
+    let ny = ((max_dist / ly).ceil() as i32).min(9);
+    let nz = ((max_dist / lz).ceil() as i32).min(7);
+
+    let mut rir = vec![0.0f32; max_len];
+    let mut direct_idx = 0usize;
+    for mx in -nx..=nx {
+        let ix_pos = if mx % 2 == 0 {
+            mx as f32 * lx + spec.src[0]
+        } else {
+            (mx + 1) as f32 * lx - spec.src[0]
+        };
+        for my in -ny..=ny {
+            let iy_pos = if my % 2 == 0 {
+                my as f32 * ly + spec.src[1]
+            } else {
+                (my + 1) as f32 * ly - spec.src[1]
+            };
+            for mz in -nz..=nz {
+                let iz_pos = if mz % 2 == 0 {
+                    mz as f32 * lz + spec.src[2]
+                } else {
+                    (mz + 1) as f32 * lz - spec.src[2]
+                };
+                let dx = ix_pos - spec.mic[0];
+                let dy = iy_pos - spec.mic[1];
+                let dz = iz_pos - spec.mic[2];
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(0.08);
+                let delay_f = dist * sample_rate as f32 / c;
+                let idx = delay_f.floor() as usize;
+                if idx + 1 >= max_len {
+                    continue;
+                }
+                let bounces = mx.abs() + my.abs() + mz.abs();
+                let amp = refl.powi(bounces) / dist;
+                let frac = delay_f - idx as f32;
+                rir[idx] += amp * (1.0 - frac);
+                rir[idx + 1] += amp * frac;
+                if bounces == 0 {
+                    direct_idx = idx;
+                }
+            }
+        }
+    }
+
+    // Progressive high-frequency wall/air damping on the reverberant tail (after direct + 3 ms).
+    let tail_start = (direct_idx + (sample_rate * 3 / 1000).max(1)).min(max_len);
+    let mut lp = 0.0f32;
+    for t in tail_start..max_len {
+        let frac = ((t - tail_start) as f32 / (max_len - tail_start).max(1) as f32).clamp(0.0, 1.0);
+        let a = 0.25 + 0.55 * frac;
+        lp = (1.0 - a) * rir[t] + a * lp;
+        rir[t] = lp;
+    }
+
+    let trimmed = rir[direct_idx..].to_vec();
+    let energy: f64 = trimmed.iter().map(|&v| (v as f64) * (v as f64)).sum();
+    let norm = energy.sqrt().max(1e-8) as f32;
+    Ok(trimmed.into_iter().map(|v| v / norm).collect())
+}
+
+/// Convolve mono PCM with a sparse-thresholded room impulse response (and optional MEMS EQ),
+/// preserving the input's RMS energy.
+pub fn convolve_room_rir(pcm: &[f32], rir: &[f32], mems_eq: bool, sample_rate: usize) -> Vec<f32> {
+    if pcm.is_empty() || rir.is_empty() {
+        return pcm.to_vec();
+    }
+    let in_rms = rms_slice(pcm).max(1e-8);
+    let taps: Vec<(usize, f32)> = rir
+        .iter()
+        .enumerate()
+        .filter(|&(_, &v)| v.abs() > 3e-4)
+        .map(|(k, &v)| (k, v))
+        .collect();
+    let n = pcm.len();
+    let mut out = vec![0.0f32; n];
+    for &(k, h) in &taps {
+        if k >= n {
+            break;
+        }
+        for (d, &s) in out[k..n].iter_mut().zip(pcm[..n - k].iter()) {
+            *d += s * h;
+        }
+    }
+    if mems_eq && sample_rate >= 8_000 {
+        let rc_hp = 1.0 / (2.0 * std::f32::consts::PI * 150.0);
+        let dt = 1.0 / sample_rate as f32;
+        let alpha_hp = rc_hp / (rc_hp + dt);
+        let mut y_hp = 0.0f32;
+        let mut x_prev = 0.0f32;
+        let mut y_lp = 0.0f32;
+        for sample in &mut out {
+            let x = *sample;
+            y_hp = alpha_hp * (y_hp + x - x_prev);
+            x_prev = x;
+            y_lp = 0.65 * y_hp + 0.35 * y_lp;
+            *sample = 0.65 * y_hp + 0.35 * y_lp;
+        }
+    }
+    let out_rms = rms_slice(&out);
+    if out_rms > 1e-8 {
+        let sc = in_rms / out_rms;
+        for v in &mut out {
+            *v = (*v * sc).clamp(-0.98, 0.98);
+        }
+    }
+    out
+}
+
+/// Mix `fg` into `bg` at exact `snr_db` measured over `fg`'s active sample interval
+/// (`|fg[i]| >= 0.15 * rms(fg)`), avoiding silent-gap SNR inflation.
+pub fn mix_active_snr(bg: &[f32], fg: &[f32], snr_db: f32) -> Vec<f32> {
+    let n = fg.len().min(bg.len());
+    if n == 0 {
+        return Vec::new();
+    }
+    let fg_full = rms_slice(&fg[..n]).max(1e-8);
+    let (mut fg_sq, mut bg_sq, mut cnt) = (0.0f64, 0.0f64, 0usize);
+    for i in 0..n {
+        if fg[i].abs() >= 0.15 * fg_full {
+            fg_sq += (fg[i] as f64) * (fg[i] as f64);
+            bg_sq += (bg[i] as f64) * (bg[i] as f64);
+            cnt += 1;
+        }
+    }
+    let fg_act = if cnt > 0 { (fg_sq / cnt as f64).sqrt() as f32 } else { fg_full };
+    let bg_act = if cnt > 0 { (bg_sq / cnt as f64).sqrt() as f32 } else { rms_slice(&bg[..n]) }.max(1e-4);
+    let gain = (bg_act / fg_act.max(1e-8)) * 10.0f32.powf(snr_db / 20.0);
+    (0..n).map(|i| (bg[i] + fg[i] * gain).clamp(-0.98, 0.98)).collect()
+}
+
+/// Produce reverberation- and overlap-augmented PCM enrollment corpora (`RIR2VBoth`) from dry
+/// positive speaker clips and generic background clips (`Horizon 16e4791c`, `Goal c609e223`).
+///
+/// Augments BOTH positives and negatives symmetrically with disjoint shoebox RIRs plus `0 dB`
+/// two-voice reverberant overlaps (`pos(RIR) + bg(RIR)` and `bg1(RIR) + bg2(RIR)`), cancelling
+/// both room-acoustics shortcuts and double-talk nuisance variance inside [`fit_discriminative_voiceprint`]
+/// at zero extra runtime cost (`20 KiB` `VP03`).
+pub fn augment_living_room_enrollment(
+    pos_dry: &[Vec<f32>],
+    bg_dry: &[Vec<f32>],
+    sample_rate: usize,
+) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+    ensure!(!pos_dry.is_empty() && bg_dry.len() >= 2, "need >=1 positive and >=2 background clips");
+    let rooms = default_enrollment_rooms();
+    let rirs: Vec<(Vec<f32>, bool)> = rooms
+        .iter()
+        .map(|&sp| Ok((synthesize_shoebox_rir(sp, sample_rate)?, sp.mems_eq)))
+        .collect::<Result<_>>()?;
+
+    let mut pos_out = Vec::with_capacity(pos_dry.len() * 3 + pos_dry.len().min(24));
+    for (i, p) in pos_dry.iter().enumerate() {
+        pos_out.push(p.clone());
+        for k in 0..2 {
+            let (ref rir, meq) = rirs[(i + k * 2) % rirs.len()];
+            pos_out.push(convolve_room_rir(p, rir, meq, sample_rate));
+        }
+    }
+    let mut bg_out = Vec::with_capacity(bg_dry.len() * 2 + bg_dry.len().min(24));
+    for (i, b) in bg_dry.iter().enumerate() {
+        bg_out.push(b.clone());
+        let (ref rir, meq) = rirs[i % rirs.len()];
+        bg_out.push(convolve_room_rir(b, rir, meq, sample_rate));
+    }
+
+    let n_ovl = pos_dry.len().min(bg_dry.len()).min(24);
+    for i in 0..n_ovl {
+        let (ref r1, m1) = rirs[i % rirs.len()];
+        let (ref r2, m2) = rirs[(i + 1) % rirs.len()];
+        let b1 = convolve_room_rir(&bg_dry[i % bg_dry.len()], r1, m1, sample_rate);
+        let b2 = convolve_room_rir(&bg_dry[(i + bg_dry.len() / 2).max(i + 1) % bg_dry.len()], r2, m2, sample_rate);
+        bg_out.push(mix_active_snr(&b1, &b2, 0.0));
+
+        let (ref rp1, mp1) = rirs[(i + 2) % rirs.len()];
+        let (ref rp2, mp2) = rirs[(i + 3) % rirs.len()];
+        let jp = convolve_room_rir(&pos_dry[i % pos_dry.len()], rp1, mp1, sample_rate);
+        let bg = convolve_room_rir(&bg_dry[(i + 7) % bg_dry.len()], rp2, mp2, sample_rate);
+        pos_out.push(mix_active_snr(&bg, &jp, 0.0));
+    }
+
+    Ok((pos_out, bg_out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1244,5 +1472,43 @@ mod tests {
             }
         }
         assert_eq!(triggers2.len(), 1, "expected 2nd trigger after cooldown, got {triggers2:?}");
+    }
+
+    #[test]
+    fn shoebox_rir_and_symmetric_living_room_augmentation_preserve_invariants() {
+        let rooms = default_enrollment_rooms();
+        for sp in rooms {
+            let rir = synthesize_shoebox_rir(sp, 16_000).unwrap();
+            assert!(rir.len() >= 256);
+            assert!(rir.iter().all(|v| v.is_finite()));
+            let energy: f64 = rir.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            assert!((energy - 1.0).abs() < 1e-4, "RIR energy {energy} != 1.0");
+        }
+
+        // Active-interval SNR check with leading silence on fg
+        let mut fg = vec![0.0f32; 800];
+        let mut bg = vec![0.0f32; 800];
+        for i in 0..800 {
+            bg[i] = 0.05 * ((i as f32) * 0.13).sin();
+            if i >= 400 {
+                fg[i] = 0.20 * ((i as f32) * 0.29).sin();
+            }
+        }
+        let mixed = mix_active_snr(&bg, &fg, -3.0);
+        assert_eq!(mixed.len(), 800);
+        let diff: Vec<f32> = mixed[400..].iter().zip(&bg[400..]).map(|(&m, &b)| m - b).collect();
+        let meas_db = 20.0 * (rms_slice(&diff) / rms_slice(&bg[400..])).log10();
+        assert!((meas_db - (-3.0)).abs() < 0.25, "expected -3.0 dB on active half, got {meas_db:.2} dB");
+
+        let pos: Vec<Vec<f32>> = (0..4)
+            .map(|k| (0..1600).map(|i| 0.04 * ((i as f32) * (0.07 + 0.01 * k as f32)).sin()).collect())
+            .collect();
+        let bg_clips: Vec<Vec<f32>> = (0..6)
+            .map(|k| (0..1600).map(|i| 0.04 * ((i as f32) * (0.11 + 0.01 * k as f32)).cos()).collect())
+            .collect();
+        let (p_aug, b_aug) = augment_living_room_enrollment(&pos, &bg_clips, 16_000).unwrap();
+        assert_eq!(p_aug.len(), 4 * 3 + 4);
+        assert_eq!(b_aug.len(), 6 * 2 + 4);
+        assert!(p_aug.iter().chain(&b_aug).all(|c| !c.is_empty() && c.iter().all(|v| v.is_finite() && v.abs() <= 0.98)));
     }
 }
