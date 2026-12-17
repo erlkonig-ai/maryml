@@ -331,6 +331,37 @@ impl State {
         &self.fault
     }
 
+    /// Copy-on-write fork of this layer state bound to `fault`: full KV
+    /// segments are shared in O(1) via `Arc::clone`, while convolution history
+    /// buffers are copied on the device so later steps never alias.
+    pub fn fork(&self, fault: &FaultCell) -> State {
+        let clone_conv = |t: &Tensor<Bk, 2>| {
+            let [r, c] = t.dims();
+            let client = client_of(t);
+            let dev = t.device();
+            let (h, dt) = crate::models::inkling::seam::handle_of_any(t.clone());
+            let elem_bytes = match dt {
+                burn::tensor::DType::F32 => 4,
+                burn::tensor::DType::BF16 => 2,
+                other => panic!("unexpected conv history dtype {other:?}"),
+            };
+            let copy = rows::clone_device_buf(&client, &h, r * c * elem_bytes);
+            crate::models::inkling::seam::tensor_of_dt(client, dev, copy, r, c, dt)
+        };
+        State {
+            pos: self.pos,
+            kv: self.kv.fork(),
+            conv: [
+                clone_conv(&self.conv[0]),
+                clone_conv(&self.conv[1]),
+                clone_conv(&self.conv[2]),
+                clone_conv(&self.conv[3]),
+            ],
+            fault: fault.clone(),
+            undo: None,
+        }
+    }
+
     /// Whether the next visit keeps what [`State::retract`] needs. A recorded
     /// visit also holds back eviction, so every key a retracted position can
     /// see is still there.

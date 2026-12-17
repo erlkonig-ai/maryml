@@ -113,6 +113,19 @@ pub struct CoreState {
     pub visits: BTreeMap<CacheId, State>,
 }
 
+impl CoreState {
+    /// Copy-on-write fork of every core visit state, bound to `fault`.
+    pub fn fork(&self, fault: &FaultCell) -> CoreState {
+        CoreState {
+            visits: self
+                .visits
+                .iter()
+                .map(|(&id, st)| (id, st.fork(fault)))
+                .collect(),
+        }
+    }
+}
+
 /// What a pass ended with, on the device.
 pub struct PassOut {
     /// The pass's output, layer 17's.

@@ -1068,12 +1068,123 @@ pub(crate) fn flash_combine_sinks_kernel(
     out[((out_row_off + qrow) * heads * head_dim + h * head_dim + d) as usize] = num / den;
 }
 
+/// Reduce `slots` unnormalized FlashDecoding partials `(po, pml)` into one
+/// unnormalized partial `(out_o [nq, heads, head_dim], out_ml [nq, heads, 2])`
+/// so a shared prefix can be merged into each owner's private suffix without
+/// rescanning the prefix keys.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flash_combine_partial_kernel(
+    po: &Array<f32>,
+    pml: &Array<f32>,
+    out_o: &mut Array<f32>,
+    out_ml: &mut Array<f32>,
+    slots: u32,
+    nq: u32,
+    #[comptime] heads: u32,
+    #[comptime] head_dim: u32,
+) {
+    let qrow = CUBE_POS_X;
+    let h = CUBE_POS_Y;
+    let d = UNIT_POS_X;
+
+    let mut mx = f32::new(NEG_INF);
+    for s in 0..slots {
+        let mb = ((s * nq + qrow) * heads + h) * 2;
+        if pml[mb as usize] > mx {
+            mx = pml[mb as usize];
+        }
+    }
+
+    let mut num = f32::new(0.0_f32);
+    let mut den = f32::new(0.0_f32);
+    for s in 0..slots {
+        let mb = ((s * nq + qrow) * heads + h) * 2;
+        let ms = pml[mb as usize];
+        let ls = pml[(mb + 1) as usize];
+        let mut wt = f32::new(0.0_f32);
+        if ms > f32::new(NEG_INF) {
+            wt = Exp::exp(ms - mx);
+        }
+        den += wt * ls;
+        num += wt * po[(((s * nq + qrow) * heads + h) * head_dim + d) as usize];
+    }
+
+    out_o[((qrow * heads + h) * head_dim + d) as usize] = num;
+    if d == 0 {
+        let omb = (qrow * heads + h) * 2;
+        out_ml[omb as usize] = mx;
+        out_ml[(omb + 1) as usize] = den;
+    }
+}
+
+/// [`flash_combine_sinks_kernel`] with one pre-reduced partial `(pre_o, pre_ml)`
+/// at row `pre_row_off + qrow` merged into the online-softmax reduction.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flash_combine_sinks_with_pre_kernel(
+    pre_o: &Array<f32>,
+    pre_ml: &Array<f32>,
+    po: &Array<f32>,
+    pml: &Array<f32>,
+    sinks: &Array<f32>,
+    out: &mut Array<f32>,
+    slots: u32,
+    nq: u32,
+    pre_row_off: u32,
+    sink_row_off: u32,
+    out_row_off: u32,
+    #[comptime] heads: u32,
+    #[comptime] head_dim: u32,
+) {
+    let qrow = CUBE_POS_X;
+    let h = CUBE_POS_Y;
+    let d = UNIT_POS_X;
+
+    let sink = sinks[((sink_row_off + qrow) * heads + h) as usize];
+    let pmb = ((pre_row_off + qrow) * heads + h) * 2;
+    let pre_m = pre_ml[pmb as usize];
+    let pre_l = pre_ml[(pmb + 1) as usize];
+
+    let mut mx = sink;
+    if pre_m > mx {
+        mx = pre_m;
+    }
+    for s in 0..slots {
+        let mb = ((s * nq + qrow) * heads + h) * 2;
+        if pml[mb as usize] > mx {
+            mx = pml[mb as usize];
+        }
+    }
+
+    let mut num = f32::new(0.0_f32);
+    let mut den = Exp::exp(sink - mx);
+    if pre_m > f32::new(NEG_INF) {
+        let wt = Exp::exp(pre_m - mx);
+        den += wt * pre_l;
+        num += wt * pre_o[(((pre_row_off + qrow) * heads + h) * head_dim + d) as usize];
+    }
+    for s in 0..slots {
+        let mb = ((s * nq + qrow) * heads + h) * 2;
+        let ms = pml[mb as usize];
+        let ls = pml[(mb + 1) as usize];
+        let mut wt = f32::new(0.0_f32);
+        if ms > f32::new(NEG_INF) {
+            wt = Exp::exp(ms - mx);
+        }
+        den += wt * ls;
+        num += wt * po[(((s * nq + qrow) * heads + h) * head_dim + d) as usize];
+    }
+
+    out[((out_row_off + qrow) * heads * head_dim + h * head_dim + d) as usize] = num / den;
+}
+
 /// Vectorized BF16 FlashDecoding parameters: 16 sub-lanes × 8 BF16 elements
 /// (`Vector<bf16, Const<8>>`, 16-byte coalesced load) = 128 elements per step.
 const DECODE_BF16_VEC: usize = 8;
 const DECODE_BF16_SUB_LANES: usize = 16;
 const DECODE_BF16_CHUNK: usize = DECODE_BF16_SUB_LANES * DECODE_BF16_VEC;
-const DECODE_BF16_MAX_NQ: usize = 16;
+pub(crate) const DECODE_BF16_MAX_NQ: usize = 16;
 const DECODE_BF16_MAX_GROUPS: usize = 4;
 const DECODE_BF16_NUM_HW: usize = 8;
 const DECODE_BF16_TARGET_CUBES: usize = 192;
@@ -1691,7 +1802,7 @@ fn flash_decode_bf16_kernel<KV: Scalar + Cast>(
 
 const DECODE_SAGE3_WARPS: usize = 4;
 
-fn device_supports_nvfp4_mma<R: Runtime>(client: &ComputeClient<R>) -> bool {
+pub(crate) fn device_supports_nvfp4_mma<R: Runtime>(client: &ComputeClient<R>) -> bool {
     let scaled = cubecl::features::ScaledMmaConfig {
         a_type: e2m1x2::as_type_native_unchecked().storage_type(),
         b_type: e2m1x2::as_type_native_unchecked().storage_type(),
@@ -2393,6 +2504,128 @@ pub fn flash_decode_sinked_into<R: Runtime>(
         scaling,
         Some((sinks, sinks_total_rows)),
         Some((out, out_total_rows, out_row_off)),
+        None,
+        DECODE_BF16_NUM_HW,
+        DECODE_BF16_TARGET_CUBES,
+        DECODE_BF16_MIN_KEYS_PER_SPLIT,
+    )
+    .is_some()
+}
+
+/// Reduced unnormalized partial attention state `(o [nq, heads, head_dim], ml [nq, heads, 2])`
+/// produced by [`flash_decode_partial`] for a shared prefix of keys.
+pub struct DecodePartial {
+    pub o: Handle,
+    pub ml: Handle,
+    pub rows: usize,
+}
+
+/// Compute unnormalized FlashDecoding partials `(o, ml)` for `nq` queries
+/// (`q[q_row_off .. q_row_off + nq]`) over a shared prefix `runs` without
+/// applying attention sinks. Intended for keys strictly outside every query's
+/// relative-position extent (`key_end + eff <= q0`, `window == None`), where
+/// all `nq` queries share the exact same prefix visibility and zero `rel` bias.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_decode_partial<R: Runtime>(
+    client: &ComputeClient<R>,
+    q: &Handle,
+    q_total_rows: usize,
+    q_row_off: usize,
+    runs: &[KeyRun<'_>],
+    rel: &Handle,
+    rel_total_rows: usize,
+    kv: KvElem,
+    nq: usize,
+    q0: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    eff: usize,
+    window: Option<usize>,
+    scaling: f32,
+) -> Option<DecodePartial> {
+    if runs.is_empty() || !decode_supported(kv, heads, kv_heads, head_dim, nq) {
+        return None;
+    }
+    flash_decode_bf16_launch_partial(
+        client,
+        q,
+        q_total_rows,
+        q_row_off,
+        runs,
+        rel,
+        rel_total_rows,
+        kv,
+        nq,
+        q0,
+        heads,
+        kv_heads,
+        head_dim,
+        eff,
+        window,
+        scaling,
+        DECODE_BF16_NUM_HW,
+        DECODE_BF16_TARGET_CUBES,
+        DECODE_BF16_MIN_KEYS_PER_SPLIT,
+    )
+}
+
+/// Like [`flash_decode_sinked_into`], merging row `pre_row_off` of a
+/// pre-computed [`DecodePartial`] into the final online-softmax reduction with
+/// `sinks`.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_decode_sinked_with_pre_into<R: Runtime>(
+    client: &ComputeClient<R>,
+    q: &Handle,
+    q_total_rows: usize,
+    q_row_off: usize,
+    runs: &[KeyRun<'_>],
+    rel: &Handle,
+    rel_total_rows: usize,
+    sinks: &Handle,
+    sinks_total_rows: usize,
+    out: &Handle,
+    out_total_rows: usize,
+    out_row_off: usize,
+    pre: &DecodePartial,
+    pre_row_off: usize,
+    kv: KvElem,
+    nq: usize,
+    q0: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    eff: usize,
+    window: Option<usize>,
+    scaling: f32,
+) -> bool {
+    if runs.is_empty() || !decode_supported(kv, heads, kv_heads, head_dim, nq) {
+        return false;
+    }
+    assert!(
+        pre_row_off + nq <= pre.rows,
+        "pre_row_off + nq out of bounds for DecodePartial"
+    );
+    flash_decode_bf16_launch_into(
+        client,
+        q,
+        q_total_rows,
+        q_row_off,
+        runs,
+        rel,
+        rel_total_rows,
+        kv,
+        nq,
+        q0,
+        heads,
+        kv_heads,
+        head_dim,
+        eff,
+        window,
+        scaling,
+        Some((sinks, sinks_total_rows)),
+        Some((out, out_total_rows, out_row_off)),
+        Some((pre, pre_row_off)),
         DECODE_BF16_NUM_HW,
         DECODE_BF16_TARGET_CUBES,
         DECODE_BF16_MIN_KEYS_PER_SPLIT,
@@ -2494,11 +2727,94 @@ fn flash_decode_bf16_launch_with<R: Runtime>(
         scaling,
         sinks.map(|s| (s, nq)),
         None,
+        None,
         num_hw,
         target_cubes,
         min_keys_per_split,
     )
     .expect("allocating flash_decode_bf16_launch_into always returns a handle")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flash_decode_bf16_launch_partial<R: Runtime>(
+    client: &ComputeClient<R>,
+    q: &Handle,
+    q_total_rows: usize,
+    q_row_off: usize,
+    runs: &[KeyRun<'_>],
+    rel: &Handle,
+    rel_total_rows: usize,
+    kv: KvElem,
+    nq: usize,
+    q0: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    eff: usize,
+    window: Option<usize>,
+    scaling: f32,
+    num_hw: usize,
+    target_cubes: usize,
+    min_keys_per_split: usize,
+) -> Option<DecodePartial> {
+    let (po_buf, pml_buf, slots) = flash_decode_bf16_splits(
+        client,
+        q,
+        q_total_rows,
+        q_row_off,
+        runs,
+        rel,
+        rel_total_rows,
+        kv,
+        nq,
+        q0,
+        heads,
+        kv_heads,
+        head_dim,
+        eff,
+        window,
+        scaling,
+        None,
+        None,
+        true,
+        num_hw,
+        target_cubes,
+        min_keys_per_split,
+    )?;
+    if slots == 1 {
+        return Some(DecodePartial {
+            o: po_buf,
+            ml: pml_buf,
+            rows: nq,
+        });
+    }
+    let q_elems = nq * heads * head_dim;
+    let po_elems = slots * q_elems;
+    let pml_len = slots * nq * heads * 2;
+    let out_o = client.empty(q_elems * core::mem::size_of::<f32>());
+    let out_ml = client.empty(nq * heads * 2 * core::mem::size_of::<f32>());
+    let count = CubeCount::Static(nq as u32, heads as u32, 1);
+    let cdim = CubeDim::new_1d(head_dim as u32);
+    unsafe {
+        flash_combine_partial_kernel::launch_unchecked::<R>(
+            client,
+            count,
+            cdim,
+            ArrayArg::from_raw_parts(po_buf, po_elems),
+            ArrayArg::from_raw_parts(pml_buf, pml_len),
+            ArrayArg::from_raw_parts(out_o.clone(), q_elems),
+            ArrayArg::from_raw_parts(out_ml.clone(), nq * heads * 2),
+            slots as u32,
+            nq as u32,
+            heads as u32,
+            head_dim as u32,
+        );
+    }
+    Some(DecodePartial {
+        o: out_o,
+        ml: out_ml,
+        rows: nq,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2521,10 +2837,150 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
     scaling: f32,
     sinks: Option<(&Handle, usize)>,
     out_target: Option<(&Handle, usize, usize)>,
+    pre_partial: Option<(&DecodePartial, usize)>,
     num_hw: usize,
     target_cubes: usize,
     min_keys_per_split: usize,
 ) -> Option<Handle> {
+    let q_elems = nq * heads * head_dim;
+    let force_partial = pre_partial.is_some();
+    let Some((out_buf, pml_buf, slots)) = flash_decode_bf16_splits(
+        client,
+        q,
+        q_total_rows,
+        q_row_off,
+        runs,
+        rel,
+        rel_total_rows,
+        kv,
+        nq,
+        q0,
+        heads,
+        kv_heads,
+        head_dim,
+        eff,
+        window,
+        scaling,
+        sinks,
+        out_target,
+        force_partial,
+        num_hw,
+        target_cubes,
+        min_keys_per_split,
+    ) else {
+        if out_target.is_some() {
+            return None;
+        }
+        return Some(client.create_from_slice(f32::as_bytes(&vec![0.0f32; q_elems])));
+    };
+
+    if !force_partial && slots == 0 {
+        return Some(out_buf);
+    }
+
+    let po_elems = slots * q_elems;
+    let pml_len = slots * nq * heads * 2;
+    let (out, out_all_elems, combine_out_row_off) = match out_target {
+        Some((oh, out_total_rows, out_row_off)) => {
+            (oh.clone(), out_total_rows * heads * head_dim, out_row_off)
+        }
+        None => (
+            client.empty(q_elems * core::mem::size_of::<f32>()),
+            q_elems,
+            0usize,
+        ),
+    };
+    let (count, cdim) = (
+        CubeCount::Static(nq as u32, heads as u32, 1),
+        CubeDim::new_1d(head_dim as u32),
+    );
+    match (sinks, pre_partial) {
+        (None, None) => unsafe {
+            flash_combine_kernel::launch_unchecked::<R>(
+                client,
+                count,
+                cdim,
+                ArrayArg::from_raw_parts(out_buf, po_elems),
+                ArrayArg::from_raw_parts(pml_buf, pml_len),
+                ArrayArg::from_raw_parts(out.clone(), out_all_elems),
+                slots as u32,
+                nq as u32,
+                combine_out_row_off as u32,
+                heads as u32,
+                head_dim as u32,
+            )
+        },
+        (Some((sinks, sinks_total_rows)), None) => unsafe {
+            flash_combine_sinks_kernel::launch_unchecked::<R>(
+                client,
+                count,
+                cdim,
+                ArrayArg::from_raw_parts(out_buf, po_elems),
+                ArrayArg::from_raw_parts(pml_buf, pml_len),
+                ArrayArg::from_raw_parts(sinks.clone(), sinks_total_rows * heads),
+                ArrayArg::from_raw_parts(out.clone(), out_all_elems),
+                slots as u32,
+                nq as u32,
+                q_row_off as u32,
+                combine_out_row_off as u32,
+                heads as u32,
+                head_dim as u32,
+            )
+        },
+        (Some((sinks, sinks_total_rows)), Some((pre, pre_row_off))) => unsafe {
+            flash_combine_sinks_with_pre_kernel::launch_unchecked::<R>(
+                client,
+                count,
+                cdim,
+                ArrayArg::from_raw_parts(pre.o.clone(), pre.rows * heads * head_dim),
+                ArrayArg::from_raw_parts(pre.ml.clone(), pre.rows * heads * 2),
+                ArrayArg::from_raw_parts(out_buf, po_elems),
+                ArrayArg::from_raw_parts(pml_buf, pml_len),
+                ArrayArg::from_raw_parts(sinks.clone(), sinks_total_rows * heads),
+                ArrayArg::from_raw_parts(out.clone(), out_all_elems),
+                slots as u32,
+                nq as u32,
+                pre_row_off as u32,
+                q_row_off as u32,
+                combine_out_row_off as u32,
+                heads as u32,
+                head_dim as u32,
+            )
+        },
+        (None, Some(_)) => unreachable!("pre_partial is only used with sinked combine"),
+    };
+    Some(out)
+}
+
+/// Core split-K FlashDecoding launcher. Returns `None` when no key run is
+/// visible. When `direct_out` fires (`!force_partial && groups == 1 && slots == 1`),
+/// writes normalized output directly to `out_target` (or a fresh buffer) and
+/// returns `(out_buf, dummy_pml, 0)`. Otherwise returns `(po_buf, pml_buf, slots)`.
+#[allow(clippy::too_many_arguments)]
+fn flash_decode_bf16_splits<R: Runtime>(
+    client: &ComputeClient<R>,
+    q: &Handle,
+    q_total_rows: usize,
+    q_row_off: usize,
+    runs: &[KeyRun<'_>],
+    rel: &Handle,
+    rel_total_rows: usize,
+    kv: KvElem,
+    nq: usize,
+    q0: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    eff: usize,
+    window: Option<usize>,
+    scaling: f32,
+    sinks: Option<(&Handle, usize)>,
+    out_target: Option<(&Handle, usize, usize)>,
+    force_partial: bool,
+    num_hw: usize,
+    target_cubes: usize,
+    min_keys_per_split: usize,
+) -> Option<(Handle, Handle, usize)> {
     assert!(q_row_off + nq <= q_total_rows, "q_row_off out of bounds");
     assert!(
         q_row_off + nq <= rel_total_rows,
@@ -2625,10 +3081,7 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
     }
 
     if clipped.is_empty() {
-        if out_target.is_some() {
-            return None;
-        }
-        return Some(client.create_from_slice(f32::as_bytes(&vec![0.0f32; q_elems])));
+        return None;
     }
 
     // Group up to DECODE_BF16_MAX_RUNS clipped runs per launch so each launch
@@ -2667,7 +3120,7 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
     }
 
     let slots: usize = groups_out.iter().map(|g| g.splits).sum();
-    let direct_out = groups_out.len() == 1 && slots == 1;
+    let direct_out = !force_partial && groups_out.len() == 1 && slots == 1;
     let has_sink = sinks.is_some();
     let (sink_h, sink_len) = match sinks {
         Some((s, sr)) if direct_out => (s, sr * heads),
@@ -2875,59 +3328,9 @@ fn flash_decode_bf16_launch_into<R: Runtime>(
     }
 
     if direct_out {
-        return Some(out_buf);
+        return Some((out_buf, pml_buf, 0));
     }
-
-    let po_elems = slots * q_elems;
-    let (out, out_all_elems, combine_out_row_off) = match out_target {
-        Some((oh, out_total_rows, out_row_off)) => {
-            (oh.clone(), out_total_rows * heads * head_dim, out_row_off)
-        }
-        None => (
-            client.empty(q_elems * core::mem::size_of::<f32>()),
-            q_elems,
-            0usize,
-        ),
-    };
-    let (count, cdim) = (
-        CubeCount::Static(nq as u32, heads as u32, 1),
-        CubeDim::new_1d(head_dim as u32),
-    );
-    match sinks {
-        None => unsafe {
-            flash_combine_kernel::launch_unchecked::<R>(
-                client,
-                count,
-                cdim,
-                ArrayArg::from_raw_parts(out_buf, po_elems),
-                ArrayArg::from_raw_parts(pml_buf, pml_len),
-                ArrayArg::from_raw_parts(out.clone(), out_all_elems),
-                slots as u32,
-                nq as u32,
-                combine_out_row_off as u32,
-                heads as u32,
-                head_dim as u32,
-            )
-        },
-        Some((sinks, sinks_total_rows)) => unsafe {
-            flash_combine_sinks_kernel::launch_unchecked::<R>(
-                client,
-                count,
-                cdim,
-                ArrayArg::from_raw_parts(out_buf, po_elems),
-                ArrayArg::from_raw_parts(pml_buf, pml_len),
-                ArrayArg::from_raw_parts(sinks.clone(), sinks_total_rows * heads),
-                ArrayArg::from_raw_parts(out.clone(), out_all_elems),
-                slots as u32,
-                nq as u32,
-                q_row_off as u32,
-                combine_out_row_off as u32,
-                heads as u32,
-                head_dim as u32,
-            )
-        },
-    };
-    Some(out)
+    Some((out_buf, pml_buf, slots))
 }
 
 /// The element type a key/value buffer is held in.

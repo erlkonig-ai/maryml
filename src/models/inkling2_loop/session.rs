@@ -233,6 +233,7 @@ impl SteerSpec {
 }
 
 #[derive(Clone)]
+#[derive(Clone)]
 struct DeviceSteer {
     target: CacheId,
     /// Pre-uploaded `[1, hidden]` additive steering vector on `model.dev`.
@@ -1651,6 +1652,18 @@ impl Caches {
             .chain(self.post.iter_mut())
     }
 
+    fn fork(&self, dev: &Dev) -> Caches {
+        let fault = fault_cell(dev);
+        Caches {
+            pre: self.pre.iter().map(|st| st.fork(&fault)).collect(),
+            core: self.core.fork(&fault),
+            post: self.post.iter().map(|st| st.fork(&fault)).collect(),
+            fault,
+            #[cfg(test)]
+            nan_input: false,
+        }
+    }
+
     /// The panic of `Route::picks`, after a forward: a set cell is a non-finite router logit somewhere in
     /// the call. The read is a sync; the head has already synced by then.
     fn check_router(&self) {
@@ -1764,6 +1777,71 @@ impl MiniSession {
     /// Active steering specification on this session, if any.
     pub fn steer(&self) -> Option<&SteerSpec> {
         self.steer.as_ref().map(|s| &s.spec)
+    }
+
+    /// Copy-on-write fork of this session at its current position against the
+    /// same warm [`MiniModel`]. Full KV segments are shared in O(1) via
+    /// `Arc::clone` with zero VRAM duplication, and subsequent grouped decode
+    /// calls automatically batch the shared global KV prefix across forked
+    /// sessions. Any later append or retract into a shared segment clones only
+    /// that trailing segment on the device before mutating it.
+    pub fn fork(&self) -> Result<MiniSession> {
+        ensure!(
+            !self.poisoned,
+            "cannot fork a poisoned MiniSession; reset it first"
+        );
+        Ok(MiniSession {
+            model: Arc::clone(&self.model),
+            caches: self.caches.fork(&self.model.dev),
+            global_kv_format: self.global_kv_format,
+            position: self.position,
+            poisoned: false,
+            open: 0,
+            steer: self.steer.clone(),
+        })
+    }
+
+    /// Minimum number of leading full global KV segments shared by pointer
+    /// identity (`Arc::ptr_eq`) between `self` and `other` across all global
+    /// attention visits.
+    pub fn shared_global_kv_pages(&self, other: &MiniSession) -> usize {
+        if !Arc::ptr_eq(&self.model, &other.model) {
+            return 0;
+        }
+        let pre = self
+            .model
+            .pre
+            .iter()
+            .zip(self.caches.pre.iter().zip(&other.caches.pre))
+            .filter(|(l, _)| matches!(l, Outer::Full(_)))
+            .map(|(_, (a, b))| a.kv.shared_prefix_pages(&b.kv));
+        let core = self
+            .caches
+            .core
+            .visits
+            .iter()
+            .filter(|((layer, _), _)| {
+                matches!(
+                    self.model.config.attn_kind(*layer),
+                    crate::models::inkling2_loop::config::AttnKind::Global
+                )
+            })
+            .map(|(id, a)| {
+                other
+                    .caches
+                    .core
+                    .visits
+                    .get(id)
+                    .map_or(0, |b| a.kv.shared_prefix_pages(&b.kv))
+            });
+        let post = self
+            .model
+            .post
+            .iter()
+            .zip(self.caches.post.iter().zip(&other.caches.post))
+            .filter(|(l, _)| matches!(l, Outer::Full(_)))
+            .map(|(_, (a, b))| a.kv.shared_prefix_pages(&b.kv));
+        pre.chain(core).chain(post).min().unwrap_or(0)
     }
 
     /// Storage format configured for this session's global (full-attention) KV caches.

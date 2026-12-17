@@ -4207,6 +4207,47 @@ pub fn dequant_kv_fp8_to_f32(
     tensor_of(client.clone(), dev.clone(), out, rows, cols)
 }
 
+#[cube(launch_unchecked)]
+fn copy_u32_kernel(src: &Array<u32>, dst: &mut Array<u32>, len: u32) {
+    let i = ABSOLUTE_POS;
+    if i < len as usize {
+        dst[i] = src[i];
+    }
+}
+
+/// Device-to-device copy of `bytes` from `src` into a fresh `Handle` with zero
+/// host synchronization for 4-byte-aligned buffers.
+pub(super) fn clone_device_buf(
+    client: &ComputeClient<cubecl::cuda::CudaRuntime>,
+    src: &Handle,
+    bytes: usize,
+) -> Handle {
+    if bytes == 0 {
+        return client.empty(0);
+    }
+    if bytes.is_multiple_of(4) {
+        let words = bytes / 4;
+        let dst = client.empty(bytes);
+        const ELEMS: u32 = 256;
+        let blocks = words.div_ceil(ELEMS as usize) as u32;
+        unsafe {
+            copy_u32_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                client,
+                CubeCount::Static(blocks, 1, 1),
+                CubeDim::new_1d(ELEMS),
+                ArrayArg::from_raw_parts(src.clone(), words),
+                ArrayArg::from_raw_parts(dst.clone(), words),
+                words as u32,
+            );
+        }
+        return dst;
+    }
+    let raw = client
+        .read_one(src.clone())
+        .expect("read small unaligned KV buffer for CoW clone");
+    client.create_from_slice(&raw[..bytes])
+}
+
 // =============================================================================
 // Token-block-16 pre-transposed V^T NVFP4 writers, decoder, and tail retract
 // =============================================================================

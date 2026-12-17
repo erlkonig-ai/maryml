@@ -40,6 +40,8 @@
 //! QUERY_TILE, KEY_TILE]` tensors (scores, distances, bias indices, masks,
 //! probabilities), never one as wide as the prompt.
 
+use std::sync::Arc;
+
 use burn::prelude::*;
 use burn::tensor::{DType, Int};
 use cubecl::cuda::CudaRuntime;
@@ -185,6 +187,66 @@ impl KvSegment {
         }
     }
 
+    fn deep_clone(&self) -> KvSegment {
+        match self {
+            KvSegment::Bf16 { k, v } => {
+                let [rows, cols] = k.dims();
+                let client = client_of(k);
+                let dev = k.device();
+                let bytes = rows * cols * 2;
+                let (kh, _) = handle_of_any(k.clone());
+                let (vh, _) = handle_of_any(v.clone());
+                let kc = rows::clone_device_buf(&client, &kh, bytes);
+                let vc = rows::clone_device_buf(&client, &vh, bytes);
+                KvSegment::Bf16 {
+                    k: tensor_of_dt(client.clone(), dev.clone(), kc, rows, cols, DType::BF16),
+                    v: tensor_of_dt(client, dev, vc, rows, cols, DType::BF16),
+                }
+            }
+            KvSegment::Fp8E4m3 {
+                k,
+                v,
+                rows,
+                cols,
+                client,
+                dev,
+            } => {
+                let bytes = rows * cols;
+                KvSegment::Fp8E4m3 {
+                    k: rows::clone_device_buf(client, k, bytes),
+                    v: rows::clone_device_buf(client, v, bytes),
+                    rows: *rows,
+                    cols: *cols,
+                    client: client.clone(),
+                    dev: dev.clone(),
+                }
+            }
+            KvSegment::Nvfp4 {
+                k_codes,
+                k_scales,
+                v_codes,
+                v_scales,
+                rows,
+                cols,
+                client,
+                dev,
+            } => {
+                let code_bytes = rows * (cols / 8) * 4;
+                let scale_bytes = rows * (cols / 16);
+                KvSegment::Nvfp4 {
+                    k_codes: rows::clone_device_buf(client, k_codes, code_bytes),
+                    k_scales: rows::clone_device_buf(client, k_scales, scale_bytes),
+                    v_codes: rows::clone_device_buf(client, v_codes, code_bytes),
+                    v_scales: rows::clone_device_buf(client, v_scales, scale_bytes),
+                    rows: *rows,
+                    cols: *cols,
+                    client: client.clone(),
+                    dev: dev.clone(),
+                }
+            }
+        }
+    }
+
     fn to_tensors(&self, filled: usize) -> (Tensor<Bk, 2>, Tensor<Bk, 2>) {
         match self {
             KvSegment::Bf16 { k, v } => {
@@ -241,8 +303,9 @@ pub struct Kv {
     tile: usize,
     format: KvFormat,
     base: usize,
-    /// Every segment but the last is full.
-    segs: Vec<KvSegment>,
+    /// Every segment but the last is full. Full segments are immutable once
+    /// filled and may be shared across forked sessions via `Arc` copy-on-write.
+    segs: Vec<Arc<KvSegment>>,
     /// Rows filled in the last segment.
     last: usize,
     /// 16-row f32 staging buffer for the active incomplete 16-token V^T block
@@ -327,9 +390,87 @@ impl Kv {
     }
 
     /// Total allocated device bytes across all segments (K + V, including scales
-    /// for [`KvFormat::Nvfp4`]).
+    /// for [`KvFormat::Nvfp4`]). Shared copy-on-write segments are counted in
+    /// each referencing [`Kv`]; use [`Self::unique_allocated_bytes`] for the
+    /// deduplicated device footprint across a group of caches.
     pub fn allocated_bytes(&self) -> usize {
-        self.segs.iter().map(KvSegment::allocated_bytes).sum()
+        self.segs.iter().map(|s| s.allocated_bytes()).sum()
+    }
+
+    /// Deduplicated allocated device bytes across a slice of [`Kv`] caches,
+    /// counting each shared `Arc` segment once.
+    pub fn unique_allocated_bytes(kvs: &[&Kv]) -> usize {
+        let mut seen: Vec<*const KvSegment> = Vec::new();
+        let mut total = 0usize;
+        for kv in kvs {
+            for seg in &kv.segs {
+                let ptr = Arc::as_ptr(seg);
+                if !seen.contains(&ptr) {
+                    seen.push(ptr);
+                    total += seg.allocated_bytes();
+                }
+            }
+        }
+        total
+    }
+
+    /// Copy-on-write fork of this cache: all segments are shared in O(1) via
+    /// `Arc::clone` with zero device bytes copied for full pages. Any later
+    /// append or truncating tail write to a shared trailing segment clones only
+    /// that single segment on the device before mutating it.
+    pub fn fork(&self) -> Kv {
+        let v_tail_f32 = match (&self.v_tail_f32, self.segs.last().map(Arc::as_ref)) {
+            (Some(tail), Some(KvSegment::Nvfp4 { client, cols, .. }))
+                if self.v_tail_abs_block.is_some() =>
+            {
+                Some(rows::clone_device_buf(client, tail, 16 * cols * 4))
+            }
+            _ => None,
+        };
+        Kv {
+            tile: self.tile,
+            format: self.format,
+            base: self.base,
+            segs: self.segs.clone(),
+            last: self.last,
+            v_tail_f32,
+            v_tail_abs_block: self.v_tail_abs_block,
+        }
+    }
+
+    /// Number of leading full segments shared by pointer identity (`Arc::ptr_eq`)
+    /// between `self` and `other` with identical `base`, `tile`, and `format`.
+    pub fn shared_prefix_pages(&self, other: &Kv) -> usize {
+        if self.base != other.base || self.tile != other.tile || self.format != other.format {
+            return 0;
+        }
+        let full_a = self.full_segments_len();
+        let full_b = other.full_segments_len();
+        let limit = full_a.min(full_b);
+        let mut k = 0;
+        while k < limit && Arc::ptr_eq(&self.segs[k], &other.segs[k]) {
+            k += 1;
+        }
+        k
+    }
+
+    fn full_segments_len(&self) -> usize {
+        if self.segs.is_empty() {
+            0
+        } else if self.last == self.tile {
+            self.segs.len()
+        } else {
+            self.segs.len() - 1
+        }
+    }
+
+    /// Ensure the trailing segment is uniquely owned before writing into it.
+    fn ensure_last_unique(&mut self) {
+        if let Some(last) = self.segs.last_mut()
+            && Arc::strong_count(last) > 1
+        {
+            *last = Arc::new(last.deep_clone());
+        }
     }
 
     fn alloc_empty_segment(
@@ -390,7 +531,7 @@ impl Kv {
                 }
             }
         };
-        self.segs.push(seg);
+        self.segs.push(Arc::new(seg));
         self.last = 0;
     }
 
@@ -415,6 +556,8 @@ impl Kv {
         }
         if need_new {
             self.alloc_empty_segment(c, client, dev);
+        } else {
+            self.ensure_last_unique();
         }
         let v_tail_f32 = if self.format == KvFormat::Nvfp4 {
             Some(self.ensure_v_tail(c, client))
@@ -425,7 +568,7 @@ impl Kv {
         self.last += t;
         self.update_v_tail_block();
         let cap = self.tile;
-        let seg = self.segs.last().expect("a segment to fill");
+        let seg = self.segs.last().expect("a segment to fill").as_ref();
         Some(match seg {
             KvSegment::Bf16 { k, v } => {
                 let (kh, kdt) = handle_of_any(k.clone());
@@ -503,9 +646,11 @@ impl Kv {
         }
         if self.segs.is_empty() || self.last == self.tile {
             self.alloc_empty_segment(c, client, dev);
+        } else {
+            self.ensure_last_unique();
         }
         let take = (self.tile - self.last).min(max_rows);
-        let seg = self.segs.last().expect("a segment to fill");
+        let seg = self.segs.last().expect("a segment to fill").as_ref();
         let (kh, vh) = match seg {
             KvSegment::Bf16 { k, v } => {
                 let (kh, kdt) = handle_of_any(k.clone());
@@ -549,9 +694,11 @@ impl Kv {
         while i < t {
             if self.segs.is_empty() || self.last == self.tile {
                 self.alloc_empty_segment(c, &client, &dev);
+            } else {
+                self.ensure_last_unique();
             }
             let take = (self.tile - self.last).min(t - i);
-            let seg = self.segs.last().expect("a segment to fill");
+            let seg = self.segs.last().expect("a segment to fill").as_ref();
             match seg {
                 KvSegment::Bf16 { k: sk, v: sv } => {
                     let (kh, _) = handle_of_any(sk.clone());
@@ -619,11 +766,16 @@ impl Kv {
                 while i < t {
                     if self.segs.is_empty() || self.last == self.tile {
                         self.alloc_empty_segment(c, &client, &dev);
+                    } else {
+                        self.ensure_last_unique();
                     }
                     let take = (self.tile - self.last).min(t - i);
                     let rows_range = self.last..self.last + take;
                     let seg = self.segs.pop().expect("a segment to fill");
-                    let (sk, sv) = match seg {
+                    let (sk, sv) = match Arc::try_unwrap(seg)
+                        .ok()
+                        .expect("unique trailing BF16 segment")
+                    {
                         KvSegment::Bf16 { k, v } => (k, v),
                         _ => unreachable!(),
                     };
@@ -633,7 +785,7 @@ impl Kv {
                     );
                     let sv =
                         sv.slice_assign([rows_range, 0..c], v.clone().slice([i..i + take, 0..c]));
-                    self.segs.push(KvSegment::Bf16 { k: sk, v: sv });
+                    self.segs.push(Arc::new(KvSegment::Bf16 { k: sk, v: sv }));
                     self.last += take;
                     i += take;
                 }
@@ -653,9 +805,11 @@ impl Kv {
                 while i < t {
                     if self.segs.is_empty() || self.last == self.tile {
                         self.alloc_empty_segment(c, &client, &dev);
+                    } else {
+                        self.ensure_last_unique();
                     }
                     let take = (self.tile - self.last).min(t - i);
-                    let (kh, vh) = match self.segs.last().expect("a segment to fill") {
+                    let (kh, vh) = match self.segs.last().expect("a segment to fill").as_ref() {
                         KvSegment::Fp8E4m3 { k, v, .. } => (k, v),
                         _ => unreachable!(),
                     };
@@ -681,9 +835,12 @@ impl Kv {
                 while i < t {
                     if self.segs.is_empty() || self.last == self.tile {
                         self.alloc_empty_segment(c, &client, &dev);
+                    } else {
+                        self.ensure_last_unique();
                     }
                     let take = (self.tile - self.last).min(t - i);
-                    let (kc, ks, vc, vs) = match self.segs.last().expect("a segment to fill") {
+                    let (kc, ks, vc, vs) =
+                        match self.segs.last().expect("a segment to fill").as_ref() {
                         KvSegment::Nvfp4 {
                             k_codes,
                             k_scales,
@@ -733,7 +890,9 @@ impl Kv {
                     None
                 };
                 let same_block = target_block.is_some() && self.v_tail_abs_block == target_block;
-                let (vc, vs, cols, client) = match self.segs.last().expect("last nvfp4 seg") {
+                self.ensure_last_unique();
+                let (vc, vs, cols, client) =
+                    match self.segs.last().expect("last nvfp4 seg").as_ref() {
                     KvSegment::Nvfp4 {
                         v_codes,
                         v_scales,
@@ -788,7 +947,7 @@ impl Kv {
         let n = self.segs.len();
         self.segs.iter().enumerate().map(move |(s, seg)| {
             let rows = if s + 1 == n { self.last } else { self.tile };
-            match seg {
+            match seg.as_ref() {
                 KvSegment::Bf16 { k, v } => (self.base + s * self.tile, k, v, rows),
                 _ => panic!(
                     "whole_segments requires BF16 KV cache (found {:?})",
@@ -1428,17 +1587,143 @@ pub fn attend_grouped_prepped(
         .iter()
         .all(|&(kv, _)| flash::decode_supported(kv.kv_elem(), heads, a.kv_heads, hd, 1))
     {
-        let rel_h = rel_proj.table_bf16(&client, &dev, &rel_bf16, t * heads, rel_pad_rows);
-        let q_h = handle_of(q_f32.reshape([t, heads * hd]));
-        let sink_h = handle_of(sinks);
-        let out_buf = client.empty(t * heads * hd * core::mem::size_of::<f32>());
-        let scale = (hd as f32).powf(-0.5);
-        for (i, &(kv, pos)) in owners.iter().enumerate() {
+        for &(kv, pos) in owners {
             assert_eq!(
                 kv.end(),
                 pos + 1,
                 "the cache holds exactly the keys up to the call's last query"
             );
+        }
+        let rel_h = rel_proj.table_bf16(&client, &dev, &rel_bf16, t * heads, rel_pad_rows);
+        let q_h = handle_of(q_f32.clone().reshape([t, heads * hd]));
+        let sink_h = handle_of(sinks);
+        let out_buf = client.empty(t * heads * hd * core::mem::size_of::<f32>());
+        let scale = (hd as f32).powf(-0.5);
+        let mut done = vec![false; t];
+
+        // On global layers with >=2 owners, batch any group that shares a
+        // common immutable full-page prefix beyond `rel_extent` (`Arc::ptr_eq`)
+        // into one multi-query `flash_decode_partial` pass so the shared KV
+        // pages are read from DRAM once instead of once per owner.
+        if a.window.is_none() && t >= 2 {
+            let mut buckets: Vec<(usize, KvFormat, *const KvSegment, Vec<usize>)> = Vec::new();
+            for (i, &(kv, _)) in owners.iter().enumerate() {
+                if kv.base != 0 || kv.full_segments_len() == 0 {
+                    continue;
+                }
+                let first_ptr = Arc::as_ptr(&kv.segs[0]);
+                if let Some(b) = buckets
+                    .iter_mut()
+                    .find(|(tile, fmt, ptr, _)| *tile == kv.tile && *fmt == kv.format && *ptr == first_ptr)
+                {
+                    b.3.push(i);
+                } else {
+                    buckets.push((kv.tile, kv.format, first_ptr, vec![i]));
+                }
+            }
+
+            for (tile, _fmt, _ptr, indices) in buckets {
+                if indices.len() < 2 {
+                    continue;
+                }
+                let kv0 = owners[indices[0]].0;
+                let mut shared_pages = kv0.full_segments_len();
+                let mut min_pos = owners[indices[0]].1;
+                for &idx in &indices[1..] {
+                    let (kvi, posi) = owners[idx];
+                    shared_pages = shared_pages.min(kv0.shared_prefix_pages(kvi));
+                    min_pos = min_pos.min(posi);
+                }
+                let max_rel_free_pages = min_pos.saturating_sub(a.rel_extent) / tile;
+                shared_pages = shared_pages.min(max_rel_free_pages);
+                if shared_pages == 0 {
+                    continue;
+                }
+
+                let shared_held = held_segments_range(kv0, 0, shared_pages);
+                let shared_runs = visible_runs(&shared_held, None, min_pos, 1);
+
+                for sub in indices.chunks(flash::DECODE_BF16_MAX_NQ) {
+                    let m = sub.len();
+                    if m < 2 || !flash::decode_supported(kv0.kv_elem(), heads, a.kv_heads, hd, m) {
+                        continue;
+                    }
+                    let all_in_order = m == t && sub.iter().enumerate().all(|(k, &idx)| k == idx);
+                    let q_sub_owned;
+                    let (q_sub_h, q_sub_total) = if all_in_order {
+                        (&q_h, t)
+                    } else {
+                        let slices: Vec<Tensor<Bk, 3>> = sub
+                            .iter()
+                            .map(|&idx| q_f32.clone().slice([idx..idx + 1, 0..heads, 0..hd]))
+                            .collect();
+                        q_sub_owned = handle_of(Tensor::cat(slices, 0).reshape([m, heads * hd]));
+                        (&q_sub_owned, m)
+                    };
+                    let Some(pre) = flash::flash_decode_partial(
+                        &client,
+                        q_sub_h,
+                        q_sub_total,
+                        0,
+                        &shared_runs,
+                        &rel_h,
+                        t,
+                        kv0.kv_elem(),
+                        m,
+                        min_pos,
+                        heads,
+                        a.kv_heads,
+                        hd,
+                        a.rel_extent,
+                        None,
+                        scale,
+                    ) else {
+                        continue;
+                    };
+
+                    for (k, &i) in sub.iter().enumerate() {
+                        let (kv, pos) = owners[i];
+                        let suffix_held = held_segments_range(kv, shared_pages, kv.segs.len());
+                        let suffix_runs = visible_runs(&suffix_held, None, pos, 1);
+                        let ok = flash::flash_decode_sinked_with_pre_into(
+                            &client,
+                            &q_h,
+                            t,
+                            i,
+                            &suffix_runs,
+                            &rel_h,
+                            t,
+                            &sink_h,
+                            t,
+                            &out_buf,
+                            t,
+                            i,
+                            &pre,
+                            k,
+                            kv.kv_elem(),
+                            1,
+                            pos,
+                            heads,
+                            a.kv_heads,
+                            hd,
+                            a.rel_extent,
+                            None,
+                            scale,
+                        );
+                        assert!(
+                            ok,
+                            "grouped shared-prefix flash_decode_sinked_with_pre_into refused owner {i} at pos {pos}"
+                        );
+                        done[i] = true;
+                    }
+                }
+            }
+        }
+
+        for (i, &(kv, pos)) in owners.iter().enumerate() {
+            if done[i] {
+                continue;
+            }
             let held = held_segments(kv);
             let runs = visible_runs(&held, a.window, pos, 1);
             let ok = flash::flash_decode_sinked_into(
@@ -1702,11 +1987,15 @@ struct Held {
 }
 
 fn held_segments(kv: &Kv) -> Vec<Held> {
+    held_segments_range(kv, 0, kv.segs.len())
+}
+
+fn held_segments_range(kv: &Kv, start_seg: usize, end_seg: usize) -> Vec<Held> {
     let n = kv.segs.len();
-    kv.segs
-        .iter()
-        .enumerate()
-        .map(|(s, seg)| {
+    let end = end_seg.min(n);
+    (start_seg..end)
+        .map(|s| {
+            let seg = kv.segs[s].as_ref();
             let filled = if s + 1 == n { kv.last } else { kv.tile };
             let base = kv.base + s * kv.tile;
             let [rows, _] = seg.dims();
@@ -3114,6 +3403,245 @@ mod tests {
         }
         println!("batched_multi_run_and_empty_tail max_diff={worst:.3e}");
     }
+    pub(super) fn seq(n: usize, seed: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 37 + seed * 17) % 199) as f32 - 99.0) * 0.013)
+            .collect()
+    }
+
+    pub(super) fn to_vec(t: Tensor<Bk, 2>) -> Vec<f32> {
+        t.into_data().to_vec::<f32>().expect("f32 tensor data")
+    }
+
+    #[test]
+    fn kv_fork_cow_isolation_bf16_fp8_nvfp4() {
+        let dev = Default::default();
+        let kv_dim = 128usize;
+        let tile = 128usize;
+        let pre_len = 2 * tile + 37; // 2 full pages + 37 partial rows (not % 16, not % 64)
+        let suf_a_len = 140usize;
+        let suf_b_len = 115usize;
+
+        let make_t = |rows: usize, seed: usize| {
+            Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(seq(rows * kv_dim, seed), [rows, kv_dim]),
+                &dev,
+            )
+        };
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            assert_eq!(a.len(), b.len());
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+
+        for fmt in [KvFormat::Bf16, KvFormat::Fp8E4m3, KvFormat::Nvfp4] {
+            let pk = make_t(pre_len, 11);
+            let pv = make_t(pre_len, 23);
+            let ak = make_t(suf_a_len, 37);
+            let av = make_t(suf_a_len, 53);
+            let bk = make_t(suf_b_len, 71);
+            let bv = make_t(suf_b_len, 89);
+
+            let mut base = Kv::with_format(tile, fmt);
+            base.append(pk.clone(), pv.clone());
+            let base_k0 = to_vec(base.keys().unwrap());
+            let base_v0 = to_vec(base.values().unwrap());
+
+            let mut kv_a = base.fork();
+            let mut kv_b = base.fork();
+            assert_eq!(base.shared_prefix_pages(&kv_a), 2, "{fmt:?} shared full pages");
+            assert_eq!(
+                Kv::unique_allocated_bytes(&[&base, &kv_a, &kv_b]),
+                base.allocated_bytes(),
+                "{fmt:?}: fork must share all segments with zero extra bytes"
+            );
+
+            kv_a.append(ak.clone(), av.clone());
+            kv_b.append(bk.clone(), bv.clone());
+            assert_eq!(kv_a.shared_prefix_pages(&kv_b), 2, "{fmt:?} full prefix preserved");
+            assert_eq!(max_diff(&to_vec(base.keys().unwrap()), &base_k0), 0.0, "{fmt:?} base K untouched");
+            assert_eq!(max_diff(&to_vec(base.values().unwrap()), &base_v0), 0.0, "{fmt:?} base V untouched");
+
+            let mut ref_a = Kv::with_format(tile, fmt);
+            ref_a.append(pk.clone(), pv.clone());
+            ref_a.append(ak.clone(), av.clone());
+            let mut ref_b = Kv::with_format(tile, fmt);
+            ref_b.append(pk.clone(), pv.clone());
+            ref_b.append(bk.clone(), bv.clone());
+            assert_eq!(
+                max_diff(&to_vec(kv_a.keys().unwrap()), &to_vec(ref_a.keys().unwrap())),
+                0.0,
+                "{fmt:?} kv_a K vs independent"
+            );
+            assert_eq!(
+                max_diff(&to_vec(kv_a.values().unwrap()), &to_vec(ref_a.values().unwrap())),
+                0.0,
+                "{fmt:?} kv_a V vs independent"
+            );
+            assert_eq!(
+                max_diff(&to_vec(kv_b.keys().unwrap()), &to_vec(ref_b.keys().unwrap())),
+                0.0,
+                "{fmt:?} kv_b K vs independent"
+            );
+            assert_eq!(
+                max_diff(&to_vec(kv_b.values().unwrap()), &to_vec(ref_b.values().unwrap())),
+                0.0,
+                "{fmt:?} kv_b V vs independent"
+            );
+
+            let snap_a_k = to_vec(kv_a.keys().unwrap());
+            let snap_a_v = to_vec(kv_a.values().unwrap());
+            kv_b.truncate(tile + 21);
+            ref_b.truncate(tile + 21);
+            let ck = make_t(45, 131);
+            let cv = make_t(45, 149);
+            kv_b.append(ck.clone(), cv.clone());
+            ref_b.append(ck, cv);
+            assert_eq!(kv_a.shared_prefix_pages(&kv_b), 1, "{fmt:?} page 0 still shared");
+            assert_eq!(max_diff(&to_vec(base.keys().unwrap()), &base_k0), 0.0, "{fmt:?} base K after truncate");
+            assert_eq!(max_diff(&to_vec(base.values().unwrap()), &base_v0), 0.0, "{fmt:?} base V after truncate");
+            assert_eq!(max_diff(&to_vec(kv_a.keys().unwrap()), &snap_a_k), 0.0, "{fmt:?} kv_a K after sibling truncate");
+            assert_eq!(max_diff(&to_vec(kv_a.values().unwrap()), &snap_a_v), 0.0, "{fmt:?} kv_a V after sibling truncate");
+            assert_eq!(
+                max_diff(&to_vec(kv_b.keys().unwrap()), &to_vec(ref_b.keys().unwrap())),
+                0.0,
+                "{fmt:?} kv_b K after truncate+append"
+            );
+            assert_eq!(
+                max_diff(&to_vec(kv_b.values().unwrap()), &to_vec(ref_b.values().unwrap())),
+                0.0,
+                "{fmt:?} kv_b V after truncate+append"
+            );
+
+            kv_b.truncate(0);
+            let mut empty_fork = kv_b.fork();
+            assert_eq!(empty_fork.end(), 0);
+            empty_fork.append(make_t(19, 173), make_t(19, 179));
+            assert_eq!(empty_fork.end(), 19);
+        }
+    }
+
+    #[test]
+    fn attend_grouped_shared_prefix_matches_independent_staggered_positions() {
+        use cubecl::Runtime;
+        let dev = Default::default();
+        let client = CudaRuntime::client(&dev);
+        let (heads, kv_heads, hd, d_rel, rel_extent, tile) = (24usize, 8, 128, 16, 512, 256);
+        let kv_dim = kv_heads * hd;
+        let shape = AttnShape {
+            heads,
+            kv_heads,
+            head_dim: hd,
+            rel_extent,
+            window: None,
+        };
+        let rel_bytes: Vec<u8> = seq(d_rel * rel_extent, 100 + rel_extent)
+            .into_iter()
+            .flat_map(|v| half::bf16::from_f32(v).to_le_bytes())
+            .collect();
+        let rel_proj = RelProj::new(&client, &rel_bytes, d_rel, rel_extent);
+
+        let make_t = |rows: usize, seed: usize| {
+            Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(seq(rows * kv_dim, seed), [rows, kv_dim]),
+                &dev,
+            )
+        };
+
+        let formats: Vec<KvFormat> = if flash::device_supports_nvfp4_mma(&client) {
+            vec![KvFormat::Bf16, KvFormat::Fp8E4m3, KvFormat::Nvfp4]
+        } else {
+            vec![KvFormat::Bf16, KvFormat::Fp8E4m3]
+        };
+
+        for fmt in formats {
+            let mut shared = Kv::with_format(tile, fmt);
+            shared.append(make_t(4 * tile, 201), make_t(4 * tile, 301));
+
+            let mut all_shared = Vec::new();
+            for (i, &suf) in [540usize, 720, 910, 1100].iter().enumerate() {
+                let mut kv = shared.fork();
+                kv.append(make_t(suf, 400 + i * 17), make_t(suf, 500 + i * 17));
+                all_shared.push(kv);
+            }
+            let mut unshared = Kv::with_format(tile, fmt);
+            unshared.append(make_t(1350, 777), make_t(1350, 888));
+            let mixed: Vec<&Kv> = vec![&all_shared[0], &unshared, &all_shared[2], &all_shared[3]];
+
+            for (case_name, kv_refs) in [
+                ("all_shared_4", all_shared.iter().collect::<Vec<_>>()),
+                ("mixed_3shared_1solo", mixed),
+            ] {
+                let n = kv_refs.len();
+                let owners: Vec<(&Kv, usize)> =
+                    kv_refs.iter().map(|kv| (*kv, kv.end() - 1)).collect();
+                let q_all = Tensor::<Bk, 3>::from_data(
+                    burn::tensor::TensorData::new(seq(n * heads * hd, 900), [n, heads, hd]),
+                    &dev,
+                );
+                let rel_pad_k = rel_proj.padded_k();
+                let rel_pad_rows = (n * heads).next_multiple_of(bf16gemm::MTILE);
+                let mut rel_f32 = vec![0.0f32; rel_pad_rows * rel_pad_k];
+                let rel_raw = seq(n * heads * d_rel, 901);
+                for r in 0..n * heads {
+                    rel_f32[r * rel_pad_k..r * rel_pad_k + d_rel]
+                        .copy_from_slice(&rel_raw[r * d_rel..(r + 1) * d_rel]);
+                }
+                let rel_bf16_bytes: Vec<u8> = rel_f32
+                    .iter()
+                    .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                    .collect();
+                let rel_bf16_all = client.create_from_slice(&rel_bf16_bytes);
+                let sinks_all = Tensor::<Bk, 2>::from_data(
+                    burn::tensor::TensorData::new(seq(n * heads, 902), [n, heads]),
+                    &dev,
+                );
+
+                let got = to_vec(attend_grouped_prepped(
+                    &shape,
+                    q_all.clone(),
+                    rel_bf16_all,
+                    rel_pad_rows,
+                    &rel_proj,
+                    sinks_all.clone(),
+                    &owners,
+                    QUERY_TILE,
+                ));
+
+                for (i, &(kv, pos)) in owners.iter().enumerate() {
+                    let qi = q_all.clone().slice([i..i + 1, 0..heads, 0..hd]);
+                    let si = sinks_all.clone().slice([i..i + 1, 0..heads]);
+                    let one_pad = heads.next_multiple_of(bf16gemm::MTILE);
+                    let mut one_f32 = vec![0.0f32; one_pad * rel_pad_k];
+                    for h in 0..heads {
+                        let src_r = i * heads + h;
+                        one_f32[h * rel_pad_k..h * rel_pad_k + d_rel]
+                            .copy_from_slice(&rel_raw[src_r * d_rel..(src_r + 1) * d_rel]);
+                    }
+                    let one_bytes: Vec<u8> = one_f32
+                        .iter()
+                        .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                        .collect();
+                    let one_rel = client.create_from_slice(&one_bytes);
+                    let expected = to_vec(attend_prepped(
+                        &shape, qi, one_rel, one_pad, &rel_proj, si, kv, pos, QUERY_TILE,
+                    ));
+                    let row = &got[i * heads * hd..(i + 1) * heads * hd];
+                    let delta = row
+                        .iter()
+                        .zip(&expected)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        delta < 1e-4,
+                        "{fmt:?} {case_name} owner {i} (pos={pos}): shared-prefix grouped mismatch {delta:e}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3123,6 +3651,7 @@ mod cost {
     //! anything; run with `--ignored --nocapture` to print.
 
     use super::*;
+    use cubecl::Runtime;
     use std::time::Instant;
 
     type Dev = burn::backend::cuda::CudaDevice;
@@ -4319,5 +4848,203 @@ mod cost {
             assert_eq!(dhk, 0.0, "{fmt:?}: fused vs unfused hist K diff={dhk:e}");
             assert_eq!(dhv, 0.0, "{fmt:?}: fused vs unfused hist V diff={dhv:e}");
         }
+    }
+
+    #[test]
+    #[ignore = "Sky GB10 GPU benchmark for f5b06175 shared-prefix grouped decode at 786K context"]
+    fn bench_grouped_shared_prefix_768k() {
+        let dev = Default::default();
+        let client = CudaRuntime::client(&dev);
+        assert!(
+            flash::device_supports_nvfp4_mma(&client),
+            "requires Blackwell NVFP4 MMA"
+        );
+        let (heads, kv_heads, hd, d_rel, rel_extent, tile) = (24usize, 8, 128, 16, 512, KEY_TILE);
+        let kv_dim = kv_heads * hd;
+        let shape = AttnShape {
+            heads,
+            kv_heads,
+            head_dim: hd,
+            rel_extent,
+            window: None,
+        };
+        let rel_bytes: Vec<u8> = super::tests::seq(d_rel * rel_extent, 100 + rel_extent)
+            .into_iter()
+            .flat_map(|v| half::bf16::from_f32(v).to_le_bytes())
+            .collect();
+        let rel_proj = RelProj::new(&client, &rel_bytes, d_rel, rel_extent);
+
+        let mut proto = Kv::with_format(tile, KvFormat::Nvfp4);
+        let pk = Tensor::<Bk, 2>::from_data(
+            burn::tensor::TensorData::new(super::tests::seq(tile * kv_dim, 7), [tile, kv_dim]),
+            &dev,
+        );
+        let pv = Tensor::<Bk, 2>::from_data(
+            burn::tensor::TensorData::new(super::tests::seq(tile * kv_dim, 19), [tile, kv_dim]),
+            &dev,
+        );
+        proto.append(pk, pv);
+        let proto_seg = proto.segs[0].as_ref();
+
+        let shared_pages = 750usize; // 768,000 tokens
+        let suffixes = [18_433usize, 14_337, 9_217, 4_097];
+
+        let mut shared_base = Kv::with_format(tile, KvFormat::Nvfp4);
+        shared_base.segs = (0..shared_pages)
+            .map(|_| Arc::new(proto_seg.deep_clone()))
+            .collect();
+        shared_base.last = tile;
+
+        let build_suffix = |kv: &mut Kv, suf: usize, seed: usize| {
+            let full = suf / tile;
+            let rem = suf % tile;
+            for _ in 0..full {
+                kv.segs.push(Arc::new(proto_seg.deep_clone()));
+            }
+            kv.last = tile;
+            if rem > 0 {
+                let sk = Tensor::<Bk, 2>::from_data(
+                    burn::tensor::TensorData::new(super::tests::seq(rem * kv_dim, seed), [rem, kv_dim]),
+                    &dev,
+                );
+                let sv = Tensor::<Bk, 2>::from_data(
+                    burn::tensor::TensorData::new(super::tests::seq(rem * kv_dim, seed + 13), [rem, kv_dim]),
+                    &dev,
+                );
+                kv.append(sk, sv);
+            }
+        };
+
+        let mut shared_kvs = Vec::new();
+        for (i, &suf) in suffixes.iter().enumerate() {
+            let mut kv = shared_base.fork();
+            build_suffix(&mut kv, suf, 300 + i * 29);
+            shared_kvs.push(kv);
+        }
+
+        let mut unshared_kvs = Vec::new();
+        for (i, &suf) in suffixes.iter().enumerate() {
+            let mut kv = Kv::with_format(tile, KvFormat::Nvfp4);
+            kv.segs = (0..shared_pages)
+                .map(|_| Arc::new(proto_seg.deep_clone()))
+                .collect();
+            kv.last = tile;
+            build_suffix(&mut kv, suf, 300 + i * 29);
+            unshared_kvs.push(kv);
+        }
+
+        println!(
+            "\n=== ATTEND_GROUPED_PREPPED SHARED-PREFIX 768K BENCH (shared_prefix={} tokens, suffixes={:?}) ===",
+            shared_pages * tile,
+            suffixes
+        );
+
+        let iters = 20usize;
+        for &n in &[1usize, 2, 4] {
+            let q_all = Tensor::<Bk, 3>::from_data(
+                burn::tensor::TensorData::new(super::tests::seq(n * heads * hd, 900 + n), [n, heads, hd]),
+                &dev,
+            );
+            let rel_pad_k = rel_proj.padded_k();
+            let rel_pad_rows = (n * heads).next_multiple_of(bf16gemm::MTILE);
+            let mut rel_f32 = vec![0.0f32; rel_pad_rows * rel_pad_k];
+            let rel_raw = super::tests::seq(n * heads * d_rel, 910 + n);
+            for r in 0..n * heads {
+                rel_f32[r * rel_pad_k..r * rel_pad_k + d_rel]
+                    .copy_from_slice(&rel_raw[r * d_rel..(r + 1) * d_rel]);
+            }
+            let rel_bf16_bytes: Vec<u8> = rel_f32
+                .iter()
+                .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                .collect();
+            let rel_bf16_all = client.create_from_slice(&rel_bf16_bytes);
+            let sinks_all = Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(super::tests::seq(n * heads, 920 + n), [n, heads]),
+                &dev,
+            );
+
+            let u_refs: Vec<&Kv> = unshared_kvs[..n].iter().collect();
+            let s_refs: Vec<&Kv> = shared_kvs[..n].iter().collect();
+            let u_owners: Vec<(&Kv, usize)> = u_refs.iter().map(|kv| (*kv, kv.end() - 1)).collect();
+            let s_owners: Vec<(&Kv, usize)> = s_refs.iter().map(|kv| (*kv, kv.end() - 1)).collect();
+
+            let u_out = super::tests::to_vec(attend_grouped_prepped(
+                &shape,
+                q_all.clone(),
+                rel_bf16_all.clone(),
+                rel_pad_rows,
+                &rel_proj,
+                sinks_all.clone(),
+                &u_owners,
+                QUERY_TILE,
+            ));
+            let s_out = super::tests::to_vec(attend_grouped_prepped(
+                &shape,
+                q_all.clone(),
+                rel_bf16_all.clone(),
+                rel_pad_rows,
+                &rel_proj,
+                sinks_all.clone(),
+                &s_owners,
+                QUERY_TILE,
+            ));
+            let delta = u_out
+                .iter()
+                .zip(&s_out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(delta < 1e-4, "N={n}: unshared vs shared mismatch {delta:e}");
+
+            let time_arm = |owners: &[(&Kv, usize)]| -> f64 {
+                for _ in 0..4 {
+                    let _ = attend_grouped_prepped(
+                        &shape,
+                        q_all.clone(),
+                        rel_bf16_all.clone(),
+                        rel_pad_rows,
+                        &rel_proj,
+                        sinks_all.clone(),
+                        owners,
+                        QUERY_TILE,
+                    );
+                }
+                cubecl::future::block_on(client.sync()).unwrap();
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    let _ = attend_grouped_prepped(
+                        &shape,
+                        q_all.clone(),
+                        rel_bf16_all.clone(),
+                        rel_pad_rows,
+                        &rel_proj,
+                        sinks_all.clone(),
+                        owners,
+                        QUERY_TILE,
+                    );
+                }
+                cubecl::future::block_on(client.sync()).unwrap();
+                t0.elapsed().as_secs_f64() * 1e3 / iters as f64
+            };
+
+            let ms_unshared = time_arm(&u_owners);
+            let ms_shared = time_arm(&s_owners);
+            let mib_u = Kv::unique_allocated_bytes(&u_refs) as f64 / (1024.0 * 1024.0);
+            let mib_s = Kv::unique_allocated_bytes(&s_refs) as f64 / (1024.0 * 1024.0);
+            println!(
+                "  N={n} | Unshared: {:6.3} ms/visit ({:5.2} ms x8/seq, {:7.1} MiB/v = {:5.2} GiB x8) | Shared: {:6.3} ms/visit ({:5.2} ms x8/seq, {:7.1} MiB/v = {:5.2} GiB x8) | speedup={:.2}x | vram_saved={:.2} GiB | max_abs={:.2e}",
+                ms_unshared,
+                ms_unshared * 8.0 / n as f64,
+                mib_u,
+                mib_u * 8.0 / 1024.0,
+                ms_shared,
+                ms_shared * 8.0 / n as f64,
+                mib_s,
+                mib_s * 8.0 / 1024.0,
+                ms_unshared / ms_shared,
+                (mib_u - mib_s) * 8.0 / 1024.0,
+                delta,
+            );
+        }
+        println!("GROUPED_SHARED_PREFIX_768K_OK");
     }
 }
