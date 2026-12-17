@@ -284,6 +284,10 @@ pub fn coloc_3x3_max(map: &[f32], grid: (usize, usize), u: f32, v: f32) -> Resul
 
 /// Mean `3x3` colocated mass at `(u, v)` across the six neutral-subtracted,
 /// lag-1-aligned [`PASS0_PRESENCE_CLUSTER_HEADS`] maps.
+///
+/// Evaluates only the at-most-9 raster-aligned cells `min(r * cols + c + 1, n - 1)`
+/// around `(u, v)` per head with zero heap allocations, producing bit-identical
+/// results to full neutral subtraction + [`shift_causal_lag_1`] + [`coloc_3x3_max`].
 pub fn coloc_cluster_mass(
     cue_heads: &[&[f32]; 6],
     neutral_heads: Option<&[&[f32]; 6]>,
@@ -291,14 +295,53 @@ pub fn coloc_cluster_mass(
     u: f32,
     v: f32,
 ) -> Result<f32> {
+    let (rows, cols) = grid;
+    let n = rows
+        .checked_mul(cols)
+        .ok_or_else(|| anyhow::anyhow!("grid {grid:?} overflow"))?;
+    ensure!(n > 0, "grid {grid:?} must be non-empty");
+    ensure!(
+        u.is_finite() && v.is_finite(),
+        "u ({u}) and v ({v}) must be finite"
+    );
+    for i in 0..6 {
+        ensure!(
+            cue_heads[i].len() == n,
+            "cue_heads[{i}] len {} must match grid {grid:?} ({n})",
+            cue_heads[i].len()
+        );
+        if let Some(nh) = neutral_heads {
+            ensure!(
+                nh[i].len() == n,
+                "neutral_heads[{i}] len {} must match grid {grid:?} ({n})",
+                nh[i].len()
+            );
+        }
+    }
+    let c0 = (u * cols as f32).floor().clamp(0.0, (cols - 1) as f32) as isize;
+    let r0 = (v * rows as f32).floor().clamp(0.0, (rows - 1) as f32) as isize;
+    let r_lo = (r0 - 1).max(0) as usize;
+    let r_hi = (r0 + 1).min(rows as isize - 1) as usize;
+    let c_lo = (c0 - 1).max(0) as usize;
+    let c_hi = (c0 + 1).min(cols as isize - 1) as usize;
     let mut sum = 0.0f32;
     for i in 0..6 {
-        let sub = match neutral_heads {
-            Some(nh) => neutral_subtract_map(cue_heads[i], nh[i])?,
-            None => cue_heads[i].to_vec(),
-        };
-        let aligned = shift_causal_lag_1(&sub);
-        sum += coloc_3x3_max(&aligned, grid, u, v)?;
+        let cue = cue_heads[i];
+        let neut = neutral_heads.map(|nh| nh[i]);
+        let mut best = f32::NEG_INFINITY;
+        for r in r_lo..=r_hi {
+            let row_base = r * cols;
+            for c in c_lo..=c_hi {
+                let idx = row_base + c;
+                let src = if idx + 1 < n { idx + 1 } else { idx };
+                let val = match neut {
+                    Some(nh) => (cue[src] - nh[src]).max(0.0),
+                    None => cue[src],
+                };
+                best = best.max(val);
+            }
+        }
+        sum += best;
     }
     Ok(sum / 6.0)
 }
@@ -918,7 +961,8 @@ mod gpu {
         /// on a cached [`Pass0NeutralBaseline`] in a single Pass-0 forward pass
         /// (skipping ViT re-projection, subtracting static register sinks, aligning
         /// `L5`/`L11` by one causal raster token onto `L17`, and populating
-        /// [`AttentionPoint::coloc_top6_mass`] at zero extra FLOPs).
+        /// [`AttentionPoint::coloc_top6_mass`] via a zero-allocation `3x3` readout
+        /// with no extra model forward pass).
         pub fn pass0_point_with_baseline(
             self: &Arc<Self>,
             baseline: &Pass0NeutralBaseline,
@@ -1842,5 +1886,72 @@ mod tests {
         let got = coloc_cluster_mass(&c_refs, Some(&n_refs), grid, u, v).unwrap();
         let want: f32 = expected_deltas.iter().sum::<f32>() / 6.0; // 0.07
         assert!((got - want).abs() < 1e-6, "got {got}, want {want}");
+    }
+
+    #[test]
+    fn coloc_cluster_mass_matches_full_subtract_shift_across_boundaries() {
+        let grid = (5usize, 7usize);
+        let n = grid.0 * grid.1;
+        let cue_vecs: [Vec<f32>; 6] = std::array::from_fn(|h| {
+            (0..n)
+                .map(|i| (((i * 17 + h * 31 + 3) % 97) as f32) * 0.003)
+                .collect()
+        });
+        let neut_vecs: [Vec<f32>; 6] = std::array::from_fn(|h| {
+            (0..n)
+                .map(|i| (((i * 13 + h * 19 + 7) % 89) as f32) * 0.003)
+                .collect()
+        });
+        let c_refs: [&[f32]; 6] = std::array::from_fn(|i| cue_vecs[i].as_slice());
+        let n_refs: [&[f32]; 6] = std::array::from_fn(|i| neut_vecs[i].as_slice());
+
+        let ref_eval = |neut: Option<&[&[f32]; 6]>, u: f32, v: f32| -> f32 {
+            let mut sum = 0.0f32;
+            for i in 0..6 {
+                let sub = match neut {
+                    Some(nh) => neutral_subtract_map(c_refs[i], nh[i]).unwrap(),
+                    None => c_refs[i].to_vec(),
+                };
+                let aligned = shift_causal_lag_1(&sub);
+                sum += coloc_3x3_max(&aligned, grid, u, v).unwrap();
+            }
+            sum / 6.0
+        };
+
+        // Cover top-left, interior, right-edge (row-wrap lag-1), bottom-left, bottom-right (clamped n-1)
+        let probes = [
+            (0.0, 0.0),
+            (0.5, 0.5),
+            (0.99, 0.25),
+            (0.99, 0.99),
+            (0.01, 0.99),
+            (1.0, 1.0),
+        ];
+        for &(u, v) in &probes {
+            let got_sub = coloc_cluster_mass(&c_refs, Some(&n_refs), grid, u, v).unwrap();
+            let want_sub = ref_eval(Some(&n_refs), u, v);
+            assert_eq!(
+                got_sub.to_bits(),
+                want_sub.to_bits(),
+                "subtracted mismatch at ({u},{v}): got={got_sub} want={want_sub}"
+            );
+            let got_raw = coloc_cluster_mass(&c_refs, None, grid, u, v).unwrap();
+            let want_raw = ref_eval(None, u, v);
+            assert_eq!(
+                got_raw.to_bits(),
+                want_raw.to_bits(),
+                "raw mismatch at ({u},{v}): got={got_raw} want={want_raw}"
+            );
+        }
+
+        // Validation errors match full reference
+        let short = vec![0.0f32; n - 1];
+        let mut bad_c = c_refs;
+        bad_c[3] = &short;
+        assert!(coloc_cluster_mass(&bad_c, Some(&n_refs), grid, 0.5, 0.5).is_err());
+        let mut bad_n = n_refs;
+        bad_n[5] = &short;
+        assert!(coloc_cluster_mass(&c_refs, Some(&bad_n), grid, 0.5, 0.5).is_err());
+        assert!(coloc_cluster_mass(&c_refs, None, grid, f32::NAN, 0.5).is_err());
     }
 }
