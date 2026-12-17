@@ -2762,6 +2762,163 @@ pub fn conv_step_strided_into(
     true
 }
 
+const GROUPED_CONV_CAP: usize = 8;
+
+/// Multi-owner 1-row static depthwise short-conv (with optional residual add),
+/// batching up to `GROUPED_CONV_CAP` independent owners into one launch so
+/// `decode_grouped` avoids `96 * N` tiny per-owner conv launches per token.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn conv_step_grouped_kernel(
+    hists_in: &Sequence<Array<f32>>,
+    hists_out: &mut Sequence<Array<f32>>,
+    x: &Array<f32>,
+    w: &Array<f32>,
+    res: &Array<f32>,
+    out: &mut Array<f32>,
+    n_owners: u32,
+    row0: u32,
+    scale: f32,
+    #[comptime] dim: u32,
+    #[comptime] kernel: u32,
+    #[comptime] has_res: bool,
+    #[comptime] cap: usize,
+) {
+    let d = CUBE_POS_X * 256u32 + UNIT_POS_X;
+    let owner = CUBE_POS_Y;
+    if d < dim && owner < n_owners {
+        let keep = comptime!(kernel - 1u32);
+        let row = row0 + owner;
+        let xv = x[(row * dim + d) as usize];
+        #[unroll]
+        for oi in 0..cap {
+            if (oi as u32) == owner {
+                let h = hists_in.index(oi);
+                let mut acc = 0.0f32;
+                #[unroll]
+                for tap in 0..keep {
+                    acc += w[(d * kernel + tap) as usize] * h[(tap * dim + d) as usize];
+                }
+                acc += w[(d * kernel + keep) as usize] * xv;
+                let y = (xv + acc) * scale;
+                if comptime!(has_res) {
+                    out[(row * dim + d) as usize] = res[(row * dim + d) as usize] + y;
+                } else {
+                    out[(row * dim + d) as usize] = y;
+                }
+                let nxt = hists_out.index_mut(oi);
+                #[unroll]
+                for i in 0..keep {
+                    let v = if i + 1u32 < keep {
+                        h[((i + 1u32) * dim + d) as usize]
+                    } else {
+                        xv
+                    };
+                    nxt[(i * dim + d) as usize] = v;
+                }
+            }
+        }
+    }
+}
+
+/// Batched 1-row-per-owner static short-conv across `hists.len()` owners,
+/// reading `[t, c]` `x` (and optional `[t, c]` `residual`), writing directly
+/// into `out_buf` (`[t, c]` f32), and updating each owner's history tensor.
+#[allow(clippy::too_many_arguments)]
+pub fn conv_step_grouped_into(
+    hists: &mut [&mut Tensor<Bk, 2>],
+    x: &Tensor<Bk, 2>,
+    w: &Tensor<Bk, 2>,
+    scale: f32,
+    residual: Option<&Tensor<Bk, 2>>,
+    out_buf: &Handle,
+) -> bool {
+    let t = hists.len();
+    if t == 0 {
+        return true;
+    }
+    let [x_rows, c] = x.dims();
+    let [wc, kernel] = w.dims();
+    if x_rows != t || wc != c || kernel < 2 || !is_f32(x) || !is_f32(w) {
+        return false;
+    }
+    let keep = kernel - 1;
+    let dev = x.device();
+    if let Some(r) = residual {
+        if r.dims() != [t, c] || !is_f32(r) || r.device() != dev {
+            return false;
+        }
+    }
+    if w.device() != dev {
+        return false;
+    }
+    for h in hists.iter() {
+        if h.dims() != [keep, c] || !is_f32(h) || h.device() != dev {
+            return false;
+        }
+    }
+    let client = client_of(x);
+    let xh = f32_handle(x.clone()).expect("f32");
+    let wh = f32_handle(w.clone()).expect("f32");
+    let has_res = residual.is_some();
+    let rh = match residual {
+        Some(r) => f32_handle(r.clone()).expect("f32"),
+        None => xh.clone(),
+    };
+    let hist_elems = keep * c;
+    let blocks_x = (c as u32).div_ceil(256);
+
+    let mut row0 = 0usize;
+    while row0 < t {
+        let n = (t - row0).min(GROUPED_CONV_CAP);
+        let mut in_seq = SequenceArg::new();
+        let mut out_seq = SequenceArg::new();
+        let mut nexts: Vec<Handle> = Vec::with_capacity(n);
+        for i in 0..n {
+            let hh = f32_handle(hists[row0 + i].clone()).expect("f32");
+            let nh = client.empty(hist_elems * 4);
+            unsafe {
+                in_seq.push(ArrayArg::from_raw_parts(hh, hist_elems));
+                out_seq.push(ArrayArg::from_raw_parts(nh.clone(), hist_elems));
+            }
+            nexts.push(nh);
+        }
+        let pad_in = f32_handle(hists[row0].clone()).expect("f32");
+        let pad_out = nexts[0].clone();
+        for _ in n..GROUPED_CONV_CAP {
+            unsafe {
+                in_seq.push(ArrayArg::from_raw_parts(pad_in.clone(), hist_elems));
+                out_seq.push(ArrayArg::from_raw_parts(pad_out.clone(), hist_elems));
+            }
+        }
+        unsafe {
+            conv_step_grouped_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                &client,
+                CubeCount::Static(blocks_x, n as u32, 1),
+                CubeDim::new_1d(256),
+                in_seq,
+                out_seq,
+                ArrayArg::from_raw_parts(xh.clone(), t * c),
+                ArrayArg::from_raw_parts(wh.clone(), c * kernel),
+                ArrayArg::from_raw_parts(rh.clone(), t * c),
+                ArrayArg::from_raw_parts(out_buf.clone(), t * c),
+                n as u32,
+                row0 as u32,
+                scale,
+                c as u32,
+                kernel as u32,
+                has_res,
+                GROUPED_CONV_CAP,
+            );
+        }
+        for (i, nh) in nexts.into_iter().enumerate() {
+            *hists[row0 + i] = tensor_of(client.clone(), dev.clone(), nh, keep, c);
+        }
+        row0 += n;
+    }
+    true
+}
+
 /// Fused static short-conv + per-head L2-clip (`is_l2_clip`) or unit-RMS
 /// (`!is_l2_clip`), writing BF16 directly into a single KV segment slice and
 /// updating `next` history in one launch.
@@ -3172,6 +3329,213 @@ pub fn conv_step_into_kv_bf16_rows(
         );
     }
     *hist = tensor_of(client, dev, next, keep, kv_dim);
+    true
+}
+
+/// Multi-owner 1-row fused static short-conv + L2-clip/unit-RMS straight into
+/// each owner's BF16 KV segment, batching up to `GROUPED_CONV_CAP` owners into
+/// one launch (`80 * N` launches -> `80` launches per decode token).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn conv_step_kv_bf16_grouped_kernel(
+    hists_in: &Sequence<Array<f32>>,
+    hists_out: &mut Sequence<Array<f32>>,
+    kv_outs: &mut Sequence<Array<bf16>>,
+    kv_row_offs: &Sequence<u32>,
+    src: &Array<f32>,
+    w: &Array<f32>,
+    n_owners: u32,
+    row0: u32,
+    src_stride: u32,
+    src_off: u32,
+    scale: f32,
+    param: f32,
+    #[comptime] kvh: u32,
+    #[comptime] hd: u32,
+    #[comptime] kernel: u32,
+    #[comptime] is_l2_clip: bool,
+    #[comptime] cap: usize,
+) {
+    let h = CUBE_POS_X;
+    let owner = CUBE_POS_Y;
+    if h < kvh && owner < n_owners {
+        let l = UNIT_POS_PLANE;
+        let kv_dim = comptime!(kvh * hd);
+        let keep = comptime!(kernel - 1u32);
+        let steps = comptime!(hd.div_ceil(32));
+        let row = row0 + owner;
+        #[unroll]
+        for oi in 0..cap {
+            if (oi as u32) == owner {
+                let hist = hists_in.index(oi);
+                let mut vals = Array::<f32>::new(comptime!(hd.div_ceil(32) as usize));
+                let mut ss = 0.0f32;
+                for s in 0..steps {
+                    let j = l + s * 32u32;
+                    if j < hd {
+                        let d = h * hd + j;
+                        let xv = src[(row * src_stride + src_off + d) as usize];
+                        let mut acc = 0.0f32;
+                        #[unroll]
+                        for tap in 0..keep {
+                            acc += w[(d * kernel + tap) as usize] * hist[(tap * kv_dim + d) as usize];
+                        }
+                        acc += w[(d * kernel + keep) as usize] * xv;
+                        let y = (xv + acc) * scale;
+                        vals[s as usize] = y;
+                        ss += y * y;
+                    }
+                }
+                let total = plane_sum(ss);
+                let mut f = 1.0f32;
+                if comptime!(is_l2_clip) {
+                    f = param / (Sqrt::sqrt(total) + 1e-6f32);
+                    if f > 1.0f32 {
+                        f = 1.0f32;
+                    }
+                } else {
+                    f = 1.0f32 / Sqrt::sqrt(total / f32::cast_from(hd) + param);
+                }
+                let kv_off = *kv_row_offs.index(oi);
+                let kv_out = kv_outs.index_mut(oi);
+                for s in 0..steps {
+                    let j = l + s * 32u32;
+                    if j < hd {
+                        let d = h * hd + j;
+                        kv_out[(kv_off * kv_dim + d) as usize] =
+                            bf16::cast_from(vals[s as usize] * f);
+                    }
+                }
+                let nxt = hists_out.index_mut(oi);
+                #[unroll]
+                for r in 0..keep {
+                    for s in 0..steps {
+                        let j = l + s * 32u32;
+                        if j < hd {
+                            let d = h * hd + j;
+                            let v = if r + 1u32 < keep {
+                                hist[((r + 1u32) * kv_dim + d) as usize]
+                            } else {
+                                src[(row * src_stride + src_off + d) as usize]
+                            };
+                            nxt[(r * kv_dim + d) as usize] = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Batched 1-row-per-owner [`conv_step_into_kv_bf16_rows`] across `hists.len()`
+/// owners writing directly into each owner's reserved BF16 KV segment slice.
+#[allow(clippy::too_many_arguments)]
+pub fn conv_step_into_kv_bf16_grouped(
+    hists: &mut [&mut Tensor<Bk, 2>],
+    src: &Tensor<Bk, 2>,
+    src_off: usize,
+    w: &Tensor<Bk, 2>,
+    kv_targets: &[(&Handle, usize, usize)],
+    scale: f32,
+    param: f32,
+    kvh: usize,
+    hd: usize,
+    is_l2_clip: bool,
+) -> bool {
+    let t = hists.len();
+    if t == 0 {
+        return true;
+    }
+    let kv_dim = kvh * hd;
+    let [src_rows, src_stride] = src.dims();
+    let [wc, kernel] = w.dims();
+    let dev = src.device();
+    if src_rows != t
+        || kv_targets.len() != t
+        || wc != kv_dim
+        || kernel < 2
+        || src_off + kv_dim > src_stride
+        || !is_f32(src)
+        || !is_f32(w)
+        || w.device() != dev
+    {
+        return false;
+    }
+    let keep = kernel - 1;
+    for (h, &(_, cap, row_off)) in hists.iter().zip(kv_targets) {
+        if h.dims() != [keep, kv_dim]
+            || !is_f32(h)
+            || h.device() != dev
+            || row_off + 1 > cap
+        {
+            return false;
+        }
+    }
+    let client = client_of(src);
+    let sh = f32_handle(src.clone()).expect("f32");
+    let wh = f32_handle(w.clone()).expect("f32");
+    let hist_elems = keep * kv_dim;
+
+    let mut row0 = 0usize;
+    while row0 < t {
+        let n = (t - row0).min(GROUPED_CONV_CAP);
+        let mut in_seq = SequenceArg::new();
+        let mut out_seq = SequenceArg::new();
+        let mut kv_seq = SequenceArg::new();
+        let mut off_seq = SequenceArg::new();
+        let mut nexts: Vec<Handle> = Vec::with_capacity(n);
+        for i in 0..n {
+            let hh = f32_handle(hists[row0 + i].clone()).expect("f32");
+            let nh = client.empty(hist_elems * 4);
+            let (kv_h, kv_cap, kv_off) = kv_targets[row0 + i];
+            unsafe {
+                in_seq.push(ArrayArg::from_raw_parts(hh, hist_elems));
+                out_seq.push(ArrayArg::from_raw_parts(nh.clone(), hist_elems));
+                kv_seq.push(ArrayArg::from_raw_parts(kv_h.clone(), kv_cap * kv_dim));
+            }
+            off_seq.push(kv_off as u32);
+            nexts.push(nh);
+        }
+        let pad_in = f32_handle(hists[row0].clone()).expect("f32");
+        let pad_out = nexts[0].clone();
+        let (pad_kv, pad_cap, pad_off) = kv_targets[row0];
+        for _ in n..GROUPED_CONV_CAP {
+            unsafe {
+                in_seq.push(ArrayArg::from_raw_parts(pad_in.clone(), hist_elems));
+                out_seq.push(ArrayArg::from_raw_parts(pad_out.clone(), hist_elems));
+                kv_seq.push(ArrayArg::from_raw_parts(pad_kv.clone(), pad_cap * kv_dim));
+            }
+            off_seq.push(pad_off as u32);
+        }
+        unsafe {
+            conv_step_kv_bf16_grouped_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                &client,
+                CubeCount::Static(kvh as u32, n as u32, 1),
+                CubeDim::new_1d(32),
+                in_seq,
+                out_seq,
+                kv_seq,
+                off_seq,
+                ArrayArg::from_raw_parts(sh.clone(), t * src_stride),
+                ArrayArg::from_raw_parts(wh.clone(), kv_dim * kernel),
+                n as u32,
+                row0 as u32,
+                src_stride as u32,
+                src_off as u32,
+                scale,
+                param,
+                kvh as u32,
+                hd as u32,
+                kernel as u32,
+                is_l2_clip,
+                GROUPED_CONV_CAP,
+            );
+        }
+        for (i, nh) in nexts.into_iter().enumerate() {
+            *hists[row0 + i] = tensor_of(client.clone(), dev.clone(), nh, keep, kv_dim);
+        }
+        row0 += n;
+    }
     true
 }
 

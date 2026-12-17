@@ -788,174 +788,204 @@ impl SlidingLayer {
                 let packed = linear_bf16(hn, w);
                 let k_off = sink_off + heads;
                 let v_off = k_off + kv_dim;
-                state.for_each(t, |row_off, rows, st| {
-                    st.note_conv_span(0, &packed, row_off, rows, k_off);
-                    st.note_conv_span(1, &packed, row_off, rows, v_off);
-                    if let Some((kh, vh, cap, kv_row_off)) = st
-                        .kv
-                        .try_reserve_single_segment(rows, kv_dim, &client, &dev)
-                    {
-                        let ok_k = rows::conv_step_into_kv_bf16_rows(
-                            &mut st.conv[0],
-                            &packed,
-                            row_off,
-                            rows,
-                            k_off,
-                            &self.k_sconv,
-                            &kh,
-                            cap,
-                            kv_row_off,
-                            d.conv_scale(),
-                            d.qk_clip,
-                            kvh,
-                            hd,
-                            true,
-                        );
-                        let ok_v = rows::conv_step_into_kv_bf16_rows(
-                            &mut st.conv[1],
-                            &packed,
-                            row_off,
-                            rows,
-                            v_off,
-                            &self.v_sconv,
-                            &vh,
-                            cap,
-                            kv_row_off,
-                            d.conv_scale(),
-                            d.eps as f32,
-                            kvh,
-                            hd,
-                            false,
-                        );
-                        assert!(
-                            ok_k && ok_v,
-                            "sliding packed conv_step_into_kv_bf16_rows refused"
-                        );
-                    } else {
-                        let k = if row_off == 0 && rows == t {
-                            rows::conv_step_strided_add(
+                if !state.try_conv_kv_bf16_grouped(
+                    &packed,
+                    k_off,
+                    &packed,
+                    v_off,
+                    &self.k_sconv,
+                    &self.v_sconv,
+                    d.conv_scale(),
+                    d.qk_clip,
+                    d.eps as f32,
+                    kvh,
+                    hd,
+                ) {
+                    state.for_each(t, |row_off, rows, st| {
+                        st.note_conv_span(0, &packed, row_off, rows, k_off);
+                        st.note_conv_span(1, &packed, row_off, rows, v_off);
+                        if let Some((kh, vh, cap, kv_row_off)) = st
+                            .kv
+                            .try_reserve_single_segment(rows, kv_dim, &client, &dev)
+                        {
+                            let ok_k = rows::conv_step_into_kv_bf16_rows(
                                 &mut st.conv[0],
                                 &packed,
+                                row_off,
+                                rows,
                                 k_off,
-                                kv_dim,
                                 &self.k_sconv,
+                                &kh,
+                                cap,
+                                kv_row_off,
                                 d.conv_scale(),
-                                None,
-                            )
-                            .unwrap_or_else(|| {
+                                d.qk_clip,
+                                kvh,
+                                hd,
+                                true,
+                            );
+                            let ok_v = rows::conv_step_into_kv_bf16_rows(
+                                &mut st.conv[1],
+                                &packed,
+                                row_off,
+                                rows,
+                                v_off,
+                                &self.v_sconv,
+                                &vh,
+                                cap,
+                                kv_row_off,
+                                d.conv_scale(),
+                                d.eps as f32,
+                                kvh,
+                                hd,
+                                false,
+                            );
+                            assert!(
+                                ok_k && ok_v,
+                                "sliding packed conv_step_into_kv_bf16_rows refused"
+                            );
+                        } else {
+                            let k = if row_off == 0 && rows == t {
+                                rows::conv_step_strided_add(
+                                    &mut st.conv[0],
+                                    &packed,
+                                    k_off,
+                                    kv_dim,
+                                    &self.k_sconv,
+                                    d.conv_scale(),
+                                    None,
+                                )
+                                .unwrap_or_else(|| {
+                                    conv_step(
+                                        &mut st.conv[0],
+                                        packed.clone().slice([0..t, k_off..k_off + kv_dim]),
+                                        &self.k_sconv,
+                                        d.conv_scale(),
+                                    )
+                                })
+                            } else {
                                 conv_step(
                                     &mut st.conv[0],
-                                    packed.clone().slice([0..t, k_off..k_off + kv_dim]),
+                                    packed
+                                        .clone()
+                                        .slice([row_off..row_off + rows, k_off..k_off + kv_dim]),
                                     &self.k_sconv,
                                     d.conv_scale(),
                                 )
-                            })
-                        } else {
-                            conv_step(
-                                &mut st.conv[0],
-                                packed
-                                    .clone()
-                                    .slice([row_off..row_off + rows, k_off..k_off + kv_dim]),
-                                &self.k_sconv,
-                                d.conv_scale(),
-                            )
-                        };
-                        let v = if row_off == 0 && rows == t {
-                            rows::conv_step_strided_add(
-                                &mut st.conv[1],
-                                &packed,
-                                v_off,
-                                kv_dim,
-                                &self.v_sconv,
-                                d.conv_scale(),
-                                None,
-                            )
-                            .unwrap_or_else(|| {
+                            };
+                            let v = if row_off == 0 && rows == t {
+                                rows::conv_step_strided_add(
+                                    &mut st.conv[1],
+                                    &packed,
+                                    v_off,
+                                    kv_dim,
+                                    &self.v_sconv,
+                                    d.conv_scale(),
+                                    None,
+                                )
+                                .unwrap_or_else(|| {
+                                    conv_step(
+                                        &mut st.conv[1],
+                                        packed.clone().slice([0..t, v_off..v_off + kv_dim]),
+                                        &self.v_sconv,
+                                        d.conv_scale(),
+                                    )
+                                })
+                            } else {
                                 conv_step(
                                     &mut st.conv[1],
-                                    packed.clone().slice([0..t, v_off..v_off + kv_dim]),
+                                    packed
+                                        .clone()
+                                        .slice([row_off..row_off + rows, v_off..v_off + kv_dim]),
                                     &self.v_sconv,
                                     d.conv_scale(),
                                 )
-                            })
-                        } else {
-                            conv_step(
-                                &mut st.conv[1],
-                                packed
-                                    .clone()
-                                    .slice([row_off..row_off + rows, v_off..v_off + kv_dim]),
-                                &self.v_sconv,
-                                d.conv_scale(),
-                            )
-                        };
-                        st.kv.append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
-                    }
-                });
+                            };
+                            st.kv.append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
+                        }
+                    });
+                }
                 packed
             }
             SlidingProj::SplitKv { qgrs, wk, wv } => {
                 let packed = linear_bf16(hn, qgrs);
                 let kp = linear_bf16(kn, wk);
                 let vp = linear_bf16(vn, wv);
-                state.for_each(t, |row_off, rows, st| {
-                    st.note_conv_span(0, &kp, row_off, rows, 0);
-                    st.note_conv_span(1, &vp, row_off, rows, 0);
-                    if let Some((kh, vh, cap, kv_row_off)) = st
-                        .kv
-                        .try_reserve_single_segment(rows, kv_dim, &client, &dev)
-                    {
-                        let ok_k = rows::conv_step_into_kv_bf16_rows(
-                            &mut st.conv[0],
-                            &kp,
-                            row_off,
-                            rows,
-                            0,
-                            &self.k_sconv,
-                            &kh,
-                            cap,
-                            kv_row_off,
-                            d.conv_scale(),
-                            d.qk_clip,
-                            kvh,
-                            hd,
-                            true,
-                        );
-                        let ok_v = rows::conv_step_into_kv_bf16_rows(
-                            &mut st.conv[1],
-                            &vp,
-                            row_off,
-                            rows,
-                            0,
-                            &self.v_sconv,
-                            &vh,
-                            cap,
-                            kv_row_off,
-                            d.conv_scale(),
-                            d.eps as f32,
-                            kvh,
-                            hd,
-                            false,
-                        );
-                        assert!(
-                            ok_k && ok_v,
-                            "sliding split conv_step_into_kv_bf16_rows refused"
-                        );
-                    } else {
-                        let k_in = if row_off == 0 && rows == t {
-                            kp.clone()
+                if !state.try_conv_kv_bf16_grouped(
+                    &kp,
+                    0,
+                    &vp,
+                    0,
+                    &self.k_sconv,
+                    &self.v_sconv,
+                    d.conv_scale(),
+                    d.qk_clip,
+                    d.eps as f32,
+                    kvh,
+                    hd,
+                ) {
+                    state.for_each(t, |row_off, rows, st| {
+                        st.note_conv_span(0, &kp, row_off, rows, 0);
+                        st.note_conv_span(1, &vp, row_off, rows, 0);
+                        if let Some((kh, vh, cap, kv_row_off)) = st
+                            .kv
+                            .try_reserve_single_segment(rows, kv_dim, &client, &dev)
+                        {
+                            let ok_k = rows::conv_step_into_kv_bf16_rows(
+                                &mut st.conv[0],
+                                &kp,
+                                row_off,
+                                rows,
+                                0,
+                                &self.k_sconv,
+                                &kh,
+                                cap,
+                                kv_row_off,
+                                d.conv_scale(),
+                                d.qk_clip,
+                                kvh,
+                                hd,
+                                true,
+                            );
+                            let ok_v = rows::conv_step_into_kv_bf16_rows(
+                                &mut st.conv[1],
+                                &vp,
+                                row_off,
+                                rows,
+                                0,
+                                &self.v_sconv,
+                                &vh,
+                                cap,
+                                kv_row_off,
+                                d.conv_scale(),
+                                d.eps as f32,
+                                kvh,
+                                hd,
+                                false,
+                            );
+                            assert!(
+                                ok_k && ok_v,
+                                "sliding split conv_step_into_kv_bf16_rows refused"
+                            );
                         } else {
-                            kp.clone().slice([row_off..row_off + rows, 0..kv_dim])
-                        };
-                        let v_in = if row_off == 0 && rows == t {
-                            vp.clone()
-                        } else {
-                            vp.clone().slice([row_off..row_off + rows, 0..kv_dim])
-                        };
-                        let k = conv_step(&mut st.conv[0], k_in, &self.k_sconv, d.conv_scale());
-                        let v = conv_step(&mut st.conv[1], v_in, &self.v_sconv, d.conv_scale());
-                        st.kv.append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
-                    }
-                });
+                            let k_in = if row_off == 0 && rows == t {
+                                kp.clone()
+                            } else {
+                                kp.clone().slice([row_off..row_off + rows, 0..kv_dim])
+                            };
+                            let v_in = if row_off == 0 && rows == t {
+                                vp.clone()
+                            } else {
+                                vp.clone().slice([row_off..row_off + rows, 0..kv_dim])
+                            };
+                            let k =
+                                conv_step(&mut st.conv[0], k_in, &self.k_sconv, d.conv_scale());
+                            let v =
+                                conv_step(&mut st.conv[1], v_in, &self.v_sconv, d.conv_scale());
+                            st.kv.append_scaled_f32(&k, &v, d.qk_clip, d.eps, kvh, hd);
+                        }
+                    });
+                }
                 packed
             }
         };

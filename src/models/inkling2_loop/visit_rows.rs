@@ -83,6 +83,26 @@ pub(super) trait VisitRows {
         conv_slot: usize,
     ) -> Matrix;
 
+    /// Fused static K+V short-conv + clip/RMS straight into each owner's BF16
+    /// sliding KV cache; returns `true` when handled in batch across owners.
+    #[allow(clippy::too_many_arguments)]
+    fn try_conv_kv_bf16_grouped(
+        &mut self,
+        _k_src: &Matrix,
+        _k_off: usize,
+        _v_src: &Matrix,
+        _v_off: usize,
+        _k_w: &Matrix,
+        _v_w: &Matrix,
+        _scale: f32,
+        _qk_clip: f32,
+        _eps: f32,
+        _kvh: usize,
+        _hd: usize,
+    ) -> bool {
+        false
+    }
+
     fn advance(&mut self, rows: usize);
     fn experts(&self, bank: &Bank, x: &Matrix) -> (Matrix, Route);
 }
@@ -324,6 +344,15 @@ impl VisitRows for Owners<'_> {
         let out_buf = client.empty(t * c * core::mem::size_of::<f32>());
         for (i, st) in self.0.iter_mut().enumerate() {
             st.note_conv_span(conv_slot, x, i, 1, 0);
+        }
+        if t >= 2 {
+            let mut hists: Vec<&mut Tensor<Bk, 2>> =
+                self.0.iter_mut().map(|st| &mut st.conv[conv_slot]).collect();
+            if rows::conv_step_grouped_into(&mut hists, x, w, scale, residual, &out_buf) {
+                return tensor_of(client, dev, out_buf, t, c);
+            }
+        }
+        for (i, st) in self.0.iter_mut().enumerate() {
             let ok = rows::conv_step_strided_into(
                 &mut st.conv[conv_slot],
                 x,
@@ -358,6 +387,89 @@ impl VisitRows for Owners<'_> {
             }
         }
         tensor_of(client, dev, out_buf, t, c)
+    }
+
+    fn try_conv_kv_bf16_grouped(
+        &mut self,
+        k_src: &Matrix,
+        k_off: usize,
+        v_src: &Matrix,
+        v_off: usize,
+        k_w: &Matrix,
+        v_w: &Matrix,
+        scale: f32,
+        qk_clip: f32,
+        eps: f32,
+        kvh: usize,
+        hd: usize,
+    ) -> bool {
+        let t = self.0.len();
+        if t < 2
+            || !self
+                .0
+                .iter()
+                .all(|st| st.kv.kv_elem() == crate::models::inkling::flash::KvElem::Bf16)
+        {
+            return false;
+        }
+        let kv_dim = kvh * hd;
+        let client = client_of(k_src);
+        let dev = k_src.device();
+        let mut reserved: Vec<(Handle, Handle, usize, usize)> = Vec::with_capacity(t);
+        for (i, st) in self.0.iter_mut().enumerate() {
+            st.note_conv_span(0, k_src, i, 1, k_off);
+            st.note_conv_span(1, v_src, i, 1, v_off);
+            let res = st
+                .kv
+                .try_reserve_single_segment(1, kv_dim, &client, &dev)
+                .expect("sliding grouped BF16 single-row reserve");
+            reserved.push(res);
+        }
+        let k_targets: Vec<(&Handle, usize, usize)> = reserved
+            .iter()
+            .map(|(kh, _, cap, off)| (kh, *cap, *off))
+            .collect();
+        let v_targets: Vec<(&Handle, usize, usize)> = reserved
+            .iter()
+            .map(|(_, vh, cap, off)| (vh, *cap, *off))
+            .collect();
+        let ok_k = {
+            let mut khists: Vec<&mut Tensor<Bk, 2>> =
+                self.0.iter_mut().map(|st| &mut st.conv[0]).collect();
+            rows::conv_step_into_kv_bf16_grouped(
+                &mut khists,
+                k_src,
+                k_off,
+                k_w,
+                &k_targets,
+                scale,
+                qk_clip,
+                kvh,
+                hd,
+                true,
+            )
+        };
+        let ok_v = {
+            let mut vhists: Vec<&mut Tensor<Bk, 2>> =
+                self.0.iter_mut().map(|st| &mut st.conv[1]).collect();
+            rows::conv_step_into_kv_bf16_grouped(
+                &mut vhists,
+                v_src,
+                v_off,
+                v_w,
+                &v_targets,
+                scale,
+                eps,
+                kvh,
+                hd,
+                false,
+            )
+        };
+        assert!(
+            ok_k && ok_v,
+            "conv_step_into_kv_bf16_grouped refused after reservation"
+        );
+        true
     }
 
     fn advance(&mut self, rows: usize) {

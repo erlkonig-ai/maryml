@@ -3681,6 +3681,193 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn grouped_conv_and_kv_bf16_match_per_owner() {
+        use cubecl::Runtime;
+        let dev = Default::default();
+        let client = CudaRuntime::client(&dev);
+
+        // 1. Batched static conv (kernel=3 and kernel=4, with & without residual, N=10 > CAP=8).
+        for &(c, kernel, with_res) in &[(2304usize, 3usize, false), (2304, 4, true)] {
+            let n = 10usize;
+            let keep = kernel - 1;
+            let x = Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(seq(n * c, 11), [n, c]),
+                &dev,
+            );
+            let w = Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(seq(c * kernel, 23), [c, kernel]),
+                &dev,
+            );
+            let res = with_res.then(|| {
+                Tensor::<Bk, 2>::from_data(
+                    burn::tensor::TensorData::new(seq(n * c, 37), [n, c]),
+                    &dev,
+                )
+            });
+            let mut h_ref: Vec<Tensor<Bk, 2>> = (0..n)
+                .map(|i| {
+                    Tensor::<Bk, 2>::from_data(
+                        burn::tensor::TensorData::new(seq(keep * c, 100 + i), [keep, c]),
+                        &dev,
+                    )
+                })
+                .collect();
+            let mut h_grp: Vec<Tensor<Bk, 2>> = (0..n)
+                .map(|i| {
+                    Tensor::<Bk, 2>::from_data(
+                        burn::tensor::TensorData::new(seq(keep * c, 100 + i), [keep, c]),
+                        &dev,
+                    )
+                })
+                .collect();
+            let out_ref = client.empty(n * c * 4);
+            let out_grp = client.empty(n * c * 4);
+            for i in 0..n {
+                assert!(rows::conv_step_strided_into(
+                    &mut h_ref[i],
+                    &x,
+                    i,
+                    1,
+                    0,
+                    c,
+                    &w,
+                    0.5,
+                    res.as_ref(),
+                    i,
+                    &out_ref,
+                    n,
+                    i,
+                ));
+            }
+            let mut h_refs: Vec<&mut Tensor<Bk, 2>> = h_grp.iter_mut().collect();
+            assert!(rows::conv_step_grouped_into(
+                &mut h_refs,
+                &x,
+                &w,
+                0.5,
+                res.as_ref(),
+                &out_grp,
+            ));
+            let y_ref = to_vec(tensor_of(client.clone(), dev.clone(), out_ref, n, c));
+            let y_grp = to_vec(tensor_of(client.clone(), dev.clone(), out_grp, n, c));
+            let dy = y_ref
+                .iter()
+                .zip(&y_grp)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                dy < 1e-6,
+                "conv_step_grouped k={kernel} res={with_res} out diff={dy:e}"
+            );
+            for i in 0..n {
+                let dh = to_vec(h_ref[i].clone())
+                    .into_iter()
+                    .zip(to_vec(h_grp[i].clone()))
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert_eq!(dh, 0.0, "conv_step_grouped hist {i} diff={dh:e}");
+            }
+        }
+
+        // 2. Batched sliding BF16 K/V conv + clip/RMS (N=10 > CAP=8, both L2-clip & unit-RMS).
+        let (kvh, hd) = (8usize, 128usize);
+        let kv_dim = kvh * hd;
+        for &is_clip in &[true, false] {
+            let n = 10usize;
+            let kernel = 3usize;
+            let keep = kernel - 1;
+            let src = Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(seq(n * kv_dim, 51), [n, kv_dim]),
+                &dev,
+            );
+            let w = Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(seq(kv_dim * kernel, 61), [kv_dim, kernel]),
+                &dev,
+            );
+            let mut h_ref: Vec<Tensor<Bk, 2>> = (0..n)
+                .map(|i| {
+                    Tensor::<Bk, 2>::from_data(
+                        burn::tensor::TensorData::new(seq(keep * kv_dim, 200 + i), [keep, kv_dim]),
+                        &dev,
+                    )
+                })
+                .collect();
+            let mut h_grp: Vec<Tensor<Bk, 2>> = (0..n)
+                .map(|i| {
+                    Tensor::<Bk, 2>::from_data(
+                        burn::tensor::TensorData::new(seq(keep * kv_dim, 200 + i), [keep, kv_dim]),
+                        &dev,
+                    )
+                })
+                .collect();
+            let segs_ref: Vec<Handle> = (0..n).map(|_| client.empty(16 * kv_dim * 2)).collect();
+            let segs_grp: Vec<Handle> = (0..n).map(|_| client.empty(16 * kv_dim * 2)).collect();
+            let offs: Vec<usize> = (0..n).map(|i| (i * 3) % 15).collect();
+            let param = if is_clip { 22.627f32 } else { 1e-6f32 };
+            for i in 0..n {
+                assert!(rows::conv_step_into_kv_bf16_rows(
+                    &mut h_ref[i],
+                    &src,
+                    i,
+                    1,
+                    0,
+                    &w,
+                    &segs_ref[i],
+                    16,
+                    offs[i],
+                    0.5,
+                    param,
+                    kvh,
+                    hd,
+                    is_clip,
+                ));
+            }
+            let targets: Vec<(&Handle, usize, usize)> = segs_grp
+                .iter()
+                .zip(&offs)
+                .map(|(h, &o)| (h, 16usize, o))
+                .collect();
+            let mut h_refs: Vec<&mut Tensor<Bk, 2>> = h_grp.iter_mut().collect();
+            assert!(rows::conv_step_into_kv_bf16_grouped(
+                &mut h_refs,
+                &src,
+                0,
+                &w,
+                &targets,
+                0.5,
+                param,
+                kvh,
+                hd,
+                is_clip,
+            ));
+            for i in 0..n {
+                let r_row = to_vec(
+                    tensor_of_dt(client.clone(), dev.clone(), segs_ref[i].clone(), 16, kv_dim, DType::BF16)
+                        .slice([offs[i]..offs[i] + 1, 0..kv_dim])
+                        .cast(DType::F32),
+                );
+                let g_row = to_vec(
+                    tensor_of_dt(client.clone(), dev.clone(), segs_grp[i].clone(), 16, kv_dim, DType::BF16)
+                        .slice([offs[i]..offs[i] + 1, 0..kv_dim])
+                        .cast(DType::F32),
+                );
+                let dk = r_row
+                    .iter()
+                    .zip(&g_row)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert_eq!(dk, 0.0, "kv_conv_bf16_grouped clip={is_clip} owner {i} diff={dk:e}");
+                let dh = to_vec(h_ref[i].clone())
+                    .into_iter()
+                    .zip(to_vec(h_grp[i].clone()))
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert_eq!(dh, 0.0, "kv_conv_bf16_grouped hist {i} diff={dh:e}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5085,5 +5272,128 @@ mod cost {
             );
         }
         println!("GROUPED_SHARED_PREFIX_768K_OK");
+    }
+
+    #[test]
+    #[ignore = "Sky GB10 GPU benchmark comparing unbatched vs batched grouped short-conv and sliding KV conv"]
+    fn bench_grouped_conv_speedup() {
+        let dev = Default::default();
+        let client = CudaRuntime::client(&dev);
+        let (kv_heads, hd) = (8usize, 128usize);
+        let kv_dim = kv_heads * hd;
+        let hidden = 2304usize;
+
+        let w_hid = Tensor::<Bk, 2>::from_data(
+            burn::tensor::TensorData::new(super::tests::seq(hidden * 3, 200), [hidden, 3]),
+            &dev,
+        );
+        let w_kv = Tensor::<Bk, 2>::from_data(
+            burn::tensor::TensorData::new(super::tests::seq(kv_dim * 3, 201), [kv_dim, 3]),
+            &dev,
+        );
+        let mut hists_hid: Vec<Tensor<Bk, 2>> = (0..8)
+            .map(|i| {
+                Tensor::<Bk, 2>::from_data(
+                    burn::tensor::TensorData::new(super::tests::seq(2 * hidden, 300 + i), [2, hidden]),
+                    &dev,
+                )
+            })
+            .collect();
+        let mut hists_kv: Vec<Tensor<Bk, 2>> = (0..8)
+            .map(|i| {
+                Tensor::<Bk, 2>::from_data(
+                    burn::tensor::TensorData::new(super::tests::seq(2 * kv_dim, 400 + i), [2, kv_dim]),
+                    &dev,
+                )
+            })
+            .collect();
+        let kv_segs: Vec<Handle> = (0..8)
+            .map(|_| client.empty(KEY_TILE * kv_dim * 2))
+            .collect();
+
+        println!("\n=== DECODE_GROUPED CONV BATCHED VS UNBATCHED (96 static convs, 80 kv-conv-bf16) ===");
+        let iters = 20usize;
+        for &n in &[1usize, 2, 4, 8] {
+            // 1. Static conv (x96): unbatched vs batched
+            let x_hid = Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(super::tests::seq(n * hidden, 950 + n), [n, hidden]),
+                &dev,
+            );
+            let out_hid = client.empty(n * hidden * 4);
+            for _ in 0..4 {
+                let mut refs: Vec<&mut Tensor<Bk, 2>> = hists_hid[..n].iter_mut().collect();
+                assert!(rows::conv_step_grouped_into(&mut refs, &x_hid, &w_hid, 1.0, None, &out_hid));
+            }
+            cubecl::future::block_on(client.sync()).unwrap();
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                for _ in 0..96 {
+                    let mut refs: Vec<&mut Tensor<Bk, 2>> = hists_hid[..n].iter_mut().collect();
+                    assert!(rows::conv_step_grouped_into(&mut refs, &x_hid, &w_hid, 1.0, None, &out_hid));
+                }
+            }
+            cubecl::future::block_on(client.sync()).unwrap();
+            let ms_conv_batched = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+            let t1u = Instant::now();
+            for _ in 0..iters {
+                for _ in 0..96 {
+                    for i in 0..n {
+                        assert!(rows::conv_step_strided_into(&mut hists_hid[i], &x_hid, i, 1, 0, hidden, &w_hid, 1.0, None, 0, &out_hid, n, i));
+                    }
+                }
+            }
+            cubecl::future::block_on(client.sync()).unwrap();
+            let ms_conv_unbatched = t1u.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+            // 2. KV conv BF16 (x80): unbatched vs batched
+            let x_kv = Tensor::<Bk, 2>::from_data(
+                burn::tensor::TensorData::new(super::tests::seq(n * kv_dim, 970 + n), [n, kv_dim]),
+                &dev,
+            );
+            let kv_targets: Vec<(&Handle, usize, usize)> = kv_segs[..n].iter().map(|h| (h, KEY_TILE, 512usize)).collect();
+            for _ in 0..4 {
+                let mut refs: Vec<&mut Tensor<Bk, 2>> = hists_kv[..n].iter_mut().collect();
+                assert!(rows::conv_step_into_kv_bf16_grouped(&mut refs, &x_kv, 0, &w_kv, &kv_targets, 1.0, 22.627, kv_heads, hd, true));
+            }
+            cubecl::future::block_on(client.sync()).unwrap();
+            let t2 = Instant::now();
+            for _ in 0..iters {
+                for _ in 0..80 {
+                    let mut refs: Vec<&mut Tensor<Bk, 2>> = hists_kv[..n].iter_mut().collect();
+                    assert!(rows::conv_step_into_kv_bf16_grouped(&mut refs, &x_kv, 0, &w_kv, &kv_targets, 1.0, 22.627, kv_heads, hd, true));
+                }
+            }
+            cubecl::future::block_on(client.sync()).unwrap();
+            let ms_kv_batched = t2.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+            let t2u = Instant::now();
+            for _ in 0..iters {
+                for _ in 0..80 {
+                    for i in 0..n {
+                        assert!(rows::conv_step_into_kv_bf16_rows(&mut hists_kv[i], &x_kv, i, 1, 0, &w_kv, &kv_segs[i], KEY_TILE, 512, 1.0, 22.627, kv_heads, hd, true));
+                    }
+                }
+            }
+            cubecl::future::block_on(client.sync()).unwrap();
+            let ms_kv_unbatched = t2u.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+            let tot_u = ms_conv_unbatched + ms_kv_unbatched;
+            let tot_b = ms_conv_batched + ms_kv_batched;
+            println!(
+                "  N={n} | conv(x96): {:5.2} -> {:5.2} ms ({:.2}x) | kv_bf16(x80): {:5.2} -> {:5.2} ms ({:.2}x) | TOTAL: {:5.2} -> {:5.2} ms/tok ({:.2}x, {:4.2} ms/tok/seq)",
+                ms_conv_unbatched,
+                ms_conv_batched,
+                ms_conv_unbatched / ms_conv_batched,
+                ms_kv_unbatched,
+                ms_kv_batched,
+                ms_kv_unbatched / ms_kv_batched,
+                tot_u,
+                tot_b,
+                tot_u / tot_b,
+                tot_b / n as f64,
+            );
+        }
+        println!("GROUPED_CONV_SPEEDUP_OK");
     }
 }
