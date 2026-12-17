@@ -414,6 +414,33 @@ impl Kv {
         total
     }
 
+    /// Deduplicated count of allocated segments across a slice of [`Kv`]
+    /// caches, counting each shared `Arc` segment once.
+    pub fn unique_allocated_pages(kvs: &[&Kv]) -> usize {
+        let mut seen: Vec<*const KvSegment> = Vec::new();
+        for kv in kvs {
+            for seg in &kv.segs {
+                let ptr = Arc::as_ptr(seg);
+                if !seen.contains(&ptr) {
+                    seen.push(ptr);
+                }
+            }
+        }
+        seen.len()
+    }
+
+    /// Whether the trailing segment is partially filled and shared with
+    /// another forked [`Kv`], so the next append will trigger a 1-page
+    /// copy-on-write clone before writing.
+    pub fn trailing_segment_shared(&self) -> bool {
+        self.last > 0
+            && self.last < self.tile
+            && self
+                .segs
+                .last()
+                .is_some_and(|seg| Arc::strong_count(seg) > 1)
+    }
+
     /// Copy-on-write fork of this cache: all segments are shared in O(1) via
     /// `Arc::clone` with zero device bytes copied for full pages. Any later
     /// append or truncating tail write to a shared trailing segment clones only
@@ -3453,13 +3480,25 @@ mod tests {
             let mut kv_b = base.fork();
             assert_eq!(base.shared_prefix_pages(&kv_a), 2, "{fmt:?} shared full pages");
             assert_eq!(
+                Kv::unique_allocated_pages(&[&base, &kv_a, &kv_b]),
+                3,
+                "{fmt:?}: 2 full + 1 partial segment shared once"
+            );
+            assert!(kv_a.trailing_segment_shared(), "{fmt:?} partial tail is shared before append");
+            assert_eq!(
                 Kv::unique_allocated_bytes(&[&base, &kv_a, &kv_b]),
                 base.allocated_bytes(),
                 "{fmt:?}: fork must share all segments with zero extra bytes"
             );
 
             kv_a.append(ak.clone(), av.clone());
+            assert!(!kv_a.trailing_segment_shared(), "{fmt:?} tail unshared after CoW append");
             kv_b.append(bk.clone(), bv.clone());
+            assert_eq!(
+                Kv::unique_allocated_pages(&[&base, &kv_a, &kv_b]),
+                2 + 1 + 2 + 2,
+                "{fmt:?}: 2 shared full + 1 base partial + 2 kv_a private + 2 kv_b private"
+            );
             assert_eq!(kv_a.shared_prefix_pages(&kv_b), 2, "{fmt:?} full prefix preserved");
             assert_eq!(max_diff(&to_vec(base.keys().unwrap()), &base_k0), 0.0, "{fmt:?} base K untouched");
             assert_eq!(max_diff(&to_vec(base.values().unwrap()), &base_v0), 0.0, "{fmt:?} base V untouched");

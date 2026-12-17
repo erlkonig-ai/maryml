@@ -233,7 +233,6 @@ impl SteerSpec {
 }
 
 #[derive(Clone)]
-#[derive(Clone)]
 struct DeviceSteer {
     target: CacheId,
     /// Pre-uploaded `[1, hidden]` additive steering vector on `model.dev`.
@@ -1820,9 +1819,9 @@ impl MiniSession {
             .core
             .visits
             .iter()
-            .filter(|((layer, _), _)| {
+            .filter(|(id, _)| {
                 matches!(
-                    self.model.config.attn_kind(*layer),
+                    self.model.config().attn_kind(id.layer),
                     crate::models::inkling2_loop::config::AttnKind::Global
                 )
             })
@@ -1842,6 +1841,67 @@ impl MiniSession {
             .filter(|(l, _)| matches!(l, Outer::Full(_)))
             .map(|(_, (a, b))| a.kv.shared_prefix_pages(&b.kv));
         pre.chain(core).chain(post).min().unwrap_or(0)
+    }
+
+    /// Deduplicated physical page count per global attention visit across
+    /// `sessions` (maximum across global visits), counting each `Arc`-shared
+    /// segment once. Matches the per-visit page unit used by Drive's shared
+    /// KV admission budget.
+    pub fn unique_global_kv_pages(sessions: &[&MiniSession]) -> usize {
+        use super::attend::Kv;
+        let Some(first) = sessions.first() else {
+            return 0;
+        };
+        let mut max_pages = 0usize;
+        for (idx, layer) in first.model.pre.iter().enumerate() {
+            if matches!(layer, Outer::Full(_)) {
+                let kvs: Vec<&Kv> = sessions.iter().map(|s| &s.caches.pre[idx].kv).collect();
+                max_pages = max_pages.max(Kv::unique_allocated_pages(&kvs));
+            }
+        }
+        for id in first.caches.core.visits.keys() {
+            if matches!(
+                first.model.config().attn_kind(id.layer),
+                crate::models::inkling2_loop::config::AttnKind::Global
+            ) {
+                let kvs: Vec<&Kv> = sessions
+                    .iter()
+                    .filter_map(|s| s.caches.core.visits.get(id).map(|st| &st.kv))
+                    .collect();
+                max_pages = max_pages.max(Kv::unique_allocated_pages(&kvs));
+            }
+        }
+        for (idx, layer) in first.model.post.iter().enumerate() {
+            if matches!(layer, Outer::Full(_)) {
+                let kvs: Vec<&Kv> = sessions.iter().map(|s| &s.caches.post[idx].kv).collect();
+                max_pages = max_pages.max(Kv::unique_allocated_pages(&kvs));
+            }
+        }
+        max_pages
+    }
+
+    /// Whether any global attention visit in this session holds a partially
+    /// filled trailing segment shared with another forked session.
+    pub fn trailing_global_kv_shared(&self) -> bool {
+        let pre = self
+            .model
+            .pre
+            .iter()
+            .zip(&self.caches.pre)
+            .any(|(l, st)| matches!(l, Outer::Full(_)) && st.kv.trailing_segment_shared());
+        let core = self.caches.core.visits.iter().any(|(id, st)| {
+            matches!(
+                self.model.config().attn_kind(id.layer),
+                crate::models::inkling2_loop::config::AttnKind::Global
+            ) && st.kv.trailing_segment_shared()
+        });
+        let post = self
+            .model
+            .post
+            .iter()
+            .zip(&self.caches.post)
+            .any(|(l, st)| matches!(l, Outer::Full(_)) && st.kv.trailing_segment_shared());
+        pre || core || post
     }
 
     /// Storage format configured for this session's global (full-attention) KV caches.
