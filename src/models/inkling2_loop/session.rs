@@ -960,6 +960,69 @@ impl MiniModel {
         self.probe_image_attention_inner(ids, image_rows, key_range, query_range, true)
     }
 
+    /// Stateless multi-pass core tap: runs `pre 0..5` plus `num_passes` passes
+    /// through the shared 12-layer recurrent core (skipping `post 18..23` and
+    /// `lm_head`; zero logits computed, zero sampling), returning the device
+    /// `[ids.len(), hidden]` tensor after each pass `0..num_passes`.
+    ///
+    /// Works on both full [`MiniModel`] and [`MiniModel::open_pass0_only`],
+    /// leaving all live resident sessions untouched.
+    pub fn core_passes_tap(
+        &self,
+        ids: &[u32],
+        num_passes: usize,
+        kv_format: KvFormat,
+    ) -> Result<Vec<Tensor<Bk, 2>>> {
+        ensure!(!ids.is_empty(), "core_passes_tap needs at least one token");
+        ensure!(num_passes >= 1, "core_passes_tap needs num_passes >= 1");
+        let limit = self.embedding_rows();
+        if let Some((i, &id)) = ids.iter().enumerate().find(|(_, id)| **id as usize >= limit) {
+            bail!("token {i} is id {id}, the embedding has {limit} rows");
+        }
+        let call = || {
+            let fault = fault_cell(&self.dev);
+            let mut pre_st: Vec<_> = self
+                .pre
+                .iter()
+                .map(|l| l.new_state(&self.dev, &fault, kv_format))
+                .collect();
+            let mut core_st =
+                self.core
+                    .new_state_for_passes(num_passes, &self.dev, &fault, kv_format);
+            let mut x = self.embed_merged_device(ids, None);
+            let mut blocks = Vec::new();
+            for (i, layer) in self.pre.iter().enumerate() {
+                x = layer.forward(x, &mut blocks, &mut pre_st[i]);
+            }
+            let passes = self.core.forward_with_passes(
+                num_passes,
+                x,
+                &blocks,
+                None,
+                |id, layer, hs, bs, msgs| {
+                    let st = core_st
+                        .visits
+                        .get_mut(&id)
+                        .expect("scheduled core pass visit");
+                    layer.visit_fast(hs, bs, st, 0, msgs)
+                },
+            );
+            let bad = read_fault(&fault);
+            (
+                passes.into_iter().map(|p| p.hidden).collect::<Vec<_>>(),
+                bad,
+            )
+        };
+        let (hiddens, bad) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).map_err(|cause| {
+                anyhow!("core_passes_tap failed: {}", panic_text(&*cause))
+            })?;
+        if let Some(flag) = bad {
+            bail!("core_passes_tap encountered non-finite router logit {}", flag - 1);
+        }
+        Ok(hiddens)
+    }
+
     fn probe_image_attention_inner(
         self: &Arc<Self>,
         ids: &[u32],
@@ -3021,6 +3084,68 @@ mod tests {
         assert!(SteerSpec::load_pile(&path, "bogus", 0.5, true, false, true).is_err());
         assert!(SteerSpec::load_pile(&path, "pressure", f32::NAN, true, false, true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "needs the imported Mini release (MINI_MODEL_PILE, MINI_MODEL_COLLECTION, MINI_MODEL_ROOT) and a GPU"]
+    fn core_passes_tap_matches_append_tapped() {
+        let model = open();
+        assert!(model.core_passes_tap(&[], 3, KvFormat::Nvfp4).is_err());
+        assert!(model.core_passes_tap(&[100], 0, KvFormat::Nvfp4).is_err());
+        assert!(
+            model
+                .core_passes_tap(&[model.embedding_rows() as u32], 1, KvFormat::Nvfp4)
+                .is_err()
+        );
+
+        let ids: Vec<u32> = (0..24).map(|i| 1000 + 37 * i).collect();
+        let cfg = model.config();
+        let l_end = cfg.loop_config.core_end - 1;
+        let points = TapPoints::after_visits(
+            cfg,
+            &[
+                CacheId { layer: l_end, pass: 0 },
+                CacheId { layer: l_end, pass: 1 },
+                CacheId { layer: l_end, pass: 2 },
+            ],
+        )
+        .expect("tap points");
+
+        let mut session =
+            MiniSession::with_global_kv_format(Arc::clone(&model), KvFormat::Nvfp4);
+        let (_, tapped) = session
+            .append_tapped(&ids, Rows::Last, &points, false)
+            .expect("append_tapped");
+        let core_taps = model
+            .core_passes_tap(&ids, 3, KvFormat::Nvfp4)
+            .expect("core_passes_tap");
+        assert_eq!(core_taps.len(), 3);
+        assert_eq!(tapped.len(), 4); // 3 core passes + final post-core normed state
+
+        for pass in 0..3 {
+            let a: Vec<f32> = core_taps[pass]
+                .clone()
+                .into_data()
+                .convert::<f32>()
+                .to_vec()
+                .unwrap();
+            let b: Vec<f32> = tapped[pass]
+                .clone()
+                .into_data()
+                .convert::<f32>()
+                .to_vec()
+                .unwrap();
+            assert_eq!(a.len(), b.len());
+            let max_diff = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(
+                max_diff, 0.0,
+                "pass {pass} differed from append_tapped (max_diff={max_diff})"
+            );
+        }
     }
 }
 
