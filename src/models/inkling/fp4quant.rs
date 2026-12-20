@@ -380,14 +380,44 @@ fn four_over_six_error(
     err
 }
 
-/// `1 / a`, or 0 for a zero scale (every element then encodes as ±0).
+/// Largest finite IEEE-754 f32 (`f32::MAX`, `0x7f7fffff`).
+const F32_MAX: f32 = f32::MAX;
+
+/// `1 / a` when `a > 0.0` and `1 / a` is finite (`<= f32::MAX`), or `0.0`
+/// otherwise.
+///
+/// For subnormal positive scales below `1 / f32::MAX` (e.g. Four Over Six on
+/// smallest normal BF16 `2^-126`), `1.0 / a` overflows to `+Inf`, which turns
+/// `0.0 * r` into `NaN` — and on GB10 (`sm_121a`) `F2FP.SATFINITE.E2M1(NaN)`
+/// saturates to `+6.0` (`0x7`). Returning `0.0` ensures no caller ever sees
+/// `+Inf`.
 #[cube]
 pub(crate) fn recip_or_zero(a: f32) -> f32 {
     let mut r = f32::new(0.0f32);
-    if a > 0.0 {
-        r = 1.0 / a;
+    if a > 0.0f32 {
+        let inv = 1.0f32 / a;
+        if inv <= F32_MAX {
+            r = inv;
+        }
     }
     r
+}
+
+/// Divide a length-8 `f32` vector by positive scale `a` (`0.0` when `a <= 0.0`),
+/// using the precomputed finite reciprocal `r = recip_or_zero(a)` on the fast
+/// path and falling back to direct `x / a` when `a` is subnormal enough that
+/// `1 / a` overflowed to `+Inf` (`r == 0.0`).
+#[cube]
+pub(crate) fn div_scale_vec8(x: Vector<f32, Const<8>>, a: f32, r: f32) -> Vector<f32, Const<8>> {
+    let mut out = Vector::<f32, Const<8>>::new(0.0f32);
+    if a > 0.0f32 {
+        if r > 0.0f32 {
+            out = x * Vector::<f32, Const<8>>::new(r);
+        } else {
+            out = x / Vector::<f32, Const<8>>::new(a);
+        }
+    }
+    out
 }
 
 /// NVFP4 with a per-row (per-token) f32 outer scale and Four Over Six block
@@ -457,16 +487,24 @@ fn quantize_nvfp4_46_kernel<E: Scalar + Cast>(
             // block max onto 6, the standard NVFP4 candidate
             let s6 = e4m3::cast_from(amax / (alpha * 6.0f32));
             let a6 = f32::cast_from(s6) * alpha;
-            let r6 = Vector::<f32, Const<8>>::new(recip_or_zero(a6));
-            let w06 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(l0 * r6));
-            let w16 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(l1 * r6));
+            let r6 = recip_or_zero(a6);
+            let w06 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(div_scale_vec8(
+                l0, a6, r6,
+            )));
+            let w16 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(div_scale_vec8(
+                l1, a6, r6,
+            )));
             let e6 = four_over_six_error(l0, l1, w06, w16, a6);
             // block max onto 4
             let s4 = e4m3::cast_from(amax / (alpha * 4.0f32));
             let a4 = f32::cast_from(s4) * alpha;
-            let r4 = Vector::<f32, Const<8>>::new(recip_or_zero(a4));
-            let w04 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(l0 * r4));
-            let w14 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(l1 * r4));
+            let r4 = recip_or_zero(a4);
+            let w04 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(div_scale_vec8(
+                l0, a4, r4,
+            )));
+            let w14 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(div_scale_vec8(
+                l1, a4, r4,
+            )));
             let e4 = four_over_six_error(l0, l1, w04, w14, a4);
             se = s6;
             w0 = w06;
@@ -614,16 +652,24 @@ fn quantize_nvfp4_46_grouped_kernel<I: Scalar + Cast>(
         if alpha > 0.0f32 && amax > 0.0f32 {
             let s6 = e4m3::cast_from(amax / (alpha * 6.0f32));
             let a6 = f32::cast_from(s6) * alpha;
-            let r6 = Vector::<f32, Const<8>>::new(recip_or_zero(a6));
-            let w06 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(l0 * r6));
-            let w16 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(l1 * r6));
+            let r6 = recip_or_zero(a6);
+            let w06 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(div_scale_vec8(
+                l0, a6, r6,
+            )));
+            let w16 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(div_scale_vec8(
+                l1, a6, r6,
+            )));
             let e6 = four_over_six_error(l0, l1, w06, w16, a6);
 
             let s4 = e4m3::cast_from(amax / (alpha * 4.0f32));
             let a4 = f32::cast_from(s4) * alpha;
-            let r4 = Vector::<f32, Const<8>>::new(recip_or_zero(a4));
-            let w04 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(l0 * r4));
-            let w14 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(l1 * r4));
+            let r4 = recip_or_zero(a4);
+            let w04 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(div_scale_vec8(
+                l0, a4, r4,
+            )));
+            let w14 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(div_scale_vec8(
+                l1, a4, r4,
+            )));
             let e4 = four_over_six_error(l0, l1, w04, w14, a4);
 
             se = s6;
@@ -1302,5 +1348,105 @@ mod tests {
                  a code that rounded to zero was stored as -0.0)"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA device (GB10 subnormal scale 4/6 quantizer test)"]
+    fn cuda_46_subnormal_scale_zero_elements_stay_zero() {
+        use cubecl::Runtime as _;
+        use cubecl::cuda::{CudaDevice, CudaRuntime};
+
+        let client = CudaRuntime::client(&CudaDevice::default());
+        let k = 64usize;
+        let rows = 1usize;
+        // Smallest normal BF16 (2^-126 = 0x0080) in element 0, exact +0.0 in elements 1..64.
+        // alpha = 2^-126 / 1536 is subnormal, and a6 = 256 * alpha, a4 = 384 * alpha both
+        // have 1 / a > f32::MAX (+Inf), turning 0.0 * (+Inf) into NaN -> GB10 F2FP +6.0 (0x7).
+        let mut host = vec![half::bf16::from_bits(0x0000); k];
+        host[0] = half::bf16::from_bits(0x0080);
+        let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x = client.create_from_slice(&bytes);
+
+        let (codes, scales, alpha) = super::quantize_nvfp4_46_bf16(&client, &x, rows, k);
+        let code_bytes = client.read_one_unchecked(codes);
+        let scale_bytes = client.read_one_unchecked(scales);
+        let alpha_bytes = client.read_one_unchecked(alpha);
+
+        let alpha_val = f32::from_le_bytes(alpha_bytes[0..4].try_into().unwrap());
+        let w0 = u32::from_le_bytes(code_bytes[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(code_bytes[4..8].try_into().unwrap());
+        eprintln!(
+            "GB10 4/6 smallest-normal-BF16: alpha={alpha_val:e} (0x{:08x}), scale0=0x{:02x}, w0=0x{w0:08x}, w1=0x{w1:08x}",
+            alpha_val.to_bits(),
+            scale_bytes[0],
+        );
+        // Every element 1..16 of block 0 was 0.0 and must encode as ±0 (magnitude bits == 0),
+        // never +6.0 (0x7) from 0.0 * (+Inf) = NaN!
+        for j in 1u32..8 {
+            let nib = (w0 >> (4 * j)) & 0xf;
+            assert_eq!(
+                nib & 7,
+                0,
+                "block 0 elem {j} was 0.0 but quantized to nibble 0x{nib:x} (w0=0x{w0:08x}, w1=0x{w1:08x})"
+            );
+        }
+        for j in 0u32..8 {
+            let nib = (w1 >> (4 * j)) & 0xf;
+            assert_eq!(
+                nib & 7,
+                0,
+                "block 0 elem {} was 0.0 but quantized to nibble 0x{nib:x} (w0=0x{w0:08x}, w1=0x{w1:08x})",
+                8 + j
+            );
+        }
+        // Element 0 was +2^-126 (nonzero positive block amax) and must not be wiped to 0.
+        assert_eq!(
+            w0 & 0xf,
+            0x7,
+            "block 0 elem 0 (+2^-126) should quantize to +6.0 (0x7), got 0x{:x}",
+            w0 & 0xf
+        );
+
+        // Also check the grouped kernel (`gather_quantize_nvfp4_46_bf16`) on row 0 = smallest
+        // normal BF16 and row 1 = ordinary normal scale 1.0 (fast reciprocal path).
+        let mut ghost = vec![half::bf16::from_bits(0x0000); 2 * k];
+        ghost[0] = half::bf16::from_bits(0x0080);
+        ghost[k] = half::bf16::from_f32(1.0);
+        ghost[k + 1] = half::bf16::from_f32(-0.5);
+        let gbytes: Vec<u8> = ghost.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let gx = client.create_from_slice(&gbytes);
+        let tile_slot = client.create_from_slice(&0u32.to_le_bytes());
+        let mut row_src_vec = vec![-1i32; 16];
+        row_src_vec[0] = 0;
+        row_src_vec[1] = 1;
+        let row_src_bytes: Vec<u8> = row_src_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let row_src = client.create_from_slice(&row_src_bytes);
+        let (gcodes, _gscales, _galpha) =
+            super::gather_quantize_nvfp4_46_bf16(&client, &gx, &tile_slot, &row_src, 2, 16, k);
+        let gcode_bytes = client.read_one_unchecked(gcodes);
+        let gw0 = u32::from_le_bytes(gcode_bytes[0..4].try_into().unwrap());
+        let gw1 = u32::from_le_bytes(gcode_bytes[4..8].try_into().unwrap());
+        assert_eq!(gw0, 0x0000_0007, "grouped row 0 w0=0x{gw0:08x}");
+        assert_eq!(gw1, 0x0000_0000, "grouped row 0 w1=0x{gw1:08x}");
+        // Row 1 (normal 1.0, -0.5, zeros): Four Over Six chooses M = 4 (`s4 = 384`,
+        // `384 * alpha = 0.25` exact in binary) so elem 0 encodes +4.0 (`0x6`),
+        // elem 1 encodes -2.0 (`0xc`), and elems 2..15 encode 0.0.
+        let r1_off = (k / super::CODES_PER_WORD) * 4;
+        let r1w0 = u32::from_le_bytes(gcode_bytes[r1_off..r1_off + 4].try_into().unwrap());
+        let r1w1 = u32::from_le_bytes(gcode_bytes[r1_off + 4..r1_off + 8].try_into().unwrap());
+        assert_eq!(
+            r1w0 & 0xf,
+            0x6,
+            "normal row 1 elem 0 (1.0 under M=4 exact 0.25 scale) should be +4.0 (0x6), got 0x{:x}",
+            r1w0 & 0xf
+        );
+        assert_eq!(
+            (r1w0 >> 4) & 0xf,
+            0xc,
+            "normal row 1 elem 1 (-0.5 under M=4 exact 0.25 scale) should be -2.0 (0xc), got 0x{:x}",
+            (r1w0 >> 4) & 0xf
+        );
+        assert_eq!(r1w0 >> 8, 0, "normal row 1 elems 2..7 should be 0");
+        assert_eq!(r1w1, 0, "normal row 1 elems 8..15 should be 0");
     }
 }

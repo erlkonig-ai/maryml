@@ -125,8 +125,9 @@ fn hash_unit(x: u32) -> f32 {
 /// `stochastic` off it is unused and the nearest code wins.
 ///
 /// Grid magnitudes by code: `0 .5 1 1.5 2 3 4 6`. Beyond 6 the value clips
-/// to 6, the one biased region. A code that decodes to `-0.0` re-encodes to
-/// itself.
+/// to 6; inside `[0, 6]` the 24-bit coin grid `k / 2^24 < p` is exact on
+/// dyadic `m / 2^24` probabilities and has upward bias in `[0, gap / 2^24)`
+/// off-grid. A code that decodes to `-0.0` re-encodes to itself.
 #[cube]
 fn e2m1_code(q: f32, u: f32, #[comptime] stochastic: bool) -> u32 {
     let a = min(q.abs(), 6.0f32);
@@ -295,9 +296,10 @@ pub fn expert_update<G: Scalar + Cast, X: Scalar + Cast>(
                     let q = e2m1_bits(code) - lr * grad[j] * inv;
                     let u = hash_unit(u32::cast_from(widx) * 8u32 + u32::cast_from(j) + seed);
                     let mut c = e2m1_code(q, u, stochastic);
-                    // An exact zero keeps the code's own sign: `-0.0 - (+0.0)`
-                    // is `+0.0`, which would flip a negative-zero code on a
-                    // step that moved nothing.
+                    // An exact zero keeps the code's own sign: `-0.0 - (-0.0)`
+                    // is `+0.0` in IEEE-754 (`-0.0 - (+0.0)` stays `-0.0`),
+                    // which would flip a negative-zero code on a step that
+                    // moved nothing.
                     if q == 0.0 {
                         c = code & 8u32;
                     }

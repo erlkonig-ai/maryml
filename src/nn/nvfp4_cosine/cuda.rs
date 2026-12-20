@@ -317,12 +317,23 @@ impl Resident {
         let mut physical_rows = 0u32;
         let mut segments = Vec::with_capacity(source.len());
         for &segment in source {
+            let segment_dimension = segment.codes_per_row() * 2;
+            if segment_dimension != physical_dimension {
+                return Err(CudaError::ShapeMismatch {
+                    what: "segment dimension",
+                    expected: physical_dimension,
+                    actual: segment_dimension,
+                });
+            }
             let rows = u32::try_from(segment.rows())
                 .map_err(|_| CudaError::GeometryOverflow("row count"))?;
             let blocks_per_row = u32::try_from(segment.blocks_per_row())
                 .map_err(|_| CudaError::GeometryOverflow("block count"))?;
             let codes_per_row = u32::try_from(segment.codes_per_row())
                 .map_err(|_| CudaError::GeometryOverflow("code count"))?;
+            codes_per_row
+                .checked_mul(2)
+                .ok_or(CudaError::GeometryOverflow("coordinate index"))?;
             rows.checked_mul(PLANE_SIZE)
                 .and_then(|threads| threads.checked_add(THREADS - 1))
                 .ok_or(CudaError::GeometryOverflow("thread count"))?;
@@ -1243,5 +1254,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn cuda_rejects_mismatched_later_segment_dimension() {
+        let make_seg = |id_byte: u8, dim: usize| {
+            let src = vector(id_byte as usize, dim);
+            let row = QuantizedRow::quantize(&src, dim).unwrap();
+            let mut globals = [Vec::new(), Vec::new()];
+            let mut scales = [Vec::new(), Vec::new()];
+            let mut codes = [Vec::new(), Vec::new()];
+            let rows = [row];
+            let _ = stage_planes(&rows, &mut globals, &mut scales, &mut codes);
+            let norms = rows[0].reconstruction_norm_bytes().to_vec();
+            let errors = rows[0].error_bound_bytes().to_vec();
+            (
+                id_byte,
+                dim,
+                rows[0].stages()[0].block_scales().len(),
+                rows[0].stages()[0].codes().len(),
+                globals,
+                scales,
+                codes,
+                norms,
+                errors,
+            )
+        };
+        let a = make_seg(0x11, 37);
+        let b = make_seg(0x22, 300);
+        let seg_a = ScanSegment::new(
+            [a.0; 32],
+            1,
+            a.1,
+            a.2,
+            a.3,
+            std::array::from_fn(|s| ScanStage::new(&a.4[s], &a.5[s], &a.6[s])),
+            &a.7,
+            &a.8,
+        )
+        .unwrap();
+        let seg_b = ScanSegment::new(
+            [b.0; 32],
+            1,
+            b.1,
+            b.2,
+            b.3,
+            std::array::from_fn(|s| ScanStage::new(&b.4[s], &b.5[s], &b.6[s])),
+            &b.7,
+            &b.8,
+        )
+        .unwrap();
+        let err = match CudaUpperScanner::new(&[seg_a, seg_b]) {
+            Ok(_) => panic!("expected mismatched later segment dimension to fail"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err,
+            CudaError::ShapeMismatch {
+                what: "segment dimension",
+                expected: seg_a.codes_per_row() * 2,
+                actual: seg_b.codes_per_row() * 2,
+            }
+        );
     }
 }

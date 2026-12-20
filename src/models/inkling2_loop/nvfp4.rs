@@ -430,7 +430,7 @@ fn nvfp4_gate_up_swiglu_quant_kernel<NA: Size, NC: Size, NS: Size>(
     #[comptime] nrep: usize,
     #[comptime] planes_n: usize,
 ) {
-    use crate::models::inkling::fp4quant::{e2m1_value, recip_or_zero};
+    use crate::models::inkling::fp4quant::{div_scale_vec8, e2m1_value, recip_or_zero};
 
     let blk = CUBE_POS_Y as usize;
     let raw_cnt = blk_cnt[blk] as usize;
@@ -655,8 +655,10 @@ fn nvfp4_gate_up_swiglu_quant_kernel<NA: Size, NC: Size, NS: Size>(
                     if amax > 0.0f32 {
                         let s6 = e4m3::cast_from(amax * inv_alpha6);
                         let a6 = f32::cast_from(s6) * out_alpha;
-                        let r6 = Vector::<f32, Const<8>>::new(recip_or_zero(a6));
-                        let p6 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(y * r6));
+                        let r6 = recip_or_zero(a6);
+                        let p6 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(
+                            div_scale_vec8(y, a6, r6),
+                        ));
                         let mut e6 = Abs::abs(e2m1_value(p6 & 15u32) * a6 - y[0])
                             + Abs::abs(e2m1_value((p6 >> 4u32) & 15u32) * a6 - y[1])
                             + Abs::abs(e2m1_value((p6 >> 8u32) & 15u32) * a6 - y[2])
@@ -666,8 +668,10 @@ fn nvfp4_gate_up_swiglu_quant_kernel<NA: Size, NC: Size, NS: Size>(
 
                         let s4 = e4m3::cast_from(amax * inv_alpha4);
                         let a4 = f32::cast_from(s4) * out_alpha;
-                        let r4 = Vector::<f32, Const<8>>::new(recip_or_zero(a4));
-                        let p4 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(y * r4));
+                        let r4 = recip_or_zero(a4);
+                        let p4 = u32::reinterpret(Vector::<e2m1x2, Const<4>>::cast_from(
+                            div_scale_vec8(y, a4, r4),
+                        ));
                         let mut e4 = Abs::abs(e2m1_value(p4 & 15u32) * a4 - y[0])
                             + Abs::abs(e2m1_value((p4 >> 4u32) & 15u32) * a4 - y[1])
                             + Abs::abs(e2m1_value((p4 >> 8u32) & 15u32) * a4 - y[2])

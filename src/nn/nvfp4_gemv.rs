@@ -109,6 +109,9 @@ fn amax_kernel<E: Scalar + Cast>(
             nan = a;
         }
         m = max(m, a);
+        if len - i <= threads {
+            break;
+        }
         i += threads;
     }
     if nan != nan {
@@ -230,7 +233,7 @@ fn gemv_kernel<A: Scalar + Cast, O: Scalar + Cast>(
             let s1 = f32::cast_from(scales[at * 2 + 1]);
             #[unroll]
             for r in 0..rows {
-                let base = (r * k + c * comptime!(CHUNK)) / 8;
+                let base = r * (k / 8) + c * comptime!(CHUNK / 8);
                 let b0 = dot8(words[0], Vector::<f32, Const<8>>::cast_from(x[base]))
                     + dot8(words[1], Vector::<f32, Const<8>>::cast_from(x[base + 1]));
                 let b1 = dot8(words[2], Vector::<f32, Const<8>>::cast_from(x[base + 2]))

@@ -717,6 +717,39 @@ fn bf16_splitk_reduce<NV: Size>(
     }
 }
 
+fn validate_staged_splitk_plan(m: usize, k: usize, n: usize, plan: StagedSplitKPlan) {
+    assert!(
+        m > 0 && m <= STAGED_SPLITK_MAX_M,
+        "staged split-K m={m} outside 1..={STAGED_SPLITK_MAX_M}"
+    );
+    assert!(
+        plan.m_tiles == m.div_ceil(MTILE),
+        "staged split-K plan.m_tiles={} does not match m={m}",
+        plan.m_tiles
+    );
+    assert!(
+        n > 0 && n % NTILE == 0 && plan.n_cubes == n / NTILE,
+        "staged split-K plan.n_cubes={} does not match n={n}",
+        plan.n_cubes
+    );
+    assert!(
+        plan.unroll > 0 && plan.unroll % 4 == 0,
+        "staged split-K plan.unroll={} must be a positive multiple of 4",
+        plan.unroll
+    );
+    assert!(
+        k > 0 && k % (KTILE * plan.unroll) == 0,
+        "staged split-K k={k} must be a positive multiple of {}",
+        KTILE * plan.unroll
+    );
+    let steps = k / (KTILE * plan.unroll);
+    assert!(
+        plan.k_splits >= 1 && plan.k_splits <= steps,
+        "staged split-K plan.k_splits={} outside 1..={steps}",
+        plan.k_splits
+    );
+}
+
 /// Launch [`bf16_linear_staged_splitk`] with an explicit [`StagedSplitKPlan`].
 pub fn bf16_linear_staged_splitk_launch_with<R: Runtime>(
     client: &ComputeClient<R>,
@@ -727,6 +760,7 @@ pub fn bf16_linear_staged_splitk_launch_with<R: Runtime>(
     n: usize,
     plan: StagedSplitKPlan,
 ) -> Handle {
+    validate_staged_splitk_plan(m, k, n, plan);
     let vs = 32 / bf16::cube_type().size_bits();
     if plan.k_splits == 1 {
         let out = client.empty(m * n * core::mem::size_of::<f32>());
@@ -3821,6 +3855,27 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "plan.k_splits=3 outside 1..=2")]
+    fn staged_splitk_validator_rejects_k_splits_above_steps() {
+        let bad = StagedSplitKPlan {
+            m_tiles: 1,
+            unroll: 4,
+            n_cubes: 1,
+            k_splits: 3,
+            steps: 2,
+        };
+        validate_staged_splitk_plan(1, 128, 8, bad);
+    }
+
+    #[test]
+    fn staged_splitk_validator_accepts_planned_configs() {
+        for &(m, k, n) in &[(1, 128, 8), (16, 256, 64), (96, 2048, 256)] {
+            let plan = staged_splitk_plan_with(m, k, n, STAGED_SPLITK_TARGET_CUBES, 4).unwrap();
+            validate_staged_splitk_plan(m, k, n, plan);
         }
     }
 }

@@ -216,6 +216,26 @@ fn router_topk_kernel(
     }
 }
 
+fn check_router_topk_dims(stride: usize, n_routed: usize, n_shared: usize, top_k: usize) {
+    assert!(
+        n_routed <= 1024,
+        "one unit per routed expert, and {n_routed} is past a cube"
+    );
+    assert!(
+        top_k <= n_routed,
+        "cannot pick {top_k} of {n_routed} experts"
+    );
+    assert!(
+        n_shared <= n_routed,
+        "cube of {n_routed} units cannot copy {n_shared} shared logits"
+    );
+    assert!(
+        n_routed + n_shared <= stride,
+        "the row holds {stride}, the model wants {}",
+        n_routed + n_shared
+    );
+}
+
 /// Launch [`router_topk_kernel`] over a whole pass of router logits.
 ///
 /// Returns the `[tokens, 2 * top_k + n_shared + 1]` f32 buffer described in the
@@ -232,19 +252,7 @@ pub fn router_topk_launch<R: Runtime>(
     top_k: usize,
     scale: f32,
 ) -> Handle {
-    assert!(
-        n_routed <= 1024,
-        "one unit per routed expert, and {n_routed} is past a cube"
-    );
-    assert!(
-        top_k <= n_routed,
-        "cannot pick {top_k} of {n_routed} experts"
-    );
-    assert!(
-        n_routed + n_shared <= stride,
-        "the row holds {stride}, the model wants {}",
-        n_routed + n_shared
-    );
+    check_router_topk_dims(stride, n_routed, n_shared, top_k);
     let width = 2 * top_k + n_shared + 1;
     let out = client.empty(tokens * width * core::mem::size_of::<f32>());
     unsafe {
@@ -263,4 +271,20 @@ pub fn router_topk_launch<R: Runtime>(
         )
     };
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_router_topk_dims;
+
+    #[test]
+    fn router_topk_dims_accepts_live_inkling_shape() {
+        check_router_topk_dims(260, 256, 4, 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot copy 5 shared logits")]
+    fn router_topk_dims_rejects_n_shared_above_n_routed() {
+        check_router_topk_dims(16, 4, 5, 2);
+    }
 }
