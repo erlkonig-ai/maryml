@@ -210,9 +210,14 @@ pub struct DevRowPlan {
 /// sequence rather than a race.
 ///
 /// `fault` is a RUN-SCOPED accumulator, not a per-layer output: `1 + row` when
-/// `routetopk` saw a non-finite logit, `0xdup` when two of the picks were the
-/// same expert. The host reads it once, after the run, which is the whole point
-/// — a per-layer read of it would be the read this module exists to delete.
+/// `routetopk` saw a non-finite logit, `0xd` when two of the picks were the
+/// same expert (and no non-finite logit already flagged the row). The host reads
+/// it once, after the run, which is the whole point — a per-layer read of it
+/// would be the read this module exists to delete. Because downstream grouped
+/// GEMMs still execute before the host checks `fault`, ties in `(e, j)` are
+/// broken by slot index `q < j` and out-of-range `e >= n_routed` clamp to `0`,
+/// so every output slot in `off13`/`off2`/`sc13`/`sc2`/`ids` is always written
+/// with a valid in-bounds table entry (zero uninitialized arena offsets).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn plan_from_topk(
@@ -233,6 +238,7 @@ fn plan_from_topk(
     #[comptime] width: u32,
     #[comptime] stride: u32,
     #[comptime] rows: u32,
+    #[comptime] n_routed: u32,
 ) {
     // One unit, so no guard and no barrier: the cube is one wide (see
     // [`plan_from_topk_launch`]) and everything below is a plain sequence.
@@ -259,28 +265,24 @@ fn plan_from_topk(
         let rb = row * comptime!(width);
         let sb = row * comptime!(top_k);
         let flag = u32::cast_from(topk[(rb + comptime!(width - 1)) as usize]);
-        if flag != 0u32 {
-            bad = flag;
-        }
+        let mut row_dup = false;
         for j in 0..top_k {
-            let e = u32::cast_from(topk[(rb + j) as usize]);
+            let e_raw = u32::cast_from(topk[(rb + j) as usize]);
             let w = topk[(rb + comptime!(top_k) + j) as usize];
             let mut r = u32::new(0);
             for q in 0..top_k {
                 let o = u32::cast_from(topk[(rb + q) as usize]);
-                if o < e {
+                if o < e_raw || (o == e_raw && q < j) {
                     r += 1u32;
                 }
-                if q != j {
-                    if o == e {
-                        // Two picks on one expert would land on one rank and leave
-                        // a slot unwritten. It cannot happen -- `routetopk` takes
-                        // the next-largest score `top_k` times and masks each pick
-                        // out -- and "cannot happen" is exactly the class of thing
-                        // worth a comparison and a flag.
-                        bad = 0xdu32;
-                    }
+                if q != j && o == e_raw {
+                    row_dup = true;
                 }
+            }
+            let mut e = e_raw;
+            if e >= n_routed {
+                e = 0u32;
+                row_dup = true;
             }
             let es = e as usize;
             let rs = (sb + r) as usize;
@@ -295,6 +297,13 @@ fn plan_from_topk(
             sc2[rs] = tab_sc2[es];
             ids[rs] = e;
             row_wgt[rs * mtile as usize] = w;
+        }
+        // Preserve a real non-finite logit flag over the secondary duplicate-0
+        // fallback it produces; record `0xd` only when no non-finite flag fired.
+        if flag != 0u32 {
+            bad = flag;
+        } else if row_dup && bad == 0u32 {
+            bad = 0xdu32;
         }
     }
     fault[0] = bad;
@@ -315,6 +324,7 @@ pub fn plan_from_topk_launch<R: Runtime>(
     width: usize,
     rows: usize,
 ) -> DevRowPlan {
+    assert!(tab.n_routed > 0, "devplan requires at least one routed expert");
     let slots = rows * top_k;
     let m_total = slots * mtile;
     let st = tab.stride;
@@ -346,6 +356,7 @@ pub fn plan_from_topk_launch<R: Runtime>(
             width as u32,
             st as u32,
             rows as u32,
+            tab.n_routed as u32,
         )
     };
     DevRowPlan {
@@ -355,5 +366,170 @@ pub fn plan_from_topk_launch<R: Runtime>(
         sc13,
         sc2,
         ids,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA device (GB10 devplan fault-path slot-completeness test)"]
+    fn cuda_plan_from_topk_fills_all_slots_without_holes_on_fault() {
+        use cubecl::Runtime as _;
+        use cubecl::cuda::{CudaDevice, CudaRuntime};
+
+        let client = CudaRuntime::client(&CudaDevice::default());
+        let n_routed = 8usize;
+        let top_k = 4usize;
+        let mtile = 16usize;
+        let stride = 2usize;
+
+        let off13_host: Vec<u64> = (0..n_routed)
+            .flat_map(|e| [1000u64 + (e as u64) * 16, 2000u64 + (e as u64) * 16])
+            .collect();
+        let off2_host: Vec<u64> = (0..n_routed)
+            .flat_map(|e| [3000u64 + (e as u64) * 16, 4000u64 + (e as u64) * 16])
+            .collect();
+        let sc13_host: Vec<f32> = (0..n_routed).map(|e| 1.0 + e as f32).collect();
+        let sc2_host: Vec<f32> = (0..n_routed).map(|e| 10.0 + e as f32).collect();
+        let tab = ExpertTable {
+            off13: client.create_from_slice(u64::as_bytes(&off13_host)),
+            off2: client.create_from_slice(u64::as_bytes(&off2_host)),
+            sc13: client.create_from_slice(f32::as_bytes(&sc13_host)),
+            sc2: client.create_from_slice(f32::as_bytes(&sc2_host)),
+            wmap: client.empty(16),
+            wmap_bytes: 16,
+            expert_bytes: 16,
+            n_routed,
+            stride,
+            scaled: true,
+        };
+
+        // Case 1: clean distinct picks [5, 1, 7, 2] -> ascending [1, 2, 5, 7], fault == 0.
+        let width = 2 * top_k + 1;
+        let topk_ok = [5.0f32, 1.0, 7.0, 2.0, 0.4, 0.3, 0.2, 0.1, 0.0];
+        let fault = client.create_from_slice(u32::as_bytes(&[0u32]));
+        let dp = plan_from_topk_launch(
+            &client,
+            &client.create_from_slice(f32::as_bytes(&topk_ok)),
+            &tab,
+            &fault,
+            top_k,
+            mtile,
+            width,
+            1,
+        );
+        let ids: Vec<u32> = u32::from_bytes(&client.read_one_unchecked(dp.ids)).to_vec();
+        let f_ok = u32::from_bytes(&client.read_one_unchecked(fault))[0];
+        assert_eq!(ids, vec![1, 2, 5, 7]);
+        assert_eq!(f_ok, 0);
+
+        // Case 2: duplicate picks [3, 1, 3, 2] (flag = 0) -> every slot written in
+        // sorted order [1, 2, 3, 3] with valid table offsets (no hole) and fault == 0xd.
+        let topk_dup = [3.0f32, 1.0, 3.0, 2.0, 0.4, 0.3, 0.2, 0.1, 0.0];
+        let fault = client.create_from_slice(u32::as_bytes(&[0u32]));
+        let dp = plan_from_topk_launch(
+            &client,
+            &client.create_from_slice(f32::as_bytes(&topk_dup)),
+            &tab,
+            &fault,
+            top_k,
+            mtile,
+            width,
+            1,
+        );
+        let ids: Vec<u32> = u32::from_bytes(&client.read_one_unchecked(dp.ids)).to_vec();
+        let o13: Vec<u64> = u64::from_bytes(&client.read_one_unchecked(dp.off13)).to_vec();
+        let o2: Vec<u64> = u64::from_bytes(&client.read_one_unchecked(dp.off2)).to_vec();
+        let f_dup = u32::from_bytes(&client.read_one_unchecked(fault))[0];
+        assert_eq!(ids, vec![1, 2, 3, 3]);
+        assert_eq!(f_dup, 0xd);
+        for (slot, &e) in ids.iter().enumerate() {
+            let e = e as usize;
+            assert_eq!(o13[slot * 2], off13_host[e * 2], "slot {slot} off13[0]");
+            assert_eq!(o13[slot * 2 + 1], off13_host[e * 2 + 1], "slot {slot} off13[1]");
+            assert_eq!(o2[slot * 2], off2_host[e * 2], "slot {slot} off2[0]");
+            assert_eq!(o2[slot * 2 + 1], off2_host[e * 2 + 1], "slot {slot} off2[1]");
+        }
+
+        // Case 3: live router_topk_launch with one NaN logit at expert 2 -> flag == 3 (`u + 1`).
+        let mut logits = vec![0.0f32; n_routed];
+        logits[2] = f32::NAN;
+        let bias = vec![0.0f32; n_routed];
+        let topk_nan = super::super::routetopk::router_topk_launch(
+            &client,
+            &client.create_from_slice(f32::as_bytes(&logits)),
+            &client.create_from_slice(f32::as_bytes(&bias)),
+            1,
+            n_routed,
+            n_routed,
+            0,
+            top_k,
+            1.0,
+        );
+        let fault = client.create_from_slice(u32::as_bytes(&[0u32]));
+        let dp = plan_from_topk_launch(&client, &topk_nan, &tab, &fault, top_k, mtile, width, 1);
+        let f_nan = u32::from_bytes(&client.read_one_unchecked(fault))[0];
+        assert_eq!(f_nan, 3, "expert 2 NaN must report flag = 2 + 1 = 3");
+
+        // Case 4: live router_topk_launch with ALL logits NaN -> emits duplicate
+        // fallback [0, 0, 0, 0] + flag in 1..=8. Every output slot in devplan must
+        // receive valid in-bounds expert-0 offsets (zero uninitialized holes) AND
+        // fault must preserve the real non-finite flag (in 1..=8, not overwritten by 0xd).
+        let all_nan = vec![f32::NAN; n_routed];
+        let topk_all_nan = super::super::routetopk::router_topk_launch(
+            &client,
+            &client.create_from_slice(f32::as_bytes(&all_nan)),
+            &client.create_from_slice(f32::as_bytes(&bias)),
+            1,
+            n_routed,
+            n_routed,
+            0,
+            top_k,
+            1.0,
+        );
+        let fault = client.create_from_slice(u32::as_bytes(&[0u32]));
+        let dp =
+            plan_from_topk_launch(&client, &topk_all_nan, &tab, &fault, top_k, mtile, width, 1);
+        let ids: Vec<u32> = u32::from_bytes(&client.read_one_unchecked(dp.ids)).to_vec();
+        let o13: Vec<u64> = u64::from_bytes(&client.read_one_unchecked(dp.off13)).to_vec();
+        let o2: Vec<u64> = u64::from_bytes(&client.read_one_unchecked(dp.off2)).to_vec();
+        let f_all_nan = u32::from_bytes(&client.read_one_unchecked(fault))[0];
+        assert_eq!(ids, vec![0, 0, 0, 0]);
+        assert!(
+            (1..=n_routed as u32).contains(&f_all_nan),
+            "expected non-finite expert flag in 1..={n_routed}, got {f_all_nan:#x}"
+        );
+        for slot in 0..top_k {
+            assert_eq!(o13[slot * 2], off13_host[0], "all-NaN slot {slot} off13[0]");
+            assert_eq!(o13[slot * 2 + 1], off13_host[1], "all-NaN slot {slot} off13[1]");
+            assert_eq!(o2[slot * 2], off2_host[0], "all-NaN slot {slot} off2[0]");
+            assert_eq!(o2[slot * 2 + 1], off2_host[1], "all-NaN slot {slot} off2[1]");
+        }
+
+        // Case 5: out-of-range expert id (`99 >= n_routed`) clamps safely to 0 with fault == 0xd.
+        let topk_oob = [99.0f32, 1.0, 2.0, 3.0, 0.4, 0.3, 0.2, 0.1, 0.0];
+        let fault = client.create_from_slice(u32::as_bytes(&[0u32]));
+        let dp = plan_from_topk_launch(
+            &client,
+            &client.create_from_slice(f32::as_bytes(&topk_oob)),
+            &tab,
+            &fault,
+            top_k,
+            mtile,
+            width,
+            1,
+        );
+        let ids: Vec<u32> = u32::from_bytes(&client.read_one_unchecked(dp.ids)).to_vec();
+        let o13: Vec<u64> = u64::from_bytes(&client.read_one_unchecked(dp.off13)).to_vec();
+        let f_oob = u32::from_bytes(&client.read_one_unchecked(fault))[0];
+        assert_eq!(ids, vec![1, 2, 3, 0]);
+        assert_eq!(f_oob, 0xd);
+        for (slot, &e) in ids.iter().enumerate() {
+            let e = e as usize;
+            assert_eq!(o13[slot * 2], off13_host[e * 2], "oob slot {slot} off13[0]");
+            assert_eq!(o13[slot * 2 + 1], off13_host[e * 2 + 1], "oob slot {slot} off13[1]");
+        }
     }
 }
