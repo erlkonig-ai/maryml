@@ -127,10 +127,10 @@ fn router_topk_kernel(
     let width = comptime!(2 * top_k + n_shared + 1);
 
     let mut sh = SharedMemory::<f32>::new(comptime!(n_routed as usize));
-    let mut flag = SharedMemory::<u32>::new(1usize);
+    let mut flag = SharedMemory::<Atomic<u32>>::new(1usize);
 
     if u == 0 {
-        flag[0] = 0u32;
+        flag[0].store(0u32);
     }
     sync_cube();
 
@@ -138,7 +138,7 @@ fn router_topk_kernel(
     if u < n_routed {
         let v = logits[base + u as usize];
         if not_finite(v) {
-            flag[0] = u + 1;
+            flag[0].fetch_max(u + 1);
         }
         sh[u as usize] = sigmoid_dev(v) + bias[u as usize];
     }
@@ -146,7 +146,7 @@ fn router_topk_kernel(
     // softmax, so they are checked here and read again below.
     if u < n_shared {
         if not_finite(logits[base + (n_routed + u) as usize]) {
-            flag[0] = n_routed + u + 1;
+            flag[0].fetch_max(n_routed + u + 1);
         }
     }
     sync_cube();
@@ -212,7 +212,7 @@ fn router_topk_kernel(
         for j in 0..n_shared {
             out[ob + (2 * top_k + j) as usize] = lp[(top_k + j) as usize] * norm;
         }
-        out[ob + (width - 1) as usize] = f32::cast_from(flag[0]);
+        out[ob + (width - 1) as usize] = f32::cast_from(flag[0].load());
     }
 }
 

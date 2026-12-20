@@ -10434,12 +10434,8 @@ fn main() -> Result<()> {
         anyhow::ensure!(
             v == 0,
             "INK_DEV_PLAN raised its fault flag ({v:#x}) during the run: {}. The flag is \
-             run-scoped and names the LAST fault, not the first.",
-            if v == 0xd {
-                "two of a token's top-k picks were the same expert"
-            } else {
-                "a router logit was NaN or infinite"
-            }
+             run-scoped (non-finite router logits take precedence over malformed-pick codes).",
+            mary::models::inkling::devplan::describe_fault(v),
         );
     }
     if pass_ms_arm.iter().any(|(d, _)| *d) && pass_ms_arm.iter().any(|(d, _)| !*d) {

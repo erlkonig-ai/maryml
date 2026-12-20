@@ -118,11 +118,14 @@
 //!
 //! `router_topk_launch` emits its picks in DESCENDING SCORE order, so the
 //! kernel below sorts them ascending by id before it does anything else. It
-//! sorts by RANK — each id counts how many of the others are smaller — which is
+//! sorts by RANK — each id counts how many of the others are smaller (breaking
+//! ties by slot index `q < j` so the rank is always a total bijection `0..top_k`
+//! and never leaves an uninitialized hole in `off13`/`off2`/`ids`) — which is
 //! `k^2 = 36` comparisons in one thread, needs no swaps, and has no
-//! data-dependent control flow to get wrong. Two equal ids would collide onto
-//! one rank, so the kernel raises the fault flag rather than writing a plan
-//! with a hole in it.
+//! data-dependent control flow to get wrong. Duplicate or out-of-range ids
+//! raise distinct out-of-domain fault codes (`FAULT_DUPLICATE_EXPERT` /
+//! `FAULT_EXPERT_OUT_OF_RANGE`) that never collide with `routetopk`'s `1..=2048`
+//! non-finite logit flags.
 //!
 //! # What it costs
 //!
@@ -172,6 +175,29 @@ pub struct ExpertTable {
     pub scaled: bool,
 }
 
+/// Fault code stored in `fault[0]` when two of a token's `top_k` picks are the
+/// same expert (and no non-finite router logit flag was raised). Disjoint from
+/// `routetopk`'s `1..=2048` (`1 + expert_index`) non-finite logit codes.
+pub const FAULT_DUPLICATE_EXPERT: u32 = 0x8000_0001;
+
+/// Fault code stored in `fault[0]` when a pick's expert index is `>= n_routed`
+/// (and no non-finite router logit flag was raised). Clamped to `0` on device so
+/// downstream GEMMs never index past the expert table.
+pub const FAULT_EXPERT_OUT_OF_RANGE: u32 = 0x8000_0002;
+
+/// Human-readable description of a non-zero `fault[0]` value from
+/// [`plan_from_topk`].
+pub fn describe_fault(code: u32) -> String {
+    match code {
+        0 => "no fault".to_string(),
+        FAULT_DUPLICATE_EXPERT => "two of a token's top-k picks were the same expert".to_string(),
+        FAULT_EXPERT_OUT_OF_RANGE => {
+            "a token's top-k pick referenced an expert index outside n_routed".to_string()
+        }
+        other => format!("a router logit was NaN or infinite (expert index {})", other - 1),
+    }
+}
+
 /// What one launch of [`plan_from_topk`] produced for one layer of one pass.
 ///
 /// The same five buffers `RowPlan::build` and the offset loop used to upload,
@@ -209,15 +235,17 @@ pub struct DevRowPlan {
 /// work is worth — and a single unit is what makes the ordering below a plain
 /// sequence rather than a race.
 ///
-/// `fault` is a RUN-SCOPED accumulator, not a per-layer output: `1 + row` when
-/// `routetopk` saw a non-finite logit, `0xd` when two of the picks were the
-/// same expert (and no non-finite logit already flagged the row). The host reads
-/// it once, after the run, which is the whole point — a per-layer read of it
-/// would be the read this module exists to delete. Because downstream grouped
-/// GEMMs still execute before the host checks `fault`, ties in `(e, j)` are
-/// broken by slot index `q < j` and out-of-range `e >= n_routed` clamp to `0`,
-/// so every output slot in `off13`/`off2`/`sc13`/`sc2`/`ids` is always written
-/// with a valid in-bounds table entry (zero uninitialized arena offsets).
+/// `fault` is a RUN-SCOPED accumulator, not a per-layer output: `1 + expert`
+/// (`1..=2048`) when `routetopk` saw a non-finite logit, `FAULT_EXPERT_OUT_OF_RANGE`
+/// (`0x8000_0002`) when a pick is `>= n_routed`, or `FAULT_DUPLICATE_EXPERT`
+/// (`0x8000_0001`) when two of the picks were the same expert. Non-finite router
+/// logit flags take precedence over malformed-pick codes (recording the last
+/// non-finite flag across rows/layers, or the first malformed-pick code if no
+/// non-finite logit occurred). The host reads `fault` once after the run.
+/// Because downstream grouped GEMMs still execute before the host checks `fault`,
+/// ties in `(e, j)` are broken by slot index `q < j` and out-of-range `e >= n_routed`
+/// clamp to `0`, so every output slot in `off13`/`off2`/`sc13`/`sc2`/`ids` is
+/// always written with a valid in-bounds table entry (zero uninitialized arena offsets).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn plan_from_topk(
@@ -266,6 +294,7 @@ fn plan_from_topk(
         let sb = row * comptime!(top_k);
         let flag = u32::cast_from(topk[(rb + comptime!(width - 1)) as usize]);
         let mut row_dup = false;
+        let mut row_oob = false;
         for j in 0..top_k {
             let e_raw = u32::cast_from(topk[(rb + j) as usize]);
             let w = topk[(rb + comptime!(top_k) + j) as usize];
@@ -282,7 +311,7 @@ fn plan_from_topk(
             let mut e = e_raw;
             if e >= n_routed {
                 e = 0u32;
-                row_dup = true;
+                row_oob = true;
             }
             let es = e as usize;
             let rs = (sb + r) as usize;
@@ -298,12 +327,15 @@ fn plan_from_topk(
             ids[rs] = e;
             row_wgt[rs * mtile as usize] = w;
         }
-        // Preserve a real non-finite logit flag over the secondary duplicate-0
-        // fallback it produces; record `0xd` only when no non-finite flag fired.
+        // Preserve non-finite router logit flags (`1..=2048`) over malformed-pick
+        // codes (`0x8000_0001` / `0x8000_0002`); record out-of-range or duplicate
+        // only when no earlier fault is set.
         if flag != 0u32 {
             bad = flag;
+        } else if row_oob && bad == 0u32 {
+            bad = FAULT_EXPERT_OUT_OF_RANGE;
         } else if row_dup && bad == 0u32 {
-            bad = 0xdu32;
+            bad = FAULT_DUPLICATE_EXPERT;
         }
     }
     fault[0] = bad;
@@ -444,7 +476,8 @@ mod tests {
         let o2: Vec<u64> = u64::from_bytes(&client.read_one_unchecked(dp.off2)).to_vec();
         let f_dup = u32::from_bytes(&client.read_one_unchecked(fault))[0];
         assert_eq!(ids, vec![1, 2, 3, 3]);
-        assert_eq!(f_dup, 0xd);
+        assert_eq!(f_dup, FAULT_DUPLICATE_EXPERT);
+        assert!(describe_fault(f_dup).contains("same expert"));
         for (slot, &e) in ids.iter().enumerate() {
             let e = e as usize;
             assert_eq!(o13[slot * 2], off13_host[e * 2], "slot {slot} off13[0]");
@@ -453,30 +486,59 @@ mod tests {
             assert_eq!(o2[slot * 2 + 1], off2_host[e * 2 + 1], "slot {slot} off2[1]");
         }
 
-        // Case 3: live router_topk_launch with one NaN logit at expert 2 -> flag == 3 (`u + 1`).
-        let mut logits = vec![0.0f32; n_routed];
-        logits[2] = f32::NAN;
-        let bias = vec![0.0f32; n_routed];
-        let topk_nan = super::super::routetopk::router_topk_launch(
+        // Case 3: live router_topk_launch with n_routed=16 and a single NaN at
+        // expert 12 -> flag == 13 (0xd), distinct picks, and describe_fault reports
+        // a non-finite logit at expert 12 (never colliding with FAULT_DUPLICATE_EXPERT).
+        let n16 = 16usize;
+        let off13_16: Vec<u64> = (0..n16)
+            .flat_map(|e| [1000u64 + (e as u64) * 16, 2000u64 + (e as u64) * 16])
+            .collect();
+        let off2_16: Vec<u64> = (0..n16)
+            .flat_map(|e| [3000u64 + (e as u64) * 16, 4000u64 + (e as u64) * 16])
+            .collect();
+        let sc13_16: Vec<f32> = (0..n16).map(|e| 1.0 + e as f32).collect();
+        let sc2_16: Vec<f32> = (0..n16).map(|e| 10.0 + e as f32).collect();
+        let tab16 = ExpertTable {
+            off13: client.create_from_slice(u64::as_bytes(&off13_16)),
+            off2: client.create_from_slice(u64::as_bytes(&off2_16)),
+            sc13: client.create_from_slice(f32::as_bytes(&sc13_16)),
+            sc2: client.create_from_slice(f32::as_bytes(&sc2_16)),
+            wmap: client.empty(16),
+            wmap_bytes: 16,
+            expert_bytes: 16,
+            n_routed: n16,
+            stride,
+            scaled: true,
+        };
+        let mut logits16: Vec<f32> = (0..n16).map(|e| e as f32 * 0.1).collect();
+        logits16[12] = f32::NAN;
+        let bias16 = vec![0.0f32; n16];
+        let topk_e12 = super::super::routetopk::router_topk_launch(
             &client,
-            &client.create_from_slice(f32::as_bytes(&logits)),
-            &client.create_from_slice(f32::as_bytes(&bias)),
+            &client.create_from_slice(f32::as_bytes(&logits16)),
+            &client.create_from_slice(f32::as_bytes(&bias16)),
             1,
-            n_routed,
-            n_routed,
+            n16,
+            n16,
             0,
             top_k,
             1.0,
         );
         let fault = client.create_from_slice(u32::as_bytes(&[0u32]));
-        let dp = plan_from_topk_launch(&client, &topk_nan, &tab, &fault, top_k, mtile, width, 1);
-        let f_nan = u32::from_bytes(&client.read_one_unchecked(fault))[0];
-        assert_eq!(f_nan, 3, "expert 2 NaN must report flag = 2 + 1 = 3");
+        let dp =
+            plan_from_topk_launch(&client, &topk_e12, &tab16, &fault, top_k, mtile, width, 1);
+        let ids16: Vec<u32> = u32::from_bytes(&client.read_one_unchecked(dp.ids)).to_vec();
+        let f_e12 = u32::from_bytes(&client.read_one_unchecked(fault))[0];
+        assert_eq!(ids16, vec![11, 13, 14, 15], "finite top-4 picks stay distinct");
+        assert_eq!(f_e12, 13, "expert 12 NaN must report flag = 12 + 1 = 13");
+        assert_ne!(f_e12, FAULT_DUPLICATE_EXPERT);
+        assert!(describe_fault(f_e12).contains("expert index 12"));
 
         // Case 4: live router_topk_launch with ALL logits NaN -> emits duplicate
-        // fallback [0, 0, 0, 0] + flag in 1..=8. Every output slot in devplan must
-        // receive valid in-bounds expert-0 offsets (zero uninitialized holes) AND
-        // fault must preserve the real non-finite flag (in 1..=8, not overwritten by 0xd).
+        // fallback [0, 0, 0, 0] + deterministic atomic max flag == n_routed (8).
+        // Every output slot in devplan receives valid in-bounds expert-0 offsets
+        // (zero uninitialized holes) AND fault preserves flag == 8 over duplicate.
+        let bias = vec![0.0f32; n_routed];
         let all_nan = vec![f32::NAN; n_routed];
         let topk_all_nan = super::super::routetopk::router_topk_launch(
             &client,
@@ -497,9 +559,9 @@ mod tests {
         let o2: Vec<u64> = u64::from_bytes(&client.read_one_unchecked(dp.off2)).to_vec();
         let f_all_nan = u32::from_bytes(&client.read_one_unchecked(fault))[0];
         assert_eq!(ids, vec![0, 0, 0, 0]);
-        assert!(
-            (1..=n_routed as u32).contains(&f_all_nan),
-            "expected non-finite expert flag in 1..={n_routed}, got {f_all_nan:#x}"
+        assert_eq!(
+            f_all_nan, n_routed as u32,
+            "atomic fetch_max over all-NaN experts 0..{n_routed} must report {n_routed}"
         );
         for slot in 0..top_k {
             assert_eq!(o13[slot * 2], off13_host[0], "all-NaN slot {slot} off13[0]");
@@ -508,7 +570,8 @@ mod tests {
             assert_eq!(o2[slot * 2 + 1], off2_host[1], "all-NaN slot {slot} off2[1]");
         }
 
-        // Case 5: out-of-range expert id (`99 >= n_routed`) clamps safely to 0 with fault == 0xd.
+        // Case 5: out-of-range expert id (`99 >= n_routed`) clamps safely to 0 with
+        // FAULT_EXPERT_OUT_OF_RANGE (distinct from FAULT_DUPLICATE_EXPERT).
         let topk_oob = [99.0f32, 1.0, 2.0, 3.0, 0.4, 0.3, 0.2, 0.1, 0.0];
         let fault = client.create_from_slice(u32::as_bytes(&[0u32]));
         let dp = plan_from_topk_launch(
@@ -525,7 +588,8 @@ mod tests {
         let o13: Vec<u64> = u64::from_bytes(&client.read_one_unchecked(dp.off13)).to_vec();
         let f_oob = u32::from_bytes(&client.read_one_unchecked(fault))[0];
         assert_eq!(ids, vec![1, 2, 3, 0]);
-        assert_eq!(f_oob, 0xd);
+        assert_eq!(f_oob, FAULT_EXPERT_OUT_OF_RANGE);
+        assert!(describe_fault(f_oob).contains("outside n_routed"));
         for (slot, &e) in ids.iter().enumerate() {
             let e = e as usize;
             assert_eq!(o13[slot * 2], off13_host[e * 2], "oob slot {slot} off13[0]");
