@@ -615,17 +615,25 @@ pub fn bf16_linear_staged_splitk<NA: Size, NC: Size>(
     } else {
         usize::new(0)
     };
-    let step_start = if comptime!(k_splits > 1) {
-        (split * steps) / k_splits
-    } else {
-        usize::new(0)
-    };
-    let step_end = if comptime!(k_splits > 1) {
-        ((split + 1usize) * steps) / k_splits
-    } else {
-        usize::new(comptime!(steps as i64))
-    };
-    let n_steps = step_end - step_start;
+    // Quotient-remainder split partition avoids `(split + 1) * steps` u32
+    // overflow when `steps * k_splits >= 2^32` (e.g. `steps = 131072,
+    // k_splits = 32768`) and replaces two runtime divisions with comptime
+    // constants: every intermediate stays `<= steps`.
+    let q = comptime!(steps / k_splits);
+    let rem = comptime!(steps % k_splits);
+    let mut step_start = usize::new(0);
+    let mut n_steps = usize::new(comptime!(steps as i64));
+    if comptime!(k_splits > 1) {
+        let mut extra = usize::new(comptime!(rem as i64));
+        if split < rem {
+            extra = split;
+        }
+        step_start = split * q + extra;
+        n_steps = usize::new(comptime!(q as i64));
+        if split < rem {
+            n_steps += 1usize;
+        }
+    }
     let step_off = (CUBE_POS_X as usize) % n_steps;
     let loads = comptime!(NTILE * (KTILE * unroll / 2) / 32);
 
@@ -3876,6 +3884,31 @@ mod tests {
         for &(m, k, n) in &[(1, 128, 8), (16, 256, 64), (96, 2048, 256)] {
             let plan = staged_splitk_plan_with(m, k, n, STAGED_SPLITK_TARGET_CUBES, 4).unwrap();
             validate_staged_splitk_plan(m, k, n, plan);
+        }
+    }
+
+    #[test]
+    fn staged_splitk_qrem_partition_exact_without_u32_overflow() {
+        // Reproduces the exact u32 overflow case where `(split + 1) * steps`
+        // hits 2^32 (`steps = 131072, k_splits = 32768`), plus uneven remainders.
+        for &(steps, k_splits) in &[(131_072u32, 32_768u32), (131_073, 32_768), (5, 3), (7, 7)] {
+            let q = steps / k_splits;
+            let rem = steps % k_splits;
+            let mut cursor = 0u32;
+            for split in 0..k_splits {
+                let extra = split.min(rem);
+                let step_start = split
+                    .checked_mul(q)
+                    .and_then(|v| v.checked_add(extra))
+                    .expect("step_start must not overflow u32");
+                let n_steps = q + u32::from(split < rem);
+                assert!(n_steps >= 1);
+                assert_eq!(step_start, cursor);
+                cursor = step_start
+                    .checked_add(n_steps)
+                    .expect("step_end must not overflow u32");
+            }
+            assert_eq!(cursor, steps);
         }
     }
 }

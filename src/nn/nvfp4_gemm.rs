@@ -129,6 +129,7 @@ fn w4a16_kernel<AB: Scalar + Cast, NA: Size, NC: Size>(
         acc[i] = Vector::<f32, NC>::cast_from(0.0f32);
     }
 
+    let a_vpr = size_k / a.vector_size();
     let wpr = comptime!(size_k / CODES_PER_WORD);
     let spr = comptime!(size_k / GROUP);
     let k_tiles = comptime!(size_k / KTILE16);
@@ -163,7 +164,7 @@ fn w4a16_kernel<AB: Scalar + Cast, NA: Size, NC: Size>(
                         def.position_of_nth(lane, (i * vs_a * pack) as u32, MatrixIdent::A);
                     let gr = min(row as usize + tile_base, last);
                     let gc = col as usize + kbase;
-                    reg_a[i] = a[(gr * size_k + gc) / a.vector_size()];
+                    reg_a[i] = a[gr * a_vpr + gc / a.vector_size()];
                 }
                 #[unroll]
                 for i in 0..vc_c {
@@ -242,6 +243,8 @@ fn w4a4_kernel<AB: Scalar, S: Scalar, O: Scalar + Cast, NA: Size, NC: Size>(
         last,
     );
     let sib = def.scales_index(lane, MatrixIdent::B) as usize + n_base;
+    let a_vpr = (size_k / 2) / a.vector_size();
+    let b_vpr = (size_k / 2) / b.vector_size();
     let spr = comptime!(size_k / GROUP);
     let k_tiles = comptime!(size_k / KTILE4);
 
@@ -252,14 +255,14 @@ fn w4a4_kernel<AB: Scalar, S: Scalar, O: Scalar + Cast, NA: Size, NC: Size>(
             let (row, col) = def.position_of_nth(lane, (i * vs_a * pack) as u32, MatrixIdent::A);
             let gr = min(row as usize + m_base, last);
             let gc = col as usize + kbase;
-            reg_a[i] = a[(gr * size_k / 2 + gc / 2) / a.vector_size()];
+            reg_a[i] = a[gr * a_vpr + (gc / 2) / a.vector_size()];
         }
         #[unroll]
         for i in 0..vc_b {
             let (row, col) = def.position_of_nth(lane, (i * vs_b * pack) as u32, MatrixIdent::B);
             let gr = col as usize + n_base;
             let gc = row as usize + kbase;
-            reg_b[i] = b[(gr * size_k / 2 + gc / 2) / b.vector_size()];
+            reg_b[i] = b[gr * b_vpr + (gc / 2) / b.vector_size()];
         }
         let mut sa = Vector::<S, NS>::empty();
         let mut sb = Vector::<S, NS>::empty();
@@ -1179,6 +1182,8 @@ fn w4a4_rows_kernel<AB: Scalar, S: Scalar, O: Scalar + Cast, NA: Size, NC: Size>
     let size!(NS) = def.scales_vector_size();
     let sia = def.scales_index(lane, MatrixIdent::A) as usize + m_base;
     let sib = def.scales_index(lane, MatrixIdent::B) as usize + n_base;
+    let a_vpr = (size_k / 2) / a.vector_size();
+    let b_vpr = (size_k / 2) / b.vector_size();
     let spr = comptime!(size_k / GROUP);
     let k_tiles = comptime!(size_k / KTILE4);
 
@@ -1191,7 +1196,7 @@ fn w4a4_rows_kernel<AB: Scalar, S: Scalar, O: Scalar + Cast, NA: Size, NC: Size>
                 let (row, col) = def.position_of_nth(lane, (i * vs_a * pack) as u32, MatrixIdent::A);
                 let gr = min(row as usize + m_base + mt * MTILE, last);
                 let gc = col as usize + kbase;
-                all_a[mt * vc_a + i] = a[(gr * size_k / 2 + gc / 2) / a.vector_size()];
+                all_a[mt * vc_a + i] = a[gr * a_vpr + (gc / 2) / a.vector_size()];
             }
         }
         #[unroll]
@@ -1201,7 +1206,7 @@ fn w4a4_rows_kernel<AB: Scalar, S: Scalar, O: Scalar + Cast, NA: Size, NC: Size>
                 let (row, col) = def.position_of_nth(lane, (i * vs_b * pack) as u32, MatrixIdent::B);
                 let gr = col as usize + n_base + nt * NTILE;
                 let gc = row as usize + kbase;
-                all_b[nt * vc_b + i] = b[(gr * size_k / 2 + gc / 2) / b.vector_size()];
+                all_b[nt * vc_b + i] = b[gr * b_vpr + (gc / 2) / b.vector_size()];
             }
         }
         #[unroll]
