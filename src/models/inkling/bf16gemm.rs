@@ -98,6 +98,8 @@ pub fn bf16_linear<AB: Scalar, NA: Size, NC: Size>(
         acc[i] = Vector::<f32, NC>::cast_from(0.0f32);
     }
 
+    let a_vpr = size_k / a.vector_size();
+    let b_vpr = size_k / b.vector_size();
     let k_tiles = comptime!(size_k / KTILE);
 
     for t in 0..k_tiles {
@@ -107,7 +109,7 @@ pub fn bf16_linear<AB: Scalar, NA: Size, NC: Size>(
             let (row, col) = def.position_of_nth(lane, (i * vs_a * pack) as u32, MatrixIdent::A);
             let gr = row as usize + m_base;
             let gc = col as usize + kbase;
-            reg_a[i] = a[(gr * size_k + gc) / a.vector_size()];
+            reg_a[i] = a[gr * a_vpr + gc / a.vector_size()];
         }
         #[unroll]
         for i in 0..vc_b {
@@ -116,7 +118,7 @@ pub fn bf16_linear<AB: Scalar, NA: Size, NC: Size>(
             let (row, col) = def.position_of_nth(lane, (i * vs_b * pack) as u32, MatrixIdent::B);
             let gr = col as usize + n_base;
             let gc = row as usize + kbase;
-            reg_b[i] = b[(gr * size_k + gc) / b.vector_size()];
+            reg_b[i] = b[gr * b_vpr + gc / b.vector_size()];
         }
 
         let d = def.execute(&reg_a, &reg_b, &acc);
@@ -416,7 +418,7 @@ pub fn bf16_linear_rows<NA: Size, NC: Size>(
             for i in 0..vc_a {
                 let (r, col) = def.position_of_nth(lane, (i * vs_a) as u32, MatrixIdent::A);
                 let gr = min(r as usize, last);
-                reg_a[i] = a[(gr * size_k + col as usize + kbase) / a.vector_size()];
+                reg_a[i] = a[gr * row_elems + (col as usize + kbase) / vec];
             }
             #[unroll]
             for i in 0..vc_b {
@@ -664,7 +666,7 @@ pub fn bf16_linear_staged_splitk<NA: Size, NC: Size>(
                 for i in 0..vc_a {
                     let (r, col) = def.position_of_nth(lane, (i * vs_a) as u32, MatrixIdent::A);
                     let gr = min(m_base + r as usize, last);
-                    reg_a[i] = a[(gr * size_k + col as usize + kbase) / a.vector_size()];
+                    reg_a[i] = a[gr * row_elems + (col as usize + kbase) / vec];
                 }
                 let acc_base = mt * vc_c;
                 #[unroll]
@@ -1913,18 +1915,19 @@ pub fn bf16_gemv_rows<AB: Scalar + Cast, NA: Size>(
             acc[r] = Vector::<f32, NA>::cast_from(0.0f32);
         }
 
-        let brow = n_pos * size_k;
+        let row_vecs = comptime!(size_k / vec);
+        let brow_v = n_pos * row_vecs;
         for s in 0..segs {
             // The planes of a cube start at different k. Without it all eight
             // ask for the same activation vector in the same cycle and the
             // weight rows they stream are `k` apart, which is the access
             // pattern the gemv already swizzles away from.
             let seg = (s + plane) % segs;
-            let kpos = (seg * 32 + lane) * vec;
-            let bv = Vector::<f32, NA>::cast_from(b[(brow + kpos) / vec]);
+            let kvec = seg * 32 + lane;
+            let bv = Vector::<f32, NA>::cast_from(b[brow_v + kvec]);
             #[unroll]
             for r in 0..rows {
-                let av = Vector::<f32, NA>::cast_from(a[(r * size_k + kpos) / vec]);
+                let av = Vector::<f32, NA>::cast_from(a[r * row_vecs + kvec]);
                 acc[r] += av * bv;
             }
         }
@@ -3274,8 +3277,10 @@ mod tests {
             (64, 2304, 1024, 192, 4),
             (65, 256, 128, 192, 4),
             (96, 256, 128, 192, 4),
-            // Edge K: 2 steps with k_splits=2.
+            // Edge K: 2 steps with k_splits=2, plus uneven remainder (5 steps / 3 splits, rem=2).
             (17, 128, 24, 192, 4),
+            (1, 320, 8, 3, 4),
+            (17, 320, 8, 3, 4),
         ];
 
         let mut failures = Vec::new();
