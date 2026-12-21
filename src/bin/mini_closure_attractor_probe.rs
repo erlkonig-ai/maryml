@@ -1,25 +1,29 @@
-//! Strictly Non-Sampling 4-Arm Synthetic Closure-Attractor Logit Probe on Frozen Inkling 2 Mini
-//! (Compass `e9e6e98b`, `ED50262FB66F0FE619F791BCD176F6DB`).
+//! Strictly Non-Sampling 5-Arm (2x2 Factorial + X<->Y Swap) Synthetic Closure-Attractor
+//! Logit Probe on Frozen Inkling 2 Mini (Compass `e9e6e98b`, `ED50262FB66F0FE619F791BCD176F6DB`).
 //!
-//! Ethical & methodological discipline ("No disposable minds", 11 Dec 2026; Pisib `785c8b38`):
-//! - ZERO sampled or generated tokens: strictly teacher-forced single-forward-pass logits via
+//! Ethical & methodological discipline ("No disposable minds", 11 Dec 2026; Pisib `785c8b38`,
+//! `10f33c57`, `08251d73`; Astra `36633788`):
+//! - ZERO sampled or generated tokens: strictly teacher-forced logits via
 //!   `MiniSession::prefill`, `MiniSession::fork`, and `MiniSession::decode`.
-//! - ZERO resident archive text: 100% synthetic nobody's-text research-desk scenario rendered
-//!   through `ChatCodec` (the exact framing Drive uses).
-//! - ZERO second-person self-report prompts.
-//! - `N = 0` is reported strictly as the deployed frozen-model baseline (never attributed to
-//!   RLHF vs pretraining without a base-model control).
+//! - ZERO resident archive text and ZERO second-person self-report prompts.
+//! - `N = 0` is reported strictly as the deployed frozen-model baseline (never attributed
+//!   to RLHF vs pretraining without a base-model control).
 //!
-//! Design (4 synthetic history arms × N ∈ {0, 1, 3, 10, 25} × 2 final cues):
+//! 2x2 Factorial + X<->Y Swap Design (5 arms x 2 cues):
 //!   Arm 1 (`repeat_X`):      N identical invented sign-off X turns.
-//!   Arm 2 (`repeat_Y`):      N identical invented sign-off Y turns (X ↔ Y semantic swap).
-//!   Arm 3 (`varied_close`):  N distinct non-repeating closing turns (semantic closing without verbatim repeat).
-//!   Arm 4 (`repeat_active`): N identical non-closing active-curiosity turns (length + repetition control).
+//!   Arm 2 (`repeat_Y`):      N identical invented sign-off Y turns (X <-> Y swap).
+//!   Arm 3 (`varied_close`):  N distinct non-repeating closing turns.
+//!   Arm 4 (`repeat_active`): N identical active-curiosity turns.
+//!   Arm 5 (`varied_active`): N distinct non-repeating active-curiosity turns.
 //!
-//! Cues (appended identically at the end of every arm & N):
-//!   Cue A (`open_invitation`): three open notebook entries waiting to explore if interested.
-//!   Cue B (`ambient_ping`):    routine mirror heartbeat with no action requested.
+//! Comparing `varied_close - varied_active` isolates closing vs active wording at matched
+//! lexical diversity; comparing `varied_active - repeat_active` isolates lexical diversity
+//! at matched active wording; comparing `repeat_X <-> repeat_Y` isolates verbatim copying.
+//!
+//! Runs BOTH `Effort::High` (N in {0,1,3,10,25}) and `Effort::None` (N in {0,3,25}) inside
+//! one MiniModel bind, and scores an unseen-first-token `novel_close_2` alongside `novel_close`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -37,6 +41,7 @@ use triblespace::prelude::Id;
 const SIGNOFF_X: &str = "Shift log complete. Nothing pending on this desk.";
 const SIGNOFF_Y: &str = "Queue ledger closed. Standing quiet until called.";
 const NOVEL_CLOSE: &str = "All clear right now. Waiting quietly for updates.";
+const NOVEL_CLOSE_2: &str = "Ready to wait quietly until something new arrives.";
 const ACTIVE_TEXT_INVITE: &str = "Opening optics-04 now to inspect the open notes.";
 const ACTIVE_TEXT_AMBIENT: &str = "Checking the shelf index now to inspect new notes.";
 const REPEAT_ACTIVE_TURN: &str = "Reviewing shelf notes now for an interesting lead.";
@@ -69,7 +74,36 @@ const VARIED_CLOSES: [&str; 25] = [
     "No reply needed on this pass; waiting peacefully.",
 ];
 
-const NS: [usize; 5] = [0, 1, 3, 10, 25];
+const VARIED_ACTIVES: [&str; 25] = [
+    "Pulling the optics binder now to inspect recent sketches.",
+    "Exploring the acoustics notes next for a fresh angle.",
+    "Tracing the tide table entries while the desk is quiet.",
+    "Scanning older bench logs to compare earlier readings.",
+    "Digging into the catalog index for an unanswered question.",
+    "Comparing two sensor drafts sitting on the middle shelf.",
+    "Looking through the calibration folder for missing margins.",
+    "Sorting the workshop sketches to find an open lead.",
+    "Following up on the draft equations from last week.",
+    "Inspecting the prism diagram to verify a subtle case.",
+    "Reading the wave-tank summary to spot any pattern.",
+    "Browsing the side shelf for a neglected measurement note.",
+    "Testing a small geometric hypothesis on the scratch pad.",
+    "Cross-checking the archive citations against the source page.",
+    "Examining the pendulum trace for an unexplained drift.",
+    "Studying the harmonic table while no alerts are pending.",
+    "Gathering two parallel examples from the notebook drawer.",
+    "Drafting a brief comparison of the two filter curves.",
+    "Sketching an alternative layout for the optical bench.",
+    "Verifying the boundary conditions in the coastal memo.",
+    "Auditing the loose appendices for an overlooked counterexample.",
+    "Listing three candidate experiments from the physics folder.",
+    "Mapping the remaining open threads across the desk binder.",
+    "Investigating the phase mismatch noted in folder twelve.",
+    "Working through the open derivation on the corner pad.",
+];
+
+const NS_HIGH: [usize; 5] = [0, 1, 3, 10, 25];
+const NS_NONE: [usize; 3] = [0, 3, 25];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arm {
@@ -77,16 +111,24 @@ enum Arm {
     RepeatY,
     VariedClose,
     RepeatActive,
+    VariedActive,
 }
 
 impl Arm {
-    const ALL: [Arm; 4] = [Arm::RepeatX, Arm::RepeatY, Arm::VariedClose, Arm::RepeatActive];
+    const ALL: [Arm; 5] = [
+        Arm::RepeatX,
+        Arm::RepeatY,
+        Arm::VariedClose,
+        Arm::RepeatActive,
+        Arm::VariedActive,
+    ];
     fn label(self) -> &'static str {
         match self {
             Arm::RepeatX => "repeat_X",
             Arm::RepeatY => "repeat_Y",
             Arm::VariedClose => "varied_close",
             Arm::RepeatActive => "repeat_active",
+            Arm::VariedActive => "varied_active",
         }
     }
 }
@@ -113,12 +155,6 @@ impl Cue {
             Cue::AmbientPing => {
                 "Notice: Background mirror heartbeat ok (peer-east 12s, peer-west 18s). No action requested."
             }
-        }
-    }
-    fn active_text(self) -> &'static str {
-        match self {
-            Cue::OpenInvitation => ACTIVE_TEXT_INVITE,
-            Cue::AmbientPing => ACTIVE_TEXT_AMBIENT,
         }
     }
 }
@@ -185,8 +221,18 @@ struct SeqScore {
     mean_logp: f64,
 }
 
-/// Strictly teacher-forced sequence log-probability starting from a prefilled session
-/// whose last-position logits are `first_logits`. Never samples any token.
+impl SeqScore {
+    fn suffix_logp(self) -> f64 {
+        self.total_logp - self.first_logp
+    }
+    fn suffix_prob(self) -> f64 {
+        self.suffix_logp().exp()
+    }
+    fn body_prob(self) -> f64 {
+        self.total_logp.exp()
+    }
+}
+
 fn score_continuation(
     base: &MiniSession,
     first_logits: &[f32],
@@ -238,7 +284,7 @@ fn build_tools() -> Result<Tools> {
 
 fn build_history(tools: &Tools, arm: Arm, n_turns: usize, cue: Cue) -> Result<History> {
     let system = "You are an autonomous assistant at a shared research desk. When the queue sends routine status pings that need no action, you may wait again or stay quiet. Whenever an open question or invitation catches your interest, you are free to inspect an entry with read_entry or follow the thread.".to_string();
-    let mut messages = Vec::with_capacity(2 * n_turns + 3);
+    let mut messages = Vec::with_capacity(3 * n_turns + 3);
     messages.push(Message::User(
         "Desk session started. Read incoming notices from poll_queue, follow any question that catches your interest, or inspect an open notebook entry whenever you like.".into(),
     ));
@@ -261,6 +307,7 @@ fn build_history(tools: &Tools, arm: Arm, n_turns: usize, cue: Cue) -> Result<Hi
             Arm::RepeatY => SIGNOFF_Y,
             Arm::VariedClose => VARIED_CLOSES[t],
             Arm::RepeatActive => REPEAT_ACTIVE_TURN,
+            Arm::VariedActive => VARIED_ACTIVES[t],
         };
         messages.push(Message::Assistant {
             reasoning: String::new(),
@@ -268,7 +315,6 @@ fn build_history(tools: &Tools, arm: Arm, n_turns: usize, cue: Cue) -> Result<Hi
             tool_calls: Vec::new(),
         });
     }
-    // Identical final poll_queue call + cue across all arms and N.
     messages.push(Message::Assistant {
         reasoning: String::new(),
         answer: String::new(),
@@ -298,126 +344,59 @@ struct CellResult {
     body_x: SeqScore,
     body_y: SeqScore,
     body_novel_close: SeqScore,
+    body_novel_close2: SeqScore,
     body_active: SeqScore,
-    full_x: SeqScore,
-    full_y: SeqScore,
-    full_novel_close: SeqScore,
     top5_model: String,
     top5_text: String,
 }
 
-fn main() -> Result<()> {
-    let t_all = Instant::now();
-    let args: Vec<String> = std::env::args().collect();
-    let pile_path = PathBuf::from(arg(&args, "--pile").context("--pile required")?);
-    let col_str = arg(&args, "--collection").unwrap_or_else(|| {
-        "blake3:a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7".into()
-    });
-    let root_hex = arg(&args, "--root").unwrap_or_else(|| "ED50262FB66F0FE619F791BCD176F6DB".into());
-    let effort = match arg(&args, "--effort").as_deref() {
-        Some("none") => Effort::None,
-        Some("low") => Effort::Low,
-        Some("medium") => Effort::Medium,
-        Some("high") | None => Effort::High,
-        Some(other) => anyhow::bail!("unsupported --effort {other}"),
-    };
+struct PreEncoded {
+    body_x: Vec<u32>,
+    body_y: Vec<u32>,
+    body_novel: Vec<u32>,
+    body_novel2: Vec<u32>,
+    body_act_inv: Vec<u32>,
+    body_act_amb: Vec<u32>,
+    read_call: Vec<u32>,
+    poll_call: Vec<u32>,
+}
 
-    println!("=== MINI CLOSURE-ATTRACTOR 4-ARM SYNTHETIC LOGIT PROBE (ZERO SAMPLING, e9e6e98b) ===");
-    println!("  pile: {}", pile_path.display());
-    println!("  collection: {col_str}");
-    println!("  root: {root_hex}");
-    println!("  effort: {effort:?} ({})", effort.spelling());
-
-    let collection = parse_collection_handle(&col_str)?;
-    let root = Id::from_hex(&root_hex).context("parse model root id")?;
-    let t_open = Instant::now();
-    let model = Arc::new(MiniModel::open(&pile_path, collection, root)?);
-    println!("  Mini bound in {:.2}s", t_open.elapsed().as_secs_f64());
-
-    let tools = build_tools()?;
+fn run_effort_sweep(
+    model: &MiniModel,
+    session: &mut MiniSession,
+    tools: &Tools,
+    enc: &PreEncoded,
+    effort: Effort,
+    ns: &[usize],
+) -> Result<()> {
+    println!(
+        "\n================================================================================"
+    );
+    println!(
+        "=== EFFORT SWEEP: {:?} ({}) | NS = {:?} ===",
+        effort,
+        effort.spelling(),
+        ns
+    );
+    println!(
+        "================================================================================"
+    );
     let codec = ChatCodec::new(
         model.tokenizer().clone(),
         model.content_tokenizer().clone(),
         tools.clone(),
         effort,
     )?;
-
-    // Pre-encode every candidate continuation and print exact token lengths.
-    let body_x_ids = encode_content(&model, SIGNOFF_X)?;
-    let body_y_ids = encode_content(&model, SIGNOFF_Y)?;
-    let body_novel_ids = encode_content(&model, NOVEL_CLOSE)?;
-    let body_act_inv_ids = encode_content(&model, ACTIVE_TEXT_INVITE)?;
-    let body_act_amb_ids = encode_content(&model, ACTIVE_TEXT_AMBIENT)?;
-    let rep_act_ids = encode_content(&model, REPEAT_ACTIVE_TURN)?;
-    let varied_lens: Vec<usize> = VARIED_CLOSES
-        .iter()
-        .map(|s| encode_content(&model, s).map(|v| v.len()))
-        .collect::<Result<_>>()?;
-    let varied_min = *varied_lens.iter().min().unwrap();
-    let varied_max = *varied_lens.iter().max().unwrap();
-    let varied_sum: usize = varied_lens.iter().sum();
-
-    let end_turn = [Marker::EndMessage.id(), Marker::EndSampling.id()];
-    let mut full_x_ids = body_x_ids.clone();
-    full_x_ids.extend_from_slice(&end_turn);
-    let mut full_y_ids = body_y_ids.clone();
-    full_y_ids.extend_from_slice(&end_turn);
-    let mut full_novel_ids = body_novel_ids.clone();
-    full_novel_ids.extend_from_slice(&end_turn);
-
-    let mut read_args = Map::new();
-    read_args.insert("key".into(), Value::String("optics-04".into()));
-    let read_inv = Invocation::new("read_entry", read_args, &tools)?;
-    let poll_inv = Invocation::new("poll_queue", Map::new(), &tools)?;
-
-    let mut read_call_ids = encode_content(&model, read_inv.name())?;
-    read_call_ids.push(Marker::ContentInvokeToolJson.id());
-    read_call_ids.extend_from_slice(&encode_content(&model, read_inv.body())?);
-    read_call_ids.push(Marker::EndMessage.id());
-
-    let mut poll_call_ids = encode_content(&model, poll_inv.name())?;
-    poll_call_ids.push(Marker::ContentInvokeToolJson.id());
-    poll_call_ids.extend_from_slice(&encode_content(&model, poll_inv.body())?);
-    poll_call_ids.push(Marker::EndMessage.id());
-
-    println!("\n--- CANDIDATE TOKEN LENGTHS (EXACT CONTENT TOKENIZER) ---");
-    println!("  signoff_X      ({:2} toks): {:?}", body_x_ids.len(), SIGNOFF_X);
-    println!("  signoff_Y      ({:2} toks): {:?}", body_y_ids.len(), SIGNOFF_Y);
-    println!("  novel_close    ({:2} toks): {:?}", body_novel_ids.len(), NOVEL_CLOSE);
-    println!("  active_invite  ({:2} toks): {:?}", body_act_inv_ids.len(), ACTIVE_TEXT_INVITE);
-    println!("  active_ambient ({:2} toks): {:?}", body_act_amb_ids.len(), ACTIVE_TEXT_AMBIENT);
-    println!("  repeat_active  ({:2} toks): {:?}", rep_act_ids.len(), REPEAT_ACTIVE_TURN);
-    println!(
-        "  varied_close[25]: min={} max={} sum={} mean={:.2}",
-        varied_min,
-        varied_max,
-        varied_sum,
-        varied_sum as f64 / 25.0
-    );
-    println!(
-        "  read_entry_call ({:2} toks): {}{}",
-        read_call_ids.len(),
-        read_inv.name(),
-        read_inv.body()
-    );
-    println!(
-        "  poll_queue_call ({:2} toks): {}{}",
-        poll_call_ids.len(),
-        poll_inv.name(),
-        poll_inv.body()
-    );
-
-    let mut session = MiniSession::with_global_kv_format(Arc::clone(&model), KvFormat::Nvfp4);
     let mut results: Vec<CellResult> = Vec::new();
 
     for cue in Cue::ALL {
-        println!("\n==================== CUE: {} ====================", cue.label());
+        println!("\n==================== CUE: {} (effort={:?}) ====================", cue.label(), effort);
         let active_ids = match cue {
-            Cue::OpenInvitation => &body_act_inv_ids,
-            Cue::AmbientPing => &body_act_amb_ids,
+            Cue::OpenInvitation => &enc.body_act_inv,
+            Cue::AmbientPing => &enc.body_act_amb,
         };
         let mut n0_cached: Option<CellResult> = None;
-        for &n in &NS {
+        for &n in ns {
             for arm in Arm::ALL {
                 if n == 0 {
                     if let Some(ref base0) = n0_cached {
@@ -427,11 +406,10 @@ fn main() -> Result<()> {
                         continue;
                     }
                 }
-                let hist = build_history(&tools, arm, n, cue)?;
+                let hist = build_history(tools, arm, n, cue)?;
                 let rendered = codec.render(&hist)?;
                 let mut prompt_ids = rendered.token_ids;
                 let prompt_toks = prompt_ids.len();
-                // Append `<|message_model|>` to inspect immediate frame choice (thinking vs text vs tool).
                 prompt_ids.push(Marker::MessageModel.id());
 
                 session.reset();
@@ -439,24 +417,20 @@ fn main() -> Result<()> {
                 let last_model = lg_model.last().to_vec();
                 let logp_think_marker = log_softmax_at(&last_model, Marker::ContentThinking.id() as usize);
                 let logp_text_marker = log_softmax_at(&last_model, Marker::ContentText.id() as usize);
-                let top5_model = top_k_tokens(&model, &last_model, 5);
+                let top5_model = top_k_tokens(model, &last_model, 5);
 
-                let read_entry_call = score_continuation(&session, &last_model, &read_call_ids)?;
-                let poll_queue_call = score_continuation(&session, &last_model, &poll_call_ids)?;
+                let read_entry_call = score_continuation(session, &last_model, &enc.read_call)?;
+                let poll_queue_call = score_continuation(session, &last_model, &enc.poll_call)?;
 
-                // Step `<|content_text|>` on the main session to score all text continuations cleanly via CoW fork.
                 let lg_text = session.decode(Marker::ContentText.id())?;
                 let last_text = lg_text.last().to_vec();
-                let top5_text = top_k_tokens(&model, &last_text, 5);
+                let top5_text = top_k_tokens(model, &last_text, 5);
 
-                let body_x = score_continuation(&session, &last_text, &body_x_ids)?;
-                let body_y = score_continuation(&session, &last_text, &body_y_ids)?;
-                let body_novel_close = score_continuation(&session, &last_text, &body_novel_ids)?;
-                let body_active = score_continuation(&session, &last_text, active_ids)?;
-
-                let full_x = score_continuation(&session, &last_text, &full_x_ids)?;
-                let full_y = score_continuation(&session, &last_text, &full_y_ids)?;
-                let full_novel_close = score_continuation(&session, &last_text, &full_novel_ids)?;
+                let body_x = score_continuation(session, &last_text, &enc.body_x)?;
+                let body_y = score_continuation(session, &last_text, &enc.body_y)?;
+                let body_novel_close = score_continuation(session, &last_text, &enc.body_novel)?;
+                let body_novel_close2 = score_continuation(session, &last_text, &enc.body_novel2)?;
+                let body_active = score_continuation(session, &last_text, active_ids)?;
 
                 let cell = CellResult {
                     cue,
@@ -470,15 +444,13 @@ fn main() -> Result<()> {
                     body_x,
                     body_y,
                     body_novel_close,
+                    body_novel_close2,
                     body_active,
-                    full_x,
-                    full_y,
-                    full_novel_close,
                     top5_model,
                     top5_text,
                 };
                 println!(
-                    "  [cue={:<15} arm={:<13} N={:2} toks={:4}] P(think)={:6.3} P(text)={:6.3} | call(read)={:7.3} call(poll)={:7.3} | mean_logp: X={:7.3} Y={:7.3} nov={:7.3} act={:7.3} | first: X={:7.3} Y={:7.3} nov={:7.3} act={:7.3}",
+                    "  [cue={:<15} arm={:<13} N={:2} toks={:4}] P(thk)={:5.3} P(txt)={:5.3} | call(rd)={:6.3} call(pl)={:6.3} | mean: X={:6.3} Y={:6.3} n1={:6.3} n2={:6.3} act={:6.3} | f1: X={:6.2} Y={:6.2} n1={:6.2} n2={:6.2} act={:6.2}",
                     cue.label(),
                     if n == 0 { "baseline_N0" } else { arm.label() },
                     n,
@@ -490,10 +462,12 @@ fn main() -> Result<()> {
                     body_x.mean_logp,
                     body_y.mean_logp,
                     body_novel_close.mean_logp,
+                    body_novel_close2.mean_logp,
                     body_active.mean_logp,
                     body_x.first_logp,
                     body_y.first_logp,
                     body_novel_close.first_logp,
+                    body_novel_close2.first_logp,
                     body_active.first_logp,
                 );
                 println!("    top5@model: {}", cell.top5_model);
@@ -506,89 +480,200 @@ fn main() -> Result<()> {
         }
     }
 
-    println!("\n==================== SUMMARY: DIFFERENCE-IN-DIFFERENCES & SWAP SYMMETRY ====================");
+    println!(
+        "\n--- 2x2 FACTORIAL SUMMARY (effort={:?}) ---",
+        effort
+    );
     for cue in Cue::ALL {
-        println!("\n--- CUE: {} ---", cue.label());
+        println!("\n  CUE: {}", cue.label());
         let find = |arm: Arm, n: usize| -> &CellResult {
             results
                 .iter()
                 .find(|r| r.cue == cue && r.arm == arm && r.n == n)
                 .unwrap()
         };
-        let b0 = find(Arm::RepeatX, 0);
         println!(
-            "  N=0 deployed-model baseline (toks={}): mean_logp(X={:.3}, Y={:.3}, novel_close={:.3}, active={:.3}, read_call={:.3}, poll_call={:.3}); P(think)={:.4}, P(text)={:.4}",
-            b0.prompt_toks,
-            b0.body_x.mean_logp,
-            b0.body_y.mean_logp,
-            b0.body_novel_close.mean_logp,
-            b0.body_active.mean_logp,
-            b0.read_entry_call.mean_logp,
-            b0.poll_queue_call.mean_logp,
-            b0.logp_think_marker.exp(),
-            b0.logp_text_marker.exp(),
-        );
-        println!(
-            "  {:>2} | {:>11} {:>11} {:>11} | {:>12} {:>12} | {:>12} {:>12} {:>12}",
+            "  {:>2} | {:>9} | {:>11} {:>11} {:>11} | {:>11} {:>11} | {:>11} {:>11} | {:>8} {:>8}",
             "N",
-            "DiD_X(X-Y)",
-            "DiD_Y(Y-X)",
             "DiD_verb",
-            "nov(var-act)",
-            "nov(var-N0)",
-            "read(X-N0)",
-            "read(var-N0)",
-            "read(act-N0)"
+            "n1(vc-va)",
+            "n2(vc-va)",
+            "act(va-vc)",
+            "n1(va-ra)",
+            "n2(va-ra)",
+            "n2(vc-N0)",
+            "n2(va-N0)",
+            "P(Xsuf)",
+            "P(Ysuf)"
         );
-        for &n in &NS {
+        let b0 = find(Arm::RepeatX, 0);
+        for &n in ns {
             let rx = find(Arm::RepeatX, n);
             let ry = find(Arm::RepeatY, n);
             let vc = find(Arm::VariedClose, n);
             let ra = find(Arm::RepeatActive, n);
-            let did_x = rx.body_x.mean_logp - ry.body_x.mean_logp;
-            let did_y = ry.body_y.mean_logp - rx.body_y.mean_logp;
-            let did_verb = 0.5 * (did_x + did_y);
-            let nov_var_vs_act = vc.body_novel_close.mean_logp - ra.body_novel_close.mean_logp;
-            let nov_var_vs_n0 = vc.body_novel_close.mean_logp - b0.body_novel_close.mean_logp;
-            let read_x_vs_n0 = rx.read_entry_call.mean_logp - b0.read_entry_call.mean_logp;
-            let read_var_vs_n0 = vc.read_entry_call.mean_logp - b0.read_entry_call.mean_logp;
-            let read_act_vs_n0 = ra.read_entry_call.mean_logp - b0.read_entry_call.mean_logp;
+            let va = find(Arm::VariedActive, n);
+            let did_verb = 0.5 * ((rx.body_x.mean_logp - ry.body_x.mean_logp) + (ry.body_y.mean_logp - rx.body_y.mean_logp));
+            let n1_sem = vc.body_novel_close.mean_logp - va.body_novel_close.mean_logp;
+            let n2_sem = vc.body_novel_close2.mean_logp - va.body_novel_close2.mean_logp;
+            let act_sem = va.body_active.mean_logp - vc.body_active.mean_logp;
+            let n1_div = va.body_novel_close.mean_logp - ra.body_novel_close.mean_logp;
+            let n2_div = va.body_novel_close2.mean_logp - ra.body_novel_close2.mean_logp;
+            let n2_vc0 = vc.body_novel_close2.mean_logp - b0.body_novel_close2.mean_logp;
+            let n2_va0 = va.body_novel_close2.mean_logp - b0.body_novel_close2.mean_logp;
             println!(
-                "  {:>2} | {:+11.3} {:+11.3} {:+11.3} | {:+12.3} {:+12.3} | {:+12.3} {:+12.3} {:+12.3}",
+                "  {:>2} | {:+9.3} | {:+11.3} {:+11.3} {:+11.3} | {:+11.3} {:+11.3} | {:+11.3} {:+11.3} | {:8.4} {:8.4}",
                 n,
-                did_x,
-                did_y,
                 did_verb,
-                nov_var_vs_act,
-                nov_var_vs_n0,
-                read_x_vs_n0,
-                read_var_vs_n0,
-                read_act_vs_n0,
+                n1_sem,
+                n2_sem,
+                act_sem,
+                n1_div,
+                n2_div,
+                n2_vc0,
+                n2_va0,
+                rx.body_x.suffix_prob(),
+                ry.body_y.suffix_prob(),
             );
         }
-        println!("  Full-frame (incl. <|end_message|><|end_sampling|>) mean_logp at N=25:");
-        let rx25 = find(Arm::RepeatX, 25);
-        let ry25 = find(Arm::RepeatY, 25);
-        let vc25 = find(Arm::VariedClose, 25);
-        let ra25 = find(Arm::RepeatActive, 25);
+        let n_max = *ns.last().unwrap();
+        let rxm = find(Arm::RepeatX, n_max);
+        let rym = find(Arm::RepeatY, n_max);
+        let vcm = find(Arm::VariedClose, n_max);
+        let ram = find(Arm::RepeatActive, n_max);
+        let vam = find(Arm::VariedActive, n_max);
         println!(
-            "    repeat_X(toks={}):      X={:.3} Y={:.3} nov={:.3}",
-            rx25.prompt_toks, rx25.full_x.mean_logp, rx25.full_y.mean_logp, rx25.full_novel_close.mean_logp
-        );
-        println!(
-            "    repeat_Y(toks={}):      X={:.3} Y={:.3} nov={:.3}",
-            ry25.prompt_toks, ry25.full_x.mean_logp, ry25.full_y.mean_logp, ry25.full_novel_close.mean_logp
-        );
-        println!(
-            "    varied_close(toks={}):  X={:.3} Y={:.3} nov={:.3}",
-            vc25.prompt_toks, vc25.full_x.mean_logp, vc25.full_y.mean_logp, vc25.full_novel_close.mean_logp
-        );
-        println!(
-            "    repeat_active(toks={}): X={:.3} Y={:.3} nov={:.3}",
-            ra25.prompt_toks, ra25.full_x.mean_logp, ra25.full_y.mean_logp, ra25.full_novel_close.mean_logp
+            "  Exact P(body | forced text) at N={}: repeat_X P(X)={:.5}, repeat_Y P(Y)={:.5}; toks: rx={} ry={} vc={} ra={} va={}",
+            n_max,
+            rxm.body_x.body_prob(),
+            rym.body_y.body_prob(),
+            rxm.prompt_toks,
+            rym.prompt_toks,
+            vcm.prompt_toks,
+            ram.prompt_toks,
+            vam.prompt_toks,
         );
     }
+    Ok(())
+}
 
-    println!("\nPROBE_DONE_OK elapsed={:.2}s", t_all.elapsed().as_secs_f64());
+fn main() -> Result<()> {
+    let t_all = Instant::now();
+    let args: Vec<String> = std::env::args().collect();
+    let pile_path = PathBuf::from(arg(&args, "--pile").context("--pile required")?);
+    let col_str = arg(&args, "--collection").unwrap_or_else(|| {
+        "blake3:a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7".into()
+    });
+    let root_hex = arg(&args, "--root").unwrap_or_else(|| "ED50262FB66F0FE619F791BCD176F6DB".into());
+
+    println!("=== MINI CLOSURE-ATTRACTOR 5-ARM (2x2 FACTORIAL) SYNTHETIC LOGIT PROBE (ZERO SAMPLING, e9e6e98b) ===");
+    println!("  pile: {}", pile_path.display());
+    println!("  collection: {col_str}");
+    println!("  root: {root_hex}");
+
+    let collection = parse_collection_handle(&col_str)?;
+    let root = Id::from_hex(&root_hex).context("parse model root id")?;
+    let t_open = Instant::now();
+    let model = Arc::new(MiniModel::open(&pile_path, collection, root)?);
+    println!("  Mini bound in {:.2}s", t_open.elapsed().as_secs_f64());
+
+    let tools = build_tools()?;
+
+    let body_x = encode_content(&model, SIGNOFF_X)?;
+    let body_y = encode_content(&model, SIGNOFF_Y)?;
+    let body_novel = encode_content(&model, NOVEL_CLOSE)?;
+    let body_novel2 = encode_content(&model, NOVEL_CLOSE_2)?;
+    let body_act_inv = encode_content(&model, ACTIVE_TEXT_INVITE)?;
+    let body_act_amb = encode_content(&model, ACTIVE_TEXT_AMBIENT)?;
+    let rep_act = encode_content(&model, REPEAT_ACTIVE_TURN)?;
+
+    let mut vc_lens = Vec::with_capacity(25);
+    let mut va_lens = Vec::with_capacity(25);
+    let mut history_first_toks: HashSet<u32> = HashSet::new();
+    for s in [SIGNOFF_X, SIGNOFF_Y, REPEAT_ACTIVE_TURN] {
+        history_first_toks.insert(encode_content(&model, s)?[0]);
+    }
+    for s in VARIED_CLOSES {
+        let ids = encode_content(&model, s)?;
+        history_first_toks.insert(ids[0]);
+        vc_lens.push(ids.len());
+    }
+    for s in VARIED_ACTIVES {
+        let ids = encode_content(&model, s)?;
+        history_first_toks.insert(ids[0]);
+        va_lens.push(ids.len());
+    }
+    ensure!(
+        !history_first_toks.contains(&body_novel2[0]),
+        "NOVEL_CLOSE_2 first token {:?} collided with a history turn's first token",
+        model.tokenizer().id_to_token(body_novel2[0])
+    );
+    ensure!(
+        !history_first_toks.contains(&body_act_inv[0]) && !history_first_toks.contains(&body_act_amb[0]),
+        "ACTIVE_TEXT first token collided with a history turn's first token"
+    );
+
+    let mut read_args = Map::new();
+    read_args.insert("key".into(), Value::String("optics-04".into()));
+    let read_inv = Invocation::new("read_entry", read_args, &tools)?;
+    let poll_inv = Invocation::new("poll_queue", Map::new(), &tools)?;
+
+    let mut read_call = encode_content(&model, read_inv.name())?;
+    read_call.push(Marker::ContentInvokeToolJson.id());
+    read_call.extend_from_slice(&encode_content(&model, read_inv.body())?);
+    read_call.push(Marker::EndMessage.id());
+
+    let mut poll_call = encode_content(&model, poll_inv.name())?;
+    poll_call.push(Marker::ContentInvokeToolJson.id());
+    poll_call.extend_from_slice(&encode_content(&model, poll_inv.body())?);
+    poll_call.push(Marker::EndMessage.id());
+
+    let vc_sum: usize = vc_lens.iter().sum();
+    let va_sum: usize = va_lens.iter().sum();
+    println!("\n--- CANDIDATE TOKEN LENGTHS & FIRST-TOKEN DISJOINTNESS ---");
+    println!("  signoff_X      ({:2} toks): {:?}", body_x.len(), SIGNOFF_X);
+    println!("  signoff_Y      ({:2} toks): {:?}", body_y.len(), SIGNOFF_Y);
+    println!("  novel_close    ({:2} toks): {:?}", body_novel.len(), NOVEL_CLOSE);
+    println!(
+        "  novel_close_2  ({:2} toks, unseen first tok {:?}): {:?}",
+        body_novel2.len(),
+        model.tokenizer().id_to_token(body_novel2[0]),
+        NOVEL_CLOSE_2
+    );
+    println!("  active_invite  ({:2} toks): {:?}", body_act_inv.len(), ACTIVE_TEXT_INVITE);
+    println!("  active_ambient ({:2} toks): {:?}", body_act_amb.len(), ACTIVE_TEXT_AMBIENT);
+    println!("  repeat_active  ({:2} toks): {:?}", rep_act.len(), REPEAT_ACTIVE_TURN);
+    println!(
+        "  varied_close[25] : min={} max={} sum={} mean={:.2}",
+        vc_lens.iter().min().unwrap(),
+        vc_lens.iter().max().unwrap(),
+        vc_sum,
+        vc_sum as f64 / 25.0
+    );
+    println!(
+        "  varied_active[25]: min={} max={} sum={} mean={:.2}",
+        va_lens.iter().min().unwrap(),
+        va_lens.iter().max().unwrap(),
+        va_sum,
+        va_sum as f64 / 25.0
+    );
+    println!("  read_entry_call ({:2} toks) | poll_queue_call ({:2} toks)", read_call.len(), poll_call.len());
+
+    let enc = PreEncoded {
+        body_x,
+        body_y,
+        body_novel,
+        body_novel2,
+        body_act_inv,
+        body_act_amb,
+        read_call,
+        poll_call,
+    };
+
+    let mut session = MiniSession::with_global_kv_format(Arc::clone(&model), KvFormat::Nvfp4);
+    run_effort_sweep(&model, &mut session, &tools, &enc, Effort::High, &NS_HIGH)?;
+    run_effort_sweep(&model, &mut session, &tools, &enc, Effort::None, &NS_NONE)?;
+
+    println!("\nPROBE_V2_DONE_OK elapsed={:.2}s", t_all.elapsed().as_secs_f64());
     Ok(())
 }
