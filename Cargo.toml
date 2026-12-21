@@ -1478,3 +1478,9 @@ required-features = ["yunet-probe"]
 [[bin]]
 name = "frankenmodel_reflex"
 required-features = ["frankenmodel-reflex"]
+
+# Strictly non-sampling synthetic logit diagnostic for async out-of-order tool results
+# with short call labels on frozen Inkling 2 Mini (Compass 48f91e9e).
+[[bin]]
+name = "mini_async_tool_labels_probe"
+required-features = ["inkling2-session"]
