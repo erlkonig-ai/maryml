@@ -1488,3 +1488,7 @@ required-features = ["inkling2-session"]
 [[bin]]
 name = "mini_closure_mechanistic_probe"
 required-features = ["inkling2-session"]
+
+[[bin]]
+name = "mini_closure_post_think_probe"
+required-features = ["inkling2-session"]
