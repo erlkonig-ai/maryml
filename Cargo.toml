@@ -1484,3 +1484,7 @@ required-features = ["frankenmodel-reflex"]
 [[bin]]
 name = "mini_closure_attractor_probe"
 required-features = ["inkling2-session"]
+
+[[bin]]
+name = "mini_closure_mechanistic_probe"
+required-features = ["inkling2-session"]
