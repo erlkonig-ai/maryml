@@ -146,6 +146,10 @@ pub fn patch_cosine_distances(
         reference.len(),
         current.len()
     );
+    ensure!(
+        reference.iter().all(|v| v.is_finite()) && current.iter().all(|v| v.is_finite()),
+        "patch_cosine_distances requires finite feature values"
+    );
     let n = reference.len() / hidden;
     let mut dists = Vec::with_capacity(n);
     let mut sum = 0.0f64;
@@ -198,6 +202,10 @@ pub fn hybrid_vit_salient_rows(
         feats.len() == n * hidden,
         "feature len {} != grid {grid:?} ({n}) * hidden ({hidden})",
         feats.len()
+    );
+    ensure!(
+        feats.iter().all(|v| v.is_finite()),
+        "hybrid_vit_salient_rows requires finite feature values"
     );
     if n <= max_tokens {
         return Ok((feats.to_vec(), n));
@@ -541,6 +549,43 @@ mod tests {
                 assert_eq!(rows, f_small);
             }
             other => panic!("expected verbatim Keyframe on grid switch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nonfinite_features_fail_loudly_and_never_drop_or_poison_ref() {
+        let (gh, gw, h) = (2, 4, 8);
+        let good = synthetic_grid(gh, gw, h, 1.0);
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad = good.clone();
+            bad[3] = bad_val;
+            assert!(
+                patch_cosine_distances(&good, &bad, h).is_err(),
+                "non-finite current ({bad_val}) must fail loudly rather than yielding max_d=0.0"
+            );
+            assert!(
+                patch_cosine_distances(&bad, &good, h).is_err(),
+                "non-finite reference ({bad_val}) must fail loudly"
+            );
+            assert!(
+                hybrid_vit_salient_rows(&bad, (gh, gw), h, 16, (2, 2)).is_err(),
+                "hybrid_vit_salient_rows must reject non-finite ({bad_val})"
+            );
+
+            // Initial non-finite frame is rejected and does not poison prev_ref.
+            let mut enc = VideoStreamEncoder::new(VideoStreamConfig::default()).unwrap();
+            assert!(enc.step(&bad, (gh, gw), h).is_err());
+            assert!(matches!(
+                enc.step(&good, (gh, gw), h).unwrap(),
+                VideoFrameDecision::Keyframe { .. }
+            ));
+
+            // Subsequent non-finite frame fails loudly (never Dropped) and preserves prev_ref.
+            assert!(enc.step(&bad, (gh, gw), h).is_err());
+            assert!(matches!(
+                enc.step(&good, (gh, gw), h).unwrap(),
+                VideoFrameDecision::Dropped { max_cos_dist, .. } if max_cos_dist < 1e-5
+            ));
         }
     }
 }

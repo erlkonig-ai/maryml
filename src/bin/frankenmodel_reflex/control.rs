@@ -290,7 +290,7 @@ pub fn classify_intent(
     };
     let age_s = (now_tai_ns - rec.tai_ns) as f64 * 1e-9;
     if let Some(ttl) = ttl_s {
-        if age_s > ttl {
+        if !ttl.is_finite() || age_s > ttl {
             return ActiveIntent::Hold(HoldReason::Expired { age_s });
         }
     }
@@ -563,7 +563,7 @@ impl NoveltyGate {
                 max_cos_dist: Some(max_cos_dist),
             });
         }
-        if max_cos_dist >= self.max_cos_threshold {
+        if !max_cos_dist.is_finite() || max_cos_dist >= self.max_cos_threshold {
             return Ok(NoveltyCheck::RunPass0 {
                 reason: "motion",
                 mean_cos_dist: Some(mean_cos_dist),
@@ -1052,5 +1052,31 @@ mod tests {
         assert!(!is_visually_settled(0.02, -0.02, &p0, &p_still, 5.0, true), "stale frame cannot settle");
         assert!(!is_visually_settled(0.02, -0.02, &p0, &p_moving, 5.0, false), "moving head cannot settle");
         assert!(!is_visually_settled(0.20, 0.0, &p0, &p_still, 5.0, false), "large visual error cannot settle");
+
+        // 9. Non-finite patch features must fail loudly in NoveltyGate::check (never HoldStatic)
+        // and leave the carried reference intact; NaN TTL must fail safe to Hold(Expired).
+        let mut gate_nf = NoveltyGate::new(0.25, 5.0, Some(5)).unwrap();
+        gate_nf.record_pass0(base.clone(), grid, hidden, 1, "lamp", true, false);
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad = base.clone();
+            bad[0] = bad_val;
+            assert!(
+                gate_nf.check(&bad, grid, hidden, 1, "lamp").is_err(),
+                "non-finite feature ({bad_val}) must return Err rather than HoldStatic"
+            );
+        }
+        assert!(matches!(
+            gate_nf.check(&base, grid, hidden, 1, "lamp").unwrap(),
+            NoveltyCheck::HoldStatic { .. }
+        ));
+        let rec = IntentRecord {
+            id: Id::new([0x11; 16]).unwrap(),
+            tai_ns: 1_000_000_000,
+            text: "Look at the mug".into(),
+        };
+        assert!(matches!(
+            classify_intent(Some(&rec), 1_500_000_000, Some(f64::NAN)),
+            ActiveIntent::Hold(HoldReason::Expired { .. })
+        ));
     }
 }
