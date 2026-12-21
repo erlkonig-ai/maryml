@@ -1478,3 +1478,9 @@ required-features = ["yunet-probe"]
 [[bin]]
 name = "frankenmodel_reflex"
 required-features = ["frankenmodel-reflex"]
+
+# Strictly non-sampling 4-arm synthetic logit probe testing verbatim copy attraction vs
+# semantic turn-closing inertia vs active continuation on frozen Inkling 2 Mini (e9e6e98b).
+[[bin]]
+name = "mini_closure_attractor_probe"
+required-features = ["inkling2-session"]
