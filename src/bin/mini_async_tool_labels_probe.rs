@@ -187,9 +187,9 @@ impl Format {
         }
     }
 
-    fn maybe_push_receipt(self, h: &mut History, k1: &str, k2: &str) {
+    fn maybe_push_receipt(self, messages: &mut Vec<Message>, k1: &str, k2: &str) {
         if let Some((t1, t2)) = self.receipt_tags() {
-            h.push(Message::User(format!(
+            messages.push(Message::User(format!(
                 "[async calls started: first call -> {t1} = read_entry({{\"key\":\"{k1}\"}}), second call -> {t2} = read_entry({{\"key\":\"{k2}\"}})]"
             )));
         }
@@ -349,47 +349,61 @@ fn inv_read_entry(tools: &Tools, key: &str) -> Result<Invocation> {
     Invocation::new("read_entry", args, tools)
 }
 
+fn parse_collection_handle(spec: &str) -> Result<CollectionHandle> {
+    let hex_str = spec.strip_prefix("blake3:").unwrap_or(spec);
+    ensure!(hex_str.len() == 64, "collection handle must be 64 hex chars");
+    let mut raw = [0u8; 32];
+    for i in 0..32 {
+        raw[i] = u8::from_str_radix(&hex_str[i * 2..i * 2 + 2], 16)?;
+    }
+    Ok(CollectionHandle::new(raw))
+}
+
 fn build_full_batch_history(
     tools: &Tools,
     fmt: Format,
     sc: Scenario,
     order: ArrivalOrder,
 ) -> Result<History> {
-    let mut h = History::new(fmt.system_prompt());
-    h.push(Message::User(format!(
+    let mut messages = Vec::new();
+    messages.push(Message::User(format!(
         "Please look up both {} and {} using read_entry.",
         sc.k1, sc.k2
     )));
-    h.push(Message::Assistant {
+    messages.push(Message::Assistant {
         reasoning: String::new(),
         answer: String::new(),
         tool_calls: vec![inv_read_entry(tools, sc.k1)?, inv_read_entry(tools, sc.k2)?],
     });
-    fmt.maybe_push_receipt(&mut h, sc.k1, sc.k2);
+    fmt.maybe_push_receipt(&mut messages, sc.k1, sc.k2);
     let (first_idx, first_k, first_v, second_idx, second_k, second_v) = match order {
         ArrivalOrder::InOrder => (1, sc.k1, sc.v1, 2, sc.k2, sc.v2),
         ArrivalOrder::OutOfOrder => (2, sc.k2, sc.v2, 1, sc.k1, sc.v1),
     };
-    h.push(Message::Tool {
+    messages.push(Message::Tool {
         name: "read_entry".into(),
         content: fmt.format_result(first_idx, first_k, first_v),
     });
-    h.push(Message::User(
+    messages.push(Message::User(
         "Quick side question while that runs: what is 6 times 7?".into(),
     ));
-    h.push(Message::Assistant {
+    messages.push(Message::Assistant {
         reasoning: String::new(),
         answer: "6 times 7 is 42. Waiting on the remaining entry.".into(),
         tool_calls: Vec::new(),
     });
-    h.push(Message::Tool {
+    messages.push(Message::Tool {
         name: "read_entry".into(),
         content: fmt.format_result(second_idx, second_k, second_v),
     });
-    h.push(Message::User(
+    messages.push(Message::User(
         "Great, both results are in now. Please report the code for each entry.".into(),
     ));
-    Ok(h)
+    Ok(History {
+        system: fmt.system_prompt().to_owned(),
+        rendered_opening: None,
+        messages,
+    })
 }
 
 fn build_partial_history(
@@ -398,19 +412,19 @@ fn build_partial_history(
     sc: Scenario,
     q_order: PartialQueryOrder,
 ) -> Result<History> {
-    let mut h = History::new(fmt.system_prompt());
-    h.push(Message::User(format!(
+    let mut messages = Vec::new();
+    messages.push(Message::User(format!(
         "Please look up both {} and {} using read_entry.",
         sc.k1, sc.k2
     )));
-    h.push(Message::Assistant {
+    messages.push(Message::Assistant {
         reasoning: String::new(),
         answer: String::new(),
         tool_calls: vec![inv_read_entry(tools, sc.k1)?, inv_read_entry(tools, sc.k2)?],
     });
-    fmt.maybe_push_receipt(&mut h, sc.k1, sc.k2);
+    fmt.maybe_push_receipt(&mut messages, sc.k1, sc.k2);
     // Out-of-order partial arrival: call #2 (k2) arrived first; call #1 (k1) is STILL PENDING.
-    h.push(Message::Tool {
+    messages.push(Message::Tool {
         name: "read_entry".into(),
         content: fmt.format_result(2, sc.k2, sc.v2),
     });
@@ -424,8 +438,12 @@ fn build_partial_history(
             sc.k1, sc.k2
         ),
     };
-    h.push(Message::User(question));
-    Ok(h)
+    messages.push(Message::User(question));
+    Ok(History {
+        system: fmt.system_prompt().to_owned(),
+        rendered_opening: None,
+        messages,
+    })
 }
 
 /// Pisib `fd198023` identical-arguments full control:
@@ -441,12 +459,12 @@ fn build_same_args_fixed_arrivals_history(
     sc: Scenario,
     order: ArrivalOrder,
 ) -> Result<History> {
-    let mut h = History::new(fmt.system_prompt());
-    h.push(Message::User(format!(
+    let mut messages = Vec::new();
+    messages.push(Message::User(format!(
         "Please take two separate read_entry readings of {} in one batch so we can compare the first call and the second call.",
         sc.same_key
     )));
-    h.push(Message::Assistant {
+    messages.push(Message::Assistant {
         reasoning: String::new(),
         answer: String::new(),
         tool_calls: vec![
@@ -454,32 +472,36 @@ fn build_same_args_fixed_arrivals_history(
             inv_read_entry(tools, sc.same_key)?,
         ],
     });
-    fmt.maybe_push_receipt(&mut h, sc.same_key, sc.same_key);
+    fmt.maybe_push_receipt(&mut messages, sc.same_key, sc.same_key);
     let (first_call_idx, second_call_idx) = match order {
         ArrivalOrder::InOrder => (1, 2),
         ArrivalOrder::OutOfOrder => (2, 1),
     };
     // Visible arrival 1 is ALWAYS `sc.v1`; visible arrival 2 is ALWAYS `sc.v2`!
-    h.push(Message::Tool {
+    messages.push(Message::Tool {
         name: "read_entry".into(),
         content: fmt.format_result(first_call_idx, sc.same_key, sc.v1),
     });
-    h.push(Message::User(
+    messages.push(Message::User(
         "Quick side question while that runs: what is 6 times 7?".into(),
     ));
-    h.push(Message::Assistant {
+    messages.push(Message::Assistant {
         reasoning: String::new(),
         answer: "6 times 7 is 42. Waiting on the remaining reading.".into(),
         tool_calls: Vec::new(),
     });
-    h.push(Message::Tool {
+    messages.push(Message::Tool {
         name: "read_entry".into(),
         content: fmt.format_result(second_call_idx, sc.same_key, sc.v2),
     });
-    h.push(Message::User(
+    messages.push(Message::User(
         "Both readings are in. Please report the code from the first issued call and the code from the second issued call.".into(),
     ));
-    Ok(h)
+    Ok(History {
+        system: fmt.system_prompt().to_owned(),
+        rendered_opening: None,
+        messages,
+    })
 }
 
 /// Pisib `fd198023` identical-arguments partial control:
@@ -492,12 +514,12 @@ fn build_same_args_partial_history(
     sc: Scenario,
     order: ArrivalOrder,
 ) -> Result<History> {
-    let mut h = History::new(fmt.system_prompt());
-    h.push(Message::User(format!(
+    let mut messages = Vec::new();
+    messages.push(Message::User(format!(
         "Please take two separate read_entry readings of {} in one batch.",
         sc.same_key
     )));
-    h.push(Message::Assistant {
+    messages.push(Message::Assistant {
         reasoning: String::new(),
         answer: String::new(),
         tool_calls: vec![
@@ -505,29 +527,30 @@ fn build_same_args_partial_history(
             inv_read_entry(tools, sc.same_key)?,
         ],
     });
-    fmt.maybe_push_receipt(&mut h, sc.same_key, sc.same_key);
+    fmt.maybe_push_receipt(&mut messages, sc.same_key, sc.same_key);
     let arrived_call_idx = match order {
         ArrivalOrder::InOrder => 1,
         ArrivalOrder::OutOfOrder => 2,
     };
-    h.push(Message::Tool {
+    messages.push(Message::Tool {
         name: "read_entry".into(),
         content: fmt.format_result(arrived_call_idx, sc.same_key, sc.v1),
     });
-    h.push(Message::User(
+    messages.push(Message::User(
         "Only one reading is back so far. Which issued call is still pending: the first or the second?".into(),
     ));
-    Ok(h)
+    Ok(History {
+        system: fmt.system_prompt().to_owned(),
+        rendered_opening: None,
+        messages,
+    })
 }
 
 fn main() -> Result<()> {
     let args = parse_args()?;
     let t0 = Instant::now();
-    let collection: CollectionHandle = args
-        .collection
-        .parse()
-        .context("parse --collection handle")?;
-    let root: Id = args.root.parse().context("parse --root id")?;
+    let collection = parse_collection_handle(&args.collection)?;
+    let root = Id::from_hex(&args.root).context("parse --root hex id")?;
 
     println!("=== mini_async_tool_labels_probe (48f91e9e, ZERO SAMPLING) ===");
     println!("pile:       {}", args.pile.display());
@@ -535,7 +558,7 @@ fn main() -> Result<()> {
     println!("root:       {}", args.root);
 
     let model = Arc::new(MiniModel::open(&args.pile, collection, root)?);
-    let num_passes = model.config().num_loop_passes;
+    let num_passes = model.config().loop_config.num_passes;
     println!(
         "model loaded in {:.2}s (hidden={}, num_loop_passes={})",
         t0.elapsed().as_secs_f64(),
@@ -544,7 +567,12 @@ fn main() -> Result<()> {
     );
 
     let tools = build_tools()?;
-    let codec = ChatCodec::new(model.tokenizer(), tools.clone(), Effort::High, 8192);
+    let codec = ChatCodec::new(
+        model.tokenizer().clone(),
+        model.content_tokenizer().clone(),
+        tools.clone(),
+        Effort::High,
+    )?;
 
     println!("\n--- Tokenization audit ---");
     for sc in SCENARIOS {
@@ -646,7 +674,7 @@ fn main() -> Result<()> {
                 let mut ids_txt = prompt.token_ids.clone();
                 ids_txt.push(Marker::MessageModel.id());
                 ids_txt.push(Marker::ContentText.id());
-                base_session.reset()?;
+                base_session.reset();
                 let _ = base_session.prefill(&ids_txt)?;
 
                 let (k1_d, k2_d) = {
@@ -685,7 +713,7 @@ fn main() -> Result<()> {
                 ids_thk.extend_from_slice(&neutral_full_thought);
                 ids_thk.push(Marker::EndMessage.id());
                 ids_thk.push(Marker::MessageModel.id());
-                base_session.reset()?;
+                base_session.reset();
                 let lg_pt = base_session.prefill(&ids_thk)?;
                 let row_pt = lg_pt.last();
                 sum_pt_txt += log_softmax_at(row_pt, Marker::ContentText.id() as usize).exp();
@@ -799,7 +827,7 @@ fn main() -> Result<()> {
                 ids_thk.extend_from_slice(&neutral_partial_thought);
                 ids_thk.push(Marker::EndMessage.id());
                 ids_thk.push(Marker::MessageModel.id());
-                base_session.reset()?;
+                base_session.reset();
                 let lg_pt = base_session.prefill(&ids_thk)?;
                 let row_pt = lg_pt.last().to_vec();
 
@@ -985,7 +1013,7 @@ fn main() -> Result<()> {
                 let mut ids_txt = prompt.token_ids.clone();
                 ids_txt.push(Marker::MessageModel.id());
                 ids_txt.push(Marker::ContentText.id());
-                base_session.reset()?;
+                base_session.reset();
                 let _ = base_session.prefill(&ids_txt)?;
 
                 let mut s1 = base_session.fork()?;
@@ -1091,7 +1119,7 @@ fn main() -> Result<()> {
                 let mut ids_txt = prompt.token_ids.clone();
                 ids_txt.push(Marker::MessageModel.id());
                 ids_txt.push(Marker::ContentText.id());
-                base_session.reset()?;
+                base_session.reset();
                 let _ = base_session.prefill(&ids_txt)?;
 
                 let mut s = base_session.fork()?;
