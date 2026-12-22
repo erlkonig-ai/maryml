@@ -160,12 +160,27 @@ pub struct DeviceModel {
     pub tokenizer: crate::tiktoken::Tiktoken,
 }
 
-impl DeviceModel {
+/// Configure before the first CubeCL CUDA client in a dedicated model host.
+/// The largest source tensor is a 1.5 GiB BF16 table. Provision the
+/// host copy separately from the weight bank and sequence storage.
+pub struct Loader(Gpu);
+impl Loader {
+    pub fn new(device: CudaDevice) -> Result<Self> {
+        cubecl::cuda::configure_bounded_host_uploads(
+            std::num::NonZeroUsize::new(2usize << 30).unwrap(),
+        )?;
+        let client = CudaRuntime::client(&device);
+        let probe = client.create_from_slice(&[0; 4]);
+        client
+            .read_one(probe)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        Ok(Self(Gpu(client)))
+    }
     /// Upload once. Transpose nothing. Scaled projections use the checkpoint
     /// scales. Unscaled projections keep BF16 operands.
-    pub fn upload(source: Nano, device: CudaDevice) -> Result<Self> {
+    pub fn upload(self, source: Nano) -> Result<DeviceModel> {
         validate(&source.weights)?;
-        let g = Gpu(CudaRuntime::client(&device));
+        let g = self.0;
         let mut vectors = HashMap::new();
         let mut matrices = HashMap::new();
         let weights = source.weights;
@@ -220,13 +235,17 @@ impl DeviceModel {
                 );
             }
         }
-        Ok(Self {
+        g.0.finish_bounded_host_uploads()
+            .map_err(|e| anyhow::anyhow!("drain Nano uploads: {e:?}"))?;
+        Ok(DeviceModel {
             g,
             vectors,
             matrices,
             tokenizer: source.tokenizer,
         })
     }
+}
+impl DeviceModel {
     fn project(&self, key: &str, x: &Handle, relu: bool) -> Handle {
         let m = &self.matrices[key];
         self.g.cast(
@@ -650,6 +669,8 @@ impl Session<'_> {
 #[ignore = "GB10 and the isolated Nano pile"]
 fn checkpoint_forward() -> Result<()> {
     let path = std::env::var("NANO_PILE")?;
+    let loader = Loader::new(CudaDevice::default())?;
+    eprintln!("CUDA context ready");
     let store = crate::persist::read_model_pile_snapshot_read_only(std::path::Path::new(&path))?;
     let snap = crate::model_collection::snapshot_model_collection_in(&store)?;
     let root = crate::selection::select_model_root(
@@ -657,10 +678,23 @@ fn checkpoint_forward() -> Result<()> {
         snap.store(),
         crate::selection::ModelSelector::Only,
     )?;
+    eprintln!("opening root={root:X}, facts={}", snap.facts().len());
     let nano = Nano::from_snapshot(&snap, root)?;
+    let text = "Café 1234567 猫";
+    let encoded = nano.tokenizer.encode_ordinary(text);
+    ensure!(
+        nano.tokenizer.decode(&encoded) == text && nano.tokenizer.special_id("[IMG]") == Some(10),
+        "Tekken roundtrip"
+    );
+    eprintln!(
+        "reloaded {} tensors and {} tokens, roundtrip={encoded:?}",
+        nano.weights.len(),
+        nano.tokenizer.n_vocab()
+    );
     let ids = nano.tokenizer.encode_ordinary("2 + 3 =");
     eprintln!("input {ids:?} root={root:X}");
-    let m = DeviceModel::upload(nano, CudaDevice::default())?;
+    let m = loader.upload(nano)?;
+    eprintln!("upload complete");
     let mut session = m.session(CONTEXT)?;
     let logits = session.append(&ids)?;
     ensure!(logits.windows(2).any(|p| p[0] != p[1]), "flat logits");
@@ -671,9 +705,12 @@ fn checkpoint_forward() -> Result<()> {
         session.position() == pos && draft.len() == 3,
         "draft moved target"
     );
+    let mut alternative = m.session(16)?;
+    alternative.append(&ids)?;
+    let other = alternative.append_image(&[0xbe80; 4 * 588], 2, 2)?;
     let image = session.append_image(&[0x3e80; 4 * 588], 2, 2)?;
     ensure!(
-        image != logits && session.position() == pos + 2,
+        image != other && image != logits && session.position() == pos + 2,
         "image path"
     );
     eprintln!(
