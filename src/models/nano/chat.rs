@@ -850,6 +850,16 @@ impl ChatCodec {
                     });
                 }
             }
+        } else if let Some(end_pos) = body.iter().position(|&id| id == end_think) {
+            let think_slice = &body[..end_pos];
+            ensure!(
+                !think_slice
+                    .iter()
+                    .any(|&id| id == begin_think || id == tool_calls_id || id == args_id),
+                "malformed control token before implicit [/THINK]"
+            );
+            reasoning = Some(self.tokenizer.decode(think_slice));
+            cursor = end_pos + 1;
         }
 
         let rest = &body[cursor..];
@@ -1258,5 +1268,60 @@ mod tests {
         bad.extend(codec.tokenizer().encode_ordinary("{}"));
         bad.push(codec.eos_id());
         assert!(codec.parse_completion(&bad, &tools).is_err());
+    }
+
+    #[test]
+    fn parse_completion_accepts_implicit_opening_reasoning_before_end_think_and_rejects_malformed() {
+        let codec = ChatCodec::new(Arc::new(test_tokenizer())).unwrap();
+        let tools = sample_tools();
+
+        // Implicit opening reasoning (no leading [THINK]) followed by [/THINK], text, and tool call.
+        let mut implicit = Vec::new();
+        implicit.extend(codec.tokenizer().encode_ordinary("checking inbox"));
+        implicit.push(codec.marker_id(Marker::EndThink));
+        implicit.extend(codec.tokenizer().encode_ordinary("Done."));
+        implicit.push(codec.marker_id(Marker::ToolCalls));
+        implicit.extend(codec.tokenizer().encode_ordinary("read"));
+        implicit.push(codec.marker_id(Marker::Args));
+        implicit.extend(codec.tokenizer().encode_ordinary(r#"{"k":"v"}"#));
+        implicit.push(codec.eos_id());
+
+        let parsed = codec.parse_completion(&implicit, &tools).unwrap();
+        assert_eq!(parsed.stop, StopReason::EndOfTurn);
+        assert!(parsed.reasoning_closed);
+        assert_eq!(parsed.reasoning.as_deref(), Some("checking inbox"));
+        assert_eq!(parsed.text, "Done.");
+        assert!(!parsed.text.contains("checking inbox"));
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name(), "read");
+        assert_eq!(parsed.tool_calls[0].args_json().unwrap(), r#"{"k":"v"}"#);
+
+        // Literal "[/THINK]" encoded as ordinary text tokens (not the special EndThink control ID)
+        // stays ordinary visible text with reasoning == None.
+        let mut literal = codec.tokenizer().encode_ordinary("literal [/THINK] text");
+        literal.push(codec.eos_id());
+        let parsed_lit = codec.parse_completion(&literal, &tools).unwrap();
+        assert_eq!(parsed_lit.stop, StopReason::EndOfTurn);
+        assert_eq!(parsed_lit.reasoning, None);
+        assert_eq!(parsed_lit.text, "literal [/THINK] text");
+        assert!(parsed_lit.tool_calls.is_empty());
+
+        // Second trailing [/THINK] still rejected.
+        let mut double_end = Vec::new();
+        double_end.extend(codec.tokenizer().encode_ordinary("a"));
+        double_end.push(codec.marker_id(Marker::EndThink));
+        double_end.extend(codec.tokenizer().encode_ordinary("b"));
+        double_end.push(codec.marker_id(Marker::EndThink));
+        double_end.push(codec.eos_id());
+        assert!(codec.parse_completion(&double_end, &tools).is_err());
+
+        // [TOOL_CALLS] appearing before implicit [/THINK] still rejected.
+        let mut call_before_end = vec![codec.marker_id(Marker::ToolCalls)];
+        call_before_end.extend(codec.tokenizer().encode_ordinary("f"));
+        call_before_end.push(codec.marker_id(Marker::Args));
+        call_before_end.extend(codec.tokenizer().encode_ordinary("{}"));
+        call_before_end.push(codec.marker_id(Marker::EndThink));
+        call_before_end.push(codec.eos_id());
+        assert!(codec.parse_completion(&call_before_end, &tools).is_err());
     }
 }
