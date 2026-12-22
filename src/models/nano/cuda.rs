@@ -9,10 +9,18 @@ use cubecl::{
     prelude::*,
     server::Handle,
 };
+use std::ops::Deref;
+use std::sync::Arc;
 use std::time::Instant;
 
 mod vision;
 const SOURCE: &str = include_str!("decode.cu");
+
+/// Maximum tokens verified in one depth-3 MTP speculative batch (`t0 + 3 drafts`).
+pub const MAX_SPECULATIVE_BATCH: usize = 4;
+
+/// Byte sizes of the 4 mutable buffers per Gated DeltaProduct layer.
+const GDP_STATE_BYTES: [usize; 4] = [3072 * 6, 9216 * 6, 4608 * 6, 1536 * 128 * 4];
 
 /// Tokens per batched prefill chunk. Keeps transient activations under ~45 MiB
 /// while filling 16x8 BF16/MXFP8 MMA tiles and grouping ~1,280 MoE routes.
@@ -194,7 +202,7 @@ pub struct DeviceModel {
     g: Gpu,
     vectors: HashMap<String, Handle>,
     matrices: HashMap<String, Matrix>,
-    pub tokenizer: crate::tiktoken::Tiktoken,
+    pub tokenizer: Arc<crate::tiktoken::Tiktoken>,
 }
 
 /// Configure before the first CubeCL CUDA client in a dedicated model host.
@@ -395,7 +403,7 @@ impl Loader {
                 g,
                 vectors,
                 matrices,
-                tokenizer,
+                tokenizer: Arc::new(tokenizer),
             },
             timing,
         ))
@@ -519,42 +527,89 @@ impl DeviceModel {
             rows * 3072,
         )
     }
-    fn product(&self, p: &str, x: &Handle, state: &[Handle], rows: usize) -> Handle {
+    fn product(
+        &self,
+        p: &str,
+        x: &Handle,
+        state: &[Handle],
+        ckpt: Option<&[Handle; 4]>,
+        rows: usize,
+    ) -> Handle {
         let g = &self.g;
         let proj = |key: &str| self.project_rows(&format!("{p}.{key}"), x, rows, false);
         let w = |key: &str| &self.vectors[&format!("{p}.{key}")];
         let conv = |key: &str, n: usize, i: usize| {
             let y = proj(&format!("w{key}"));
-            g.run(
-                "conv_batch",
-                n / 256,
-                1,
-                256,
-                &[&y, w(&format!("{key}_conv1d.weight")), &state[i]],
-                &[n, rows],
-            );
+            if let Some(ck) = ckpt {
+                g.run(
+                    "conv_batch_ckpt",
+                    n / 256,
+                    1,
+                    256,
+                    &[&y, w(&format!("{key}_conv1d.weight")), &state[i], &ck[i]],
+                    &[n, rows],
+                );
+            } else {
+                g.run(
+                    "conv_batch",
+                    n / 256,
+                    1,
+                    256,
+                    &[&y, w(&format!("{key}_conv1d.weight")), &state[i]],
+                    &[n, rows],
+                );
+            }
             y
         };
         let y = g.buf(rows * 3072);
-        g.run(
-            "product",
-            192,
-            1,
-            256,
-            &[
-                &conv("q", 3072, 0),
-                &conv("k", 9216, 1),
-                &conv("v", 4608, 2),
-                &proj("w_decay"),
-                &proj("w_beta"),
-                w("decay.A_log"),
-                w("decay.dt_bias"),
-                &proj("wo_gate"),
-                &state[3],
-                &y,
-            ],
-            &[rows],
-        );
+        let cq = conv("q", 3072, 0);
+        let ck = conv("k", 9216, 1);
+        let cv = conv("v", 4608, 2);
+        let wd = proj("w_decay");
+        let wb = proj("w_beta");
+        let wg = proj("wo_gate");
+        if let Some(cp) = ckpt {
+            g.run(
+                "product_ckpt",
+                192,
+                1,
+                256,
+                &[
+                    &cq,
+                    &ck,
+                    &cv,
+                    &wd,
+                    &wb,
+                    w("decay.A_log"),
+                    w("decay.dt_bias"),
+                    &wg,
+                    &state[3],
+                    &cp[3],
+                    &y,
+                ],
+                &[rows],
+            );
+        } else {
+            g.run(
+                "product",
+                192,
+                1,
+                256,
+                &[
+                    &cq,
+                    &ck,
+                    &cv,
+                    &wd,
+                    &wb,
+                    w("decay.A_log"),
+                    w("decay.dt_bias"),
+                    &wg,
+                    &state[3],
+                    &y,
+                ],
+                &[rows],
+            );
+        }
         let y = g.norm(&y, w("o_norm.weight"), None, 64, 24, rows);
         self.project_rows(&format!("{p}.wo"), &y, rows, false)
     }
@@ -658,58 +713,227 @@ impl DeviceModel {
         }
         self.project_rows(&format!("{p}.wo"), &y, rows, false)
     }
-    pub fn session(&self, capacity: usize) -> Result<Session<'_>> {
-        ensure!(
-            (1..=CONTEXT).contains(&capacity),
-            "invalid sequence capacity"
-        );
-        let state = slots()
+    fn alloc_state(&self, capacity: usize) -> Vec<Vec<Handle>> {
+        slots()
             .map(|(_, kind, _)| match kind {
-                Mixer::Product => [3072 * 6, 9216 * 6, 4608 * 6, 1536 * 128 * 4]
+                Mixer::Product => GDP_STATE_BYTES
                     .map(|size| self.g.upload(&vec![0; size]))
                     .to_vec(),
                 Mixer::Sparse => vec![self.g.buf(capacity * 660)],
                 Mixer::Dense => vec![],
             })
-            .collect();
+            .collect()
+    }
+    pub fn session(&self, capacity: usize) -> Result<Session<&Self>> {
+        ensure!(
+            (1..=CONTEXT).contains(&capacity),
+            "invalid sequence capacity"
+        );
         Ok(Session {
+            state: self.alloc_state(capacity),
+            draft_cache: self.g.buf(capacity * 1156),
             model: self,
-            state,
             pos: 0,
             last: None,
-            draft_cache: self.g.buf(capacity * 1156),
             capacity,
+            spec_ckpts: None,
+            pending: None,
+        })
+    }
+    /// Create a `'static + Send` session backed by a shared `Arc<DeviceModel>`.
+    pub fn owned_session(self: &Arc<Self>, capacity: usize) -> Result<Session<Arc<Self>>> {
+        ensure!(
+            (1..=CONTEXT).contains(&capacity),
+            "invalid sequence capacity"
+        );
+        Ok(Session {
+            state: self.alloc_state(capacity),
+            draft_cache: self.g.buf(capacity * 1156),
+            model: Arc::clone(self),
+            pos: 0,
+            last: None,
+            capacity,
+            spec_ckpts: None,
+            pending: None,
         })
     }
 }
 
-pub struct Session<'a> {
-    model: &'a DeviceModel,
+struct PendingSpeculative {
+    emb: Handle,
+    target_h: Handle,
+    len: usize,
+}
+
+pub struct Session<M: Deref<Target = DeviceModel>> {
+    model: M,
     state: Vec<Vec<Handle>>,
     pos: usize,
     last: Option<Handle>,
     draft_cache: Handle,
     capacity: usize,
+    /// Lazily allocated 4-slot GDP checkpoints per Product layer (`~113.5 MiB` total).
+    spec_ckpts: Option<Vec<Option<[Handle; 4]>>>,
+    pending: Option<PendingSpeculative>,
 }
-impl Session<'_> {
+impl<M: Deref<Target = DeviceModel>> Session<M> {
     pub fn position(&self) -> usize {
         self.pos
     }
+    /// Reset position, hidden state, and all 32 GDP conv+state buffers on device
+    /// without reallocating the sparse KV caches.
+    pub fn reset(&mut self) -> Result<()> {
+        let g = &self.model.g;
+        for ((_, kind, _), state) in slots().zip(&self.state) {
+            if kind == Mixer::Product {
+                for (buf, &bytes) in state.iter().zip(&GDP_STATE_BYTES) {
+                    let words = bytes / 4;
+                    g.run("zero_u32", words.div_ceil(256), 1, 256, &[buf], &[words]);
+                }
+            }
+        }
+        self.pos = 0;
+        self.last = None;
+        self.pending = None;
+        Ok(())
+    }
     /// Teacher-forced input only. Read back the last row of logits, never sample.
     pub fn append(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
-        self.append_inner(ids, None)?;
+        ensure!(
+            self.pending.is_none(),
+            "uncommitted speculative verification batch"
+        );
+        self.append_inner(ids, None, None)?;
         self.model.logits(self.last.as_ref().unwrap())
     }
-    fn append_inner(&mut self, ids: &[u32], image: Option<(&Handle, usize)>) -> Result<()> {
+    fn ensure_spec_ckpts(&mut self) {
+        if self.spec_ckpts.is_some() {
+            return;
+        }
+        let g = &self.model.g;
+        let ckpts = slots()
+            .map(|(_, kind, _)| {
+                (kind == Mixer::Product).then(|| {
+                    GDP_STATE_BYTES.map(|bytes| g.buf(MAX_SPECULATIVE_BATCH * bytes))
+                })
+            })
+            .collect();
+        self.spec_ckpts = Some(ckpts);
+    }
+    /// Run a batched target verification pass over `1..=4` tokens (`[t0, d1, d2, d3]`),
+    /// returning all `ids.len()` target logit rows while holding exact per-token GDP
+    /// checkpoints. Follow with [`Self::commit_speculative`] (`1..=ids.len()`) before
+    /// any further operation.
+    pub fn speculative_verify(&mut self, ids: &[u32]) -> Result<Vec<Vec<f32>>> {
+        ensure!(
+            self.pending.is_none(),
+            "uncommitted speculative verification batch"
+        );
+        ensure!(
+            (1..=MAX_SPECULATIVE_BATCH).contains(&ids.len())
+                && ids.len() <= self.capacity - self.pos
+                && ids.iter().all(|&id| id < VOCAB as u32),
+            "invalid speculative verification batch"
+        );
+        self.ensure_spec_ckpts();
+        let ckpts = self.spec_ckpts.take().unwrap();
+        let res = self.append_inner(ids, None, Some(&ckpts));
+        self.spec_ckpts = Some(ckpts);
+        let (emb, target_h) = res?;
+        let logits = self.model.logits_rows(&target_h, ids.len())?;
+        self.pending = Some(PendingSpeculative {
+            emb,
+            target_h,
+            len: ids.len(),
+        });
+        Ok(logits)
+    }
+    /// Commit the accepted prefix (`1..=pending_len`) of the active
+    /// [`Self::speculative_verify`] batch, rewinding GDP state on device if
+    /// `accepted < pending_len` and writing exact `draft_cache` rows for the
+    /// accepted tokens only.
+    pub fn commit_speculative(&mut self, accepted: usize) -> Result<()> {
+        let pending = self
+            .pending
+            .take()
+            .context("no pending speculative verification batch")?;
+        ensure!(
+            (1..=pending.len).contains(&accepted),
+            "accepted count {accepted} out of 1..={}",
+            pending.len
+        );
+        let m = &*self.model;
+        let g = &m.g;
+        if accepted < pending.len {
+            let ckpts = self
+                .spec_ckpts
+                .as_ref()
+                .context("missing speculative checkpoints")?;
+            let slot = accepted - 1;
+            for ((state, ckpt), (_, kind, _)) in self.state.iter().zip(ckpts).zip(slots()) {
+                if kind == Mixer::Product {
+                    let ck = ckpt.as_ref().expect("product checkpoint");
+                    for ((dst, src), &bytes) in state.iter().zip(ck).zip(&GDP_STATE_BYTES) {
+                        let words = bytes / 4;
+                        g.run(
+                            "copy_u32",
+                            words.div_ceil(256),
+                            1,
+                            256,
+                            &[src, dst],
+                            &[words, slot],
+                        );
+                    }
+                }
+            }
+        }
+        m.draft_cache_fill(
+            &pending.emb,
+            self.last.as_ref(),
+            &pending.target_h,
+            &self.draft_cache,
+            self.pos,
+            accepted,
+        );
+        self.last = Some(if pending.len == 1 {
+            pending.target_h
+        } else {
+            let last_row = g.buf(6144);
+            g.run(
+                "copy_row",
+                12,
+                1,
+                256,
+                &[&pending.target_h, &last_row],
+                &[3072, accepted - 1],
+            );
+            last_row
+        });
+        self.pos += accepted;
+        Ok(())
+    }
+    fn append_inner(
+        &mut self,
+        ids: &[u32],
+        image: Option<(&Handle, usize)>,
+        spec_ckpts: Option<&[Option<[Handle; 4]>]>,
+    ) -> Result<(Handle, Handle)> {
         ensure!(
             !ids.is_empty()
                 && ids.len() <= self.capacity - self.pos
                 && ids.iter().all(|&id| id < VOCAB as u32),
             "invalid Nano input"
         );
-        let m = self.model;
+        if spec_ckpts.is_some() {
+            ensure!(
+                ids.len() <= MAX_SPECULATIVE_BATCH && image.is_none(),
+                "speculative checkpoint pass accepts 1..=4 text tokens"
+            );
+        }
+        let m = &*self.model;
         let g = &m.g;
         let mut off = 0;
+        let mut last_pair = None;
         while off < ids.len() {
             let rows = (ids.len() - off).min(PREFILL_BATCH);
             let x = g.buf(rows * 3 * 6144);
@@ -738,7 +962,7 @@ impl Session<'_> {
                     &[],
                 );
             }
-            for ((i, kind, experts), state) in slots().zip(&self.state) {
+            for (layer_idx, ((i, kind, experts), state)) in slots().zip(&self.state).enumerate() {
                 let p = format!("layers.{i}");
                 let read = |b: &str| {
                     m.read(
@@ -760,7 +984,8 @@ impl Session<'_> {
                     let h = read("attention");
                     let a = format!("{p}.attention");
                     let y = if kind == Mixer::Product {
-                        m.product(&a, &h, state, rows)
+                        let ck = spec_ckpts.and_then(|all| all[layer_idx].as_ref());
+                        m.product(&a, &h, state, ck, rows)
                     } else {
                         m.sparse(&a, &h, &state[0], self.pos, rows)
                     };
@@ -778,6 +1003,11 @@ impl Session<'_> {
                 }
             }
             let target_h = m.read(&x, "wide_residual_readout.read_logit", "norm.weight", rows);
+            if spec_ckpts.is_some() {
+                last_pair = Some((emb, target_h));
+                off += rows;
+                continue;
+            }
             m.draft_cache_fill(
                 &emb,
                 self.last.as_ref(),
@@ -787,7 +1017,7 @@ impl Session<'_> {
                 rows,
             );
             self.last = Some(if rows == 1 {
-                target_h
+                target_h.clone()
             } else {
                 let last_row = g.buf(6144);
                 g.run(
@@ -800,27 +1030,47 @@ impl Session<'_> {
                 );
                 last_row
             });
+            last_pair = Some((emb, target_h));
             self.pos += rows;
             off += rows;
         }
-        Ok(())
+        Ok(last_pair.unwrap())
     }
 }
 impl DeviceModel {
     fn logits(&self, h: &Handle) -> Result<Vec<f32>> {
+        let mut rows = self.logits_rows(h, 1)?;
+        Ok(rows.pop().unwrap())
+    }
+    fn logits_rows(&self, h: &Handle, rows: usize) -> Result<Vec<Vec<f32>>> {
         let m = self;
         let g = &m.g;
-        let logits = m.matrices["output"].apply_rows(g, h, 1);
+        let logits = m.matrices["output"].apply_rows(g, h, rows);
         let bytes = g.0.read_one(logits).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let values: Vec<_> = bytes
-            .chunks_exact(4)
-            .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
-            .collect();
-        ensure!(
-            values.len() == VOCAB && values.iter().all(|x| x.is_finite()),
-            "invalid logits"
-        );
-        Ok(values)
+        let mut out = Vec::with_capacity(rows);
+        for chunk in bytes.chunks_exact(VOCAB * 4) {
+            let values: Vec<_> = chunk
+                .chunks_exact(4)
+                .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+                .collect();
+            ensure!(
+                values.len() == VOCAB && values.iter().all(|x| x.is_finite()),
+                "invalid logits"
+            );
+            out.push(values);
+        }
+        ensure!(out.len() == rows, "unexpected logit row count");
+        Ok(out)
+    }
+    fn argmax_id(&self, h: &Handle) -> Result<u32> {
+        let g = &self.g;
+        let logits = self.matrices["output"].apply_rows(g, h, 1);
+        let out = g.buf(4);
+        g.run("argmax_row", 1, 1, 256, &[&logits, &out], &[VOCAB]);
+        let bytes = g.0.read_one(out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let id = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        ensure!((id as usize) < VOCAB, "invalid draft argmax id {id}");
+        Ok(id)
     }
 
     // Accepted history tokens only need the draft KV + index-key cache row;
@@ -924,15 +1174,19 @@ impl DeviceModel {
     }
 }
 
-impl Session<'_> {
+impl<M: Deref<Target = DeviceModel>> Session<M> {
     /// Score three supplied continuations. Only the draft cache suffix is
     /// overwritten. The next accepted token replaces its first speculative row.
     pub fn draft_logits(&mut self, ids: [u32; 3]) -> Result<Vec<Vec<f32>>> {
         ensure!(
+            self.pending.is_none(),
+            "uncommitted speculative verification batch"
+        );
+        ensure!(
             self.capacity - self.pos >= 3 && ids.iter().all(|&x| x < VOCAB as u32),
             "invalid draft positions"
         );
-        let m = self.model;
+        let m = &*self.model;
         let mut h = self.last.clone().context("missing target row")?;
         let mut out = Vec::new();
         for (i, id) in ids.into_iter().enumerate() {
@@ -949,6 +1203,43 @@ impl Session<'_> {
             out.push(m.logits(&h)?);
         }
         Ok(out)
+    }
+
+    /// Propose `count` (`1..=3`) greedy MTP continuation tokens after `first_id`
+    /// using on-device `argmax_row` (4-byte D2H per draft step). Leaves target
+    /// `pos` and `last` untouched; only the draft cache suffix is overwritten.
+    pub fn draft_propose(&mut self, first_id: u32, count: usize) -> Result<Vec<u32>> {
+        ensure!(
+            self.pending.is_none(),
+            "uncommitted speculative verification batch"
+        );
+        ensure!(
+            (1..=3).contains(&count)
+                && self.pos >= 1
+                && self.capacity - self.pos >= count
+                && (first_id as usize) < VOCAB,
+            "invalid draft proposal state"
+        );
+        let m = &*self.model;
+        let mut h = self.last.clone().context("missing target row")?;
+        let mut cur = first_id;
+        let mut drafts = Vec::with_capacity(count);
+        for i in 0..count {
+            let e = m.g.buf(6144);
+            m.g.run(
+                "embed",
+                12,
+                1,
+                256,
+                &[&m.vectors["tok_embeddings.weight"], &e],
+                &[cur as usize],
+            );
+            h = m.draft_step(&e, &h, &self.draft_cache, self.pos - 1 + i);
+            let next_id = m.argmax_id(&h)?;
+            drafts.push(next_id);
+            cur = next_id;
+        }
+        Ok(drafts)
     }
 }
 
@@ -1344,6 +1635,120 @@ mod tests {
         assert_eq!(&g.0.read_one(out_b).unwrap()[..], out_s_all.as_slice());
         assert_eq!(g.0.read_one(st_b).unwrap(), g.0.read_one(st_s).unwrap());
     }
+
+    #[test]
+    #[ignore = "GB10"]
+    fn speculative_ckpt_rewind_and_argmax_exact() {
+        let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
+        let bf = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+
+        // 1. zero_u32 + argmax_row (tie breaks to earliest index, NaN ignored)
+        let mut vals = vec![-3.0f32; 1024];
+        vals[400] = 7.5;
+        vals[700] = 7.5;
+        vals[200] = f32::NAN;
+        let v_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let out = g.buf(4);
+        g.run("argmax_row", 1, 1, 256, &[&g.upload(&v_bytes), &out], &[1024]);
+        let got = u32::from_le_bytes(g.0.read_one(out).unwrap()[..4].try_into().unwrap());
+        assert_eq!(got, 400);
+
+        let dirty = g.upload(&0xdead_beefu32.to_le_bytes().repeat(512));
+        g.run("zero_u32", 2, 1, 256, &[&dirty], &[512]);
+        assert_eq!(&g.0.read_one(dirty).unwrap()[..], &vec![0u8; 2048][..]);
+
+        // 2. conv_batch_ckpt + product_ckpt + copy_u32 rewind at k = 1, 2, 3, 4
+        let rows = 4usize;
+        let ch = 256usize;
+        let x_bytes: Vec<u8> = (0..rows * ch)
+            .flat_map(|i| bf(((i % 13) as f32 - 6.0) * 0.25))
+            .collect();
+        let w_bytes: Vec<u8> = (0..ch * 4)
+            .flat_map(|i| bf(((i % 7) as f32 - 3.0) * 0.125))
+            .collect();
+        let h_init = vec![0u8; ch * 6];
+        let x_b = g.upload(&x_bytes);
+        let w_h = g.upload(&w_bytes);
+        let h_b = g.upload(&h_init);
+        let h_ck = g.buf(rows * ch * 6);
+        g.run(
+            "conv_batch_ckpt",
+            ch / 256,
+            1,
+            256,
+            &[&x_b, &w_h, &h_b, &h_ck],
+            &[ch, rows],
+        );
+        for k in 1..=rows {
+            let h_ref = g.upload(&h_init);
+            let x_ref = g.upload(&x_bytes[..k * ch * 2]);
+            g.run("conv_batch", ch / 256, 1, 256, &[&x_ref, &w_h, &h_ref], &[ch, k]);
+            let rew = g.buf(ch * 6);
+            let words = (ch * 6) / 4;
+            g.run("copy_u32", words.div_ceil(256), 1, 256, &[&h_ck, &rew], &[words, k - 1]);
+            assert_eq!(g.0.read_one(rew).unwrap(), g.0.read_one(h_ref).unwrap(), "conv rewind k={k}");
+        }
+
+        let q_bytes: Vec<u8> = (0..rows * 3072).flat_map(|i| bf(((i % 9) as f32 - 4.0) * 0.25)).collect();
+        let k_bytes: Vec<u8> = (0..rows * 9216).flat_map(|i| bf(((i % 11) as f32 - 5.0) * 0.25)).collect();
+        let v_bytes: Vec<u8> = (0..rows * 4608).flat_map(|i| bf(((i % 7) as f32 - 3.0) * 0.25)).collect();
+        let dec_bytes: Vec<u8> = (0..rows * 24).flat_map(|i| bf((i % 5) as f32 * 0.1)).collect();
+        let beta_bytes: Vec<u8> = (0..rows * 72).flat_map(|i| bf(((i % 5) as f32 - 2.0) * 0.2)).collect();
+        let gate_bytes: Vec<u8> = (0..rows * 1536).flat_map(|i| bf(((i % 5) as f32 - 2.0) * 0.25)).collect();
+        let alog = g.upload(&vec![0u8; 48]);
+        let bias = g.upload(&vec![0u8; 48]);
+        let st_init = vec![0u8; 1536 * 128 * 4];
+        let st_b = g.upload(&st_init);
+        let st_ck = g.buf(rows * 1536 * 128 * 4);
+        let out_b = g.buf(rows * 3072);
+        g.run(
+            "product_ckpt",
+            192,
+            1,
+            256,
+            &[
+                &g.upload(&q_bytes),
+                &g.upload(&k_bytes),
+                &g.upload(&v_bytes),
+                &g.upload(&dec_bytes),
+                &g.upload(&beta_bytes),
+                &alog,
+                &bias,
+                &g.upload(&gate_bytes),
+                &st_b,
+                &st_ck,
+                &out_b,
+            ],
+            &[rows],
+        );
+        for k in 1..=rows {
+            let st_ref = g.upload(&st_init);
+            let o_ref = g.buf(k * 3072);
+            g.run(
+                "product",
+                192,
+                1,
+                256,
+                &[
+                    &g.upload(&q_bytes[..k * 6144]),
+                    &g.upload(&k_bytes[..k * 18432]),
+                    &g.upload(&v_bytes[..k * 9216]),
+                    &g.upload(&dec_bytes[..k * 48]),
+                    &g.upload(&beta_bytes[..k * 144]),
+                    &alog,
+                    &bias,
+                    &g.upload(&gate_bytes[..k * 3072]),
+                    &st_ref,
+                    &o_ref,
+                ],
+                &[k],
+            );
+            let rew = g.buf(1536 * 128 * 4);
+            let words = 1536 * 128;
+            g.run("copy_u32", words.div_ceil(256), 1, 256, &[&st_ck, &rew], &[words, k - 1]);
+            assert_eq!(g.0.read_one(rew).unwrap(), g.0.read_one(st_ref).unwrap(), "product rewind k={k}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1518,15 +1923,79 @@ fn checkpoint_forward() -> Result<()> {
     );
     drop(spec);
 
-    // Finish 2081..4096 batched prefill timing (exercises sparse index_scores + parallel choose + attend).
+    // Finish 2081..4097 batched prefill timing (exercises sparse index_scores + parallel choose + attend).
     let t_pf_hi = Instant::now();
     let _ = clean.append(&long_ids[2080..4096])?;
     let pf_hi_s = t_pf_hi.elapsed().as_secs_f64();
     eprintln!(
-        "batched prefill 2081..4096 (2016 tok, sparse active): {pf_hi_s:.2}s ({:.1} tok/s)",
+        "batched prefill 2081..4097 (2016 tok, sparse active): {pf_hi_s:.2}s ({:.1} tok/s)",
         2016.0 / pf_hi_s
     );
     drop(clean);
+
+    // 2b. Pisib's ce50f0d3 capacity-3 speculative rollback control + 4-token verify timing + reset check:
+    // Start at capacity-3, verify 3 tokens, reject the 3rd (commit 2), append a different 3rd token,
+    // and verify both final logits AND all 32 Product layers' mutable buffers match a clean append byte-for-byte.
+    let base_cap = probe_ids.len() + 3;
+    let mut s_spec = m.session(base_cap)?;
+    let _ = s_spec.append(&probe_ids)?;
+    let _ = s_spec.speculative_verify(&[1032, 1053, 1046])?;
+    s_spec.commit_speculative(2)?;
+    let spec_after_rej = s_spec.append(&[1099])?;
+
+    let mut s_clean = m.session(base_cap)?;
+    let mut clean_seq = probe_ids.clone();
+    clean_seq.extend_from_slice(&[1032, 1053, 1099]);
+    let clean_after_rej = s_clean.append(&clean_seq)?;
+    let rej_logit_diff = spec_after_rej
+        .iter()
+        .zip(&clean_after_rej)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    ensure!(
+        rej_logit_diff == 0.0,
+        "capacity-3 speculative reject logits diverged: {rej_logit_diff}"
+    );
+    for (idx, ((st_a, st_b), (_, kind, _))) in s_spec
+        .state
+        .iter()
+        .zip(&s_clean.state)
+        .zip(slots())
+        .enumerate()
+    {
+        if kind == Mixer::Product {
+            for b in 0..4 {
+                let ba = m.g.0.read_one(st_a[b].clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                let bb = m.g.0.read_one(st_b[b].clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                ensure!(ba == bb, "Product layer {idx} buf {b} diverged after rollback");
+            }
+        }
+    }
+    // Verify Session::reset() + re-append matches fresh session bit-for-byte.
+    s_spec.reset()?;
+    let reset_logits = s_spec.append(&clean_seq)?;
+    ensure!(
+        reset_logits == clean_after_rej,
+        "Session::reset() did not reproduce clean logits bit-for-byte"
+    );
+    drop(s_spec);
+    drop(s_clean);
+
+    // Matched 4-token speculative_verify latency vs 1-token decode latency (fixed IDs, zero sampling).
+    let mut s_timing = m.session(probe_ids.len() + 16)?;
+    let _ = s_timing.append(&probe_ids)?;
+    let t_v4 = Instant::now();
+    let v4_logits = s_timing.speculative_verify(&[1032, 1053, 1046, 1099])?;
+    s_timing.commit_speculative(4)?;
+    let v4_ms = t_v4.elapsed().as_secs_f64() * 1e3;
+    let t_d1 = Instant::now();
+    let _ = s_timing.append(&[1033])?;
+    let d1_ms = t_d1.elapsed().as_secs_f64() * 1e3;
+    eprintln!(
+        "speculative rollback capacity-3 + 32-layer Product state + reset: 0.000000e0 exact | verify-4={v4_ms:.1}ms vs decode-1={d1_ms:.1}ms (rows={})",
+        v4_logits.len()
+    );
+    drop(s_timing);
 
     // 3. Full 1M-capacity session allocation + text + draft + image sanity check.
     let mut session = m.session(CONTEXT)?;

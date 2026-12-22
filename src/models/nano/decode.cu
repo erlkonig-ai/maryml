@@ -237,6 +237,37 @@ KERNEL void copy_row(const bf *src,bf *dst,INFO(Pair)){
     unsigned i=IDX;
     if(i<p.n)dst[i]=src[p.m*p.n+i];
 }
+KERNEL void zero_u32(unsigned *dst,INFO(One)){
+    unsigned i=IDX;
+    if(i<p.n)dst[i]=0;
+}
+KERNEL void copy_u32(const unsigned *src,unsigned *dst,INFO(Pair)){
+    unsigned i=IDX;
+    if(i<p.n)dst[i]=src[p.m*p.n+i];
+}
+// Block-parallel argmax over p.n floats (earliest index wins ties, NaNs ignored).
+KERNEL void argmax_row(const float *logits,unsigned *out_id,INFO(One)){
+    unsigned lane=threadIdx.x;
+    float best=-1.f/0.f; unsigned id=0;
+    for(unsigned i=lane;i<p.n;i+=256){
+        float v=logits[i];
+        if(v>best){best=v;id=i;}
+    }
+    __shared__ float s_val[256];
+    __shared__ unsigned s_id[256];
+    s_val[lane]=best; s_id[lane]=id;
+    __syncthreads();
+    for(unsigned step=128;step;step/=2){
+        if(lane<step){
+            float ov=s_val[lane+step]; unsigned oid=s_id[lane+step];
+            if(ov>s_val[lane] || (ov==s_val[lane] && oid<s_id[lane])){
+                s_val[lane]=ov; s_id[lane]=oid;
+            }
+        }
+        __syncthreads();
+    }
+    if(!lane)*out_id=s_id[0];
+}
 // Normalize `groups = gridDim.x` groups of `p.n` elements for `blockIdx.y` rows.
 KERNEL void normalize(const bf *x,const bf *w,const bf *bias,bf *y,INFO(Pair)){
     unsigned i=threadIdx.x, g=blockIdx.x, row=blockIdx.y;
@@ -311,6 +342,21 @@ KERNEL void conv_batch(bf *x,const bf *w,bf *history,INFO(Pair)){
     }
     h[0]=h0; h[1]=h1; h[2]=h2;
 }
+KERNEL void conv_batch_ckpt(bf *x,const bf *w,bf *history,bf *ckpt,INFO(Pair)){
+    unsigned c=IDX;
+    bf *h=history+c*3;
+    bf h0=h[0], h1=h[1], h2=h[2];
+    float w0=f(w[4*c]), w1=f(w[4*c+1]), w2=f(w[4*c+2]), w3=f(w[4*c+3]);
+    for(unsigned t=0;t<p.m;t++){
+        bf cur=x[t*p.n+c];
+        float v=f(cur)*w3+f(h0)*w0+f(h1)*w1+f(h2)*w2;
+        h0=h1; h1=h2; h2=cur;
+        x[t*p.n+c]=b(v*sig(v));
+        bf *dst=ckpt+(t*p.n+c)*3;
+        dst[0]=h0; dst[1]=h1; dst[2]=h2;
+    }
+    h[0]=h0; h[1]=h1; h[2]=h2;
+}
 // A warp owns a value coordinate and all 128 key coordinates of its state.
 // Keeps state in registers across all p.n tokens in the batch.
 KERNEL void product(const bf *q,const bf *k,const bf *v,const bf *decay,const bf *beta,
@@ -337,6 +383,39 @@ KERNEL void product(const bf *q,const bf *k,const bf *v,const bf *decay,const bf
         unsigned q_row=tok*24+h;
         for(int j=0;j<4;j++){
             float z=f(q[q_row*128+l+j*32]);norm+=z*z;dot+=z*s[j];
+        }
+        float y=warp_sum(dot)*rsqrtf((warp_sum(norm)+1e-6f)*128.f);
+        float z=f(gate[tok*1536+col]);
+        if(!l)out[tok*1536+col]=b(y*z*sig(z));
+    }
+    for(int j=0;j<4;j++)state[col*128+l+j*32]=s[j];
+}
+KERNEL void product_ckpt(const bf *q,const bf *k,const bf *v,const bf *decay,const bf *beta,
+                         const bf *a_log,const bf *bias,const bf *gate,float *state,float *ckpt,
+                         bf *out,INFO(One)){
+    unsigned col=IDX/32, h=col/64, l=IDX%32;
+    float s[4];
+    for(int j=0;j<4;j++)s[j]=state[col*128+l+j*32];
+    float exp_a=expf(f(a_log[h])), db=f(bias[h]);
+    for(unsigned tok=0;tok<p.n;tok++){
+        float d=f(decay[tok*24+h])+db;
+        float g=expf(-exp_a*(fmaxf(d,0.f)+log1pf(expf(-fabsf(d)))));
+        for(int j=0;j<4;j++)s[j]*=g;
+        for(int t=0;t<3;t++){
+            unsigned r=tok*72+h*3+t;
+            float keys[4],norm=0,dot=0;
+            for(int j=0;j<4;j++){
+                float z=f(k[r*128+l+j*32]); keys[j]=z;norm+=z*z;dot+=z*s[j];
+            }
+            float inv=rsqrtf(warp_sum(norm)+1e-6f);
+            float delta=(f(v[r*64+col%64])-warp_sum(dot)*inv)*sig(f(beta[r]));
+            for(int j=0;j<4;j++)s[j]+=delta*keys[j]*inv;
+        }
+        float norm=0,dot=0;
+        unsigned q_row=tok*24+h;
+        for(int j=0;j<4;j++){
+            float z=f(q[q_row*128+l+j*32]);norm+=z*z;dot+=z*s[j];
+            ckpt[(tok*1536+col)*128+l+j*32]=s[j];
         }
         float y=warp_sum(dot)*rsqrtf((warp_sum(norm)+1e-6f)*128.f);
         float z=f(gate[tok*1536+col]);

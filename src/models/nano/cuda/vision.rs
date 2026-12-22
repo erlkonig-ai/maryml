@@ -77,7 +77,7 @@ impl DeviceModel {
         Ok(linear("vision_language_adapter.w_out", &h, n / 4))
     }
 }
-impl Session<'_> {
+impl<M: std::ops::Deref<Target = DeviceModel>> Session<M> {
     /// Insert projected patches at IMG positions, followed by IMG_BREAK
     /// after every merged row except the last, which takes IMG_END.
     pub fn append_image(
@@ -86,6 +86,10 @@ impl Session<'_> {
         width: usize,
         height: usize,
     ) -> Result<Vec<f32>> {
+        ensure!(
+            self.pending.is_none(),
+            "uncommitted speculative verification batch"
+        );
         ensure!(
             (2..=110).contains(&width)
                 && (2..=110).contains(&height)
@@ -103,8 +107,8 @@ impl Session<'_> {
         let features = self.model.vision(patches, width, height)?;
         let ids = vec![10; cols];
         for row in 0..rows {
-            self.append_inner(&ids, Some((&features, row * cols)))?;
-            self.append_inner(&[if row + 1 == rows { 13 } else { 12 }], None)?;
+            self.append_inner(&ids, Some((&features, row * cols)), None)?;
+            self.append_inner(&[if row + 1 == rows { 13 } else { 12 }], None, None)?;
         }
         self.model.logits(self.last.as_ref().unwrap())
     }

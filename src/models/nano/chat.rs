@@ -26,6 +26,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
+use std::sync::Arc;
 
 use crate::tiktoken::Tiktoken;
 
@@ -492,13 +493,14 @@ fn emit_parts_text(parts: &[Part], out: &mut String) {
 
 /// Token-level Tekken v15 codec backed by Nano's `Tiktoken` instance.
 pub struct ChatCodec {
-    tokenizer: Tiktoken,
+    tokenizer: Arc<Tiktoken>,
     ids: [u32; 19],
     prompt_budget: Option<usize>,
 }
 
 impl ChatCodec {
-    pub fn new(tokenizer: Tiktoken) -> Result<Self> {
+    pub fn new(tokenizer: impl Into<Arc<Tiktoken>>) -> Result<Self> {
+        let tokenizer = tokenizer.into();
         let mut ids = [0u32; 19];
         for (slot, marker) in Marker::ALL.iter().enumerate() {
             let id = tokenizer
