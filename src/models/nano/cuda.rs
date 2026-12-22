@@ -2552,6 +2552,10 @@ fn long_context_sparse_profile() {
                 ref_score *= sk;
                 let o = (r * stride + pos) * 4;
                 let got = f32::from_le_bytes(sc_b[o..o + 4].try_into().unwrap());
+                assert!(
+                    got.is_finite(),
+                    "non-finite index_scores_tc at row {r} pos {pos}: {got}"
+                );
                 let abs_e = (got - ref_score).abs();
                 let rel_e = abs_e / ref_score.abs().max(1e-6);
                 max_abs = max_abs.max(abs_e);
