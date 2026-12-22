@@ -696,6 +696,7 @@ impl DeviceModel {
         p: &str,
         x: &Handle,
         cache: &Handle,
+        scores: &Handle,
         start_pos: usize,
         rows: usize,
     ) -> Handle {
@@ -742,7 +743,6 @@ impl DeviceModel {
             while off < rows {
                 let s = (rows - off).min(SPARSE_SCORE_SUBBATCH);
                 let stride = start_pos + off + s;
-                let scores = g.buf(s * stride * 4);
                 let ids = g.buf(s * 2048 * 4);
                 let warps = s.div_ceil(4);
                 g.run(
@@ -750,7 +750,7 @@ impl DeviceModel {
                     stride.div_ceil(8),
                     1,
                     (warps * 32) as u32,
-                    &[&q_code, &qw, cache, &scores],
+                    &[&q_code, &qw, cache, scores],
                     &[start_pos + off, stride, (s << 1) | draft, off],
                 );
                 if stride > 65_536 {
@@ -764,7 +764,7 @@ impl DeviceModel {
                             64,
                             s,
                             256,
-                            &[&scores, &state, &hist],
+                            &[scores, &state, &hist],
                             &[start_pos + off, stride, shift, bins],
                         );
                         g.run(
@@ -781,7 +781,7 @@ impl DeviceModel {
                         64,
                         s,
                         256,
-                        &[&scores, &state, &blk_cnt],
+                        &[scores, &state, &blk_cnt],
                         &[start_pos + off, stride],
                     );
                     g.run(
@@ -789,7 +789,7 @@ impl DeviceModel {
                         64,
                         s,
                         256,
-                        &[&scores, &state, &blk_cnt, &ids],
+                        &[scores, &state, &blk_cnt, &ids],
                         &[start_pos + off, stride],
                     );
                 } else {
@@ -798,7 +798,7 @@ impl DeviceModel {
                         1,
                         s,
                         256,
-                        &[&scores, &ids],
+                        &[scores, &ids],
                         &[start_pos + off, stride],
                     );
                 }
@@ -834,6 +834,7 @@ impl DeviceModel {
         Ok(Session {
             state: self.alloc_state(capacity),
             draft_cache: self.g.buf(capacity * 1156),
+            scores: self.g.buf(SPARSE_SCORE_SUBBATCH * capacity * 4),
             model: self,
             pos: 0,
             last: None,
@@ -851,6 +852,7 @@ impl DeviceModel {
         Ok(Session {
             state: self.alloc_state(capacity),
             draft_cache: self.g.buf(capacity * 1156),
+            scores: self.g.buf(SPARSE_SCORE_SUBBATCH * capacity * 4),
             model: Arc::clone(self),
             pos: 0,
             last: None,
@@ -873,6 +875,10 @@ pub struct Session<M: Deref<Target = DeviceModel>> {
     pos: usize,
     last: Option<Handle>,
     draft_cache: Handle,
+    /// Reusable sparse-attention score scratch (`SPARSE_SCORE_SUBBATCH * capacity * 4`,
+    /// 64 MiB at 1M capacity) so long prefills never allocate growing per-stride pages
+    /// under `CUBECL_MEMORY_CONFIG=exclusive`.
+    scores: Handle,
     capacity: usize,
     /// Lazily allocated 4-slot GDP checkpoints per Product layer (`~113.5 MiB` total).
     spec_ckpts: Option<Vec<Option<[Handle; 4]>>>,
@@ -1093,7 +1099,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                         let ck = spec_ckpts.and_then(|all| all[layer_idx].as_ref());
                         m.product(&a, &h, state, ck, rows)
                     } else {
-                        m.sparse(&a, &h, &state[0], self.pos, rows)
+                        m.sparse(&a, &h, &state[0], &self.scores, self.pos, rows)
                     };
                     m.write(&x, &format!("{p}.attention_connection.writer"), &y, rows);
                 }
@@ -1139,6 +1145,10 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             last_pair = Some((emb, target_h));
             self.pos += rows;
             off += rows;
+            if ids.len() > PREFILL_BATCH {
+                g.0.flush()
+                    .map_err(|e| anyhow::anyhow!("flush after prefill chunk: {e:?}"))?;
+            }
         }
         Ok(last_pair.unwrap())
     }
@@ -1244,6 +1254,7 @@ impl DeviceModel {
         embedding: &Handle,
         previous: &Handle,
         cache: &Handle,
+        scores: &Handle,
         pos: usize,
     ) -> Handle {
         let g = &self.g;
@@ -1266,6 +1277,7 @@ impl DeviceModel {
             "mtp_layers.0.attention",
             &norm(&x, "mtp_layers.0.attention_norm.weight"),
             cache,
+            scores,
             pos,
             1,
         );
@@ -1305,7 +1317,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                 &[&m.vectors["tok_embeddings.weight"], &e],
                 &[id as usize],
             );
-            h = m.draft_step(&e, &h, &self.draft_cache, self.pos - 1 + i);
+            h = m.draft_step(&e, &h, &self.draft_cache, &self.scores, self.pos - 1 + i);
             out.push(m.logits(&h)?);
         }
         Ok(out)
@@ -1340,7 +1352,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                 &[&m.vectors["tok_embeddings.weight"], &e],
                 &[cur as usize],
             );
-            h = m.draft_step(&e, &h, &self.draft_cache, self.pos - 1 + i);
+            h = m.draft_step(&e, &h, &self.draft_cache, &self.scores, self.pos - 1 + i);
             let next_id = m.argmax_id(&h)?;
             drafts.push(next_id);
             cur = next_id;
@@ -1854,6 +1866,113 @@ mod tests {
             g.run("copy_u32", words.div_ceil(256), 1, 256, &[&st_ck, &rew], &[words, k - 1]);
             assert_eq!(g.0.read_one(rew).unwrap(), g.0.read_one(st_ref).unwrap(), "product rewind k={k}");
         }
+    }
+
+    fn run_exclusive_pool_sweep(
+        arm: &str,
+        reuse_scores: bool,
+        flush_per_chunk: bool,
+        sweeps: usize,
+    ) -> u64 {
+        let cap: u64 = 12 * 1024 * 1024 * 1024; // 12 GiB synthetic cap to measure growth cleanly
+        let pool = BoundedDevicePool::install(std::num::NonZeroU64::new(cap).unwrap())
+            .expect("install BoundedDevicePool");
+        let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
+        let sparse_layers = slots()
+            .filter(|(_, m, _)| matches!(m, Mixer::Sparse))
+            .count();
+        assert_eq!(sparse_layers, 8, "expected 8 sparse mixers in Nano PATTERN");
+        let fixed_scores = reuse_scores.then(|| g.buf(SPARSE_SCORE_SUBBATCH * CONTEXT * 4)); // 64 MiB
+        let sync_buf = g.buf(4);
+        let mut stride_count = 0usize;
+        for sweep in 0..sweeps {
+            // Simulate 171,722-token prefill across 128-token chunks (8 sparse layers per chunk)
+            let mut pos = 2048usize;
+            while pos < 171_722 {
+                let rows = (171_722 - pos).min(PREFILL_BATCH);
+                let _x = g.buf(rows * 3 * 6144);
+                let _mid = g.buf(rows * 10 * 1024 * 4);
+                let _out = g.buf(rows * 10 * 768 * 4);
+                for _layer in 0..sparse_layers {
+                    let mut off = 0usize;
+                    while off < rows {
+                        let s = (rows - off).min(SPARSE_SCORE_SUBBATCH);
+                        let stride = pos + off + s;
+                        let dyn_scores = fixed_scores.is_none().then(|| g.buf(s * stride * 4));
+                        let scores_ref = fixed_scores
+                            .as_ref()
+                            .or(dyn_scores.as_ref())
+                            .unwrap();
+                        // Real lightweight CUDA kernel consumer so DSD-0-0 binds every handle on-stream
+                        g.run("zero_u32", 1, 1, 32, &[scores_ref], &[1]);
+                        let _ids = g.buf(s * 2048 * 4);
+                        if stride > 65_536 {
+                            let _hist = g.buf(s * 2048 * 4);
+                            let _state = g.buf(s * 16);
+                            let _blk = g.buf(s * 64 * 8);
+                        }
+                        stride_count += 1;
+                        off += s;
+                    }
+                }
+                if flush_per_chunk {
+                    g.0.flush().expect("flush after prefill chunk");
+                }
+                pos += rows;
+            }
+            // Exercise every short tail length rows = 1..=127 including sparse scores (Astra a66ed600 / 4c12e73b)
+            for tail_rows in 1..PREFILL_BATCH {
+                let _x = g.buf(tail_rows * 3 * 6144);
+                let _mid = g.buf(tail_rows * 10 * 1024 * 4);
+                let _out = g.buf(tail_rows * 10 * 768 * 4);
+                let s = tail_rows.min(SPARSE_SCORE_SUBBATCH);
+                let stride = 171_722 + tail_rows;
+                let dyn_scores = fixed_scores.is_none().then(|| g.buf(s * stride * 4));
+                let scores_ref = fixed_scores
+                    .as_ref()
+                    .or(dyn_scores.as_ref())
+                    .unwrap();
+                g.run("zero_u32", 1, 1, 32, &[scores_ref], &[1]);
+                let _ids = g.buf(s * 2048 * 4);
+                if flush_per_chunk {
+                    g.0.flush().expect("flush after tail chunk");
+                }
+            }
+            let _ = g.0.read_one(sync_buf.clone()).unwrap();
+            let peak = pool.reserved_peak().expect("reserved_peak");
+            eprintln!(
+                "EXCLUSIVE_AUDIT arm={arm} sweep={} sparse_layers={sparse_layers} strides={stride_count} reserved_peak={peak} bytes ({:.2} MiB)",
+                sweep + 1,
+                peak as f64 / (1024.0 * 1024.0),
+            );
+        }
+        pool.reserved_peak().expect("reserved_peak")
+    }
+
+    #[test]
+    #[ignore = "GB10"]
+    fn exclusive_pool_peak_arm_a_baseline_no_flush() {
+        let peak = run_exclusive_pool_sweep("A_growing_no_flush", false, false, 1);
+        eprintln!("FINAL_PEAK arm=A bytes={peak} mib={:.2}", peak as f64 / (1024.0 * 1024.0));
+    }
+
+    #[test]
+    #[ignore = "GB10"]
+    fn exclusive_pool_peak_arm_b_growing_with_flush() {
+        let peak = run_exclusive_pool_sweep("B_growing_with_flush", false, true, 1);
+        eprintln!("FINAL_PEAK arm=B bytes={peak} mib={:.2}", peak as f64 / (1024.0 * 1024.0));
+    }
+
+    #[test]
+    #[ignore = "GB10"]
+    fn exclusive_pool_peak_arm_c_fixed_scores_two_sweeps_and_tails() {
+        let peak = run_exclusive_pool_sweep("C_fixed_scores_flush", true, true, 2);
+        eprintln!("FINAL_PEAK arm=C bytes={peak} mib={:.2}", peak as f64 / (1024.0 * 1024.0));
+        assert!(
+            peak <= 512 * 1024 * 1024,
+            "expected fixed-scores + flush peak <= 512 MiB across 2 full 171K sweeps + all 1..127 tails, got {} MiB",
+            peak as f64 / (1024.0 * 1024.0),
+        );
     }
 }
 
