@@ -853,22 +853,26 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
     /// `accepted < pending_len` and writing exact `draft_cache` rows for the
     /// accepted tokens only.
     pub fn commit_speculative(&mut self, accepted: usize) -> Result<()> {
-        let pending = self
+        let pending_len = self
             .pending
-            .take()
-            .context("no pending speculative verification batch")?;
+            .as_ref()
+            .context("no pending speculative verification batch")?
+            .len;
         ensure!(
-            (1..=pending.len).contains(&accepted),
-            "accepted count {accepted} out of 1..={}",
-            pending.len
+            (1..=pending_len).contains(&accepted),
+            "accepted count {accepted} out of 1..={pending_len}"
         );
+        if accepted < pending_len {
+            ensure!(
+                self.spec_ckpts.is_some(),
+                "missing speculative checkpoints"
+            );
+        }
+        let pending = self.pending.take().unwrap();
         let m = &*self.model;
         let g = &m.g;
         if accepted < pending.len {
-            let ckpts = self
-                .spec_ckpts
-                .as_ref()
-                .context("missing speculative checkpoints")?;
+            let ckpts = self.spec_ckpts.as_ref().unwrap();
             let slot = accepted - 1;
             for ((state, ckpt), (_, kind, _)) in self.state.iter().zip(ckpts).zip(slots()) {
                 if kind == Mixer::Product {
@@ -1940,6 +1944,19 @@ fn checkpoint_forward() -> Result<()> {
     let mut s_spec = m.session(base_cap)?;
     let _ = s_spec.append(&probe_ids)?;
     let _ = s_spec.speculative_verify(&[1032, 1053, 1046])?;
+    // Pisib's 5ca5aa3e negative control: invalid commit counts must fail WITHOUT consuming pending.
+    ensure!(
+        s_spec.commit_speculative(0).is_err(),
+        "commit_speculative(0) must be rejected without consuming pending"
+    );
+    ensure!(
+        s_spec.commit_speculative(4).is_err(),
+        "commit_speculative(len+1) must be rejected without consuming pending"
+    );
+    ensure!(
+        s_spec.append(&[1099]).is_err(),
+        "append must remain rejected while pending speculative batch is uncommitted"
+    );
     s_spec.commit_speculative(2)?;
     let spec_after_rej = s_spec.append(&[1099])?;
 
@@ -1981,18 +1998,27 @@ fn checkpoint_forward() -> Result<()> {
     drop(s_spec);
     drop(s_clean);
 
-    // Matched 4-token speculative_verify latency vs 1-token decode latency (fixed IDs, zero sampling).
+    // Matched fixed-ID timing breakdown (zero sampling):
+    // `draft_logits(3)` is a zero-sampling fixed-ID proxy for 3 draft steps (not a guaranteed upper
+    // bound on `draft_propose(3)`: `draft_propose` adds `argmax_row` and feeds chosen IDs forward,
+    // so expert routing may also differ, even though `draft_logits` transfers more bytes D2H).
     let mut s_timing = m.session(probe_ids.len() + 16)?;
     let _ = s_timing.append(&probe_ids)?;
+    let t_draft = Instant::now();
+    let _ = s_timing.draft_logits([1032, 1053, 1046])?;
+    let draft3_ms = t_draft.elapsed().as_secs_f64() * 1e3;
     let t_v4 = Instant::now();
     let v4_logits = s_timing.speculative_verify(&[1032, 1053, 1046, 1099])?;
+    let verify4_ms = t_v4.elapsed().as_secs_f64() * 1e3;
+    let t_c4 = Instant::now();
     s_timing.commit_speculative(4)?;
-    let v4_ms = t_v4.elapsed().as_secs_f64() * 1e3;
+    let commit4_ms = t_c4.elapsed().as_secs_f64() * 1e3;
     let t_d1 = Instant::now();
     let _ = s_timing.append(&[1033])?;
     let d1_ms = t_d1.elapsed().as_secs_f64() * 1e3;
     eprintln!(
-        "speculative rollback capacity-3 + 32-layer Product state + reset: 0.000000e0 exact | verify-4={v4_ms:.1}ms vs decode-1={d1_ms:.1}ms (rows={})",
+        "speculative rollback capacity-3 + commit(0/4) negative control + 32-layer Product state + reset: 0.000000e0 exact | draft_logits-3={draft3_ms:.1}ms verify-4={verify4_ms:.1}ms commit-4={commit4_ms:.1}ms (total={:.1}ms) vs decode-1={d1_ms:.1}ms (rows={})",
+        draft3_ms + verify4_ms + commit4_ms,
         v4_logits.len()
     );
     drop(s_timing);
