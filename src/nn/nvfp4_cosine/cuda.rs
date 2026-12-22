@@ -253,6 +253,11 @@ pub enum CudaError {
         expected: usize,
         actual: usize,
     },
+    InvalidCertificate {
+        segment: usize,
+        row: usize,
+        error: super::Error,
+    },
     Device(String),
 }
 
@@ -278,9 +283,32 @@ impl fmt::Display for CudaError {
                 formatter,
                 "NVFP4 CUDA {what} has length {actual}, expected {expected}"
             ),
+            Self::InvalidCertificate {
+                segment,
+                row,
+                error,
+            } => write!(
+                formatter,
+                "NVFP4 CUDA segment {segment} row {row} certificate is invalid: {error}"
+            ),
             Self::Device(error) => write!(formatter, "NVFP4 CUDA operation failed: {error}"),
         }
     }
+}
+
+fn validate_certificates(segments: &[ScanSegment<'_>]) -> Result<(), CudaError> {
+    for (segment_index, &segment) in segments.iter().enumerate() {
+        for row in 0..segment.rows() {
+            segment
+                .row_certificate(row)
+                .map_err(|error| CudaError::InvalidCertificate {
+                    segment: segment_index,
+                    row,
+                    error,
+                })?;
+        }
+    }
+    Ok(())
 }
 
 impl std::error::Error for CudaError {}
@@ -390,7 +418,11 @@ impl Resident {
             });
         }
         for (index, (resident, source)) in self.segments.iter().zip(segments).enumerate() {
-            if resident.identity != source.identity() {
+            if resident.identity != source.identity()
+                || resident.rows as usize != source.rows()
+                || resident.blocks_per_row as usize != source.blocks_per_row()
+                || resident.codes_per_row as usize != source.codes_per_row()
+            {
                 return Err(CudaError::SegmentMismatch { index });
             }
         }
@@ -401,7 +433,7 @@ impl Resident {
                 actual: output_len,
             });
         }
-        if query_len != self.physical_dimension {
+        if self.physical_rows != 0 && query_len != self.physical_dimension {
             return Err(CudaError::ShapeMismatch {
                 what: "query",
                 expected: self.physical_dimension,
@@ -410,20 +442,6 @@ impl Resident {
         }
         Ok(())
     }
-}
-
-fn empty_scan(resident: &Resident, upper_raw_dots: &[f64]) -> Result<bool, CudaError> {
-    if resident.physical_rows != 0 {
-        return Ok(false);
-    }
-    if !upper_raw_dots.is_empty() {
-        return Err(CudaError::ShapeMismatch {
-            what: "output",
-            expected: 0,
-            actual: upper_raw_dots.len(),
-        });
-    }
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -569,12 +587,13 @@ impl UpperScanner for CudaF64UpperScanner {
         segments: &[ScanSegment<'_>],
         upper_raw_dots: &mut [f64],
     ) -> Result<(), Self::Error> {
-        if empty_scan(&self.resident, upper_raw_dots)? {
-            return Ok(());
-        }
         let coordinates = query.coordinates();
         self.resident
             .validate(coordinates.len(), segments, upper_raw_dots.len())?;
+        if self.resident.physical_rows == 0 {
+            return Ok(());
+        }
+        validate_certificates(segments)?;
         let bytes = launch_f64(&self.resident, coordinates)?;
         let expected = self.resident.physical_rows * std::mem::size_of::<f64>();
         if bytes.len() != expected {
@@ -591,7 +610,7 @@ impl UpperScanner for CudaF64UpperScanner {
         );
         let mut raw = bytes.chunks_exact(std::mem::size_of::<f64>());
         let mut output = 0;
-        for &segment in segments {
+        for (segment_index, &segment) in segments.iter().enumerate() {
             for row in 0..segment.rows() {
                 let center = f64::from_ne_bytes(
                     raw.next()
@@ -599,13 +618,17 @@ impl UpperScanner for CudaF64UpperScanner {
                         .try_into()
                         .expect("eight-byte f64"),
                 );
+                let norm = segment
+                    .row_certificate(row)
+                    .map_err(|error| CudaError::InvalidCertificate {
+                        segment: segment_index,
+                        row,
+                        error,
+                    })?
+                    .reconstruction_norm();
                 if !center.is_finite() {
                     upper_raw_dots[output] = f64::INFINITY;
                 } else {
-                    let norm = segment
-                        .row_certificate(row)
-                        .expect("validated segment certificate")
-                        .reconstruction_norm();
                     let roundoff = multiply_up_nonnegative(
                         multiply_up_nonnegative(gamma, query.norm_bound()),
                         norm,
@@ -666,12 +689,13 @@ impl UpperScanner for CudaUpperScanner {
         segments: &[ScanSegment<'_>],
         upper_raw_dots: &mut [f64],
     ) -> Result<(), Self::Error> {
-        if empty_scan(&self.resident, upper_raw_dots)? {
-            return Ok(());
-        }
         let query64 = query.coordinates();
         self.resident
             .validate(query64.len(), segments, upper_raw_dots.len())?;
+        if self.resident.physical_rows == 0 {
+            return Ok(());
+        }
+        validate_certificates(segments)?;
         let query32: Vec<_> = query64.iter().map(|&value| value as f32).collect();
         let (query32_norm, query_cast_error) =
             norm_and_cast_error(query64, &query32).expect("matching query dimensions");
@@ -686,7 +710,7 @@ impl UpperScanner for CudaUpperScanner {
         }
         let mut raw = bytes.chunks_exact(std::mem::size_of::<f32>());
         let mut output = 0;
-        for &segment in segments {
+        for (segment_index, &segment) in segments.iter().enumerate() {
             for row in 0..segment.rows() {
                 let center = f64::from(f32::from_ne_bytes(
                     raw.next()
@@ -694,12 +718,17 @@ impl UpperScanner for CudaUpperScanner {
                         .try_into()
                         .expect("four-byte f32"),
                 ));
+                let certificate =
+                    segment
+                        .row_certificate(row)
+                        .map_err(|error| CudaError::InvalidCertificate {
+                            segment: segment_index,
+                            row,
+                            error,
+                        })?;
                 if !center.is_finite() {
                     upper_raw_dots[output] = f64::INFINITY;
                 } else {
-                    let certificate = segment
-                        .row_certificate(row)
-                        .expect("validated segment certificate");
                     let norm = certificate.reconstruction_norm();
                     let decode_error = certificate.error_bound();
                     let cast = multiply_up_nonnegative(query_cast_error, norm);
@@ -1317,5 +1346,250 @@ mod tests {
                 actual: seg_b.codes_per_row() * 2,
             }
         );
+    }
+
+    #[test]
+    fn validate_certificates_rejects_nonfinite_and_negative_scalars() {
+        let row = QuantizedRow::quantize(&vector(0, 37), 37).unwrap();
+        let rows = [row];
+        let mut globals = [Vec::new(), Vec::new()];
+        let mut scales = [Vec::new(), Vec::new()];
+        let mut codes = [Vec::new(), Vec::new()];
+        let stages = stage_planes(&rows, &mut globals, &mut scales, &mut codes);
+        let good_norm = rows[0].reconstruction_norm_bytes().to_vec();
+        let good_error = rows[0].error_bound_bytes().to_vec();
+        let valid = ScanSegment::new(
+            [0x11; 32],
+            1,
+            37,
+            ROTATION_BLOCK / QUANT_BLOCK,
+            ROTATION_BLOCK / 2,
+            stages,
+            &good_norm,
+            &good_error,
+        )
+        .unwrap();
+        assert_eq!(validate_certificates(&[valid]), Ok(()));
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0f32] {
+            let bad_bytes = bad.to_le_bytes();
+            let bad_norm = ScanSegment::new(
+                [0x11; 32],
+                1,
+                37,
+                ROTATION_BLOCK / QUANT_BLOCK,
+                ROTATION_BLOCK / 2,
+                stages,
+                &bad_bytes,
+                &good_error,
+            )
+            .unwrap();
+            assert!(matches!(
+                validate_certificates(&[valid, bad_norm]),
+                Err(CudaError::InvalidCertificate {
+                    segment: 1,
+                    row: 0,
+                    ..
+                })
+            ));
+
+            let bad_err = ScanSegment::new(
+                [0x11; 32],
+                1,
+                37,
+                ROTATION_BLOCK / QUANT_BLOCK,
+                ROTATION_BLOCK / 2,
+                stages,
+                &good_norm,
+                &bad_bytes,
+            )
+            .unwrap();
+            assert!(matches!(
+                validate_certificates(&[bad_err]),
+                Err(CudaError::InvalidCertificate {
+                    segment: 0,
+                    row: 0,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn cuda_rejects_invalid_row_certificates_without_panicking() {
+        let valid_row = QuantizedRow::quantize(&vector(0, 37), 37).unwrap();
+        let rows = [valid_row];
+        let mut globals = [Vec::new(), Vec::new()];
+        let mut scales = [Vec::new(), Vec::new()];
+        let mut codes = [Vec::new(), Vec::new()];
+        let finite_stages = stage_planes(&rows, &mut globals, &mut scales, &mut codes);
+        let good_norm = rows[0].reconstruction_norm_bytes().to_vec();
+        let good_error = rows[0].error_bound_bytes().to_vec();
+
+        let maximal = f32::MAX.to_le_bytes();
+        let zero = 0.0f32.to_le_bytes();
+        let maximal_scales = vec![0x7e; ROTATION_BLOCK / QUANT_BLOCK];
+        let zero_scales = vec![0; ROTATION_BLOCK / QUANT_BLOCK];
+        let maximal_codes = vec![0x77; ROTATION_BLOCK / 2];
+        let zero_codes = vec![0; ROTATION_BLOCK / 2];
+        let overflow_stages = [
+            ScanStage::new(&maximal, &maximal_scales, &maximal_codes),
+            ScanStage::new(&zero, &zero_scales, &zero_codes),
+        ];
+
+        let coordinates = vec![1.0; ROTATION_BLOCK];
+        let query = ScanQuery {
+            coordinates: &coordinates,
+            norm_bound: outward_norm(&coordinates).unwrap(),
+        };
+        let device = cubecl::cuda::CudaDevice::default();
+
+        for (id_byte, stages) in [(0x31u8, finite_stages), (0x32u8, overflow_stages)] {
+            let base = ScanSegment::new(
+                [id_byte; 32],
+                1,
+                ROTATION_BLOCK,
+                ROTATION_BLOCK / QUANT_BLOCK,
+                ROTATION_BLOCK / 2,
+                stages,
+                &good_norm,
+                &good_error,
+            )
+            .unwrap();
+            let f32_scanner = CudaUpperScanner::new(&[base]).unwrap();
+            let f64_scanner = CudaF64UpperScanner::new(&[base], &device).unwrap();
+            let scanners: [&dyn UpperScanner<Error = CudaError>; 2] = [&f32_scanner, &f64_scanner];
+
+            for bad in [f32::NAN, f32::INFINITY, -1.0f32] {
+                let bad_bytes = bad.to_le_bytes();
+                for bad_is_error in [false, true] {
+                    let bad_seg = ScanSegment::new(
+                        [id_byte; 32],
+                        1,
+                        ROTATION_BLOCK,
+                        ROTATION_BLOCK / QUANT_BLOCK,
+                        ROTATION_BLOCK / 2,
+                        stages,
+                        if bad_is_error { &good_norm } else { &bad_bytes },
+                        if bad_is_error { &bad_bytes } else { &good_error },
+                    )
+                    .unwrap();
+                    for scanner in scanners {
+                        let mut uppers = [-42.0f64];
+                        let err = scanner
+                            .scan_upper(query, &[bad_seg], &mut uppers)
+                            .unwrap_err();
+                        assert!(
+                            matches!(
+                                err,
+                                CudaError::InvalidCertificate {
+                                    segment: 0,
+                                    row: 0,
+                                    ..
+                                }
+                            ),
+                            "unexpected error: {err:?}"
+                        );
+                        assert_eq!(uppers, [-42.0f64]);
+                    }
+                }
+                // Zero norm with an invalid error bound must also reject cleanly.
+                let zero_norm_bad_err = ScanSegment::new(
+                    [id_byte; 32],
+                    1,
+                    ROTATION_BLOCK,
+                    ROTATION_BLOCK / QUANT_BLOCK,
+                    ROTATION_BLOCK / 2,
+                    stages,
+                    &zero,
+                    &bad_bytes,
+                )
+                .unwrap();
+                for scanner in scanners {
+                    let mut uppers = [-42.0f64];
+                    let err = scanner
+                        .scan_upper(query, &[zero_norm_bad_err], &mut uppers)
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            err,
+                            CudaError::InvalidCertificate {
+                                segment: 0,
+                                row: 0,
+                                ..
+                            }
+                        ),
+                        "unexpected zero-norm error: {err:?}"
+                    );
+                    assert_eq!(uppers, [-42.0f64]);
+                }
+            }
+
+            // Reusing the same segment identity with a mismatched row count must
+            // fail validation instead of panicking or leaving outputs unwritten.
+            let two_rows = [
+                QuantizedRow::quantize(&vector(0, ROTATION_BLOCK), ROTATION_BLOCK).unwrap(),
+                QuantizedRow::quantize(&vector(1, ROTATION_BLOCK), ROTATION_BLOCK).unwrap(),
+            ];
+            let mut g2 = [Vec::new(), Vec::new()];
+            let mut s2 = [Vec::new(), Vec::new()];
+            let mut c2 = [Vec::new(), Vec::new()];
+            let stages2 = stage_planes(&two_rows, &mut g2, &mut s2, &mut c2);
+            let norms2: Vec<u8> = two_rows
+                .iter()
+                .flat_map(|r| *r.reconstruction_norm_bytes())
+                .collect();
+            let errors2: Vec<u8> = two_rows
+                .iter()
+                .flat_map(|r| *r.error_bound_bytes())
+                .collect();
+            let two_row_same_id = ScanSegment::new(
+                [id_byte; 32],
+                2,
+                ROTATION_BLOCK,
+                ROTATION_BLOCK / QUANT_BLOCK,
+                ROTATION_BLOCK / 2,
+                stages2,
+                &norms2,
+                &errors2,
+            )
+            .unwrap();
+            for scanner in scanners {
+                let mut uppers = [-42.0f64];
+                assert_eq!(
+                    scanner.scan_upper(query, &[two_row_same_id], &mut uppers),
+                    Err(CudaError::SegmentMismatch { index: 0 })
+                );
+                assert_eq!(uppers, [-42.0f64]);
+            }
+        }
+
+        // An empty resident must still reject a non-empty supplied segment list.
+        let empty_f32 = CudaUpperScanner::new(&[]).unwrap();
+        let empty_f64 = CudaF64UpperScanner::new(&[], &device).unwrap();
+        let base_one = ScanSegment::new(
+            [0x33; 32],
+            1,
+            ROTATION_BLOCK,
+            ROTATION_BLOCK / QUANT_BLOCK,
+            ROTATION_BLOCK / 2,
+            finite_stages,
+            &good_norm,
+            &good_error,
+        )
+        .unwrap();
+        let empty_scanners: [&dyn UpperScanner<Error = CudaError>; 2] = [&empty_f32, &empty_f64];
+        for scanner in empty_scanners {
+            assert_eq!(scanner.scan_upper(query, &[], &mut []), Ok(()));
+            assert_eq!(
+                scanner.scan_upper(query, &[base_one], &mut []),
+                Err(CudaError::ShapeMismatch {
+                    what: "segment sequence",
+                    expected: 0,
+                    actual: 1,
+                })
+            );
+        }
     }
 }

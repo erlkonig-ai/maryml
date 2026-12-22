@@ -279,12 +279,14 @@ mod tests {
                 let mut cursor = std::io::Cursor::new(std::fs::read(path).unwrap());
                 while cursor.position() < cursor.get_ref().len() as u64 {
                     let entry: Entry = ciborium::from_reader(&mut cursor).unwrap();
-                    match entry.value.entrypoint_name.as_str() {
-                        "prepare_query_4096" => prepare = true,
-                        "reconstructed_cosines_4096" => score = true,
-                        _ => continue,
-                    }
                     let text = String::from_utf8(entry.value.ptx.into_iter().map(|b| b as u8).take_while(|&b| b != 0).collect()).unwrap();
+                    let has_prepare = entry.value.entrypoint_name == "prepare_query_4096"
+                        || text.contains(".visible .entry prepare_query_4096(");
+                    let has_score = entry.value.entrypoint_name == "reconstructed_cosines_4096"
+                        || text.contains(".visible .entry reconstructed_cosines_4096(");
+                    if !has_prepare && !has_score { continue; }
+                    prepare |= has_prepare;
+                    score |= has_score;
                     for forbidden in [".ftz", ".approx", "fma.rn.f64", "mad.rn.f64"] { assert!(!text.contains(forbidden), "{forbidden}"); }
                     for required in ["add.rn.f64", "mul.rn.f64", "div.rn.f64"] { assert!(text.contains(required), "{required}"); }
                 }
@@ -338,6 +340,11 @@ mod tests {
                 assert!(oracle(&PreparedQuery::new(&f32s(&patterns[3]), 4096).unwrap(), &h).is_err());
                 assert!(scorer.score(&query, &[scorer.upload(h.view()).unwrap()]).unwrap_err().to_string().contains("certificate"));
             }
+            let mut h_zero = HostRows::new(std::slice::from_ref(&valid));
+            h_zero.norms = 0.0f32.to_le_bytes().to_vec();
+            h_zero.errors = bad.to_le_bytes().to_vec();
+            assert!(oracle(&PreparedQuery::new(&f32s(&patterns[3]), 4096).unwrap(), &h_zero).is_err());
+            assert!(scorer.score(&query, &[scorer.upload(h_zero.view()).unwrap()]).unwrap_err().to_string().contains("certificate"));
         }
         let mut h = HostRows::new(std::slice::from_ref(&valid));
         h.stages[0][0] = f32::NAN.to_le_bytes().to_vec();
