@@ -8,7 +8,11 @@
 //! * system messages are `[SYSTEM_PROMPT]` + ordinary text + `[/SYSTEM_PROMPT]`;
 //! * available tools (`[AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]`) and model
 //!   settings (`[MODEL_SETTINGS]...[/MODEL_SETTINGS]`) are emitted once,
-//!   immediately before the first user message (or at the end if none exists);
+//!   immediately after any leading system messages (before the first
+//!   non-system message, or at the end if none exists), matching
+//!   `mistral-common` on standard user-first chats while preserving prefix
+//!   invariance when a history opens with command/tool pairs before any user
+//!   message;
 //! * user messages are `[INST]` + parts + `[/INST]`;
 //! * assistant turns are optional `[THINK]...[/THINK]`, optional text, zero or
 //!   more `[TOOL_CALLS]<name>[ARGS]<json>`, closed by `</s>` (no call ID in
@@ -248,6 +252,17 @@ impl Invocation {
             tools.contains(name),
             "model invoked undeclared Nano tool {name:?}"
         );
+        Self::parse_history_args(name, raw_json)
+    }
+
+    /// Parse a retained historical tool call's raw JSON arguments without
+    /// requiring `name` to still appear in today's declared tool catalog.
+    /// Preserves `raw_json` verbatim for KV-prefix stability.
+    pub fn parse_history_args(name: &str, raw_json: &str) -> Result<Self> {
+        ensure!(
+            !name.is_empty(),
+            "Nano tool invocation name cannot be empty"
+        );
         let parsed: Value = serde_json::from_str(raw_json)
             .with_context(|| format!("parse JSON arguments for Nano tool {name:?}"))?;
         let arguments = match parsed {
@@ -371,18 +386,25 @@ pub struct Completion {
     pub consumed: usize,
 }
 
+/// Position where `[AVAILABLE_TOOLS]` and `[MODEL_SETTINGS]` are emitted:
+/// immediately after any leading `Message::System` messages (before the first
+/// non-system message, or at the end if every message is `System` or empty).
+fn preamble_index(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .position(|m| !matches!(m, Message::System(_)))
+        .unwrap_or(messages.len())
+}
+
 /// Render human-readable Tekken v15 protocol text matching `mistral-common`'s
 /// `test_v15.py` string expectations.
 pub fn render_text(history: &History) -> Result<String> {
     let mut out = String::from(Marker::Bos.spelling());
-    let first_user = history
-        .messages
-        .iter()
-        .position(|m| matches!(m, Message::User(_)));
+    let preamble_at = preamble_index(&history.messages);
     let mut preamble_emitted = false;
 
     for (idx, msg) in history.messages.iter().enumerate() {
-        if first_user == Some(idx) && !preamble_emitted {
+        if idx == preamble_at && !preamble_emitted {
             emit_preamble_text(history, &mut out)?;
             preamble_emitted = true;
         }
@@ -537,14 +559,11 @@ impl ChatCodec {
         };
 
         ids.push(self.marker_id(Marker::Bos));
-        let first_user = history
-            .messages
-            .iter()
-            .position(|m| matches!(m, Message::User(_)));
+        let preamble_at = preamble_index(&history.messages);
         let mut preamble_emitted = false;
 
         for (idx, msg) in history.messages.iter().enumerate() {
-            if first_user == Some(idx) && !preamble_emitted {
+            if idx == preamble_at && !preamble_emitted {
                 self.emit_preamble(history, &mut ids)?;
                 preamble_emitted = true;
                 check(&ids)?;
@@ -997,5 +1016,57 @@ mod tests {
         // Stray prompt-only control token rejected
         let bad_ctrl = vec![codec.marker_id(Marker::BeginInst), codec.eos_id()];
         assert!(codec.parse_completion(&bad_ctrl, &tools).is_err());
+    }
+
+    #[test]
+    fn preamble_stays_prefix_invariant_when_history_opens_with_command_pairs() {
+        let codec = ChatCodec::new(test_tokenizer()).unwrap();
+        let tools = sample_tools();
+
+        // System + wake command pair (no User message yet)
+        let mut history = History {
+            tools,
+            reasoning_effort: ReasoningEffort::High,
+            messages: vec![
+                Message::System("sys".to_owned()),
+                Message::Assistant {
+                    reasoning: None,
+                    text: String::new(),
+                    tool_calls: vec![Invocation::unchecked("exec", Map::new()).unwrap()],
+                },
+                Message::tool_result_text("cover"),
+            ],
+        };
+        let p0 = codec.render(&history).unwrap();
+        let t0 = render_text(&history).unwrap();
+        assert!(t0.starts_with(
+            "<s>[SYSTEM_PROMPT]sys[/SYSTEM_PROMPT][AVAILABLE_TOOLS]"
+        ));
+        assert!(t0.ends_with("[TOOL_RESULTS]cover[/TOOL_RESULTS]"));
+
+        // Append another assistant call + result before any User message
+        history.messages.push(Message::Assistant {
+            reasoning: None,
+            text: String::new(),
+            tool_calls: vec![
+                Invocation::parse_history_args("retired_tool", r#"{ "k" : 1 }"#).unwrap(),
+            ],
+        });
+        history.messages.push(Message::tool_result_text("ok"));
+        let p1 = codec.render(&history).unwrap();
+        let t1 = render_text(&history).unwrap();
+        assert!(
+            p1.ids.starts_with(&p0.ids),
+            "appending assistant/result pair before first User moved preamble"
+        );
+        assert!(t1.contains(r#"[TOOL_CALLS]retired_tool[ARGS]{ "k" : 1 }</s>"#));
+
+        // Append first User message later: prefix still holds
+        history.messages.push(Message::user_text("hello"));
+        let p2 = codec.render(&history).unwrap();
+        assert!(
+            p2.ids.starts_with(&p1.ids),
+            "first User message arrival moved preamble"
+        );
     }
 }
