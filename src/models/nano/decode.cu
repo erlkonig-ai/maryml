@@ -1,10 +1,12 @@
-// One token at a time. All model arithmetic and persistent sequence state are
-// on device. Scalars follow RawArgs in declaration order.
+// Single-token decode and batched prefill on GB10. All model arithmetic and
+// persistent sequence state stay on device. Scalars follow RawArgs in order.
 typedef unsigned char byte;
 typedef unsigned short bf;
 struct One { unsigned n; };
-struct Pair { unsigned n,m; };
-struct Linear { unsigned k,n,mode; };
+struct Pair { unsigned n, m; };
+struct Triple { unsigned a, b, c; };
+struct Quad { unsigned a, b, c, d; };
+struct Linear { unsigned k, n, mode; };
 #define KERNEL extern "C" __global__
 #define INFO(T) const __grid_constant__ T p
 #define IDX (blockIdx.x * blockDim.x + threadIdx.x)
@@ -32,7 +34,7 @@ __device__ unsigned pack4(const bf *x,float s){
     float r=s==0?0:1.f/s;
     return unsigned(fp8pair(f(x[0])*r,f(x[1])*r)) | (unsigned(fp8pair(f(x[2])*r,f(x[3])*r))<<16);
 }
-// One warp quantizes one activation or unscaled weight block.
+// One warp quantizes one 32-element activation or unscaled weight block.
 KERNEL void quant(const bf *x, unsigned *out, byte *sc, INFO(One)){
     unsigned i=IDX;
     if(i>=p.n)return;
@@ -53,8 +55,41 @@ __device__ unsigned expand4(bf w){
     return ((w&15)<<2)|((w&240)<<6)|((w&3840)<<10)|((w&61440)<<14);
 }
 struct Route { unsigned ids[10]; float coeff[10]; };
-// Each warp owns 8 output channels. Replicate the activation over M,
-// keep row zero. B reads four adjacent K elements per lane and half.
+
+// Batched MXFP8 x MXFP8 projection: x is [rows, k], w is [n, k], y is [rows, n].
+// One warp computes a 16x8 output tile via m16n8k32 e4m3 x e4m3.
+// For scale_vec::1X (bidA=0, tidA=0), lane l supplies row (l/4)+(l&1)*8 in byte 0.
+KERNEL void linear_mxfp8(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                         float *y,INFO(Linear)){
+    unsigned lane=threadIdx.x%32, group=lane/4, j=lane%4;
+    unsigned m=blockIdx.y*16, col=IDX/32*8;
+    if(col>=p.n)return;
+    unsigned w_row=min(col+group,p.n-1);
+    unsigned r0=min(m+group,p.mode-1);
+    unsigned r1=min(m+group+8,p.mode-1);
+    unsigned sa_row=min(m+group+(lane&1)*8,p.mode-1);
+    float c0=0,c1=0,c2=0,c3=0;
+    for(unsigned t=0;t<p.k;t+=32){
+        unsigned l0=(r0*p.k+t)/4+j, l1=(r1*p.k+t)/4+j, r=(w_row*p.k+t)/4+j;
+        unsigned a0=x[l0],a1=x[l1],a2=x[l0+4],a3=x[l1+4];
+        unsigned b0=w[r],b1=w[r+4];
+        unsigned sa=xs[(sa_row*p.k+t)/32], sb=ws[(w_row*p.k+t)/32];
+        bf z=0;
+        asm volatile(
+            "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%12,%12},{%11},{%12,%12};"
+            :"+f"(c0),"+f"(c1),"+f"(c2),"+f"(c3)
+            :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1),"r"(sa),"r"(sb),"h"(z));
+    }
+    unsigned c=col+2*j;
+    if(c<p.n){
+        if(m+group<p.mode){unsigned o=(m+group)*p.n+c; y[o]=c0; y[o+1]=c1;}
+        if(m+group+8<p.mode){unsigned o=(m+group+8)*p.n+c; y[o]=c2; y[o+1]=c3;}
+    }
+}
+
+// Single-token MXFP8 x MXFP4 MoE projection (mode=1 w1, mode=2 w2) and
+// legacy mode=0 entry kept for single-row decode without bucket overhead.
 KERNEL void linear(const unsigned *x,const byte *xs,const byte *w,const byte *ws,
                    const Route *route,float *y,INFO(Linear)){
     unsigned lane=threadIdx.x%32, j=lane%4, col=IDX/32*8;
@@ -85,6 +120,83 @@ KERNEL void linear(const unsigned *x,const byte *xs,const byte *w,const byte *ws
         y[e*p.n+col+2*j+1]=c1;
     }
 }
+
+// Group token-slot assignments by expert ID [0..512) on device without host sync.
+KERNEL void bucket_routes(const Route *routes,unsigned *offsets,unsigned *pairs,INFO(One)){
+    __shared__ unsigned count[512];
+    unsigned lane=threadIdx.x;
+    count[lane]=0; count[lane+256]=0;
+    __syncthreads();
+    unsigned total=p.n*10;
+    for(unsigned idx=lane;idx<total;idx+=256)
+        atomicAdd(&count[routes[idx/10].ids[idx%10]],1u);
+    __syncthreads();
+    if(!lane){
+        unsigned acc=0;
+        for(unsigned e=0;e<512;e++){
+            offsets[e]=acc;
+            unsigned c=count[e];
+            count[e]=acc;
+            acc+=c;
+        }
+        offsets[512]=acc;
+    }
+    __syncthreads();
+    for(unsigned idx=lane;idx<total;idx+=256){
+        unsigned tok=idx/10, slot=idx%10;
+        unsigned e=routes[tok].ids[slot];
+        unsigned dst=atomicAdd(&count[e],1u);
+        pairs[dst]=(tok<<4)|slot;
+    }
+}
+
+// Grouped batched MXFP8 x MXFP4 MoE projection across all 512 experts.
+// mode=1 (w1): gathers x[tok] -> writes expert-sorted y[pos].
+// mode=2 (w2): reads expert-sorted x[pos] -> scatters y[tok*10+slot].
+KERNEL void linear_moe_grouped(const unsigned *x,const byte *xs,const bf *w,const byte *ws,
+                               const unsigned *offsets,const unsigned *pairs,
+                               float *y,INFO(Linear)){
+    unsigned e=blockIdx.y;
+    unsigned start=offsets[e], end=offsets[e+1];
+    if(start==end)return;
+    unsigned lane=threadIdx.x%32, group=lane/4, j=lane%4, col=IDX/32*8;
+    if(col>=p.n)return;
+    unsigned w_row=e*p.n+min(col+group,p.n-1);
+    for(unsigned base=start;base<end;base+=16){
+        unsigned cnt=min(16u,end-base);
+        unsigned p0=base+min(group,cnt-1);
+        unsigned p1=base+min(group+8,cnt-1);
+        unsigned ps=base+min(group+(lane&1)*8,cnt-1);
+        unsigned r0=p.mode==1?(pairs[p0]>>4):p0;
+        unsigned r1=p.mode==1?(pairs[p1]>>4):p1;
+        unsigned sa_row=p.mode==1?(pairs[ps]>>4):ps;
+        float c0=0,c1=0,c2=0,c3=0;
+        for(unsigned t=0;t<p.k;t+=32){
+            unsigned l0=(r0*p.k+t)/4+j, l1=(r1*p.k+t)/4+j, r=(w_row*p.k+t)/4+j;
+            unsigned a0=x[l0],a1=x[l1],a2=x[l0+4],a3=x[l1+4];
+            unsigned b0=expand4(w[r]), b1=expand4(w[r+4]);
+            unsigned sa=xs[(sa_row*p.k+t)/32], sb=ws[(w_row*p.k+t)/32];
+            bf z=0;
+            asm volatile(
+                "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%12,%12},{%11},{%12,%12};"
+                :"+f"(c0),"+f"(c1),"+f"(c2),"+f"(c3)
+                :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1),"r"(sa),"r"(sb),"h"(z));
+        }
+        unsigned c=col+2*j;
+        if(c<p.n){
+            if(group<cnt){
+                unsigned dst=p.mode==1?(base+group):((pairs[base+group]>>4)*10+(pairs[base+group]&15));
+                y[dst*p.n+c]=c0; y[dst*p.n+c+1]=c1;
+            }
+            if(group+8<cnt){
+                unsigned dst=p.mode==1?(base+group+8):((pairs[base+group+8]>>4)*10+(pairs[base+group+8]&15));
+                y[dst*p.n+c]=c2; y[dst*p.n+c+1]=c3;
+            }
+        }
+    }
+}
+
 KERNEL void cast_row(const float *x,bf *out,INFO(Pair)){
     unsigned i=IDX;
     if(i>=p.n)return;
@@ -97,90 +209,140 @@ KERNEL void cast_row(const float *x,bf *out,INFO(Pair)){
     out[i]=b(v);
 }
 KERNEL void embed(const bf *w,bf *x,INFO(One)){x[IDX]=w[p.n*3072+IDX%3072];}
+KERNEL void embed_rows(const bf *w,const unsigned *ids,bf *x,bf *emb){
+    unsigned r=blockIdx.y, i=IDX, col=i%3072;
+    bf v=w[ids[r]*3072+col];
+    x[r*9216+i]=v;
+    if(i<3072)emb[r*3072+i]=v;
+}
+KERNEL void image_rows(const bf *rows,bf *x,bf *emb,INFO(One)){
+    unsigned r=blockIdx.y, i=IDX, col=i%3072;
+    bf v=rows[(p.n+r)*3072+col];
+    x[r*9216+i]=v;
+    if(i<3072)emb[r*3072+i]=v;
+}
 KERNEL void read_wide(const bf *x,const bf *r,bf *out){
-    unsigned i=IDX;
+    unsigned row=blockIdx.y, i=IDX;
     float v=0;
-    for(int j=0;j<3;j++)v+=f(x[j*3072+i])*sig(f(r[j]));
-    out[i]=b(v);
+    for(int j=0;j<3;j++)v+=f(x[row*9216+j*3072+i])*sig(f(r[j]));
+    out[row*3072+i]=b(v);
 }
 KERNEL void write_wide(bf *x,const bf *w,const bf *r,const bf *update){
-    unsigned i=IDX,j=i/3072;
-    x[i]=b(f(x[i])*(1.f-.1f*sig(-f(r[j])))+2.f*sig(f(w[j]))*f(update[i%3072]));
+    unsigned row=blockIdx.y, i=IDX, j=i/3072;
+    unsigned off=row*9216+i;
+    x[off]=b(f(x[off])*(1.f-.1f*sig(-f(r[j])))+2.f*sig(f(w[j]))*f(update[row*3072+i%3072]));
 }
 KERNEL void plus_rows(const bf *x,const bf *y,bf *out){out[IDX]=b(f(x[IDX])+f(y[IDX]));}
+KERNEL void copy_row(const bf *src,bf *dst,INFO(Pair)){
+    unsigned i=IDX;
+    if(i<p.n)dst[i]=src[p.m*p.n+i];
+}
+// Normalize `groups = gridDim.x` groups of `p.n` elements for `blockIdx.y` rows.
 KERNEL void normalize(const bf *x,const bf *w,const bf *bias,bf *y,INFO(Pair)){
-    unsigned i=threadIdx.x,base=blockIdx.x*p.n;
+    unsigned i=threadIdx.x, g=blockIdx.x, row=blockIdx.y;
+    unsigned xbase=(row*gridDim.x+g)*p.n, wbase=g*p.n;
     float mu=0,ss=0;
     if(p.m){
-        for(unsigned j=i;j<p.n;j+=32)mu+=f(x[base+j]);
+        for(unsigned j=i;j<p.n;j+=32)mu+=f(x[xbase+j]);
         mu=warp_sum(mu)/p.n;
     }
-    for(unsigned j=i;j<p.n;j+=32){float v=f(x[base+j])-mu; ss+=v*v;}
+    for(unsigned j=i;j<p.n;j+=32){float v=f(x[xbase+j])-mu; ss+=v*v;}
     float factor=rsqrtf(warp_sum(ss)/p.n+(p.m?1e-6f:1e-5f));
     for(unsigned j=i;j<p.n;j+=32)
-        y[base+j]=b((f(x[base+j])-mu)*factor*f(w[base+j])+(p.m?f(bias[j]):0.f));
+        y[xbase+j]=b((f(x[xbase+j])-mu)*factor*f(w[wbase+j])+(p.m?f(bias[j]):0.f));
 }
-KERNEL void select_route(const float *logits,const float *bias,Route *r){
+// One warp per token selects top-10 experts (earliest index breaks ties).
+KERNEL void select_route(const float *logits,const float *bias,Route *routes){
+    unsigned tok=blockIdx.x, lane=threadIdx.x;
+    const float *lg=logits+tok*512;
+    Route *r=routes+tok;
+    __shared__ unsigned used_ids[10];
     float total=0;
     for(int t=0;t<10;t++){
-        float best=-1.f/0.f; int id=0;
-        for(int i=0;i<512;i++){
-            float v=sig(logits[i])+bias[i];
-            if(v<=best)continue;
+        float best=-1.f/0.f; unsigned id=0;
+        for(unsigned i=lane;i<512;i+=32){
             bool used=false;
-            for(int j=0;j<t;j++)used|=r->ids[j]==i;
-            if(!used){best=v;id=i;}
+            for(int j=0;j<t;j++)used|=used_ids[j]==i;
+            if(used)continue;
+            float v=sig(lg[i])+bias[i];
+            if(v>best){best=v;id=i;}
         }
-        r->ids[t]=id; total+=(r->coeff[t]=sig(logits[id]));
+        for(int off=16;off;off/=2){
+            float ov=__shfl_xor_sync(0xffffffff,best,off);
+            unsigned oid=__shfl_xor_sync(0xffffffff,id,off);
+            if(ov>best || (ov==best && oid<id)){best=ov;id=oid;}
+        }
+        if(!lane){
+            used_ids[t]=id;
+            r->ids[t]=id;
+            total+=(r->coeff[t]=sig(lg[id]));
+        }
+        __syncwarp();
     }
-    // If all selected sigmoids underflow, their common small factor
-    // cancels. In that tail 1+exp(x) rounds to 1 for every selected x.
-    if(total<1.17549435e-38f){
-        float mx=logits[r->ids[0]];
-        for(int t=1;t<10;t++)mx=fmaxf(mx,logits[r->ids[t]]);
-        total=0;
-        for(int t=0;t<10;t++)total+=(r->coeff[t]=expf(logits[r->ids[t]]-mx));
+    if(!lane){
+        // If all selected sigmoids underflow, their common small factor
+        // cancels. In that tail 1+exp(x) rounds to 1 for every selected x.
+        if(total<1.17549435e-38f){
+            float mx=lg[r->ids[0]];
+            for(int t=1;t<10;t++)mx=fmaxf(mx,lg[r->ids[t]]);
+            total=0;
+            for(int t=0;t<10;t++)total+=(r->coeff[t]=expf(lg[r->ids[t]]-mx));
+        }
+        for(int t=0;t<10;t++)r->coeff[t]=(r->coeff[t]/total)*3.16f;
     }
-    for(int t=0;t<10;t++)r->coeff[t]=(r->coeff[t]/total)*3.16f;
 }
-KERNEL void combine(const float *x,const Route *r,bf *out){
+KERNEL void combine(const float *x,const Route *routes,bf *out){
+    unsigned tok=blockIdx.y, col=IDX;
+    const Route *r=routes+tok;
     float v=0;
-    for(int i=0;i<10;i++)v+=r->coeff[i]*x[i*768+IDX];
-    out[IDX]=b(v);
+    for(int i=0;i<10;i++)v+=r->coeff[i]*x[(tok*10+i)*768+col];
+    out[tok*768+col]=b(v);
 }
-KERNEL void conv(bf *x,const bf *w,bf *history){
-    unsigned i=IDX;
-    bf *h=history+i*3;
-    float v=f(x[i])*f(w[4*i+3]);
-    for(int j=0;j<3;j++)v+=f(h[j])*f(w[4*i+j]);
-    h[0]=h[1];h[1]=h[2];h[2]=x[i]; x[i]=b(v*sig(v));
+KERNEL void conv_batch(bf *x,const bf *w,bf *history,INFO(Pair)){
+    unsigned c=IDX;
+    bf *h=history+c*3;
+    bf h0=h[0], h1=h[1], h2=h[2];
+    float w0=f(w[4*c]), w1=f(w[4*c+1]), w2=f(w[4*c+2]), w3=f(w[4*c+3]);
+    for(unsigned t=0;t<p.m;t++){
+        bf cur=x[t*p.n+c];
+        float v=f(cur)*w3+f(h0)*w0+f(h1)*w1+f(h2)*w2;
+        h0=h1; h1=h2; h2=cur;
+        x[t*p.n+c]=b(v*sig(v));
+    }
+    h[0]=h0; h[1]=h1; h[2]=h2;
 }
 // A warp owns a value coordinate and all 128 key coordinates of its state.
+// Keeps state in registers across all p.n tokens in the batch.
 KERNEL void product(const bf *q,const bf *k,const bf *v,const bf *decay,const bf *beta,
-                    const bf *a_log,const bf *bias,const bf *gate,float *state,bf *out){
-    unsigned col=IDX/32,h=col/64,l=IDX%32;
-    float d=f(decay[h])+f(bias[h]);
-    float g=expf(-expf(f(a_log[h]))*(fmaxf(d,0.f)+log1pf(expf(-fabsf(d)))));
+                    const bf *a_log,const bf *bias,const bf *gate,float *state,bf *out,INFO(One)){
+    unsigned col=IDX/32, h=col/64, l=IDX%32;
     float s[4];
-    for(int j=0;j<4;j++)s[j]=state[col*128+l+j*32]*g;
-    for(int t=0;t<3;t++){
-        int r=h*3+t;
-        float keys[4],norm=0,dot=0;
-        for(int j=0;j<4;j++){
-            float z=f(k[r*128+l+j*32]); keys[j]=z;norm+=z*z;dot+=z*s[j];
+    for(int j=0;j<4;j++)s[j]=state[col*128+l+j*32];
+    float exp_a=expf(f(a_log[h])), db=f(bias[h]);
+    for(unsigned tok=0;tok<p.n;tok++){
+        float d=f(decay[tok*24+h])+db;
+        float g=expf(-exp_a*(fmaxf(d,0.f)+log1pf(expf(-fabsf(d)))));
+        for(int j=0;j<4;j++)s[j]*=g;
+        for(int t=0;t<3;t++){
+            unsigned r=tok*72+h*3+t;
+            float keys[4],norm=0,dot=0;
+            for(int j=0;j<4;j++){
+                float z=f(k[r*128+l+j*32]); keys[j]=z;norm+=z*z;dot+=z*s[j];
+            }
+            float inv=rsqrtf(warp_sum(norm)+1e-6f);
+            float delta=(f(v[r*64+col%64])-warp_sum(dot)*inv)*sig(f(beta[r]));
+            for(int j=0;j<4;j++)s[j]+=delta*keys[j]*inv;
         }
-        float inv=rsqrtf(warp_sum(norm)+1e-6f);
-        float delta=(f(v[r*64+col%64])-warp_sum(dot)*inv)*sig(f(beta[r]));
-        for(int j=0;j<4;j++)s[j]+=delta*keys[j]*inv;
+        float norm=0,dot=0;
+        unsigned q_row=tok*24+h;
+        for(int j=0;j<4;j++){
+            float z=f(q[q_row*128+l+j*32]);norm+=z*z;dot+=z*s[j];
+        }
+        float y=warp_sum(dot)*rsqrtf((warp_sum(norm)+1e-6f)*128.f);
+        float z=f(gate[tok*1536+col]);
+        if(!l)out[tok*1536+col]=b(y*z*sig(z));
     }
-    float norm=0,dot=0;
-    for(int j=0;j<4;j++){
-        state[col*128+l+j*32]=s[j];
-        float z=f(q[h*128+l+j*32]);norm+=z*z;dot+=z*s[j];
-    }
-    float y=warp_sum(dot)*rsqrtf((warp_sum(norm)+1e-6f)*128.f);
-    float z=f(gate[col]);
-    if(!l)out[col]=b(y*z*sig(z));
+    for(int j=0;j<4;j++)state[col*128+l+j*32]=s[j];
 }
 
 // NoPE sparse MQA. Cache one 256-wide key/value pair and one index key
@@ -195,9 +357,9 @@ __device__ float cached(Group *r,unsigned j,unsigned draft){
     Group *g=r+1+j/128;return unpack(g->code[j%128])*g->s;
 }
 KERNEL void cache_row(const bf *k,const bf *v,const bf *idx,byte *cache,INFO(Pair)){
-    unsigned g=blockIdx.x,i=threadIdx.x;
-    const bf *x=g==4?idx:(g<2?k:v)+128*(g%2);
-    Group *r=row(cache,p.n,p.m);
+    unsigned g=blockIdx.x, r_off=blockIdx.y, i=threadIdx.x;
+    const bf *x=g==4?(idx+r_off*128):((g<2?k:v)+r_off*256+128*(g%2));
+    Group *r=row(cache,p.n+r_off,p.m);
     if(p.m && g<4){for(int j=i;j<128;j+=32)((bf*)(r+1))[g*128+j]=x[j];return;}
     Group *dst=r+(g+1)%5;
     float a=g==4?1e-10f:0;
@@ -207,34 +369,58 @@ KERNEL void cache_row(const bf *k,const bf *v,const bf *idx,byte *cache,INFO(Pai
     if(!i)dst->s=s;
     for(int j=i;j<128;j+=32)dst->code[j]=byte(fp8pair(s?f(x[j])/s:0,0));
 }
-KERNEL void index_scores(const bf *q,const bf *w,byte *cache,float *scores,INFO(Pair)){
-    unsigned pos=IDX/32,l=IDX%32;
-    if(pos>=p.n)return;
+// Batched indexer scoring: blockIdx.y = query row r in [0..S),
+// scores query (p.d + r) against causal keys [0 .. p.a + r].
+KERNEL void index_scores(const bf *q,const bf *w,byte *cache,float *scores,INFO(Quad)){
+    unsigned r=blockIdx.y, pos=IDX/32, l=IDX%32;
+    unsigned n_r=p.a+r+1;
+    if(pos>=n_r)return;
+    const bf *qr=q+(p.d+r)*512, *wr=w+(p.d+r)*4;
     float score=0;
     for(int h=0;h<4;h++){
         float a=1e-10f,dot=0;
-        for(int j=l;j<128;j+=32)a=fmaxf(a,fabsf(f(q[h*128+j])));
+        for(int j=l;j<128;j+=32)a=fmaxf(a,fabsf(f(qr[h*128+j])));
         for(int j=16;j;j/=2)a=fmaxf(a,__shfl_xor_sync(0xffffffff,a,j));
         float s=scale(a);
         for(int j=l;j<128;j+=32)
-            dot+=unpack(byte(fp8pair(f(q[h*128+j])/s,0)))*s*unpack(row(cache,pos,p.m)->code[j])*row(cache,pos,p.m)->s;
-        score+=f(w[h])*fmaxf(0.f,warp_sum(dot));
+            dot+=unpack(byte(fp8pair(f(qr[h*128+j])/s,0)))*s*unpack(row(cache,pos,p.c)->code[j])*row(cache,pos,p.c)->s;
+        score+=f(wr[h])*fmaxf(0.f,warp_sum(dot));
     }
-    if(!l)scores[pos]=score;
+    if(!l)scores[r*p.b+pos]=score;
 }
 __device__ unsigned ordered(float x){
     unsigned v=__float_as_uint(x);
     return v&0x80000000?~v:v^0x80000000;
 }
-// Find the 2048th score by radix selection. Keep the earliest ties.
-KERNEL void choose(const float *scores,unsigned *ids,INFO(One)){
-    unsigned lane=threadIdx.x;
-    if(p.n<=2048){for(unsigned j=lane;j<p.n;j+=256)ids[j]=j;return;}
+__device__ unsigned block_scan(unsigned flag,unsigned lane,unsigned *warp_sums,unsigned &total){
+    unsigned mask=__ballot_sync(0xffffffff,flag);
+    unsigned w=lane/32, l=lane%32;
+    unsigned in_warp=__popc(mask&((1u<<l)-1u));
+    if(l==31)warp_sums[w]=in_warp+flag;
+    __syncthreads();
+    unsigned prefix=0, sum=0;
+    for(unsigned k=0;k<8;k++){
+        if(k<w)prefix+=warp_sums[k];
+        sum+=warp_sums[k];
+    }
+    __syncthreads();
+    total=sum;
+    return prefix+in_warp;
+}
+// Find the 2048th score by radix selection and compact in parallel across 256 threads.
+// Keeps earliest ties in ascending index order. blockIdx.y = query row r.
+// p.n = start_pos (n_r = start_pos + r + 1), p.m = score stride per query row.
+KERNEL void choose(const float *scores,unsigned *ids,INFO(Pair)){
+    unsigned lane=threadIdx.x, r=blockIdx.y;
+    unsigned n_r=p.n+r+1;
+    const float *s=scores+r*p.m;
+    unsigned *out=ids+r*2048;
+    if(n_r<=2048){for(unsigned j=lane;j<n_r;j+=256)out[j]=j;return;}
     unsigned key=0,rank=2048;
+    __shared__ unsigned counts[256];
     for(unsigned bit=1u<<31;bit;bit>>=1){
         unsigned n=0;
-        for(unsigned j=lane;j<p.n;j+=256)n+=ordered(scores[j])>=(key|bit);
-        __shared__ unsigned counts[256];
+        for(unsigned j=lane;j<n_r;j+=256)n+=ordered(s[j])>=(key|bit);
         counts[lane]=n;__syncthreads();
         for(unsigned step=128;step;step/=2){
             if(lane<step)counts[lane]+=counts[lane+step];
@@ -243,29 +429,49 @@ KERNEL void choose(const float *scores,unsigned *ids,INFO(One)){
         if(counts[0]>=rank)key|=bit;
         __syncthreads();
     }
-    if(!lane){
-        unsigned n=0;
-        for(unsigned j=0;j<p.n;j++)if(ordered(scores[j])>key)ids[n++]=j;
-        for(unsigned j=0;j<p.n&&n<2048;j++)if(ordered(scores[j])==key)ids[n++]=j;
+    __shared__ unsigned ws[8];
+    unsigned out_n=0;
+    for(unsigned base=0;base<n_r;base+=256){
+        unsigned j=base+lane;
+        unsigned flag=(j<n_r)&&(ordered(s[j])>key);
+        unsigned tot=0;
+        unsigned rk=block_scan(flag,lane,ws,tot);
+        if(flag)out[out_n+rk]=j;
+        out_n+=tot;
+    }
+    for(unsigned base=0;base<n_r && out_n<2048;base+=256){
+        unsigned j=base+lane;
+        unsigned flag=(j<n_r)&&(ordered(s[j])==key);
+        unsigned tot=0;
+        unsigned rk=block_scan(flag,lane,ws,tot);
+        if(flag && out_n+rk<2048)out[out_n+rk]=j;
+        out_n+=tot;
     }
 }
-KERNEL void attend(const bf *q,byte *cache,const unsigned *ids,bf *out,INFO(Pair)){
-    unsigned i=threadIdx.x,h=blockIdx.x;
+// Batched sparse MQA attention: blockIdx.x = head [0..16), blockIdx.y = query row r.
+// p.a = start_pos + off, p.b = draft, p.c = use_ids, p.d = off.
+KERNEL void attend(const bf *q,byte *cache,const unsigned *ids,bf *out,INFO(Quad)){
+    unsigned i=threadIdx.x, h=blockIdx.x, r=blockIdx.y;
+    unsigned n_r=min(p.a+r+1,2048u);
+    const bf *qr=q+((p.d+r)*16+h)*256;
+    const unsigned *id_row=ids+r*2048;
     __shared__ float scores[2048];
-    for(unsigned j=i/32;j<p.n;j+=8){
+    for(unsigned j=i/32;j<n_r;j+=8){
+        unsigned key_id=p.c?id_row[j]:j;
         float dot=0;
-        for(unsigned k=i%32;k<256;k+=32)dot+=f(q[h*256+k])*cached(row(cache,ids[j],p.m),k,p.m);
+        for(unsigned k=i%32;k<256;k+=32)dot+=f(qr[k])*cached(row(cache,key_id,p.b),k,p.b);
         dot=warp_sum(dot);
         if(i%32==0)scores[j]=dot/16.f;
     }
     __syncthreads();
     float mx=-1.f/0.f;
-    for(unsigned j=0;j<p.n;j++)mx=fmaxf(mx,scores[j]);
+    for(unsigned j=0;j<n_r;j++)mx=fmaxf(mx,scores[j]);
     float den=0,v=0;
-    for(unsigned j=0;j<p.n;j++){
-        float a=expf(scores[j]-mx);den+=a;v+=a*cached(row(cache,ids[j],p.m),256+i,p.m);
+    for(unsigned j=0;j<n_r;j++){
+        unsigned key_id=p.c?id_row[j]:j;
+        float a=expf(scores[j]-mx);den+=a;v+=a*cached(row(cache,key_id,p.b),256+i,p.b);
     }
-    out[h*256+i]=b(v/den);
+    out[((p.d+r)*16+h)*256+i]=b(v/den);
 }
 
 // Unscaled GDP, latent, router, output and vision projections. One warp
@@ -302,6 +508,15 @@ KERNEL void dense(const bf *x,const bf *w,float *out,INFO(Linear)){
 
 KERNEL void concat_rows(const bf *e,const bf *h,bf *out){
     out[IDX]=e[IDX]; out[3072+IDX]=h[IDX];
+}
+// Build [draft_rows, 6144] pairs of (norm_e, norm_h) for batched MTP cache fill.
+// p.n = has_prev (0 or 1); blockIdx.y = r in [0..draft_rows).
+KERNEL void concat_draft_pairs(const bf *ne,const bf *nlast,const bf *nh,bf *out,INFO(One)){
+    unsigned r=blockIdx.y, i=IDX;
+    unsigned e_row=p.n?r:(r+1);
+    const bf *h_ptr=(p.n && r==0)?nlast:(nh+(p.n?(r-1):r)*3072);
+    out[r*6144+i]=ne[e_row*3072+i];
+    out[r*6144+3072+i]=h_ptr[i];
 }
 KERNEL void image_row(const bf *rows,bf *out,INFO(One)){
     out[IDX]=rows[p.n*3072+IDX%3072];

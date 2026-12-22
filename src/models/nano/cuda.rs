@@ -1,5 +1,6 @@
-//! Single-sequence forward on GB10. A DeviceModel can be shared across
-//! sequences. Mutable convolution, GDP and sparse attention state cannot.
+//! Single-sequence decode and batched prefill on GB10. A DeviceModel can be
+//! shared across sequences. Mutable convolution, GDP and sparse attention state
+//! cannot.
 use super::*;
 use crate::nn::raw_cuda::{RawArgs, RawCudaKernel};
 use cubecl::{
@@ -8,14 +9,33 @@ use cubecl::{
     prelude::*,
     server::Handle,
 };
+use std::time::Instant;
 
 mod vision;
 const SOURCE: &str = include_str!("decode.cu");
+
+/// Tokens per batched prefill chunk. Keeps transient activations under ~45 MiB
+/// while filling 16x8 BF16/MXFP8 MMA tiles and grouping ~1,280 MoE routes.
+const PREFILL_BATCH: usize = 128;
+
+/// Maximum concurrent sparse-indexer query rows per sub-batch so the FP32 score
+/// scratch buffer stays <= 64 MiB even at full 1M context.
+const SPARSE_SCORE_SUBBATCH: usize = 16;
 
 enum Activation {
     Identity,
     Shared,
     Routed,
+}
+
+/// Wall-clock breakdown of [`Loader::upload_timed`] (seconds).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LoadTiming {
+    pub validate_s: f64,
+    pub dense_upload_s: f64,
+    pub expert_gather_s: f64,
+    pub expert_upload_s: f64,
+    pub drain_s: f64,
 }
 
 struct Gpu(ComputeClient<CudaRuntime>);
@@ -92,12 +112,13 @@ impl Gpu {
         bias: Option<&Handle>,
         n: usize,
         groups: usize,
+        rows: usize,
     ) -> Handle {
-        let y = self.buf(2 * n * groups);
+        let y = self.buf(2 * n * groups * rows);
         self.run(
             "normalize",
             groups,
-            1,
+            rows,
             32,
             &[x, w, bias.unwrap_or(w), &y],
             &[n, bias.is_some() as usize],
@@ -122,6 +143,22 @@ impl Matrix {
             rows.div_ceil(16),
             256,
             &[x, &self.w, &y],
+            &[self.k, self.n, rows],
+        );
+        y
+    }
+    fn apply_rows(&self, g: &Gpu, x: &Handle, rows: usize) -> Handle {
+        if self.s.is_none() {
+            return self.dense(g, x, rows);
+        }
+        let (xq, xs) = g.pack(x, rows * self.k, None);
+        let y = g.buf(rows * self.n * 4);
+        g.run(
+            "linear_mxfp8",
+            self.n.div_ceil(64),
+            rows.div_ceil(16),
+            256,
+            &[&xq, &xs, &self.w, self.s.as_ref().unwrap(), &y],
             &[self.k, self.n, rows],
         );
         y
@@ -179,11 +216,20 @@ impl Loader {
     /// Upload once. Transpose nothing. Scaled projections use the checkpoint
     /// scales. Unscaled projections keep BF16 operands.
     pub fn upload(self, source: Nano) -> Result<DeviceModel> {
+        self.upload_timed(source).map(|(model, _)| model)
+    }
+    /// Same as [`Self::upload`], returning per-phase wall timings.
+    pub fn upload_timed(self, source: Nano) -> Result<(DeviceModel, LoadTiming)> {
+        let mut timing = LoadTiming::default();
+        let t0 = Instant::now();
         validate(&source.weights)?;
+        timing.validate_s = t0.elapsed().as_secs_f64();
         let g = self.0;
         let mut vectors = HashMap::new();
         let mut matrices = HashMap::new();
         let weights = source.weights;
+
+        let t_dense = Instant::now();
         for (name, leaf) in &weights {
             if name.contains(".experts.") || name.ends_with("qscale_weight") {
                 continue;
@@ -208,13 +254,16 @@ impl Loader {
                 vectors.insert(name.clone(), h);
             }
         }
+        timing.dense_upload_s = t_dense.elapsed().as_secs_f64();
+
         for prefix in slots()
             .filter(|s| s.2)
             .map(|(i, _, _)| format!("layers.{i}"))
             .chain(["mtp_layers.0".to_owned()])
         {
             for (name, n, k) in [("w1", 4096, 768), ("w2", 768, 4096)] {
-                let bank = |suffix: &str| {
+                let mut gather_and_upload = |suffix: &str| {
+                    let tg = Instant::now();
                     let mut bytes =
                         Vec::with_capacity(n * k * 512 / if suffix == "weight" { 2 } else { 32 });
                     for i in 0..512 {
@@ -222,35 +271,44 @@ impl Loader {
                             weights[&format!("{prefix}.experts.{i}.{name}.{suffix}")].payload(),
                         );
                     }
-                    g.upload(&bytes)
+                    timing.expert_gather_s += tg.elapsed().as_secs_f64();
+                    let tu = Instant::now();
+                    let h = g.upload(&bytes);
+                    timing.expert_upload_s += tu.elapsed().as_secs_f64();
+                    h
                 };
                 matrices.insert(
                     format!("{prefix}.experts.{name}"),
                     Matrix {
-                        w: bank("weight"),
-                        s: Some(bank("weight_scale")),
+                        w: gather_and_upload("weight"),
+                        s: Some(gather_and_upload("weight_scale")),
                         n,
                         k,
                     },
                 );
             }
         }
+        let t_drain = Instant::now();
         g.0.finish_bounded_host_uploads()
             .map_err(|e| anyhow::anyhow!("drain Nano uploads: {e:?}"))?;
-        Ok(DeviceModel {
-            g,
-            vectors,
-            matrices,
-            tokenizer: source.tokenizer,
-        })
+        timing.drain_s = t_drain.elapsed().as_secs_f64();
+        Ok((
+            DeviceModel {
+                g,
+                vectors,
+                matrices,
+                tokenizer: source.tokenizer,
+            },
+            timing,
+        ))
     }
 }
 impl DeviceModel {
-    fn project(&self, key: &str, x: &Handle, relu: bool) -> Handle {
+    fn project_rows(&self, key: &str, x: &Handle, rows: usize, relu: bool) -> Handle {
         let m = &self.matrices[key];
         self.g.cast(
-            &m.apply(&self.g, x, 0, None),
-            m.n,
+            &m.apply_rows(&self.g, x, rows),
+            rows * m.n,
             if relu {
                 Activation::Shared
             } else {
@@ -258,17 +316,17 @@ impl DeviceModel {
             },
         )
     }
-    fn read(&self, x: &Handle, key: &str, norm: &str) -> Handle {
-        let y = self.g.buf(6144);
+    fn read(&self, x: &Handle, key: &str, norm: &str, rows: usize) -> Handle {
+        let y = self.g.buf(rows * 6144);
         self.g
-            .run("read_wide", 12, 1, 256, &[x, &self.vectors[key], &y], &[]);
-        self.g.norm(&y, &self.vectors[norm], None, 3072, 1)
+            .run("read_wide", 12, rows, 256, &[x, &self.vectors[key], &y], &[]);
+        self.g.norm(&y, &self.vectors[norm], None, 3072, 1, rows)
     }
-    fn write(&self, x: &Handle, p: &str, y: &Handle) {
+    fn write(&self, x: &Handle, p: &str, y: &Handle, rows: usize) {
         self.g.run(
             "write_wide",
             36,
-            1,
+            rows,
             256,
             &[
                 x,
@@ -279,60 +337,107 @@ impl DeviceModel {
             &[],
         );
     }
-    fn moe(&self, p: &str, shortcut: &Handle, ffn: &Handle) -> Handle {
+    fn moe(&self, p: &str, shortcut: &Handle, ffn: &Handle, rows: usize) -> Handle {
         let g = &self.g;
-        let logits = self.matrices[&format!("{p}.gate")].apply(g, shortcut, 0, None);
-        let route = g.buf(80);
+        let logits = self.matrices[&format!("{p}.gate")].apply_rows(g, shortcut, rows);
+        let routes = g.buf(rows * 80);
         g.run(
             "select_route",
+            rows,
             1,
-            1,
-            1,
+            32,
             &[
                 &logits,
                 &self.vectors[&format!("{p}.router_biases")],
-                &route,
+                &routes,
             ],
             &[],
         );
-        let x = self.project(&format!("{p}.routed_expert_down_proj"), shortcut, false);
-        let x = self.matrices[&format!("{p}.experts.w1")].apply(g, &x, 1, Some(&route));
-        let x = g.cast(&x, 40960, Activation::Routed);
-        let x = self.matrices[&format!("{p}.experts.w2")].apply(g, &x, 2, Some(&route));
-        let sum = g.buf(1536);
-        g.run("combine", 3, 1, 256, &[&x, &route, &sum], &[]);
+        let x = self.project_rows(&format!("{p}.routed_expert_down_proj"), shortcut, rows, false);
+        let routed_out = if rows == 1 {
+            let x = self.matrices[&format!("{p}.experts.w1")].apply(g, &x, 1, Some(&routes));
+            let x = g.cast(&x, 40960, Activation::Routed);
+            self.matrices[&format!("{p}.experts.w2")].apply(g, &x, 2, Some(&routes))
+        } else {
+            let offsets = g.buf(513 * 4);
+            let pairs = g.buf(rows * 10 * 4);
+            g.run("bucket_routes", 1, 1, 256, &[&routes, &offsets, &pairs], &[rows]);
+            let w1 = &self.matrices[&format!("{p}.experts.w1")];
+            let w2 = &self.matrices[&format!("{p}.experts.w2")];
+            let (xq, xs) = g.pack(&x, rows * w1.k, None);
+            let mid_fp32 = g.buf(rows * 10 * w1.n * 4);
+            g.run(
+                "linear_moe_grouped",
+                w1.n.div_ceil(64),
+                512,
+                256,
+                &[
+                    &xq,
+                    &xs,
+                    &w1.w,
+                    w1.s.as_ref().unwrap(),
+                    &offsets,
+                    &pairs,
+                    &mid_fp32,
+                ],
+                &[w1.k, w1.n, 1],
+            );
+            let mid_bf16 = g.cast(&mid_fp32, rows * 10 * w1.n, Activation::Routed);
+            let (mq, ms) = g.pack(&mid_bf16, rows * 10 * w2.k, None);
+            let out_fp32 = g.buf(rows * 10 * w2.n * 4);
+            g.run(
+                "linear_moe_grouped",
+                w2.n.div_ceil(64),
+                512,
+                256,
+                &[
+                    &mq,
+                    &ms,
+                    &w2.w,
+                    w2.s.as_ref().unwrap(),
+                    &offsets,
+                    &pairs,
+                    &out_fp32,
+                ],
+                &[w2.k, w2.n, 2],
+            );
+            out_fp32
+        };
+        let sum = g.buf(rows * 1536);
+        g.run("combine", 3, rows, 256, &[&routed_out, &routes, &sum], &[]);
         let sum = g.norm(
             &sum,
             &self.vectors[&format!("{p}.routed_expert_norm.weight")],
             None,
             768,
             1,
+            rows,
         );
-        let y = self.project(&format!("{p}.routed_expert_up_proj"), &sum, false);
-        let shared = self.project(&format!("{p}.shared_experts.w1"), ffn, true);
+        let y = self.project_rows(&format!("{p}.routed_expert_up_proj"), &sum, rows, false);
+        let shared = self.project_rows(&format!("{p}.shared_experts.w1"), ffn, rows, true);
         g.add(
             &y,
-            &self.project(&format!("{p}.shared_experts.w2"), &shared, false),
-            3072,
+            &self.project_rows(&format!("{p}.shared_experts.w2"), &shared, rows, false),
+            rows * 3072,
         )
     }
-    fn product(&self, p: &str, x: &Handle, state: &[Handle]) -> Handle {
+    fn product(&self, p: &str, x: &Handle, state: &[Handle], rows: usize) -> Handle {
         let g = &self.g;
-        let proj = |key: &str| self.project(&format!("{p}.{key}"), x, false);
+        let proj = |key: &str| self.project_rows(&format!("{p}.{key}"), x, rows, false);
         let w = |key: &str| &self.vectors[&format!("{p}.{key}")];
         let conv = |key: &str, n: usize, i: usize| {
             let y = proj(&format!("w{key}"));
             g.run(
-                "conv",
+                "conv_batch",
                 n / 256,
                 1,
                 256,
                 &[&y, w(&format!("{key}_conv1d.weight")), &state[i]],
-                &[],
+                &[n, rows],
             );
             y
         };
-        let y = g.buf(3072);
+        let y = g.buf(rows * 3072);
         g.run(
             "product",
             192,
@@ -350,62 +455,110 @@ impl DeviceModel {
                 &state[3],
                 &y,
             ],
-            &[],
+            &[rows],
         );
-        let y = g.norm(&y, w("o_norm.weight"), None, 64, 24);
-        self.project(&format!("{p}.wo"), &y, false)
+        let y = g.norm(&y, w("o_norm.weight"), None, 64, 24, rows);
+        self.project_rows(&format!("{p}.wo"), &y, rows, false)
     }
-    fn sparse(&self, p: &str, x: &Handle, cache: &Handle, pos: usize) -> Handle {
+    fn sparse_cache_only(
+        &self,
+        p: &str,
+        x: &Handle,
+        cache: &Handle,
+        start_pos: usize,
+        rows: usize,
+    ) {
         let g = &self.g;
         let draft = usize::from(p == "mtp_layers.0.attention");
-        let proj = |key: &str| self.project(&format!("{p}.{key}"), x, false);
-        let norm = |h: &Handle, key: &str, n| {
-            g.norm(
-                h,
-                &self.vectors[&format!("{p}.indexer.{key}.weight")],
-                Some(&self.vectors[&format!("{p}.indexer.{key}.bias")]),
-                n,
-                1,
-            )
-        };
-        let ik = norm(&proj("indexer.wk"), "k_norm", 128);
+        let proj = |key: &str| self.project_rows(&format!("{p}.{key}"), x, rows, false);
+        let ik = g.norm(
+            &proj("indexer.wk"),
+            &self.vectors[&format!("{p}.indexer.k_norm.weight")],
+            Some(&self.vectors[&format!("{p}.indexer.k_norm.bias")]),
+            128,
+            1,
+            rows,
+        );
         g.run(
             "cache_row",
             5,
-            1,
+            rows,
             32,
             &[&proj("wk"), &proj("wv"), &ik, cache],
-            &[pos, draft],
+            &[start_pos, draft],
         );
-        let n = pos + 1;
-        let scores = g.buf(n * 4);
-        let ids = g.buf(2048 * 4);
-        if n > 2048 {
-            let iq = self.project(
+    }
+    fn sparse(
+        &self,
+        p: &str,
+        x: &Handle,
+        cache: &Handle,
+        start_pos: usize,
+        rows: usize,
+    ) -> Handle {
+        let g = &self.g;
+        let draft = usize::from(p == "mtp_layers.0.attention");
+        self.sparse_cache_only(p, x, cache, start_pos, rows);
+        let wq = self.project_rows(&format!("{p}.wq"), x, rows, false);
+        let y = g.buf(rows * 8192);
+        if start_pos + rows <= 2048 {
+            g.run(
+                "attend",
+                16,
+                rows,
+                256,
+                &[&wq, cache, cache, &y],
+                &[start_pos, draft, 0, 0],
+            );
+        } else {
+            let iq = self.project_rows(
                 &format!("{p}.indexer.wq_b"),
-                &norm(x, "q_input_norm", 3072),
+                &g.norm(
+                    x,
+                    &self.vectors[&format!("{p}.indexer.q_input_norm.weight")],
+                    Some(&self.vectors[&format!("{p}.indexer.q_input_norm.bias")]),
+                    3072,
+                    1,
+                    rows,
+                ),
+                rows,
                 false,
             );
-            g.run(
-                "index_scores",
-                n.div_ceil(8),
-                1,
-                256,
-                &[&iq, &proj("indexer.weights_proj"), cache, &scores],
-                &[n, draft],
-            );
+            let wp = self.project_rows(&format!("{p}.indexer.weights_proj"), x, rows, false);
+            let mut off = 0;
+            while off < rows {
+                let s = (rows - off).min(SPARSE_SCORE_SUBBATCH);
+                let stride = start_pos + off + s;
+                let scores = g.buf(s * stride * 4);
+                let ids = g.buf(s * 2048 * 4);
+                g.run(
+                    "index_scores",
+                    stride.div_ceil(8),
+                    s,
+                    256,
+                    &[&iq, &wp, cache, &scores],
+                    &[start_pos + off, stride, draft, off],
+                );
+                g.run(
+                    "choose",
+                    1,
+                    s,
+                    256,
+                    &[&scores, &ids],
+                    &[start_pos + off, stride],
+                );
+                g.run(
+                    "attend",
+                    16,
+                    s,
+                    256,
+                    &[&wq, cache, &ids, &y],
+                    &[start_pos + off, draft, 1, off],
+                );
+                off += s;
+            }
         }
-        g.run("choose", 1, 1, 256, &[&scores, &ids], &[n]);
-        let y = g.buf(8192);
-        g.run(
-            "attend",
-            16,
-            1,
-            256,
-            &[&proj("wq"), cache, &ids, &y],
-            &[n.min(2048), draft],
-        );
-        self.project(&format!("{p}.wo"), &y, false)
+        self.project_rows(&format!("{p}.wo"), &y, rows, false)
     }
     pub fn session(&self, capacity: usize) -> Result<Session<'_>> {
         ensure!(
@@ -458,22 +611,34 @@ impl Session<'_> {
         );
         let m = self.model;
         let g = &m.g;
-        let x = g.buf(3 * 6144);
-        for (row, &id) in ids.iter().enumerate() {
+        let mut off = 0;
+        while off < ids.len() {
+            let rows = (ids.len() - off).min(PREFILL_BATCH);
+            let x = g.buf(rows * 3 * 6144);
+            let emb = g.buf(rows * 6144);
             if let Some((features, start)) = image {
-                g.run("image_row", 36, 1, 256, &[features, &x], &[start + row]);
-            } else {
                 g.run(
-                    "embed",
+                    "image_rows",
                     36,
-                    1,
+                    rows,
                     256,
-                    &[&m.vectors["tok_embeddings.weight"], &x],
-                    &[id as usize],
+                    &[features, &x, &emb],
+                    &[start + off],
                 );
-            }
-            if let Some(previous) = self.last.as_ref() {
-                let _ = m.draft_step(&x, previous, &self.draft_cache, self.pos - 1);
+            } else {
+                let id_bytes: Vec<u8> = ids[off..off + rows]
+                    .iter()
+                    .flat_map(|id| id.to_le_bytes())
+                    .collect();
+                let id_buf = g.upload(&id_bytes);
+                g.run(
+                    "embed_rows",
+                    36,
+                    rows,
+                    256,
+                    &[&m.vectors["tok_embeddings.weight"], &id_buf, &x, &emb],
+                    &[],
+                );
             }
             for ((i, kind, experts), state) in slots().zip(&self.state) {
                 let p = format!("layers.{i}");
@@ -482,6 +647,7 @@ impl Session<'_> {
                         &x,
                         &format!("{p}.{b}_connection.reader.read_logit"),
                         &format!("{p}.{b}_norm.weight"),
+                        rows,
                     )
                 };
                 let shortcut = experts.then(|| {
@@ -489,31 +655,55 @@ impl Session<'_> {
                         &x,
                         &format!("{p}.shortcut_moe_reader.read_logit"),
                         &format!("{p}.shortcut_moe_pre_norm.weight"),
+                        rows,
                     )
                 });
                 if kind != Mixer::Dense {
                     let h = read("attention");
                     let a = format!("{p}.attention");
                     let y = if kind == Mixer::Product {
-                        m.product(&a, &h, state)
+                        m.product(&a, &h, state, rows)
                     } else {
-                        m.sparse(&a, &h, &state[0], self.pos)
+                        m.sparse(&a, &h, &state[0], self.pos, rows)
                     };
-                    m.write(&x, &format!("{p}.attention_connection.writer"), &y);
+                    m.write(&x, &format!("{p}.attention_connection.writer"), &y, rows);
                 }
                 if kind == Mixer::Dense || experts {
                     let h = read("ffn");
                     let y = if let Some(s) = shortcut {
-                        m.moe(&p, &s, &h)
+                        m.moe(&p, &s, &h, rows)
                     } else {
-                        let h = m.project(&format!("{p}.ffn.ffn.w1"), &h, true);
-                        m.project(&format!("{p}.ffn.ffn.w2"), &h, false)
+                        let h = m.project_rows(&format!("{p}.ffn.ffn.w1"), &h, rows, true);
+                        m.project_rows(&format!("{p}.ffn.ffn.w2"), &h, rows, false)
                     };
-                    m.write(&x, &format!("{p}.ffn_connection.writer"), &y);
+                    m.write(&x, &format!("{p}.ffn_connection.writer"), &y, rows);
                 }
             }
-            self.last = Some(m.read(&x, "wide_residual_readout.read_logit", "norm.weight"));
-            self.pos += 1;
+            let target_h = m.read(&x, "wide_residual_readout.read_logit", "norm.weight", rows);
+            m.draft_cache_fill(
+                &emb,
+                self.last.as_ref(),
+                &target_h,
+                &self.draft_cache,
+                self.pos,
+                rows,
+            );
+            self.last = Some(if rows == 1 {
+                target_h
+            } else {
+                let last_row = g.buf(6144);
+                g.run(
+                    "copy_row",
+                    12,
+                    1,
+                    256,
+                    &[&target_h, &last_row],
+                    &[3072, rows - 1],
+                );
+                last_row
+            });
+            self.pos += rows;
+            off += rows;
         }
         Ok(())
     }
@@ -522,7 +712,7 @@ impl DeviceModel {
     fn logits(&self, h: &Handle) -> Result<Vec<f32>> {
         let m = self;
         let g = &m.g;
-        let logits = m.matrices["output"].apply(g, h, 0, None);
+        let logits = m.matrices["output"].apply_rows(g, h, 1);
         let bytes = g.0.read_one(logits).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let values: Vec<_> = bytes
             .chunks_exact(4)
@@ -534,69 +724,67 @@ impl DeviceModel {
         );
         Ok(values)
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    #[ignore = "GB10"]
-    fn native_operands_and_sparse_ties() {
-        let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
-        let ones = g.upload(&0x3f80u16.to_le_bytes().repeat(32));
-        let weights = g.upload(&0x3f80u16.to_le_bytes().repeat(32 * 8));
-        let dense = Matrix {
-            w: weights.clone(),
-            s: None,
-            n: 8,
-            k: 32,
+    // Accepted history tokens only need the draft KV + index-key cache row;
+    // skipping draft index_scores/choose/attend/wo and the 512-expert draft MoE
+    // preserves draft_cache byte-for-byte for subsequent draft_logits calls.
+    fn draft_cache_fill(
+        &self,
+        emb: &Handle,
+        prev_last: Option<&Handle>,
+        target_h: &Handle,
+        cache: &Handle,
+        start_pos: usize,
+        rows: usize,
+    ) {
+        let has_prev = usize::from(prev_last.is_some());
+        let draft_rows = if has_prev == 1 {
+            rows
+        } else {
+            rows.saturating_sub(1)
+        };
+        if draft_rows == 0 {
+            return;
         }
-        .dense(&g, &ones, 1);
-        assert_eq!(
-            &g.0.read_one(dense).unwrap()[..],
-            32f32.to_le_bytes().repeat(8)
+        let g = &self.g;
+        let ne = g.norm(emb, &self.vectors["mtp_norm_e.weight"], None, 3072, 1, rows);
+        let nh = g.norm(
+            target_h,
+            &self.vectors["mtp_norm_h.weight"],
+            None,
+            3072,
+            1,
+            rows,
         );
-        let (w, s) = g.pack(&weights, 32 * 8, None);
-        let y = Matrix {
-            w,
-            s: Some(s),
-            n: 8,
-            k: 32,
-        }
-        .apply(&g, &ones, 0, None);
-        assert_eq!(&g.0.read_one(y).unwrap()[..], 32f32.to_le_bytes().repeat(8));
-        let w = g.upload(&[0x22; 128]);
-        let s = g.upload(&[127; 8]);
-        let route = g.upload(&[0; 80]);
-        let y = Matrix {
-            w,
-            s: Some(s),
-            n: 8,
-            k: 32,
-        }
-        .apply(&g, &ones, 1, Some(&route));
-        assert_eq!(
-            &g.0.read_one(y).unwrap()[..],
-            32f32.to_le_bytes().repeat(80)
+        let nlast = prev_last
+            .map(|h| g.norm(h, &self.vectors["mtp_norm_h.weight"], None, 3072, 1, 1));
+        let input = g.buf(draft_rows * 12288);
+        g.run(
+            "concat_draft_pairs",
+            12,
+            draft_rows,
+            256,
+            &[&ne, nlast.as_ref().unwrap_or(&nh), &nh, &input],
+            &[has_prev],
         );
-        let mut scores = vec![0u8; 2049 * 4];
-        scores[8192..].copy_from_slice(&1f32.to_le_bytes());
-        let ids = g.buf(8192);
-        g.run("choose", 1, 1, 256, &[&g.upload(&scores), &ids], &[2049]);
-        let bytes = g.0.read_one(ids).unwrap();
-        let indices: Vec<_> = bytes
-            .chunks_exact(4)
-            .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
-            .collect();
-        assert_eq!(
-            indices,
-            std::iter::once(2048).chain(0..2047).collect::<Vec<_>>()
+        let x = self.project_rows("mtp_linear", &input, draft_rows, false);
+        let attn_in = g.norm(
+            &x,
+            &self.vectors["mtp_layers.0.attention_norm.weight"],
+            None,
+            3072,
+            1,
+            draft_rows,
         );
+        let draft_start = if has_prev == 1 {
+            start_pos - 1
+        } else {
+            start_pos
+        };
+        self.sparse_cache_only("mtp_layers.0.attention", &attn_in, cache, draft_start, draft_rows);
     }
-}
 
-impl DeviceModel {
-    // MTP shares one SparseMQA + shortcut MoE block across the three steps.
+    // MTP shares one SparseMQA + shortcut MoE block across the three speculative steps.
     fn draft_step(
         &self,
         embedding: &Handle,
@@ -605,7 +793,7 @@ impl DeviceModel {
         pos: usize,
     ) -> Handle {
         let g = &self.g;
-        let norm = |h: &Handle, n: &str| g.norm(h, &self.vectors[n], None, 3072, 1);
+        let norm = |h: &Handle, n: &str| g.norm(h, &self.vectors[n], None, 3072, 1, 1);
         let input = g.buf(12288);
         g.run(
             "concat_rows",
@@ -619,18 +807,20 @@ impl DeviceModel {
             ],
             &[],
         );
-        let x = self.project("mtp_linear", &input, false);
+        let x = self.project_rows("mtp_linear", &input, 1, false);
         let a = self.sparse(
             "mtp_layers.0.attention",
             &norm(&x, "mtp_layers.0.attention_norm.weight"),
             cache,
             pos,
+            1,
         );
         let h = g.add(&x, &a, 3072);
         let y = self.moe(
             "mtp_layers.0",
             &norm(&x, "mtp_layers.0.shortcut_moe_pre_norm.weight"),
             &norm(&h, "mtp_layers.0.ffn_norm.weight"),
+            1,
         );
         norm(&g.add(&h, &y, 3072), "mtp_norm.weight")
     }
@@ -665,21 +855,428 @@ impl Session<'_> {
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "GB10"]
+    fn native_operands_and_sparse_ties() {
+        let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
+        let ones = g.upload(&0x3f80u16.to_le_bytes().repeat(32));
+        let weights = g.upload(&0x3f80u16.to_le_bytes().repeat(32 * 8));
+        let dense = Matrix {
+            w: weights.clone(),
+            s: None,
+            n: 8,
+            k: 32,
+        }
+        .dense(&g, &ones, 1);
+        assert_eq!(
+            &g.0.read_one(dense).unwrap()[..],
+            32f32.to_le_bytes().repeat(8)
+        );
+        let (w, s) = g.pack(&weights, 32 * 8, None);
+        let y = Matrix {
+            w,
+            s: Some(s),
+            n: 8,
+            k: 32,
+        }
+        .apply_rows(&g, &ones, 1);
+        assert_eq!(&g.0.read_one(y).unwrap()[..], 32f32.to_le_bytes().repeat(8));
+        let w = g.upload(&[0x22; 128]);
+        let s = g.upload(&[127; 8]);
+        let route = g.upload(&[0; 80]);
+        let y = Matrix {
+            w,
+            s: Some(s),
+            n: 8,
+            k: 32,
+        }
+        .apply(&g, &ones, 1, Some(&route));
+        assert_eq!(
+            &g.0.read_one(y).unwrap()[..],
+            32f32.to_le_bytes().repeat(80)
+        );
+        let mut scores = vec![0u8; 2049 * 4];
+        scores[8192..].copy_from_slice(&1f32.to_le_bytes());
+        let ids = g.buf(8192);
+        g.run(
+            "choose",
+            1,
+            1,
+            256,
+            &[&g.upload(&scores), &ids],
+            &[2048, 2049],
+        );
+        let bytes = g.0.read_one(ids).unwrap();
+        let indices: Vec<_> = bytes
+            .chunks_exact(4)
+            .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            indices,
+            std::iter::once(2048).chain(0..2047).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    #[ignore = "GB10"]
+    fn batched_mxfp8_preserves_distinct_row_scales_and_tails() {
+        let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
+        let bf = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+        // K = 64, N = 16, test rows = 1, 7, 16, 17, 33 so every M-lane (0..15)
+        // and partial tail tiles are exercised with distinct per-row powers-of-two scales.
+        let (k, n) = (64usize, 16usize);
+        let mut w_bf = vec![0u8; n * k * 2];
+        for r in 0..n {
+            for c in 0..k {
+                let sign = if (r + c) % 3 == 0 { -1.0f32 } else { 1.0f32 };
+                let val = sign * ((c % 4 + 1) as f32) * 2f32.powi((r % 3) as i32);
+                let at = (r * k + c) * 2;
+                w_bf[at..at + 2].copy_from_slice(&bf(val));
+            }
+        }
+        let w_h = g.upload(&w_bf);
+        let (wq, ws) = g.pack(&w_h, n * k, None);
+        let mat = Matrix {
+            w: wq,
+            s: Some(ws),
+            n,
+            k,
+        };
+
+        for rows in [1usize, 7, 16, 17, 33] {
+            let mut x_bf = vec![0u8; rows * k * 2];
+            for row in 0..rows {
+                let row_scale = 2f32.powi((row % 5) as i32 - 2);
+                for c in 0..k {
+                    let sign = if (row * 7 + c) % 2 == 0 { 1.0f32 } else { -1.0f32 };
+                    let val = sign * ((row % 3 + 1) as f32) * row_scale;
+                    let at = (row * k + c) * 2;
+                    x_bf[at..at + 2].copy_from_slice(&bf(val));
+                }
+            }
+            let x_all = g.upload(&x_bf);
+            let y_batched = g.0.read_one(mat.apply_rows(&g, &x_all, rows)).unwrap();
+
+            let mut y_single = Vec::with_capacity(rows * n * 4);
+            for row in 0..rows {
+                let x_one = g.upload(&x_bf[row * k * 2..(row + 1) * k * 2]);
+                let out = g.0.read_one(mat.apply(&g, &x_one, 0, None)).unwrap();
+                y_single.extend_from_slice(&out);
+            }
+            assert_eq!(&y_batched[..], y_single.as_slice(), "MXFP8 mismatch at rows={rows}");
+        }
+    }
+
+    #[test]
+    #[ignore = "GB10"]
+    fn grouped_moe_matches_single_token_with_collisions() {
+        let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
+        let bf = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+        // 512 experts, small N/K = 64/32, B = 19 tokens (forces >16 tokens onto
+        // popular experts so the `base += 16` loop and tail handling both execute).
+        let (rows, k1, n1) = (19usize, 32usize, 64usize);
+        let mut w1_raw = vec![0u8; 512 * n1 * (k1 / 2)];
+        let mut s1_raw = vec![127u8; 512 * n1 * (k1 / 32)];
+        let mut w2_raw = vec![0u8; 512 * k1 * (n1 / 2)];
+        let mut s2_raw = vec![127u8; 512 * k1 * (n1 / 32)];
+        for e in 0..512 {
+            for r in 0..n1 {
+                s1_raw[e * n1 + r] = 126 + ((e + r) % 4) as u8;
+                for c in 0..(k1 / 2) {
+                    let lo = ((e + r + c) % 7 + 1) as u8 | if (e + c) % 2 == 0 { 0 } else { 8 };
+                    let hi = ((e + r + c + 3) % 7 + 1) as u8;
+                    w1_raw[(e * n1 + r) * (k1 / 2) + c] = lo | (hi << 4);
+                }
+            }
+            for r in 0..k1 {
+                for b_idx in 0..(n1 / 32) {
+                    s2_raw[(e * k1 + r) * (n1 / 32) + b_idx] = 126 + ((e + r + b_idx) % 3) as u8;
+                }
+                for c in 0..(n1 / 2) {
+                    let lo = ((e + r + c * 3) % 7 + 1) as u8;
+                    let hi = ((e + r + c) % 7 + 1) as u8 | 8;
+                    w2_raw[(e * k1 + r) * (n1 / 2) + c] = lo | (hi << 4);
+                }
+            }
+        }
+        let w1 = Matrix {
+            w: g.upload(&w1_raw),
+            s: Some(g.upload(&s1_raw)),
+            n: n1,
+            k: k1,
+        };
+        let w2 = Matrix {
+            w: g.upload(&w2_raw),
+            s: Some(g.upload(&s2_raw)),
+            n: k1,
+            k: n1,
+        };
+
+        let mut x_bf = vec![0u8; rows * k1 * 2];
+        let mut routes_raw = vec![0u8; rows * 80];
+        for tok in 0..rows {
+            let sc = 2f32.powi((tok % 4) as i32 - 1);
+            for c in 0..k1 {
+                let v = if (tok + c) % 2 == 0 { 1.5 } else { -1.0 } * sc;
+                let at = (tok * k1 + c) * 2;
+                x_bf[at..at + 2].copy_from_slice(&bf(v));
+            }
+            // Slot 0 always hits expert 7 (19 tokens -> exercises base=0 and base=16!);
+            // slots 1..10 spread across other experts with repeats.
+            for slot in 0..10 {
+                let eid: u32 = if slot == 0 {
+                    7
+                } else {
+                    ((tok * 13 + slot * 53) % 512) as u32
+                };
+                let coeff: f32 = 0.316;
+                let base = tok * 80;
+                routes_raw[base + slot * 4..base + slot * 4 + 4]
+                    .copy_from_slice(&eid.to_le_bytes());
+                routes_raw[base + 40 + slot * 4..base + 40 + slot * 4 + 4]
+                    .copy_from_slice(&coeff.to_le_bytes());
+            }
+        }
+        let x_h = g.upload(&x_bf);
+        let r_h = g.upload(&routes_raw);
+        let offsets = g.buf(513 * 4);
+        let pairs = g.buf(rows * 10 * 4);
+        g.run("bucket_routes", 1, 1, 256, &[&r_h, &offsets, &pairs], &[rows]);
+        let (xq, xs) = g.pack(&x_h, rows * k1, None);
+        let mid_fp32 = g.buf(rows * 10 * n1 * 4);
+        g.run(
+            "linear_moe_grouped",
+            n1.div_ceil(64),
+            512,
+            256,
+            &[&xq, &xs, &w1.w, w1.s.as_ref().unwrap(), &offsets, &pairs, &mid_fp32],
+            &[k1, n1, 1],
+        );
+        let mid_bf16 = g.cast(&mid_fp32, rows * 10 * n1, Activation::Routed);
+        let (mq, ms) = g.pack(&mid_bf16, rows * 10 * n1, None);
+        let out_grouped = g.buf(rows * 10 * k1 * 4);
+        g.run(
+            "linear_moe_grouped",
+            k1.div_ceil(64),
+            512,
+            256,
+            &[&mq, &ms, &w2.w, w2.s.as_ref().unwrap(), &offsets, &pairs, &out_grouped],
+            &[n1, k1, 2],
+        );
+        let grouped_bytes = g.0.read_one(out_grouped).unwrap();
+
+        let mut single_bytes = Vec::with_capacity(rows * 10 * k1 * 4);
+        for tok in 0..rows {
+            let x_one = g.upload(&x_bf[tok * k1 * 2..(tok + 1) * k1 * 2]);
+            let r_one = g.upload(&routes_raw[tok * 80..(tok + 1) * 80]);
+            let m1 = w1.apply(&g, &x_one, 1, Some(&r_one));
+            let m1_bf = g.cast(&m1, 10 * n1, Activation::Routed);
+            let m2 = w2.apply(&g, &m1_bf, 2, Some(&r_one));
+            single_bytes.extend_from_slice(&g.0.read_one(m2).unwrap());
+        }
+        assert_eq!(&grouped_bytes[..], single_bytes.as_slice(), "grouped MoE != single-token MoE");
+    }
+
+    #[test]
+    #[ignore = "GB10"]
+    fn parallel_choose_matches_signed_zero_and_boundary_batch() {
+        let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
+        // Case 1: 2049 zeros with -0.0 at index 0 -> -0.0 orders below +0.0, so 1..=2048 win.
+        let mut s = vec![0.0f32; 2049];
+        s[0] = -0.0f32;
+        let sb: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let ids = g.buf(2048 * 4);
+        g.run("choose", 1, 1, 256, &[&g.upload(&sb), &ids], &[2048, 2049]);
+        let got: Vec<u32> = g
+            .0
+            .read_one(ids)
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(got, (1u32..=2048).collect::<Vec<_>>());
+
+        // Case 2: batched choose crossing 2048 (start_pos = 2046, S = 5 -> n_r = 2047..=2051)
+        // with ties and high values near the tail.
+        let (start_pos, s_rows, stride) = (2046usize, 5usize, 2051usize);
+        let mut batch_scores = vec![0.0f32; s_rows * stride];
+        for r in 0..s_rows {
+            let n_r = start_pos + r + 1;
+            for j in 0..n_r {
+                batch_scores[r * stride + j] = match j % 11 {
+                    0 => 3.0,
+                    5 => 1.0,
+                    _ => 1.0,
+                };
+            }
+            batch_scores[r * stride + n_r - 1] = 10.0;
+        }
+        let b_bytes: Vec<u8> = batch_scores.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let out_ids = g.buf(s_rows * 2048 * 4);
+        g.run(
+            "choose",
+            1,
+            s_rows,
+            256,
+            &[&g.upload(&b_bytes), &out_ids],
+            &[start_pos, stride],
+        );
+        let raw = g.0.read_one(out_ids).unwrap();
+        for r in 0..s_rows {
+            let n_r = start_pos + r + 1;
+            let row: Vec<u32> = raw[r * 8192..(r + 1) * 8192]
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            if n_r <= 2048 {
+                assert_eq!(&row[..n_r], &(0..n_r as u32).collect::<Vec<_>>()[..]);
+            } else {
+                // Strict > 1.0 first (j % 11 == 0 and n_r - 1) in ascending order,
+                // then earliest == 1.0 up to 2048 total.
+                let mut exp = Vec::with_capacity(2048);
+                for j in 0..n_r {
+                    if batch_scores[r * stride + j] > 1.0 {
+                        exp.push(j as u32);
+                    }
+                }
+                for j in 0..n_r {
+                    if exp.len() == 2048 {
+                        break;
+                    }
+                    if batch_scores[r * stride + j] == 1.0 {
+                        exp.push(j as u32);
+                    }
+                }
+                assert_eq!(row, exp, "batched choose mismatch at r={r} n_r={n_r}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "GB10"]
+    fn batched_conv_and_product_match_single_token() {
+        let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
+        let bf = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+        let rows = 17usize;
+        // Conv check (channels = 256)
+        let ch = 256usize;
+        let x_bytes: Vec<u8> = (0..rows * ch)
+            .flat_map(|i| bf(((i % 13) as f32 - 6.0) * 0.25))
+            .collect();
+        let w_bytes: Vec<u8> = (0..ch * 4)
+            .flat_map(|i| bf(((i % 7) as f32 - 3.0) * 0.125))
+            .collect();
+        let h_init = vec![0u8; ch * 6];
+        let x_b = g.upload(&x_bytes);
+        let w_h = g.upload(&w_bytes);
+        let h_b = g.upload(&h_init);
+        g.run("conv_batch", ch / 256, 1, 256, &[&x_b, &w_h, &h_b], &[ch, rows]);
+
+        let h_s = g.upload(&h_init);
+        let mut x_s_all = Vec::with_capacity(x_bytes.len());
+        for t in 0..rows {
+            let x_one = g.upload(&x_bytes[t * ch * 2..(t + 1) * ch * 2]);
+            g.run("conv_batch", ch / 256, 1, 256, &[&x_one, &w_h, &h_s], &[ch, 1]);
+            x_s_all.extend_from_slice(&g.0.read_one(x_one).unwrap());
+        }
+        assert_eq!(&g.0.read_one(x_b).unwrap()[..], x_s_all.as_slice());
+        assert_eq!(g.0.read_one(h_b).unwrap(), g.0.read_one(h_s).unwrap());
+
+        // Product check (rows = 17)
+        let q_bytes: Vec<u8> = (0..rows * 3072).flat_map(|i| bf(((i % 9) as f32 - 4.0) * 0.25)).collect();
+        let k_bytes: Vec<u8> = (0..rows * 9216).flat_map(|i| bf(((i % 11) as f32 - 5.0) * 0.25)).collect();
+        let v_bytes: Vec<u8> = (0..rows * 4608).flat_map(|i| bf(((i % 7) as f32 - 3.0) * 0.25)).collect();
+        let dec_bytes: Vec<u8> = (0..rows * 24).flat_map(|i| bf((i % 5) as f32 * 0.1)).collect();
+        let beta_bytes: Vec<u8> = (0..rows * 72).flat_map(|i| bf(((i % 5) as f32 - 2.0) * 0.2)).collect();
+        let gate_bytes: Vec<u8> = (0..rows * 1536).flat_map(|i| bf(((i % 5) as f32 - 2.0) * 0.25)).collect();
+        let alog = g.upload(&vec![0u8; 48]);
+        let bias = g.upload(&vec![0u8; 48]);
+        let st_init = vec![0u8; 1536 * 128 * 4];
+
+        let st_b = g.upload(&st_init);
+        let out_b = g.buf(rows * 3072);
+        g.run(
+            "product",
+            192,
+            1,
+            256,
+            &[
+                &g.upload(&q_bytes),
+                &g.upload(&k_bytes),
+                &g.upload(&v_bytes),
+                &g.upload(&dec_bytes),
+                &g.upload(&beta_bytes),
+                &alog,
+                &bias,
+                &g.upload(&gate_bytes),
+                &st_b,
+                &out_b,
+            ],
+            &[rows],
+        );
+
+        let st_s = g.upload(&st_init);
+        let mut out_s_all = Vec::with_capacity(rows * 3072);
+        for t in 0..rows {
+            let o1 = g.buf(3072);
+            g.run(
+                "product",
+                192,
+                1,
+                256,
+                &[
+                    &g.upload(&q_bytes[t * 6144..(t + 1) * 6144]),
+                    &g.upload(&k_bytes[t * 18432..(t + 1) * 18432]),
+                    &g.upload(&v_bytes[t * 9216..(t + 1) * 9216]),
+                    &g.upload(&dec_bytes[t * 48..(t + 1) * 48]),
+                    &g.upload(&beta_bytes[t * 144..(t + 1) * 144]),
+                    &alog,
+                    &bias,
+                    &g.upload(&gate_bytes[t * 3072..(t + 1) * 3072]),
+                    &st_s,
+                    &o1,
+                ],
+                &[1],
+            );
+            out_s_all.extend_from_slice(&g.0.read_one(o1).unwrap());
+        }
+        assert_eq!(&g.0.read_one(out_b).unwrap()[..], out_s_all.as_slice());
+        assert_eq!(g.0.read_one(st_b).unwrap(), g.0.read_one(st_s).unwrap());
+    }
+}
+
+#[cfg(test)]
 #[test]
 #[ignore = "GB10 and the isolated Nano pile"]
 fn checkpoint_forward() -> Result<()> {
     let path = std::env::var("NANO_PILE")?;
+    let t_total = Instant::now();
     let loader = Loader::new(CudaDevice::default())?;
-    eprintln!("CUDA context ready");
+    eprintln!("CUDA context ready ({:.2}s)", t_total.elapsed().as_secs_f64());
+
+    let t0 = Instant::now();
     let store = crate::persist::read_model_pile_snapshot_read_only(std::path::Path::new(&path))?;
+    let snap_open_s = t0.elapsed().as_secs_f64();
+
+    let t1 = Instant::now();
     let snap = crate::model_collection::snapshot_model_collection_in(&store)?;
     let root = crate::selection::select_model_root(
         snap.facts(),
         snap.store(),
         crate::selection::ModelSelector::Only,
     )?;
-    eprintln!("opening root={root:X}, facts={}", snap.facts().len());
+    let coll_snap_s = t1.elapsed().as_secs_f64();
+    eprintln!(
+        "opening root={root:X}, facts={}, snap_open={snap_open_s:.2}s, coll_snap={coll_snap_s:.2}s",
+        snap.facts().len()
+    );
+
+    let t2 = Instant::now();
     let nano = Nano::from_snapshot(&snap, root)?;
+    let from_snap_s = t2.elapsed().as_secs_f64();
     let text = "Café 1234567 猫";
     let encoded = nano.tokenizer.encode_ordinary(text);
     ensure!(
@@ -687,18 +1284,152 @@ fn checkpoint_forward() -> Result<()> {
         "Tekken roundtrip"
     );
     eprintln!(
-        "reloaded {} tensors and {} tokens, roundtrip={encoded:?}",
+        "reloaded {} tensors and {} tokens in {from_snap_s:.2}s, roundtrip={encoded:?}",
         nano.weights.len(),
         nano.tokenizer.n_vocab()
     );
     let ids = nano.tokenizer.encode_ordinary("2 + 3 =");
     eprintln!("input {ids:?} root={root:X}");
-    let m = loader.upload(nano)?;
-    eprintln!("upload complete");
+
+    let (m, lt) = loader.upload_timed(nano)?;
+    eprintln!(
+        "upload complete: validate={:.2}s dense_upload={:.2}s expert_gather={:.2}s expert_upload={:.2}s drain={:.2}s (total={:.2}s)",
+        lt.validate_s,
+        lt.dense_upload_s,
+        lt.expert_gather_s,
+        lt.expert_upload_s,
+        lt.drain_s,
+        t_total.elapsed().as_secs_f64()
+    );
+
+    // 1. Batched vs single-token exact parity + draft_logits parity on a 25-token prompt,
+    // plus matched batched vs single-token timing on the same fixed IDs.
+    let probe_ids = m
+        .tokenizer
+        .encode_ordinary("The quick brown fox jumps over the lazy dog. 2 + 3 = 5, 7 * 8 =");
+    let mut batched = m.session(2200)?;
+    let t_b25 = Instant::now();
+    let batched_logits = batched.append(&probe_ids)?;
+    let b25_s = t_b25.elapsed().as_secs_f64();
+    let batched_draft = batched.draft_logits([1032, 1053, 1046])?;
+
+    let mut serial = m.session(2200)?;
+    let t_s25 = Instant::now();
+    let mut serial_logits = Vec::new();
+    for &id in &probe_ids {
+        serial_logits = serial.append(&[id])?;
+    }
+    let s25_s = t_s25.elapsed().as_secs_f64();
+    let serial_draft = serial.draft_logits([1032, 1053, 1046])?;
+    let max_logit_diff = batched_logits
+        .iter()
+        .zip(&serial_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let max_draft_diff = batched_draft
+        .iter()
+        .zip(&serial_draft)
+        .flat_map(|(a, b)| a.iter().zip(b))
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!(
+        "parity ({} tok): max_logit_diff={max_logit_diff:.6e} max_draft_diff={max_draft_diff:.6e} | batched={b25_s:.3}s ({:.1} tok/s) vs serial={s25_s:.3}s ({:.1} tok/s, {:.2}x)",
+        probe_ids.len(),
+        probe_ids.len() as f64 / b25_s,
+        probe_ids.len() as f64 / s25_s,
+        s25_s / b25_s
+    );
+    ensure!(
+        max_logit_diff == 0.0 && max_draft_diff == 0.0,
+        "batched vs serial parity diverged: logit={max_logit_diff} draft={max_draft_diff}"
+    );
+    drop(batched);
+    drop(serial);
+
+    // 2. Pisib's b315252d draft-cache subtraction control crossing pos=2048,
+    // PLUS a 32-token batched vs single-token crossing check above 2048 (n > 2048).
+    let mut long_ids = Vec::with_capacity(4096);
+    while long_ids.len() < 4096 {
+        long_ids.extend_from_slice(&probe_ids);
+    }
+    long_ids.truncate(4096);
+    let diff_tok = 1099u32;
+
+    let mut spec = m.session(4120)?;
+    let t_pf2048 = Instant::now();
+    let _ = spec.append(&long_ids[..2048])?;
+    let pf_2048_s = t_pf2048.elapsed().as_secs_f64();
+    eprintln!(
+        "batched prefill 0..2048 (2048 tok): {pf_2048_s:.2}s ({:.1} tok/s)",
+        2048.0 / pf_2048_s
+    );
+    let _ = spec.draft_logits([1032, 1053, 1046])?;
+    let t_dec10 = Instant::now();
+    let _ = spec.append(&[diff_tok])?;
+    let spec_cache = m.g.0.read_one(spec.draft_cache.clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let spec_next_draft = spec.draft_logits([1033, 1054, 1047])?;
+
+    let mut clean = m.session(4120)?;
+    let mut full_2049 = long_ids[..2048].to_vec();
+    full_2049.push(diff_tok);
+    let _ = clean.append(&full_2049)?;
+    let clean_cache = m.g.0.read_one(clean.draft_cache.clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let clean_next_draft = clean.draft_logits([1033, 1054, 1047])?;
+
+    let row2047_off = 2047 * 1156;
+    ensure!(
+        spec_cache[row2047_off..row2047_off + 1156] == clean_cache[row2047_off..row2047_off + 1156],
+        "draft_cache row 2047 bytes differed after speculation + differing accepted token"
+    );
+    ensure!(
+        spec_next_draft == clean_next_draft,
+        "subsequent draft_logits differed after differing accepted token"
+    );
+    eprintln!("draft_cache row 2047 (1,156 B) + subsequent draft_logits exact match at pos=2049");
+
+    // 32-token crossing check above pos=2048: batched append(&tail32) vs 32 serial appends.
+    let tail32 = &long_ids[2048..2080];
+    let t_cross_b = Instant::now();
+    let cross_batched = clean.append(tail32)?;
+    let cross_b_s = t_cross_b.elapsed().as_secs_f64();
+    let t_cross_s = Instant::now();
+    let mut cross_serial = Vec::new();
+    for &id in tail32 {
+        cross_serial = spec.append(&[id])?;
+    }
+    let cross_s_s = t_cross_s.elapsed().as_secs_f64();
+    let cross_diff = cross_batched
+        .iter()
+        .zip(&cross_serial)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!(
+        "above-2048 crossing (32 tok, n=2050..2081): max_diff={cross_diff:.6e} | batched={cross_b_s:.3}s ({:.1} tok/s) vs serial={cross_s_s:.3}s ({:.1} tok/s, {:.2}x)",
+        32.0 / cross_b_s,
+        32.0 / cross_s_s,
+        cross_s_s / cross_b_s
+    );
+    let _ = t_dec10;
+    ensure!(
+        cross_diff == 0.0,
+        "above-2048 batched vs serial diverged: {cross_diff}"
+    );
+    drop(spec);
+
+    // Finish 2081..4096 batched prefill timing (exercises sparse index_scores + parallel choose + attend).
+    let t_pf_hi = Instant::now();
+    let _ = clean.append(&long_ids[2080..4096])?;
+    let pf_hi_s = t_pf_hi.elapsed().as_secs_f64();
+    eprintln!(
+        "batched prefill 2081..4096 (2016 tok, sparse active): {pf_hi_s:.2}s ({:.1} tok/s)",
+        2016.0 / pf_hi_s
+    );
+    drop(clean);
+
+    // 3. Full 1M-capacity session allocation + text + draft + image sanity check.
     let mut session = m.session(CONTEXT)?;
     let logits = session.append(&ids)?;
     ensure!(logits.windows(2).any(|p| p[0] != p[1]), "flat logits");
-    eprintln!("text rows={} logits={}", ids.len(), logits.len());
     let pos = session.position();
     let draft = session.draft_logits([1032, 1053, 1046])?;
     ensure!(
@@ -747,7 +1478,7 @@ fn both_cache_formats_at_sparse_boundary() {
             1,
             256,
             &[&input, &cache, &ids, &y],
-            &[1, draft],
+            &[0, draft, 1, 0],
         );
         assert_eq!(&g.0.read_one(y).unwrap()[..], ones.as_slice());
         g.run(
@@ -765,7 +1496,7 @@ fn both_cache_formats_at_sparse_boundary() {
             1,
             256,
             &[&input, &input, &cache, &scores],
-            &[1, draft],
+            &[0, 1, draft, 0],
         );
         assert_eq!(&g.0.read_one(scores).unwrap()[..], 512f32.to_le_bytes());
     }
@@ -796,7 +1527,7 @@ fn product_decays_once_then_updates_three_times() {
         &[
             &k, &k, &values, &zeros, &zeros, &zeros, &zeros, &v, &state, &y,
         ],
-        &[],
+        &[1],
     );
     let bytes = g.0.read_one(state).unwrap();
     for row in bytes.chunks_exact(512) {
@@ -853,7 +1584,7 @@ fn fragments_preserve_row_scales_nibbles_and_routed_inputs() {
         n: 8,
         k: 32,
     }
-    .apply(&g, &x, 0, None);
+    .apply_rows(&g, &x, 1);
     assert_eq!(&g.0.read_one(y).unwrap()[..], bytes);
     let y = Matrix {
         w: g.upload(&packed),
@@ -881,7 +1612,7 @@ fn finite_negative_router_tail() {
         let logits = g.upload(&v.to_le_bytes().repeat(512));
         let bias = g.upload(&[0; 2048]);
         let route = g.buf(80);
-        g.run("select_route", 1, 1, 1, &[&logits, &bias, &route], &[]);
+        g.run("select_route", 1, 1, 32, &[&logits, &bias, &route], &[]);
         let bytes = g.0.read_one(route).unwrap();
         for (i, pair) in bytes[..40]
             .chunks_exact(4)
