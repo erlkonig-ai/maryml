@@ -4,14 +4,6 @@ use super::*;
 
 impl DeviceModel {
     fn vision(&self, patches: &[u16], width: usize, height: usize) -> Result<Handle> {
-        ensure!(
-            (2..=110).contains(&width)
-                && (2..=110).contains(&height)
-                && width % 2 == 0
-                && height % 2 == 0
-                && patches.len() == width * height * 588,
-            "invalid image patch grid"
-        );
         let g = &self.g;
         let n = width * height;
         let linear = |key: &str, x: &Handle, rows| {
@@ -94,13 +86,21 @@ impl Session<'_> {
         width: usize,
         height: usize,
     ) -> Result<Vec<f32>> {
-        let features = self.model.vision(patches, width, height)?;
+        ensure!(
+            (2..=110).contains(&width)
+                && (2..=110).contains(&height)
+                && width % 2 == 0
+                && height % 2 == 0
+                && patches.len() == width * height * 588,
+            "invalid image patch grid"
+        );
         let rows = height / 2;
         let cols = width / 2;
         ensure!(
             rows * (cols + 1) <= self.capacity - self.pos,
             "image exceeds capacity"
         );
+        let features = self.model.vision(patches, width, height)?;
         let ids = vec![10; cols];
         for row in 0..rows {
             self.append_inner(&ids, Some((&features, row * cols)))?;
