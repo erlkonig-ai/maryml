@@ -12,6 +12,12 @@ use cubecl::{
 mod vision;
 const SOURCE: &str = include_str!("decode.cu");
 
+enum Activation {
+    Identity,
+    Shared,
+    Routed,
+}
+
 struct Gpu(ComputeClient<CudaRuntime>);
 impl Gpu {
     // All callers are private, with sizes determined by the verified layout.
@@ -62,7 +68,7 @@ impl Gpu {
         }
         (w, s)
     }
-    fn cast(&self, x: &Handle, n: usize, relu: bool) -> Handle {
+    fn cast(&self, x: &Handle, n: usize, activation: Activation) -> Handle {
         let y = self.buf(n * 2);
         self.run(
             "cast_row",
@@ -70,7 +76,7 @@ impl Gpu {
             1,
             256,
             &[x, &y],
-            &[n, relu as usize],
+            &[n, activation as usize],
         );
         y
     }
@@ -223,7 +229,15 @@ impl DeviceModel {
     }
     fn project(&self, key: &str, x: &Handle, relu: bool) -> Handle {
         let m = &self.matrices[key];
-        self.g.cast(&m.apply(&self.g, x, 0, None), m.n, relu)
+        self.g.cast(
+            &m.apply(&self.g, x, 0, None),
+            m.n,
+            if relu {
+                Activation::Shared
+            } else {
+                Activation::Identity
+            },
+        )
     }
     fn read(&self, x: &Handle, key: &str, norm: &str) -> Handle {
         let y = self.g.buf(6144);
@@ -264,7 +278,7 @@ impl DeviceModel {
         );
         let x = self.project(&format!("{p}.routed_expert_down_proj"), shortcut, false);
         let x = self.matrices[&format!("{p}.experts.w1")].apply(g, &x, 1, Some(&route));
-        let x = g.cast(&x, 40960, true);
+        let x = g.cast(&x, 40960, Activation::Routed);
         let x = self.matrices[&format!("{p}.experts.w2")].apply(g, &x, 2, Some(&route));
         let sum = g.buf(1536);
         g.run("combine", 3, 1, 256, &[&x, &route, &sum], &[]);

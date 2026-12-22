@@ -16,7 +16,7 @@ impl DeviceModel {
         let n = width * height;
         let linear = |key: &str, x: &Handle, rows| {
             let mat = &self.matrices[key];
-            g.cast(&mat.dense(g, x, rows), rows * mat.n, false)
+            g.cast(&mat.dense(g, x, rows), rows * mat.n, Activation::Identity)
         };
         let norm = |key: &str, x: &Handle| {
             let y = g.buf(n * 4096);
@@ -44,7 +44,7 @@ impl DeviceModel {
         );
         let mut x = norm(
             "vision_encoder.ln_pre.weight",
-            &g.cast(&patch, n * 2048, false),
+            &g.cast(&patch, n * 2048, Activation::Identity),
         );
         for i in 0..30 {
             let p = format!("vision_encoder.transformer.layers.{i}");

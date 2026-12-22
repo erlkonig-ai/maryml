@@ -89,7 +89,11 @@ KERNEL void cast_row(const float *x,bf *out,INFO(Pair)){
     unsigned i=IDX;
     if(i>=p.n)return;
     float v=x[i];
-    if(p.m){v=fmaxf(0.f,16.f*tanhf(f(b(v))/16.f)); v*=v;}
+    if(p.m){
+        float c=16.f*tanhf(f(b(v))/16.f);
+        // Routed experts round the clamp before squaring (moe.py clamped_relu2).
+        v=fmaxf(0.f,p.m==2?f(b(c)):c); v*=v;
+    }
     out[i]=b(v);
 }
 KERNEL void embed(const bf *w,bf *x,INFO(One)){x[IDX]=w[p.n*3072+IDX%3072];}
