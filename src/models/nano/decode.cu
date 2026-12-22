@@ -10,7 +10,7 @@ struct Linear { unsigned k,n,mode; };
 #define IDX (blockIdx.x * blockDim.x + threadIdx.x)
 __device__ float f(bf x){ return __uint_as_float(unsigned(x)<<16); }
 __device__ bf b(float x){ bf r; asm("cvt.rn.bf16.f32 %0,%1;":"=h"(r):"f"(x)); return r; }
-__device__ float sig(float x){return 1.f/(1.f+expf(-x));}
+__device__ float sig(float x){float e=expf(-fabsf(x));return (x<0?e:1.f)/(1.f+e);}
 __device__ float warp_sum(float x){
     for(int i=16;i;i/=2) x+=__shfl_xor_sync(0xffffffff,x,i);
     return x;
@@ -133,7 +133,15 @@ KERNEL void select_route(const float *logits,const float *bias,Route *r){
         }
         r->ids[t]=id; total+=(r->coeff[t]=sig(logits[id]));
     }
-    for(int t=0;t<10;t++)r->coeff[t]*=3.16f/total;
+    // If all selected sigmoids underflow, their common small factor
+    // cancels. In that tail 1+exp(x) rounds to 1 for every selected x.
+    if(total<1.17549435e-38f){
+        float mx=logits[r->ids[0]];
+        for(int t=1;t<10;t++)mx=fmaxf(mx,logits[r->ids[t]]);
+        total=0;
+        for(int t=0;t<10;t++)total+=(r->coeff[t]=expf(logits[r->ids[t]]-mx));
+    }
+    for(int t=0;t<10;t++)r->coeff[t]=(r->coeff[t]/total)*3.16f;
 }
 KERNEL void combine(const float *x,const Route *r,bf *out){
     float v=0;

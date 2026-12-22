@@ -835,3 +835,24 @@ fn fragments_preserve_row_scales_nibbles_and_routed_inputs() {
         );
     }
 }
+
+#[test]
+#[ignore = "GB10"]
+fn finite_negative_router_tail() {
+    let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
+    for v in [-90f32, -200f32] {
+        let logits = g.upload(&v.to_le_bytes().repeat(512));
+        let bias = g.upload(&[0; 2048]);
+        let route = g.buf(80);
+        g.run("select_route", 1, 1, 1, &[&logits, &bias, &route], &[]);
+        let bytes = g.0.read_one(route).unwrap();
+        for (i, pair) in bytes[..40]
+            .chunks_exact(4)
+            .zip(bytes[40..].chunks_exact(4))
+            .enumerate()
+        {
+            assert_eq!(u32::from_le_bytes(pair.0.try_into().unwrap()), i as u32);
+            assert!((f32::from_le_bytes(pair.1.try_into().unwrap()) - 0.316).abs() < 1e-6);
+        }
+    }
+}
