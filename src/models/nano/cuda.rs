@@ -678,28 +678,80 @@ impl DeviceModel {
                 false,
             );
             let wp = self.project_rows(&format!("{p}.indexer.weights_proj"), x, rows, false);
+            let q_code = g.buf(rows * 512);
+            let qw = g.buf(rows * 16);
+            g.run(
+                "pack_index_q",
+                (rows * 4).div_ceil(8),
+                1,
+                256,
+                &[&iq, &wp, &q_code, &qw],
+                &[rows * 4],
+            );
             let mut off = 0;
             while off < rows {
                 let s = (rows - off).min(SPARSE_SCORE_SUBBATCH);
                 let stride = start_pos + off + s;
                 let scores = g.buf(s * stride * 4);
                 let ids = g.buf(s * 2048 * 4);
+                let warps = s.div_ceil(4);
                 g.run(
-                    "index_scores",
+                    "index_scores_tc",
                     stride.div_ceil(8),
-                    s,
-                    256,
-                    &[&iq, &wp, cache, &scores],
-                    &[start_pos + off, stride, draft, off],
-                );
-                g.run(
-                    "choose",
                     1,
-                    s,
-                    256,
-                    &[&scores, &ids],
-                    &[start_pos + off, stride],
+                    (warps * 32) as u32,
+                    &[&q_code, &qw, cache, &scores],
+                    &[start_pos + off, stride, (s << 1) | draft, off],
                 );
+                if stride > 65_536 {
+                    let hist = g.buf(s * 2048 * 4);
+                    let state = g.buf(s * 16);
+                    let blk_cnt = g.buf(s * 64 * 8);
+                    g.run("choose_init", 8, s, 256, &[&hist, &state], &[2048]);
+                    for &(shift, bins) in &[(21usize, 2048usize), (10, 2048), (0, 1024)] {
+                        g.run(
+                            "choose_hist",
+                            64,
+                            s,
+                            256,
+                            &[&scores, &state, &hist],
+                            &[start_pos + off, stride, shift, bins],
+                        );
+                        g.run(
+                            "choose_pick",
+                            1,
+                            s,
+                            256,
+                            &[&hist, &state],
+                            &[start_pos + off, shift, bins],
+                        );
+                    }
+                    g.run(
+                        "choose_count",
+                        64,
+                        s,
+                        256,
+                        &[&scores, &state, &blk_cnt],
+                        &[start_pos + off, stride],
+                    );
+                    g.run(
+                        "choose_write",
+                        64,
+                        s,
+                        256,
+                        &[&scores, &state, &blk_cnt, &ids],
+                        &[start_pos + off, stride],
+                    );
+                } else {
+                    g.run(
+                        "choose",
+                        1,
+                        s,
+                        256,
+                        &[&scores, &ids],
+                        &[start_pos + off, stride],
+                    );
+                }
                 g.run(
                     "attend",
                     16,
@@ -2087,13 +2139,16 @@ fn both_cache_formats_at_sparse_boundary() {
             &[0, draft],
         );
         let scores = g.buf(4);
+        let q_code = g.buf(512);
+        let qw = g.buf(16);
+        g.run("pack_index_q", 1, 1, 256, &[&input, &input, &q_code, &qw], &[4]);
         g.run(
-            "index_scores",
+            "index_scores_tc",
             1,
             1,
-            256,
-            &[&input, &input, &cache, &scores],
-            &[0, 1, draft, 0],
+            32,
+            &[&q_code, &qw, &cache, &scores],
+            &[0, 1, (1 << 1) | draft, 0],
         );
         assert_eq!(&g.0.read_one(scores).unwrap()[..], 512f32.to_le_bytes());
     }
@@ -2218,6 +2273,233 @@ fn finite_negative_router_tail() {
         {
             assert_eq!(u32::from_le_bytes(pair.0.try_into().unwrap()), i as u32);
             assert!((f32::from_le_bytes(pair.1.try_into().unwrap()) - 0.316).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+#[ignore = "GB10"]
+fn index_scores_tc_and_choose_par_edge_cases() {
+    let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
+    let bf = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+    let run_par = |scores: &Handle, ids: &Handle, start_pos: usize, stride: usize, s: usize| {
+        let hist = g.buf(s * 2048 * 4);
+        let state = g.buf(s * 16);
+        let blk_cnt = g.buf(s * 64 * 8);
+        g.run("choose_init", 8, s, 256, &[&hist, &state], &[2048]);
+        for &(shift, bins) in &[(21usize, 2048usize), (10, 2048), (0, 1024)] {
+            g.run("choose_hist", 64, s, 256, &[scores, &state, &hist], &[start_pos, stride, shift, bins]);
+            g.run("choose_pick", 1, s, 256, &[&hist, &state], &[start_pos, shift, bins]);
+        }
+        g.run("choose_count", 64, s, 256, &[scores, &state, &blk_cnt], &[start_pos, stride]);
+        g.run("choose_write", 64, s, 256, &[scores, &state, &blk_cnt, ids], &[start_pos, stride]);
+    };
+
+    // 1. n = 2049 (empty tail blocks in 64-block partition) + all-zero ties + signed-zero ties
+    //    + subbatch crossing 2048 (start_pos = 2040, s = 16 -> r = 0..7 <= 2048, r = 8..15 > 2048).
+    let cases: &[(usize, usize, usize)] = &[
+        (2048, 2049, 1), // n_r = 2049
+        (4999, 5000, 1), // all +0.0f tie
+        (4095, 4096, 1), // alternating -0.0f / +0.0f
+        (2040, 2056, 16), // crossing 2048 inside one subbatch
+    ];
+    for (ci, &(start_pos, stride, s)) in cases.iter().enumerate() {
+        let mut sc_bytes = vec![0u8; s * stride * 4];
+        for r in 0..s {
+            let n_r = start_pos + r + 1;
+            for j in 0..n_r {
+                let v: f32 = match ci {
+                    0 => if j == 2048 { 1.0 } else { 0.0 },
+                    1 => 0.0,
+                    2 => if j % 2 == 1 { 0.0 } else { -0.0 },
+                    _ => ((j * 2654435761 + r * 97) % 1009) as f32 * 0.01 - 2.0,
+                };
+                let o = (r * stride + j) * 4;
+                sc_bytes[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let sc = g.upload(&sc_bytes);
+        let ids_ref = g.buf(s * 2048 * 4);
+        let ids_par = g.buf(s * 2048 * 4);
+        g.run("choose", 1, s, 256, &[&sc, &ids_ref], &[start_pos, stride]);
+        run_par(&sc, &ids_par, start_pos, stride, s);
+        let b_ref = g.0.read_one(ids_ref).unwrap();
+        let b_par = g.0.read_one(ids_par).unwrap();
+        for r in 0..s {
+            let keep = (start_pos + r + 1).min(2048);
+            let off = r * 2048 * 4;
+            assert_eq!(
+                b_ref[off..off + keep * 4],
+                b_par[off..off + keep * 4],
+                "choose_par mismatch on case {ci} row {r}"
+            );
+        }
+    }
+
+    // 2. index_scores_tc partial-warp queries (s = 1, 3, 5, 16) + both target (660B) and draft (1156B) cache strides.
+    for draft in 0..=1usize {
+        let row_bytes = if draft == 1 { 1156 } else { 660 };
+        let stride = 19usize;
+        let mut cache_bytes = vec![0u8; stride * row_bytes];
+        for pos in 0..stride {
+            let off = pos * row_bytes;
+            for b in 0..128 {
+                // Exact E4M3 values: +1.0 (0x38) or -1.0 (0xb8)
+                cache_bytes[off + b] = if (pos + b) % 3 == 0 { 0xb8 } else { 0x38 };
+            }
+            let sk = if pos % 2 == 0 { 1.0f32 } else { 0.5f32 };
+            cache_bytes[off + 128..off + 132].copy_from_slice(&sk.to_le_bytes());
+        }
+        let cache = g.upload(&cache_bytes);
+        for s in [1usize, 3, 5, 16] {
+            let start_pos = stride - s;
+            let mut iq_f = vec![0.0f32; s * 512];
+            let mut wp_f = vec![0.0f32; s * 4];
+            for r in 0..s {
+                for h in 0..4 {
+                    wp_f[r * 4 + h] = 0.25 * (1 + ((r + h) % 4)) as f32;
+                    for j in 0..128 {
+                        iq_f[(r * 4 + h) * 128 + j] = if (r + h + j) % 5 == 0 { -2.0 } else { 1.0 };
+                    }
+                }
+            }
+            let iq = g.upload(&iq_f.iter().flat_map(|&v| bf(v)).collect::<Vec<_>>());
+            let wp = g.upload(&wp_f.iter().flat_map(|&v| bf(v)).collect::<Vec<_>>());
+            let q_code = g.buf(s * 512);
+            let qw = g.buf(s * 16);
+            let scores = g.buf(s * stride * 4);
+            let warps = s.div_ceil(4);
+            g.run("pack_index_q", (s * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[s * 4]);
+            g.run(
+                "index_scores_tc",
+                stride.div_ceil(8),
+                1,
+                (warps * 32) as u32,
+                &[&q_code, &qw, &cache, &scores],
+                &[start_pos, stride, (s << 1) | draft, 0],
+            );
+            let sc_b = g.0.read_one(scores).unwrap();
+            for r in 0..s {
+                let n_r = start_pos + r + 1;
+                for pos in 0..n_r {
+                    let sk = if pos % 2 == 0 { 1.0f32 } else { 0.5f32 };
+                    let mut exp = 0.0f32;
+                    for h in 0..4 {
+                        let mut dot = 0.0f32;
+                        for j in 0..128 {
+                            let kv = if (pos + j) % 3 == 0 { -1.0f32 } else { 1.0f32 };
+                            dot += iq_f[(r * 4 + h) * 128 + j] * kv * sk;
+                        }
+                        exp += wp_f[r * 4 + h] * dot.max(0.0);
+                    }
+                    let o = (r * stride + pos) * 4;
+                    let got = f32::from_le_bytes(sc_b[o..o + 4].try_into().unwrap());
+                    assert_eq!(got, exp, "index_scores_tc mismatch draft={draft} s={s} r={r} pos={pos}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "GB10"]
+fn long_context_sparse_profile() {
+    use std::time::Instant;
+    let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
+    let sync = |buf: &Handle| {
+        let _ = g.0.read_one(buf.clone()).unwrap();
+    };
+    let bf = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+    let max_n = 524_288usize;
+    let mut cache_bytes = vec![0u8; max_n * 660];
+    let mut st: u64 = 0x9e3779b97f4a7c15;
+    let mut next_u32 = || -> u32 {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        (st >> 32) as u32
+    };
+    for pos in 0..max_n {
+        let off = pos * 660;
+        let v = next_u32();
+        for b in 0..128 {
+            let raw = (((v.wrapping_mul(2654435761).wrapping_add(b as u32 * 37)) >> 24) & 0xbf) as u8;
+            cache_bytes[off + b] = if (raw & 0x7f) == 0x7f { 0x38 } else { raw };
+        }
+        cache_bytes[off + 128..off + 132].copy_from_slice(&1.0f32.to_le_bytes());
+        for grp in 1..5 {
+            cache_bytes[off + grp * 132 + 128..off + grp * 132 + 132]
+                .copy_from_slice(&1.0f32.to_le_bytes());
+        }
+    }
+    let cache = g.upload(&cache_bytes);
+    let max_s = 16usize;
+    let iq = g.upload(&(0..max_s * 512).flat_map(|i| bf((((i * 17) % 13) as f32 - 6.0) * 0.25)).collect::<Vec<_>>());
+    let wp = g.upload(&(0..max_s * 4).flat_map(|i| bf(0.25 * (1 + (i % 4)) as f32)).collect::<Vec<_>>());
+    let wq = g.upload(&(0..max_s * 16 * 256).flat_map(|i| bf((((i * 7) % 11) as f32 - 5.0) * 0.1)).collect::<Vec<_>>());
+    let y = g.buf(max_s * 8192);
+    let sync_buf = g.buf(4);
+
+    for &n in &[65_536usize, 262_144, 524_288] {
+        for &s in &[1usize, 4, 16] {
+            let start_pos = n - s;
+            let stride = n;
+            let q_code = g.buf(s * 512);
+            let qw = g.buf(s * 16);
+            let scores = g.buf(s * stride * 4);
+            let ids = g.buf(s * 2048 * 4);
+            let hist = g.buf(s * 2048 * 4);
+            let state = g.buf(s * 16);
+            let blk_cnt = g.buf(s * 64 * 8);
+            let warps = s.div_ceil(4);
+            let run_choose = || {
+                if stride > 65_536 {
+                    g.run("choose_init", 8, s, 256, &[&hist, &state], &[2048]);
+                    for &(shift, bins) in &[(21usize, 2048usize), (10, 2048), (0, 1024)] {
+                        g.run("choose_hist", 64, s, 256, &[&scores, &state, &hist], &[start_pos, stride, shift, bins]);
+                        g.run("choose_pick", 1, s, 256, &[&hist, &state], &[start_pos, shift, bins]);
+                    }
+                    g.run("choose_count", 64, s, 256, &[&scores, &state, &blk_cnt], &[start_pos, stride]);
+                    g.run("choose_write", 64, s, 256, &[&scores, &state, &blk_cnt, &ids], &[start_pos, stride]);
+                } else {
+                    g.run("choose", 1, s, 256, &[&scores, &ids], &[start_pos, stride]);
+                }
+            };
+            g.run("pack_index_q", (s * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[s * 4]);
+            g.run("index_scores_tc", stride.div_ceil(8), 1, (warps * 32) as u32, &[&q_code, &qw, &cache, &scores], &[start_pos, stride, s << 1, 0]);
+            run_choose();
+            g.run("attend", 16, s, 256, &[&wq, &cache, &ids, &y], &[start_pos, 0, 1, 0]);
+            sync(&sync_buf);
+
+            let iters = 3usize;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                g.run("pack_index_q", (s * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[s * 4]);
+                g.run("index_scores_tc", stride.div_ceil(8), 1, (warps * 32) as u32, &[&q_code, &qw, &cache, &scores], &[start_pos, stride, s << 1, 0]);
+            }
+            sync(&sync_buf);
+            let idx_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                run_choose();
+            }
+            sync(&sync_buf);
+            let ch_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+            let t2 = Instant::now();
+            for _ in 0..iters {
+                g.run("attend", 16, s, 256, &[&wq, &cache, &ids, &y], &[start_pos, 0, 1, 0]);
+            }
+            sync(&sync_buf);
+            let att_ms = t2.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+            let sum = idx_ms + ch_ms + att_ms;
+            eprintln!(
+                "SPARSE n={n:6} s={s:2} | index_tc={idx_ms:6.3}ms choose={ch_ms:6.3}ms attend={att_ms:6.3}ms | sum={sum:6.3}ms/layer (8L={:6.2}ms, {:5.2}ms/tok)",
+                sum * 8.0,
+                sum * 8.0 / s as f64
+            );
         }
     }
 }

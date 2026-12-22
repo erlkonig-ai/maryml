@@ -448,25 +448,6 @@ KERNEL void cache_row(const bf *k,const bf *v,const bf *idx,byte *cache,INFO(Pai
     if(!i)dst->s=s;
     for(int j=i;j<128;j+=32)dst->code[j]=byte(fp8pair(s?f(x[j])/s:0,0));
 }
-// Batched indexer scoring: blockIdx.y = query row r in [0..S),
-// scores query (p.d + r) against causal keys [0 .. p.a + r].
-KERNEL void index_scores(const bf *q,const bf *w,byte *cache,float *scores,INFO(Quad)){
-    unsigned r=blockIdx.y, pos=IDX/32, l=IDX%32;
-    unsigned n_r=p.a+r+1;
-    if(pos>=n_r)return;
-    const bf *qr=q+(p.d+r)*512, *wr=w+(p.d+r)*4;
-    float score=0;
-    for(int h=0;h<4;h++){
-        float a=1e-10f,dot=0;
-        for(int j=l;j<128;j+=32)a=fmaxf(a,fabsf(f(qr[h*128+j])));
-        for(int j=16;j;j/=2)a=fmaxf(a,__shfl_xor_sync(0xffffffff,a,j));
-        float s=scale(a);
-        for(int j=l;j<128;j+=32)
-            dot+=unpack(byte(fp8pair(f(qr[h*128+j])/s,0)))*s*unpack(row(cache,pos,p.c)->code[j])*row(cache,pos,p.c)->s;
-        score+=f(wr[h])*fmaxf(0.f,warp_sum(dot));
-    }
-    if(!l)scores[r*p.b+pos]=score;
-}
 __device__ unsigned ordered(float x){
     unsigned v=__float_as_uint(x);
     return v&0x80000000?~v:v^0x80000000;
@@ -485,6 +466,222 @@ __device__ unsigned block_scan(unsigned flag,unsigned lane,unsigned *warp_sums,u
     __syncthreads();
     total=sum;
     return prefix+in_warp;
+}
+// Pre-quantize all rows*4 indexer query heads once into E4M3 + scaled weights.
+// One warp per (row, head) index rh < p.n (p.n = rows * 4).
+KERNEL void pack_index_q(const bf *q,const bf *w,unsigned *q_code,float *qw,INFO(One)){
+    unsigned rh=IDX/32, l=IDX%32;
+    if(rh>=p.n)return;
+    const bf *qr=q+rh*128;
+    float a=1e-10f;
+    for(int j=l;j<128;j+=32)a=fmaxf(a,fabsf(f(qr[j])));
+    for(int j=16;j;j/=2)a=fmaxf(a,__shfl_xor_sync(0xffffffff,a,j));
+    float s=scale(a);
+    unsigned base=l*4;
+    q_code[rh*32+l]=unsigned(fp8pair(f(qr[base])/s,f(qr[base+1])/s))
+                   |(unsigned(fp8pair(f(qr[base+2])/s,f(qr[base+3])/s))<<16);
+    if(!l)qw[rh]=f(w[rh])*s;
+}
+// Tensor-core batched indexer scoring: shares each 8-key cache tile across up to 16 queries
+// (4 warps x 4 queries x 4 heads = 64 M-rows) via FP8 m16n8k32 MMA + 2-shuffle 4-head reduce.
+// Quad: a = start_pos + off, b = stride, c = (s << 1) | draft, d = off.
+KERNEL void index_scores_tc(const unsigned *q_code,const float *qw,byte *cache,float *scores,INFO(Quad)){
+    unsigned pos_base=blockIdx.x*8;
+    unsigned s=p.c>>1, draft=p.c&1u;
+    unsigned tid=threadIdx.x, w=tid/32, lane=tid%32;
+    unsigned group=lane/4, j=lane%4;
+    __shared__ unsigned sk_code[8][32];
+    __shared__ float sk_s[8];
+    for(unsigned idx=tid;idx<256;idx+=blockDim.x){
+        unsigned k=idx/32, word=idx%32;
+        unsigned pos=min(pos_base+k,p.b-1);
+        Group *gr=row(cache,pos,draft);
+        sk_code[k][word]=((const unsigned*)gr->code)[word];
+        if(word==0)sk_s[k]=gr->s;
+    }
+    __syncthreads();
+    unsigned m0=min(w*16+group,s*4-1);
+    unsigned m1=min(w*16+group+8,s*4-1);
+    unsigned rh0=p.d*4+m0, rh1=p.d*4+m1;
+    float c0=0,c1=0,c2=0,c3=0;
+    unsigned sa=127u, sb=127u;
+    bf z=0;
+    for(unsigned tw=0;tw<32;tw+=8){
+        unsigned a0=q_code[rh0*32+tw+j];
+        unsigned a1=q_code[rh1*32+tw+j];
+        unsigned a2=q_code[rh0*32+tw+j+4];
+        unsigned a3=q_code[rh1*32+tw+j+4];
+        unsigned b0=sk_code[group][tw+j];
+        unsigned b1=sk_code[group][tw+j+4];
+        asm volatile(
+            "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%12,%12},{%11},{%12,%12};"
+            :"+f"(c0),"+f"(c1),"+f"(c2),"+f"(c3)
+            :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1),"r"(sa),"r"(sb),"h"(z));
+    }
+    float w0=qw[rh0], w1=qw[rh1];
+    c0=w0*fmaxf(0.f,c0); c1=w0*fmaxf(0.f,c1);
+    c2=w1*fmaxf(0.f,c2); c3=w1*fmaxf(0.f,c3);
+    c0+=__shfl_xor_sync(0xffffffff,c0,4); c1+=__shfl_xor_sync(0xffffffff,c1,4);
+    c2+=__shfl_xor_sync(0xffffffff,c2,4); c3+=__shfl_xor_sync(0xffffffff,c3,4);
+    c0+=__shfl_xor_sync(0xffffffff,c0,8); c1+=__shfl_xor_sync(0xffffffff,c1,8);
+    c2+=__shfl_xor_sync(0xffffffff,c2,8); c3+=__shfl_xor_sync(0xffffffff,c3,8);
+    if((group&3)==0){
+        unsigned r_lo=w*4+(group>>2);
+        unsigned r_hi=r_lo+2;
+        unsigned pos0=pos_base+2*j, pos1=pos0+1;
+        float s0=sk_s[2*j], s1=sk_s[2*j+1];
+        if(r_lo<s){
+            unsigned n_lo=p.a+r_lo+1;
+            if(pos0<n_lo)scores[r_lo*p.b+pos0]=c0*s0;
+            if(pos1<n_lo)scores[r_lo*p.b+pos1]=c1*s1;
+        }
+        if(r_hi<s){
+            unsigned n_hi=p.a+r_hi+1;
+            if(pos0<n_hi)scores[r_hi*p.b+pos0]=c2*s0;
+            if(pos1<n_hi)scores[r_hi*p.b+pos1]=c3*s1;
+        }
+    }
+}
+// Multi-block (64 blocks/row) 3-pass 11+11+10-bit radix selection + 2-pass parallel collector.
+// Bit-for-bit identical output to serial choose, saturating all SMs even at s = 1 and s = 4.
+KERNEL void choose_init(unsigned *hist,unsigned *state,INFO(One)){
+    unsigned idx=blockIdx.x*256+threadIdx.x, r=blockIdx.y;
+    if(idx<p.n)hist[r*2048+idx]=0;
+    if(idx==0){state[r*4]=0;state[r*4+1]=0;state[r*4+2]=2048;state[r*4+3]=0;}
+}
+KERNEL void choose_hist(const float *scores,const unsigned *state,unsigned *hist,INFO(Quad)){
+    unsigned lane=threadIdx.x, blk=blockIdx.x, r=blockIdx.y;
+    unsigned n_r=p.a+r+1;
+    if(n_r<=2048)return;
+    unsigned stride=p.b, shift=p.c, bins=p.d;
+    unsigned prefix=state[r*4], mask=state[r*4+1];
+    unsigned chunk=(n_r+63u)/64u;
+    unsigned lo=min(blk*chunk,n_r), hi=min(lo+chunk,n_r);
+    __shared__ unsigned sh[2048];
+    for(unsigned k=lane;k<bins;k+=256)sh[k]=0;
+    __syncthreads();
+    const float *s=scores+r*stride;
+    unsigned bmask=bins-1u;
+    for(unsigned base=lo;base<hi;base+=256){
+        unsigned j=base+lane;
+        unsigned u=(j<hi)?ordered(s[j]):0u;
+        bool active=(j<hi)&&((u&mask)==prefix);
+        unsigned active_mask=__ballot_sync(0xffffffff,active);
+        if(active){
+            unsigned bin=(u>>shift)&bmask;
+            unsigned eq_mask=__match_any_sync(active_mask,bin);
+            unsigned leader=__ffs(eq_mask)-1;
+            if((lane&31)==leader)atomicAdd(&sh[bin],__popc(eq_mask));
+        }
+    }
+    __syncthreads();
+    unsigned *h=hist+r*2048;
+    for(unsigned k=lane;k<bins;k+=256){
+        unsigned c=sh[k];
+        if(c)atomicAdd(&h[k],c);
+    }
+}
+KERNEL void choose_pick(unsigned *hist,unsigned *state,INFO(Triple)){
+    unsigned lane=threadIdx.x, r=blockIdx.y;
+    unsigned n_r=p.a+r+1;
+    if(n_r<=2048)return;
+    unsigned shift=p.b, bins=p.c;
+    unsigned *h=hist+r*2048, *st=state+r*4;
+    if(lane==0){
+        unsigned rem=st[2], gt=0, sel=0;
+        for(int b=(int)bins-1;b>=0;b--){
+            unsigned c=h[b];
+            if(gt+c>=rem){sel=(unsigned)b;break;}
+            gt+=c;
+        }
+        st[0]|=(sel<<shift);
+        st[1]|=((bins-1u)<<shift);
+        st[2]=rem-gt;
+    }
+    __syncthreads();
+    for(unsigned k=lane;k<bins;k+=256)h[k]=0;
+}
+KERNEL void choose_count(const float *scores,const unsigned *state,unsigned *blk_cnt,INFO(Pair)){
+    unsigned lane=threadIdx.x, blk=blockIdx.x, r=blockIdx.y;
+    unsigned n_r=p.n+r+1;
+    if(n_r<=2048)return;
+    unsigned key=state[r*4];
+    unsigned chunk=(n_r+63u)/64u;
+    unsigned lo=min(blk*chunk,n_r), hi=min(lo+chunk,n_r);
+    const float *s=scores+r*p.m;
+    unsigned gt=0, eq=0;
+    for(unsigned j=lo+lane;j<hi;j+=256){
+        unsigned u=ordered(s[j]);
+        gt+=(u>key);
+        eq+=(u==key);
+    }
+    __shared__ unsigned sg[256], se[256];
+    sg[lane]=gt; se[lane]=eq;
+    __syncthreads();
+    for(unsigned step=128;step;step/=2){
+        if(lane<step){sg[lane]+=sg[lane+step];se[lane]+=se[lane+step];}
+        __syncthreads();
+    }
+    if(lane==0){
+        blk_cnt[(r*64+blk)*2]=sg[0];
+        blk_cnt[(r*64+blk)*2+1]=se[0];
+    }
+}
+KERNEL void choose_write(const float *scores,const unsigned *state,const unsigned *blk_cnt,
+                         unsigned *ids,INFO(Pair)){
+    unsigned lane=threadIdx.x, blk=blockIdx.x, r=blockIdx.y;
+    unsigned n_r=p.n+r+1;
+    unsigned *out=ids+r*2048;
+    if(n_r<=2048){
+        if(blk==0){for(unsigned j=lane;j<n_r;j+=256)out[j]=j;}
+        return;
+    }
+    __shared__ unsigned meta[5];
+    if(lane==0){
+        unsigned gt_off=0, total_gt=0, eq_off=0, my_gt=0, my_eq=0;
+        for(unsigned b=0;b<64;b++){
+            unsigned g=blk_cnt[(r*64+b)*2], e=blk_cnt[(r*64+b)*2+1];
+            if(b<blk){gt_off+=g;eq_off+=e;}
+            if(b==blk){my_gt=g;my_eq=e;}
+            total_gt+=g;
+        }
+        meta[0]=gt_off; meta[1]=total_gt; meta[2]=eq_off; meta[3]=my_gt; meta[4]=my_eq;
+    }
+    __syncthreads();
+    unsigned gt_off=meta[0], total_gt=meta[1], eq_off=meta[2], my_gt=meta[3], my_eq=meta[4];
+    if(my_gt==0 && (my_eq==0 || total_gt+eq_off>=2048))return;
+    unsigned key=state[r*4];
+    unsigned chunk=(n_r+63u)/64u;
+    unsigned lo=min(blk*chunk,n_r), hi=min(lo+chunk,n_r);
+    const float *s=scores+r*p.m;
+    __shared__ unsigned ws[8];
+    if(my_gt>0){
+        unsigned pos=gt_off;
+        for(unsigned base=lo;base<hi;base+=256){
+            unsigned j=base+lane;
+            unsigned flag=(j<hi)&&(ordered(s[j])>key);
+            if(__syncthreads_or(flag)){
+                unsigned tot=0;
+                unsigned rk=block_scan(flag,lane,ws,tot);
+                if(flag)out[pos+rk]=j;
+                pos+=tot;
+            }
+        }
+    }
+    if(my_eq>0 && total_gt+eq_off<2048){
+        unsigned pos=total_gt+eq_off;
+        for(unsigned base=lo;base<hi && pos<2048;base+=256){
+            unsigned j=base+lane;
+            unsigned flag=(j<hi)&&(ordered(s[j])==key);
+            if(__syncthreads_or(flag)){
+                unsigned tot=0;
+                unsigned rk=block_scan(flag,lane,ws,tot);
+                if(flag && pos+rk<2048)out[pos+rk]=j;
+                pos+=tot;
+            }
+        }
+    }
 }
 // Find the 2048th score by radix selection and compact in parallel across 256 threads.
 // Keeps earliest ties in ascending index order. blockIdx.y = query row r.
