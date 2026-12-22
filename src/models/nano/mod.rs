@@ -4,6 +4,8 @@ use crate::leaf::{Elem, Leaf};
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
 
+#[cfg(feature = "nano-cuda")]
+pub mod cuda;
 #[cfg(feature = "nano-import")]
 pub mod import;
 
