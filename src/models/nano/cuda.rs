@@ -2404,29 +2404,49 @@ fn index_scores_tc_and_choose_par_edge_cases() {
 #[test]
 #[ignore = "GB10"]
 fn long_context_sparse_profile() {
+    use std::collections::HashSet;
     use std::time::Instant;
     let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
     let sync = |buf: &Handle| {
         let _ = g.0.read_one(buf.clone()).unwrap();
     };
     let bf = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+    // Exact IEEE E4M3FN byte -> f32 decoder (non-NaN bytes) for host FP32 reference check.
+    let e4m3_to_f32 = |byte: u8| -> f32 {
+        let sign = if (byte & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+        let exp = (byte >> 3) & 0x0f;
+        let mant = (byte & 0x07) as f32;
+        if exp == 0 {
+            sign * (mant / 8.0) * 2.0f32.powi(-6)
+        } else {
+            sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp as i32 - 7)
+        }
+    };
     let max_n = 524_288usize;
+    let scales = [0.25f32, 0.5, 1.0, 2.0, 4.0];
+    // High-entropy 524,288-row target cache (660 B/row = 346 MiB): fresh xorshift64 byte per
+    // coordinate (valid finite E4M3FN) and varied power-of-two key scales.
     let mut cache_bytes = vec![0u8; max_n * 660];
     let mut st: u64 = 0x9e3779b97f4a7c15;
-    let mut next_u32 = || -> u32 {
+    let mut next_u64 = || -> u64 {
         st ^= st << 13;
         st ^= st >> 7;
         st ^= st << 17;
-        (st >> 32) as u32
+        st
     };
     for pos in 0..max_n {
         let off = pos * 660;
-        let v = next_u32();
-        for b in 0..128 {
-            let raw = (((v.wrapping_mul(2654435761).wrapping_add(b as u32 * 37)) >> 24) & 0xbf) as u8;
-            cache_bytes[off + b] = if (raw & 0x7f) == 0x7f { 0x38 } else { raw };
+        for blk in 0..16 {
+            let mut w = next_u64();
+            for j in 0..8 {
+                let raw = ((w & 0xff) as u8) & 0xbf; // exponents 0..7 (finite, well-scaled)
+                let code = if (raw & 0x7f) == 0x7f { 0x38 } else { raw };
+                cache_bytes[off + blk * 8 + j] = code;
+                w >>= 8;
+            }
         }
-        cache_bytes[off + 128..off + 132].copy_from_slice(&1.0f32.to_le_bytes());
+        let sk = scales[pos % scales.len()];
+        cache_bytes[off + 128..off + 132].copy_from_slice(&sk.to_le_bytes());
         for grp in 1..5 {
             cache_bytes[off + grp * 132 + 128..off + grp * 132 + 132]
                 .copy_from_slice(&1.0f32.to_le_bytes());
@@ -2434,12 +2454,65 @@ fn long_context_sparse_profile() {
     }
     let cache = g.upload(&cache_bytes);
     let max_s = 16usize;
-    let iq = g.upload(&(0..max_s * 512).flat_map(|i| bf((((i * 17) % 13) as f32 - 6.0) * 0.25)).collect::<Vec<_>>());
-    let wp = g.upload(&(0..max_s * 4).flat_map(|i| bf(0.25 * (1 + (i % 4)) as f32)).collect::<Vec<_>>());
+    let mut iq_f = vec![0.0f32; max_s * 512];
+    for v in &mut iq_f {
+        let u = (next_u64() & 0xff) as f32;
+        *v = (u / 255.0 - 0.5) * 4.0;
+    }
+    let mut wp_f = vec![0.0f32; max_s * 4];
+    for v in &mut wp_f {
+        let u = (next_u64() & 0xff) as f32;
+        *v = 0.25 + (u / 255.0) * 1.5;
+    }
+    let iq = g.upload(&iq_f.iter().flat_map(|&v| bf(v)).collect::<Vec<_>>());
+    let wp = g.upload(&wp_f.iter().flat_map(|&v| bf(v)).collect::<Vec<_>>());
     let wq = g.upload(&(0..max_s * 16 * 256).flat_map(|i| bf((((i * 7) % 11) as f32 - 5.0) * 0.1)).collect::<Vec<_>>());
     let y = g.buf(max_s * 8192);
     let sync_buf = g.buf(4);
 
+    // 1. Exact host FP32 reference check on the first 1,024 high-entropy varied keys x 16 queries
+    //    (using the device's own packed E4M3 query codes + scales to isolate QMMA.SF.16832 vs FP32 dot).
+    {
+        let s = 16usize;
+        let stride = 1024usize;
+        let q_code = g.buf(s * 512);
+        let qw = g.buf(s * 16);
+        let scores = g.buf(s * stride * 4);
+        g.run("pack_index_q", (s * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[s * 4]);
+        g.run("index_scores_tc", stride.div_ceil(8), 1, 128, &[&q_code, &qw, &cache, &scores], &[stride - s, stride, s << 1, 0]);
+        let qc_b = g.0.read_one(q_code).unwrap();
+        let qw_b = g.0.read_one(qw).unwrap();
+        let sc_b = g.0.read_one(scores).unwrap();
+        let mut max_abs = 0.0f32;
+        let mut max_rel = 0.0f32;
+        for r in 0..s {
+            let n_r = (stride - s) + r + 1;
+            for pos in 0..n_r {
+                let sk = f32::from_le_bytes(cache_bytes[pos * 660 + 128..pos * 660 + 132].try_into().unwrap());
+                let mut ref_score = 0.0f32;
+                for h in 0..4 {
+                    let rh = r * 4 + h;
+                    let w_s = f32::from_le_bytes(qw_b[rh * 4..rh * 4 + 4].try_into().unwrap());
+                    let mut dot = 0.0f32;
+                    for j in 0..128 {
+                        dot += e4m3_to_f32(qc_b[rh * 128 + j]) * e4m3_to_f32(cache_bytes[pos * 660 + j]);
+                    }
+                    ref_score += w_s * dot.max(0.0);
+                }
+                ref_score *= sk;
+                let o = (r * stride + pos) * 4;
+                let got = f32::from_le_bytes(sc_b[o..o + 4].try_into().unwrap());
+                let abs_e = (got - ref_score).abs();
+                let rel_e = abs_e / ref_score.abs().max(1e-6);
+                max_abs = max_abs.max(abs_e);
+                max_rel = max_rel.max(rel_e);
+            }
+        }
+        eprintln!("HIGH-ENTROPY index_scores_tc vs host FP32 E4M3 ref (16x1024): max_abs={max_abs:.3e} max_rel={max_rel:.3e}");
+        assert!(max_rel < 1e-4, "index_scores_tc diverged from FP32 ref: abs={max_abs} rel={max_rel}");
+    }
+
+    // 2. High-entropy 64K-512K timing & bit-exact choose_single vs choose_par comparison.
     for &n in &[65_536usize, 262_144, 524_288] {
         for &s in &[1usize, 4, 16] {
             let start_pos = n - s;
@@ -2447,29 +2520,69 @@ fn long_context_sparse_profile() {
             let q_code = g.buf(s * 512);
             let qw = g.buf(s * 16);
             let scores = g.buf(s * stride * 4);
-            let ids = g.buf(s * 2048 * 4);
+            let ids_s = g.buf(s * 2048 * 4);
+            let ids_p = g.buf(s * 2048 * 4);
             let hist = g.buf(s * 2048 * 4);
             let state = g.buf(s * 16);
             let blk_cnt = g.buf(s * 64 * 8);
             let warps = s.div_ceil(4);
-            let run_choose = || {
-                if stride > 65_536 {
-                    g.run("choose_init", 8, s, 256, &[&hist, &state], &[2048]);
-                    for &(shift, bins) in &[(21usize, 2048usize), (10, 2048), (0, 1024)] {
-                        g.run("choose_hist", 64, s, 256, &[&scores, &state, &hist], &[start_pos, stride, shift, bins]);
-                        g.run("choose_pick", 1, s, 256, &[&hist, &state], &[start_pos, shift, bins]);
-                    }
-                    g.run("choose_count", 64, s, 256, &[&scores, &state, &blk_cnt], &[start_pos, stride]);
-                    g.run("choose_write", 64, s, 256, &[&scores, &state, &blk_cnt, &ids], &[start_pos, stride]);
-                } else {
-                    g.run("choose", 1, s, 256, &[&scores, &ids], &[start_pos, stride]);
+            let run_choose_par = || {
+                g.run("choose_init", 8, s, 256, &[&hist, &state], &[2048]);
+                for &(shift, bins) in &[(21usize, 2048usize), (10, 2048), (0, 1024)] {
+                    g.run("choose_hist", 64, s, 256, &[&scores, &state, &hist], &[start_pos, stride, shift, bins]);
+                    g.run("choose_pick", 1, s, 256, &[&hist, &state], &[start_pos, shift, bins]);
                 }
+                g.run("choose_count", 64, s, 256, &[&scores, &state, &blk_cnt], &[start_pos, stride]);
+                g.run("choose_write", 64, s, 256, &[&scores, &state, &blk_cnt, &ids_p], &[start_pos, stride]);
             };
             g.run("pack_index_q", (s * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[s * 4]);
             g.run("index_scores_tc", stride.div_ceil(8), 1, (warps * 32) as u32, &[&q_code, &qw, &cache, &scores], &[start_pos, stride, s << 1, 0]);
-            run_choose();
-            g.run("attend", 16, s, 256, &[&wq, &cache, &ids, &y], &[start_pos, 0, 1, 0]);
+            g.run("choose", 1, s, 256, &[&scores, &ids_s], &[start_pos, stride]);
+            run_choose_par();
+            g.run("attend", 16, s, 256, &[&wq, &cache, &ids_p, &y], &[start_pos, 0, 1, 0]);
             sync(&sync_buf);
+
+            // Verify bit-for-bit choose equality and report distinct scores on row 0 (for s == 1)
+            let bs = g.0.read_one(ids_s.clone()).unwrap();
+            let bp = g.0.read_one(ids_p.clone()).unwrap();
+            assert_eq!(bs, bp, "high-entropy choose_par diverged from choose at n={n} s={s}");
+            let distinct_note = if s == 1 {
+                let sc0 = g.0.read_one(scores.clone()).unwrap();
+                let ordered_u32 = |bits: u32| -> u32 {
+                    if (bits & 0x8000_0000) != 0 { !bits } else { bits ^ 0x8000_0000 }
+                };
+                let mut set = HashSet::with_capacity(n.min(262_144));
+                let mut zeros = 0usize;
+                for chunk in sc0.chunks_exact(4) {
+                    let bits = u32::from_le_bytes(chunk.try_into().unwrap());
+                    if bits == 0 || bits == 0x8000_0000 { zeros += 1; }
+                    set.insert(bits);
+                }
+                let cutoff_ord = bp
+                    .chunks_exact(4)
+                    .map(|c| {
+                        let idx = u32::from_le_bytes(c.try_into().unwrap()) as usize;
+                        ordered_u32(u32::from_le_bytes(sc0[idx * 4..idx * 4 + 4].try_into().unwrap()))
+                    })
+                    .min()
+                    .unwrap();
+                let mut gt_cut = 0usize;
+                let mut eq_cut = 0usize;
+                for chunk in sc0.chunks_exact(4) {
+                    let o = ordered_u32(u32::from_le_bytes(chunk.try_into().unwrap()));
+                    if o > cutoff_ord { gt_cut += 1; } else if o == cutoff_ord { eq_cut += 1; }
+                }
+                let admitted_eq = 2048usize.saturating_sub(gt_cut);
+                format!(
+                    " | row0_distinct={} (zeros={}, cutoff_ties={}, admitted_ties={})",
+                    set.len(),
+                    zeros,
+                    eq_cut,
+                    admitted_eq
+                )
+            } else {
+                String::new()
+            };
 
             let iters = 3usize;
             let t0 = Instant::now();
@@ -2482,23 +2595,30 @@ fn long_context_sparse_profile() {
 
             let t1 = Instant::now();
             for _ in 0..iters {
-                run_choose();
+                g.run("choose", 1, s, 256, &[&scores, &ids_s], &[start_pos, stride]);
             }
             sync(&sync_buf);
-            let ch_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+            let ch1_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
 
             let t2 = Instant::now();
             for _ in 0..iters {
-                g.run("attend", 16, s, 256, &[&wq, &cache, &ids, &y], &[start_pos, 0, 1, 0]);
+                run_choose_par();
             }
             sync(&sync_buf);
-            let att_ms = t2.elapsed().as_secs_f64() * 1e3 / iters as f64;
+            let chp_ms = t2.elapsed().as_secs_f64() * 1e3 / iters as f64;
 
-            let sum = idx_ms + ch_ms + att_ms;
+            let t3 = Instant::now();
+            for _ in 0..iters {
+                g.run("attend", 16, s, 256, &[&wq, &cache, &ids_p, &y], &[start_pos, 0, 1, 0]);
+            }
+            sync(&sync_buf);
+            let att_ms = t3.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+            let ch_best = if stride > 65_536 { chp_ms } else { ch1_ms };
+            let sum = idx_ms + ch_best + att_ms;
             eprintln!(
-                "SPARSE n={n:6} s={s:2} | index_tc={idx_ms:6.3}ms choose={ch_ms:6.3}ms attend={att_ms:6.3}ms | sum={sum:6.3}ms/layer (8L={:6.2}ms, {:5.2}ms/tok)",
-                sum * 8.0,
-                sum * 8.0 / s as f64
+                "HIGH-ENTROPY n={n:6} s={s:2} | index_tc={idx_ms:6.3}ms choose1={ch1_ms:6.3}ms chooseP={chp_ms:6.3}ms ({:4.1}x) attend={att_ms:6.3}ms | sum={sum:6.3}ms/layer{distinct_note}",
+                ch1_ms / chp_ms
             );
         }
     }
