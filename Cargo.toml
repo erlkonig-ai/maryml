@@ -15,6 +15,10 @@ path = "src/lib.rs"
 name = "inkling2_import"
 required-features = ["inkling2-import"]
 
+[[bin]]
+name = "nano_import"
+required-features = ["nano-import"]
+
 [dependencies]
 # `madvise(MADV_DONTNEED)` + `posix_fadvise(POSIX_FADV_DONTNEED)` for the startup copy: on a unified-memory part the
 # source page cache and the anonymous arena are the same pool, so the copy has
@@ -169,6 +173,7 @@ frankenmodel-reflex = ["inkling2-session", "smolvla", "dep:clap", "dep:reqwest",
 # Breeze-TTS-2 exact mixed-dtype native assets; runtime is explicitly opt-in.
 breeze = ["tokenizer", "dep:sha2"]
 breeze-cuda = ["breeze", "qwen3_5-cuda", "qwen3tts"]
+nano-import = ["import", "voxtral", "k3tok", "dep:sha2"]
 inkling2-import = ["import", "tokenizer", "dep:sha2", "dep:clap"]
 inkling2-session = ["inkling-cuda", "tokenizer"]
 breeze-cli = ["breeze-cuda", "dep:clap"]

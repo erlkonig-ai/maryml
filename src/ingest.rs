@@ -6,6 +6,9 @@
 //! pickle decode in [`crate::formats`] and feed the same format-agnostic core
 //! ([`ingest_tensors`]), so every format lands in one content-addressed graph.
 
+#[cfg(feature = "import")]
+pub(crate) mod native;
+
 use crate::format::attrs;
 #[cfg(feature = "import")]
 use crate::format::{put_raw, put_raw_bf16, put_raw_f16};

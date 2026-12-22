@@ -1,0 +1,288 @@
+//! Mistral 5 Nano preview. Physical names retain Megatron slot numbers.
+//! E belongs to the previous mixer. The three MTP steps reuse a single block.
+use crate::leaf::{Elem, Leaf};
+use anyhow::{Context, Result, ensure};
+use std::collections::HashMap;
+
+#[cfg(feature = "nano-import")]
+pub mod import;
+
+pub const REVISION: &str = "001e8a39c5a0559a4da5683056bcc5547f0a2a18";
+pub const PATTERN: &str =
+    "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+pub const CONTEXT: usize = 1 << 20;
+pub const VOCAB: usize = 262144;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mixer {
+    Product,
+    Sparse,
+    Dense,
+}
+
+pub fn slots() -> impl Iterator<Item = (usize, Mixer, bool)> {
+    PATTERN.bytes().enumerate().filter_map(|(i, c)| {
+        let kind = match c {
+            b'M' => Mixer::Product,
+            b'*' => Mixer::Sparse,
+            b'-' => Mixer::Dense,
+            b'E' => return None,
+            _ => unreachable!(),
+        };
+        Some((i, kind, PATTERN.as_bytes().get(i + 1) == Some(&b'E')))
+    })
+}
+
+// Enumerate independently of the checkpoint. A missing scale, wrong rank
+// or shifted expert prefix must fail even when the file count still agrees.
+fn layout(mut visit: impl FnMut(&str, Elem, &[usize]) -> Result<()>) -> Result<()> {
+    use Elem::{Bf16, F32, U8};
+    for (name, shape) in [
+        ("tok_embeddings", &[VOCAB, 3072][..]),
+        ("output", &[VOCAB, 3072]),
+        ("norm", &[3072]),
+        ("mtp_norm", &[3072]),
+        ("mtp_norm_e", &[3072]),
+        ("mtp_norm_h", &[3072]),
+        ("mtp_linear", &[3072, 6144]),
+        ("vision_encoder.ln_pre", &[2048]),
+        ("vision_encoder.patch_conv", &[2048, 3, 14, 14]),
+        ("patch_merger.merging_layer", &[2048, 8192]),
+        ("pre_mm_projector_norm", &[2048]),
+        ("vision_language_adapter.w_in", &[3072, 2048]),
+        ("vision_language_adapter.w_out", &[3072, 3072]),
+    ] {
+        visit(&format!("{name}.weight"), Bf16, shape)?;
+    }
+    visit("mtp_linear.qscale_weight", F32, &[3072, 192])?;
+    visit("wide_residual_readout.read_logit", Bf16, &[3])?;
+    for i in 0..30 {
+        for (name, shape) in [
+            ("attention_norm", &[2048][..]),
+            ("ffn_norm", &[2048]),
+            ("attention.wq", &[2048, 2048]),
+            ("attention.wk", &[2048, 2048]),
+            ("attention.wv", &[2048, 2048]),
+            ("attention.wo", &[2048, 2048]),
+            ("feed_forward.w1", &[6144, 2048]),
+            ("feed_forward.w2", &[2048, 6144]),
+            ("feed_forward.w3", &[6144, 2048]),
+        ] {
+            visit(
+                &format!("vision_encoder.transformer.layers.{i}.{name}.weight"),
+                Bf16,
+                shape,
+            )?;
+        }
+    }
+    for (prefix, kind, experts, mtp) in slots()
+        .map(|(i, k, e)| (format!("layers.{i}"), k, e, false))
+        .chain([(String::from("mtp_layers.0"), Mixer::Sparse, true, true)])
+    {
+        let mut add = |n: &str, t, s: &[usize]| visit(&format!("{prefix}.{n}"), t, s);
+        let mut branches = Vec::new();
+        if kind != Mixer::Dense {
+            branches.push("attention");
+        }
+        if experts || kind == Mixer::Dense {
+            branches.push("ffn");
+        }
+        for b in branches {
+            add(&format!("{b}_norm.weight"), Bf16, &[3072])?;
+            if !mtp {
+                for p in [
+                    "reader.read_logit",
+                    "writer.discount.retention_logit",
+                    "writer.write_logit",
+                ] {
+                    add(&format!("{b}_connection.{p}"), Bf16, &[3])?;
+                }
+            }
+        }
+        let mut scaled = Vec::new();
+        match kind {
+            Mixer::Product => {
+                for (n, shape) in [
+                    ("decay.A_log", &[24][..]),
+                    ("decay.dt_bias", &[24]),
+                    ("q_conv1d.weight", &[3072, 4]),
+                    ("k_conv1d.weight", &[9216, 4]),
+                    ("v_conv1d.weight", &[4608, 4]),
+                    ("o_norm.weight", &[1536]),
+                    ("w_beta.weight", &[72, 3072]),
+                    ("w_decay.weight", &[24, 3072]),
+                    ("wq.weight", &[3072, 3072]),
+                    ("wk.weight", &[9216, 3072]),
+                    ("wv.weight", &[4608, 3072]),
+                    ("wo.weight", &[3072, 1536]),
+                    ("wo_gate.weight", &[1536, 3072]),
+                ] {
+                    add(&format!("attention.{n}"), Bf16, shape)?;
+                }
+            }
+            Mixer::Sparse => {
+                scaled.extend([
+                    ("attention.wq", 4096, 3072),
+                    ("attention.wk", 256, 3072),
+                    ("attention.wv", 256, 3072),
+                    ("attention.wo", 3072, 4096),
+                    ("attention.indexer.wq_b", 512, 3072),
+                ]);
+                for (n, d) in [("k_norm", 128), ("q_input_norm", 3072)] {
+                    for p in ["weight", "bias"] {
+                        add(&format!("attention.indexer.{n}.{p}"), Bf16, &[d])?;
+                    }
+                }
+                add("attention.indexer.wk.weight", Bf16, &[128, 3072])?;
+                add("attention.indexer.weights_proj.weight", Bf16, &[4, 3072])?;
+            }
+            Mixer::Dense => {
+                scaled.extend([("ffn.ffn.w1", 12288, 3072), ("ffn.ffn.w2", 3072, 12288)])
+            }
+        }
+        if experts {
+            if !mtp {
+                add("shortcut_moe_reader.read_logit", Bf16, &[3])?;
+            }
+            add("shortcut_moe_pre_norm.weight", Bf16, &[3072])?;
+            add("gate.weight", Bf16, &[512, 3072])?;
+            add("router_biases", F32, &[512])?;
+            add("routed_expert_down_proj.weight", Bf16, &[768, 3072])?;
+            add("routed_expert_norm.weight", Bf16, &[768])?;
+            add("routed_expert_up_proj.weight", Bf16, &[3072, 768])?;
+            scaled.extend([
+                ("shared_experts.w1", 4096, 3072),
+                ("shared_experts.w2", 3072, 4096),
+            ]);
+            for i in 0..512 {
+                for (w, out, input) in [("w1", 4096, 768), ("w2", 768, 4096)] {
+                    add(&format!("experts.{i}.{w}.weight"), U8, &[out, input / 2])?;
+                    add(
+                        &format!("experts.{i}.{w}.weight_scale"),
+                        U8,
+                        &[out, input / 32],
+                    )?;
+                }
+            }
+        }
+        for (w, out, input) in scaled {
+            add(&format!("{w}.weight"), Bf16, &[out, input])?;
+            add(&format!("{w}.qscale_weight"), F32, &[out, input / 32])?;
+        }
+    }
+    Ok(())
+}
+
+pub fn validate(weights: &HashMap<String, Leaf>) -> Result<()> {
+    let mut count = 0;
+    layout(|name, ty, shape| {
+        let leaf = weights
+            .get(name)
+            .with_context(|| format!("missing {name}"))?;
+        ensure!(
+            leaf.elem() == ty
+                && leaf
+                    .dims()
+                    .iter()
+                    .copied()
+                    .eq(shape.iter().map(|&d| d as u64)),
+            "wrong type or shape for {name}"
+        );
+        count += 1;
+        Ok(())
+    })?;
+    ensure!(weights.len() == count, "unexpected members");
+    Ok(())
+}
+
+#[test]
+fn release_geometry() -> Result<()> {
+    let mut names = std::collections::HashSet::new();
+    let mut bytes = 0u64;
+    layout(|n, t, s| {
+        assert!(names.insert(n.to_string()));
+        bytes += s.iter().product::<usize>() as u64
+            * match t {
+                Elem::F32 => 4,
+                Elem::Bf16 => 2,
+                Elem::U8 => 1,
+                _ => unreachable!(),
+            };
+        Ok(())
+    })?;
+    assert_eq!((names.len(), bytes), (60861, 63283851710));
+    assert!(names.contains("layers.5.experts.511.w2.weight_scale"));
+    assert!(!names.iter().any(|n| n.starts_with("layers.6.")));
+    Ok(())
+}
+
+#[cfg(feature = "k3tok")]
+pub struct Nano {
+    pub weights: HashMap<String, Leaf>,
+    pub tokenizer: crate::tiktoken::Tiktoken,
+}
+
+#[cfg(feature = "k3tok")]
+impl Nano {
+    pub fn from_snapshot<S: triblespace::prelude::BlobStoreGet>(
+        snapshot: &crate::model_collection::ModelSnapshot<S>,
+        root: triblespace::prelude::Id,
+    ) -> Result<Self> {
+        use crate::tokenizer::*;
+        let (facts, store) = (snapshot.facts(), snapshot.store());
+        let parts = crate::selection::model_root_parts(facts, root)?;
+        let params =
+            crate::jsonfacts::load_json(facts, store, parts.config.context("missing config")?)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        check_config(&params)?;
+        let id = parts.tokenizer.context("missing tokenizer")?;
+        let pattern =
+            load_pre_tokenizer_pattern(facts, store, id).context("missing Tekken pattern")?;
+        let ranks = load_tiktoken_ranks(facts, store, id);
+        let special = load_added(facts, store, id);
+        ensure!(
+            special.len() == 1000 && special.iter().enumerate().all(|(i, (_, n))| *n == i as u64),
+            "invalid specials"
+        );
+        ensure!(
+            ranks.iter().all(|(_, n)| (1000..VOCAB as u64).contains(n)),
+            "invalid rank"
+        );
+        let tokenizer = crate::tiktoken::Tiktoken::new(
+            ranks.into_iter().map(|(b, n)| (b, n as u32)),
+            special.into_iter().map(|(s, n)| (s, n as u32)),
+            &pattern,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        ensure!(tokenizer.n_vocab() == VOCAB, "incomplete tokenizer");
+        let weights = crate::selection::index_keymap_for_root(facts, store, root)?;
+        validate(&weights)?;
+        Ok(Self { weights, tokenizer })
+    }
+}
+
+#[cfg(feature = "k3tok")]
+fn check_config(p: &serde_json::Value) -> Result<()> {
+    ensure!(
+        p["hybrid_layer_pattern"] == PATTERN
+            && p["dim"] == 3072
+            && p["n_layers"] == 72
+            && p["max_position_embeddings"] == CONTEXT
+            && p["vocab_size"] == VOCAB
+            && p["gdp"]["num_householder"] == 3
+            && p["residual"]["wide_residual"]["num_residuals"] == 3
+            && p["moe"]["num_experts_per_tok"] == 10
+            && p["moe"]["expert_latent_dim"] == 768
+            && p["moe"]["experts_fake_quant"] == "mxfp4"
+            && p["converted"]["PackMxfp4RoutedExperts"] == true
+            && p["quantization"]["block_size_in"] == 32
+            && p["quantization"]["qformat_weight"] == "fp8_e4m3"
+            && p["dsa"]["topk"] == 2048
+            && p["dsa"]["fp8_kv_cache"] == true
+            && p["mtp"]["depth"] == 3
+            && p["mtp"]["n_layers"] == 1
+            && p["vision_encoder"]["num_hidden_layers"] == 30,
+        "unsupported Nano configuration"
+    );
+    Ok(())
+}

@@ -58,6 +58,7 @@ pub mod inkling;
 // expert weight decodes. No backend, so it is not feature-gated; the original
 // Inkling's loader consults its family check.
 pub mod inkling2_loop;
+pub mod nano;
 
 // Inkling's speculation algebra — tree topology, top-b, the drafting schedule,
 // the ancestor masks, the accept walk — is backend-free by construction, and
