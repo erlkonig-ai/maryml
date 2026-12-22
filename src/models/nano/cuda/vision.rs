@@ -101,12 +101,11 @@ impl Session<'_> {
             rows * (cols + 1) <= self.capacity - self.pos,
             "image exceeds capacity"
         );
-        let mut result = Vec::new();
+        let ids = vec![10; cols];
         for row in 0..rows {
-            let ids = vec![10; cols];
             self.append_inner(&ids, Some((&features, row * cols)))?;
-            result = self.append(&[if row + 1 == rows { 13 } else { 12 }])?;
+            self.append_inner(&[if row + 1 == rows { 13 } else { 12 }], None)?;
         }
-        Ok(result)
+        self.model.logits(self.last.as_ref().unwrap())
     }
 }

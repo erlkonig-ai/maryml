@@ -413,9 +413,10 @@ impl Session<'_> {
     }
     /// Teacher-forced input only. Read back the last row of logits, never sample.
     pub fn append(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
-        self.append_inner(ids, None)
+        self.append_inner(ids, None)?;
+        self.model.logits(self.last.as_ref().unwrap())
     }
-    fn append_inner(&mut self, ids: &[u32], image: Option<(&Handle, usize)>) -> Result<Vec<f32>> {
+    fn append_inner(&mut self, ids: &[u32], image: Option<(&Handle, usize)>) -> Result<()> {
         ensure!(
             !ids.is_empty()
                 && ids.len() <= self.capacity - self.pos
@@ -481,7 +482,7 @@ impl Session<'_> {
             self.last = Some(m.read(&x, "wide_residual_readout.read_logit", "norm.weight"));
             self.pos += 1;
         }
-        m.logits(self.last.as_ref().unwrap())
+        Ok(())
     }
 }
 impl DeviceModel {
