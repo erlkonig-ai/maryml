@@ -754,3 +754,70 @@ fn product_decays_once_then_updates_three_times() {
         assert_eq!(row[4..8], 1f32.to_le_bytes());
     }
 }
+
+#[test]
+#[ignore = "GB10"]
+fn fragments_preserve_row_scales_nibbles_and_routed_inputs() {
+    // All values are exact in E4M3. Single-coordinate rows make each answer
+    // a known lookup, including both halves of K and both nibble positions.
+    let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
+    let row: Vec<f32> = (1..=16)
+        .map(|i| i as f32)
+        .chain((1..=16).map(|i| -(i as f32)))
+        .collect();
+    let bf = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+    let inputs: Vec<_> = (0..10)
+        .flat_map(|i| row.iter().flat_map(move |v| bf(v * 2f32.powi(i))))
+        .collect();
+    let x = g.upload(&inputs);
+    let columns = [0usize, 5, 10, 15, 16, 21, 26, 31];
+    let mut dense = vec![0u8; 8 * 32 * 2];
+    let mut packed = vec![0u8; 10 * 8 * 16];
+    let mut scales = vec![0u8; 10 * 8];
+    let mut ids = [0u8; 80];
+    for (r, k) in columns.into_iter().enumerate() {
+        let at = (32 * r + k) * 2;
+        dense[at..at + 2].copy_from_slice(&bf(2f32.powi(r as i32)));
+        for e in 0..10 {
+            scales[e * 8 + r] = 127 + r as u8;
+            packed[(8 * e + r) * 16 + k / 2] = (if e % 2 == 0 { 2 } else { 10 }) << (4 * (k % 2));
+            ids[e * 4] = (9 - e) as u8;
+        }
+    }
+    let dense = g.upload(&dense);
+    let y = Matrix {
+        w: dense.clone(),
+        s: None,
+        n: 8,
+        k: 32,
+    }
+    .dense(&g, &x, 1);
+    let expected = [1f32, 12., 44., 128., -16., -192., -704., -2048.];
+    let bytes = expected.map(f32::to_le_bytes).concat();
+    assert_eq!(&g.0.read_one(y).unwrap()[..], bytes);
+    let (w, s) = g.pack(&dense, 256, None);
+    let y = Matrix {
+        w,
+        s: Some(s),
+        n: 8,
+        k: 32,
+    }
+    .apply(&g, &x, 0, None);
+    assert_eq!(&g.0.read_one(y).unwrap()[..], bytes);
+    let y = Matrix {
+        w: g.upload(&packed),
+        s: Some(g.upload(&scales)),
+        n: 8,
+        k: 32,
+    }
+    .apply(&g, &x, 2, Some(&g.upload(&ids)));
+    let data = g.0.read_one(y).unwrap();
+    for (i, chunk) in data.chunks_exact(32).enumerate() {
+        let factor = if i % 2 == 0 { -1. } else { 1. } * 2f32.powi(i as i32);
+        assert_eq!(
+            chunk,
+            expected.map(|v| (v * factor).to_le_bytes()).concat(),
+            "route {i}"
+        );
+    }
+}
