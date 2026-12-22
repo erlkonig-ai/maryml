@@ -14,7 +14,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Instant;
 
-pub use cubecl::cuda::{BoundedDevicePool, CudaDevice};
+pub use cubecl::cuda::{BoundedDevicePool, CudaDevice, configure_bounded_host_uploads};
 
 mod vision;
 const SOURCE: &str = include_str!("decode.cu");
@@ -208,10 +208,15 @@ pub struct DeviceModel {
     pub tokenizer: Arc<crate::tiktoken::Tiktoken>,
 }
 
-/// Configure before the first CubeCL CUDA client in a dedicated model host.
+/// Configure before the first CubeCL CUDA client in a dedicated model host, or
+/// attach via [`Loader::from_existing_client`] when an owner process installed
+/// CUDA policy at startup before initializing other models (e.g. WeMM / voice).
 /// The largest source tensor is a 1.5 GiB BF16 table. Provision the
 /// host copy separately from the weight bank and sequence storage.
-pub struct Loader(Gpu);
+pub struct Loader {
+    gpu: Gpu,
+    drain_bounded_uploads: bool,
+}
 impl Loader {
     pub fn new(device: CudaDevice) -> Result<Self> {
         Self::new_with_upload_limit(
@@ -225,12 +230,24 @@ impl Loader {
         host_upload_bytes: NonZeroUsize,
     ) -> Result<Self> {
         cubecl::cuda::configure_bounded_host_uploads(host_upload_bytes)?;
+        Self::from_existing_client(device, true)
+    }
+
+    /// Attach to an already-configured CubeCL CUDA client without re-installing
+    /// the one-shot host-upload limit. Pass `drain_bounded_uploads = true` only
+    /// on the single load that owns completing an active process-wide bounded
+    /// host-upload scope; when `false`, `upload_timed` synchronizes after each
+    /// dense batch and expert matrix so a later reload still bounds host staging.
+    pub fn from_existing_client(device: CudaDevice, drain_bounded_uploads: bool) -> Result<Self> {
         let client = CudaRuntime::client(&device);
         let probe = client.create_from_slice(&[0; 4]);
         client
             .read_one(probe)
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        Ok(Self(Gpu(client)))
+        Ok(Self {
+            gpu: Gpu(client),
+            drain_bounded_uploads,
+        })
     }
     /// Upload once. Transpose nothing. Scaled projections use the checkpoint
     /// scales. Unscaled projections keep BF16 operands.
@@ -251,7 +268,22 @@ impl Loader {
         validate_handles(&source.handles)?;
         let shapes = expected_shapes();
         timing.validate_s = t0.elapsed().as_secs_f64();
-        let g = self.0;
+        let g = self.gpu;
+        let drain_bounded_uploads = self.drain_bounded_uploads;
+        let sync_upload_fence = |g: &Gpu| -> Result<()> {
+            if !drain_bounded_uploads {
+                let probe = g.0.create_from_slice(&[0; 4]);
+                g.0.read_one(probe)
+                    .map_err(|e| anyhow::anyhow!("sync Nano upload batch: {e:?}"))?;
+                // CubeCL stages ordinary host uploads in PendingDropQueue and
+                // frees staged bytes on the second flush of the uploading stream.
+                g.0.flush()
+                    .map_err(|e| anyhow::anyhow!("flush Nano upload drop queue (1/2): {e:?}"))?;
+                g.0.flush()
+                    .map_err(|e| anyhow::anyhow!("flush Nano upload drop queue (2/2): {e:?}"))?;
+            }
+            Ok(())
+        };
         let mut vectors = HashMap::new();
         let mut matrices = HashMap::new();
         let Nano {
@@ -341,11 +373,13 @@ impl Loader {
             Ok(())
         };
 
-        if !big_names.is_empty() {
-            upload_batch(&big_names)?;
+        for &name in &big_names {
+            upload_batch(&[name])?;
+            sync_upload_fence(&g)?;
         }
         for batch in dense_names.chunks(dense_threads) {
             upload_batch(batch)?;
+            sync_upload_fence(&g)?;
         }
         timing.dense_upload_s = t_dense.elapsed().as_secs_f64();
 
@@ -391,6 +425,7 @@ impl Loader {
                     timing.expert_gather_s += tg.elapsed().as_secs_f64();
                     let tu = Instant::now();
                     let h = g.upload(&bytes);
+                    sync_upload_fence(&g)?;
                     timing.expert_upload_s += tu.elapsed().as_secs_f64();
                     Ok(h)
                 };
@@ -406,8 +441,12 @@ impl Loader {
             }
         }
         let t_drain = Instant::now();
-        g.0.finish_bounded_host_uploads()
-            .map_err(|e| anyhow::anyhow!("drain Nano uploads: {e:?}"))?;
+        if drain_bounded_uploads {
+            g.0.finish_bounded_host_uploads()
+                .map_err(|e| anyhow::anyhow!("drain Nano uploads: {e:?}"))?;
+        } else {
+            sync_upload_fence(&g)?;
+        }
         timing.drain_s = t_drain.elapsed().as_secs_f64();
         Ok((
             DeviceModel {
