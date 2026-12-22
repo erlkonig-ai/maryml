@@ -410,6 +410,87 @@ pub fn index_keymap_for_root(
     Ok(map)
 }
 
+/// Build a strict `name -> TypedLeafRef` index for one typed-leaf model root
+/// without reading tensor payloads yet. Uses 30 bulk `pattern!` joins for all
+/// tensor handles and resolves the tiny UTF-8 tensor names in parallel.
+pub fn index_typed_handles_for_root(
+    tribles: &TribleSet,
+    blobs: &(impl BlobStoreGet + Sync),
+    root: Id,
+) -> anyhow::Result<HashMap<String, crate::leaf::TypedLeafRef>> {
+    let members = model_members(tribles, root)?;
+    let mut name_handles: HashMap<Id, Inline<inlineencodings::Handle<blobencodings::UTF8String>>> =
+        HashMap::with_capacity(members.len());
+    for (member, name_h) in find!(
+        (m: Id, n: Inline<inlineencodings::Handle<blobencodings::UTF8String>>),
+        pattern!(tribles, [
+            { root @ attrs::member: ?m },
+            { ?m @ attrs::safetensor_path: ?n },
+        ])
+    ) {
+        if name_handles.insert(member, name_h).is_some() {
+            bail!("multiple safetensor_path edges on model member {member}");
+        }
+    }
+    let mut weights: HashMap<Id, Id> = HashMap::with_capacity(members.len());
+    for (member, w) in find!(
+        (m: Id, w: Id),
+        pattern!(tribles, [
+            { root @ attrs::member: ?m },
+            { ?m @ attrs::weight: ?w },
+        ])
+    ) {
+        if weights.insert(member, w).is_some() {
+            bail!("multiple weight edges on model member {member}");
+        }
+    }
+    let refs_by_weight = crate::leaf::index_typed_refs(tribles, root)?;
+
+    let mut pairs = Vec::with_capacity(members.len());
+    for member in members {
+        let name_h = *name_handles
+            .get(&member)
+            .ok_or_else(|| anyhow!("missing safetensor_path on model member {member}"))?;
+        let weight = *weights
+            .get(&member)
+            .ok_or_else(|| anyhow!("missing weight edge on model member {member}"))?;
+        let leaf_ref = *refs_by_weight
+            .get(&weight)
+            .ok_or_else(|| anyhow!("tensor leaf {weight} carries no readable typed tensor"))?;
+        pairs.push((name_h, leaf_ref));
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(4);
+    let chunk = pairs.len().div_ceil(threads).max(1);
+    let resolved: Vec<anyhow::Result<Vec<(String, crate::leaf::TypedLeafRef)>>> =
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for slice in pairs.chunks(chunk) {
+                handles.push(s.spawn(move || {
+                    let mut out = Vec::with_capacity(slice.len());
+                    for &(name_h, leaf_ref) in slice {
+                        let name = read_long_string(blobs, name_h, "safetensor_path")?;
+                        out.push((name, leaf_ref));
+                    }
+                    Ok(out)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+    let mut map = HashMap::with_capacity(pairs.len());
+    for batch in resolved {
+        for (name, leaf_ref) in batch? {
+            if map.insert(name.clone(), leaf_ref).is_some() {
+                bail!("duplicate tensor name {name:?} under model root {root}");
+            }
+        }
+    }
+    Ok(map)
+}
+
 /// Index one component whose tensors are split across several roots.
 ///
 /// A sharded checkpoint writes one root per `model-0000N-of-0000M.safetensors`

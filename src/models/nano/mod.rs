@@ -199,6 +199,39 @@ pub fn validate(weights: &HashMap<String, Leaf>) -> Result<()> {
     Ok(())
 }
 
+/// Validate graph-resolved typed handles against the exact Nano layout (names,
+/// element formats, ranks, and exact member count) without touching tensor bytes.
+pub fn validate_handles(handles: &HashMap<String, crate::leaf::TypedLeafRef>) -> Result<()> {
+    let mut count = 0;
+    layout(|name, ty, shape| {
+        let r = handles
+            .get(name)
+            .with_context(|| format!("missing {name}"))?;
+        ensure!(
+            r.elem == ty && r.rank == shape.len(),
+            "wrong type or rank for {name}"
+        );
+        count += 1;
+        Ok(())
+    })?;
+    ensure!(handles.len() == count, "unexpected members");
+    Ok(())
+}
+
+/// Expected `(elem, dims)` table for every Nano tensor, keyed by safetensor name.
+pub(crate) fn expected_shapes() -> HashMap<String, (Elem, Vec<u64>)> {
+    let mut map = HashMap::with_capacity(61_000);
+    layout(|name, ty, shape| {
+        map.insert(
+            name.to_owned(),
+            (ty, shape.iter().map(|&d| d as u64).collect()),
+        );
+        Ok(())
+    })
+    .expect("infallible layout walk");
+    map
+}
+
 #[test]
 fn release_geometry() -> Result<()> {
     let mut names = std::collections::HashSet::new();
@@ -221,28 +254,52 @@ fn release_geometry() -> Result<()> {
 }
 
 #[cfg(feature = "k3tok")]
-pub struct Nano {
-    pub weights: HashMap<String, Leaf>,
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SnapshotTiming {
+    pub config_s: f64,
+    pub tokenizer_s: f64,
+    pub graph_index_s: f64,
+    pub layout_check_s: f64,
+}
+
+#[cfg(feature = "k3tok")]
+pub struct Nano<S = triblespace::core::repo::pile::PileSnapshot> {
+    pub store: S,
+    pub handles: HashMap<String, crate::leaf::TypedLeafRef>,
     pub tokenizer: crate::tiktoken::Tiktoken,
 }
 
 #[cfg(feature = "k3tok")]
-impl Nano {
-    pub fn from_snapshot<S: triblespace::prelude::BlobStoreGet>(
+impl<S: triblespace::prelude::BlobStoreGet + Clone + Sync> Nano<S> {
+    pub fn from_snapshot(
         snapshot: &crate::model_collection::ModelSnapshot<S>,
         root: triblespace::prelude::Id,
     ) -> Result<Self> {
+        Self::from_snapshot_timed(snapshot, root).map(|(nano, _)| nano)
+    }
+
+    pub fn from_snapshot_timed(
+        snapshot: &crate::model_collection::ModelSnapshot<S>,
+        root: triblespace::prelude::Id,
+    ) -> Result<(Self, SnapshotTiming)> {
         use crate::tokenizer::*;
+        use std::time::Instant;
+        let mut timing = SnapshotTiming::default();
         let (facts, store) = (snapshot.facts(), snapshot.store());
+
+        let t0 = Instant::now();
         let parts = crate::selection::model_root_parts(facts, root)?;
         let params =
             crate::jsonfacts::load_json(facts, store, parts.config.context("missing config")?)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         check_config(&params)?;
+        timing.config_s = t0.elapsed().as_secs_f64();
+
+        let t1 = Instant::now();
         let id = parts.tokenizer.context("missing tokenizer")?;
         let pattern =
             load_pre_tokenizer_pattern(facts, store, id).context("missing Tekken pattern")?;
-        let ranks = load_tiktoken_ranks(facts, store, id);
+        let ranks = load_tiktoken_ranks_par(facts, store, id);
         let special = load_added(facts, store, id);
         ensure!(
             special.len() == 1000 && special.iter().enumerate().all(|(i, (_, n))| *n == i as u64),
@@ -259,9 +316,66 @@ impl Nano {
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
         ensure!(tokenizer.n_vocab() == VOCAB, "incomplete tokenizer");
-        let weights = crate::selection::index_keymap_for_root(facts, store, root)?;
-        validate(&weights)?;
-        Ok(Self { weights, tokenizer })
+        timing.tokenizer_s = t1.elapsed().as_secs_f64();
+
+        let t2 = Instant::now();
+        let handles = crate::selection::index_typed_handles_for_root(facts, store, root)?;
+        timing.graph_index_s = t2.elapsed().as_secs_f64();
+
+        let t3 = Instant::now();
+        validate_handles(&handles)?;
+        timing.layout_check_s = t3.elapsed().as_secs_f64();
+
+        Ok((
+            Self {
+                store: store.clone(),
+                handles,
+                tokenizer,
+            },
+            timing,
+        ))
+    }
+
+    pub fn tensor_count(&self) -> usize {
+        self.handles.len()
+    }
+
+    /// Fetch and verify every tensor blob (BLAKE3 + exact element type & dims)
+    /// in parallel across CPU cores, dropping each view immediately.
+    pub fn validate_all_blobs(&self) -> Result<()> {
+        let shapes = expected_shapes();
+        let items: Vec<(&str, crate::leaf::TypedLeafRef, &(Elem, Vec<u64>))> = self
+            .handles
+            .iter()
+            .map(|(name, &r)| (name.as_str(), r, &shapes[name]))
+            .collect();
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 12))
+            .unwrap_or(4);
+        let chunk = items.len().div_ceil(threads).max(1);
+        let results: Vec<Result<()>> = std::thread::scope(|s| {
+            let mut workers = Vec::new();
+            for slice in items.chunks(chunk) {
+                let store = &self.store;
+                workers.push(s.spawn(move || {
+                    for &(name, r, (ty, dims)) in slice {
+                        let leaf = r
+                            .load(store)
+                            .with_context(|| format!("load Nano tensor {name}"))?;
+                        ensure!(
+                            leaf.elem() == *ty && leaf.dims() == dims.as_slice(),
+                            "wrong type or shape for {name}"
+                        );
+                    }
+                    Ok(())
+                }));
+            }
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        for res in results {
+            res?;
+        }
+        Ok(())
     }
 }
 

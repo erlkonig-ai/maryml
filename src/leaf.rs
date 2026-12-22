@@ -460,6 +460,130 @@ pub fn resolve(tribles: &TribleSet, blobs: &impl BlobStoreGet, weight: Id) -> Re
     resolve_legacy(tribles, blobs, weight)
 }
 
+/// A typed tensor leaf handle resolved from the graph without touching the blob
+/// store yet. Carries the exact `(elem, rank)` proven by the typed attribute
+/// plus the 32-byte blob hash, so [`Self::load`] performs the exact typed
+/// `blobs.get` + `read_leaf` validation on demand (and safely across threads).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypedLeafRef {
+    pub elem: Elem,
+    pub rank: usize,
+    raw: [u8; 32],
+}
+
+impl TypedLeafRef {
+    /// Fetch and decode this typed tensor blob (full BLAKE3 + header check).
+    pub fn load(&self, blobs: &impl BlobStoreGet) -> Result<Leaf> {
+        macro_rules! fetch {
+            ($elem:ty, $rank:literal) => {{
+                let h: Inline<Handle<Tensor<$elem, $rank>>> = Inline::new(self.raw);
+                let blob: Blob<Tensor<$elem, $rank>> = blobs
+                    .get(h)
+                    .map_err(|e| anyhow::anyhow!("read typed leaf ({:?}, rank {}): {e}", self.elem, self.rank))?;
+                let view = read_leaf::<$elem, $rank>(blob)?;
+                Ok(Leaf::from_view(self.elem, view))
+            }};
+        }
+        match (self.elem, self.rank) {
+            (Elem::F32, 0) => fetch!(F32, 0),
+            (Elem::F32, 1) => fetch!(F32, 1),
+            (Elem::F32, 2) => fetch!(F32, 2),
+            (Elem::F32, 3) => fetch!(F32, 3),
+            (Elem::F32, 4) => fetch!(F32, 4),
+            (Elem::F32, 5) => fetch!(F32, 5),
+            (Elem::F32, 6) => fetch!(F32, 6),
+            (Elem::F16, 0) => fetch!(F16, 0),
+            (Elem::F16, 1) => fetch!(F16, 1),
+            (Elem::F16, 2) => fetch!(F16, 2),
+            (Elem::F16, 3) => fetch!(F16, 3),
+            (Elem::F16, 4) => fetch!(F16, 4),
+            (Elem::F16, 5) => fetch!(F16, 5),
+            (Elem::F16, 6) => fetch!(F16, 6),
+            (Elem::Bf16, 0) => fetch!(BF16, 0),
+            (Elem::Bf16, 1) => fetch!(BF16, 1),
+            (Elem::Bf16, 2) => fetch!(BF16, 2),
+            (Elem::Bf16, 3) => fetch!(BF16, 3),
+            (Elem::Bf16, 4) => fetch!(BF16, 4),
+            (Elem::Bf16, 5) => fetch!(BF16, 5),
+            (Elem::Bf16, 6) => fetch!(BF16, 6),
+            (Elem::Nvfp4, 1) => fetch!(NVFP4, 1),
+            (Elem::Nvfp4, 2) => fetch!(NVFP4, 2),
+            (Elem::Nvfp4, 3) => fetch!(NVFP4, 3),
+            (Elem::U8, 1) => fetch!(U8, 1),
+            (Elem::U8, 2) => fetch!(U8, 2),
+            (Elem::U8, 3) => fetch!(U8, 3),
+            (Elem::E4m3, 1) => fetch!(E4M3, 1),
+            (Elem::E4m3, 2) => fetch!(E4M3, 2),
+            (Elem::E4m3, 3) => fetch!(E4M3, 3),
+            (e, r) => anyhow::bail!("unsupported typed leaf ({e:?}, rank {r})"),
+        }
+    }
+}
+
+/// Resolve all typed tensor handles hanging off `root`'s members in 30 bulk
+/// `pattern!` joins without touching the blob store. Rejects any weight entity
+/// carrying more than one typed leaf.
+pub fn index_typed_refs(
+    tribles: &TribleSet,
+    root: Id,
+) -> Result<std::collections::HashMap<Id, TypedLeafRef>> {
+    let mut map = std::collections::HashMap::new();
+    macro_rules! scan {
+        ($elem:ty, $rank:literal, $tag:expr_2021) => {{
+            for (weight, h) in triblespace::macros::find!(
+                (w: Id, h: Inline<Handle<Tensor<$elem, $rank>>>),
+                triblespace::macros::pattern!(tribles, [
+                    { root @ crate::format::attrs::member: _?m },
+                    { _?m @ crate::format::attrs::weight: ?w },
+                    { ?w @ leaf::<$elem, $rank>(): ?h },
+                ])
+            ) {
+                let entry = TypedLeafRef {
+                    elem: $tag,
+                    rank: $rank,
+                    raw: h.raw,
+                };
+                if map.insert(weight, entry).is_some() {
+                    anyhow::bail!(
+                        "tensor leaf {weight} carries multiple typed leaves; a leaf has one payload"
+                    );
+                }
+            }
+        }};
+    }
+    scan!(F32, 0, Elem::F32);
+    scan!(F32, 1, Elem::F32);
+    scan!(F32, 2, Elem::F32);
+    scan!(F32, 3, Elem::F32);
+    scan!(F32, 4, Elem::F32);
+    scan!(F32, 5, Elem::F32);
+    scan!(F32, 6, Elem::F32);
+    scan!(F16, 0, Elem::F16);
+    scan!(F16, 1, Elem::F16);
+    scan!(F16, 2, Elem::F16);
+    scan!(F16, 3, Elem::F16);
+    scan!(F16, 4, Elem::F16);
+    scan!(F16, 5, Elem::F16);
+    scan!(F16, 6, Elem::F16);
+    scan!(BF16, 0, Elem::Bf16);
+    scan!(BF16, 1, Elem::Bf16);
+    scan!(BF16, 2, Elem::Bf16);
+    scan!(BF16, 3, Elem::Bf16);
+    scan!(BF16, 4, Elem::Bf16);
+    scan!(BF16, 5, Elem::Bf16);
+    scan!(BF16, 6, Elem::Bf16);
+    scan!(NVFP4, 1, Elem::Nvfp4);
+    scan!(NVFP4, 2, Elem::Nvfp4);
+    scan!(NVFP4, 3, Elem::Nvfp4);
+    scan!(U8, 1, Elem::U8);
+    scan!(U8, 2, Elem::U8);
+    scan!(U8, 3, Elem::U8);
+    scan!(E4M3, 1, Elem::E4m3);
+    scan!(E4M3, 2, Elem::E4m3);
+    scan!(E4M3, 3, Elem::E4m3);
+    Ok(map)
+}
+
 /// The two-blob form, for piles written before the typed encoding.
 ///
 /// Carries the same one-payload rule and the shape check the encoding would

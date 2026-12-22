@@ -40,6 +40,7 @@ fn main() -> Result<()> {
     let store = mary::persist::read_model_pile_snapshot_read_only(&path)?;
     let snapshot = mary::model_collection::snapshot_model_collection_in(&store)?;
     let nano = Nano::from_snapshot(&snapshot, root)?;
+    nano.validate_all_blobs()?;
     let input = "Café 1234567 猫";
     let ids = nano.tokenizer.encode_ordinary(input);
     ensure!(
@@ -48,7 +49,7 @@ fn main() -> Result<()> {
     );
     println!(
         "root={root:X} tensors={} vocab={} roundtrip={ids:?}",
-        nano.weights.len(),
+        nano.tensor_count(),
         nano.tokenizer.n_vocab()
     );
     Ok(())

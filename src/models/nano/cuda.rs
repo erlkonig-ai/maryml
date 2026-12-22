@@ -215,73 +215,171 @@ impl Loader {
     }
     /// Upload once. Transpose nothing. Scaled projections use the checkpoint
     /// scales. Unscaled projections keep BF16 operands.
-    pub fn upload(self, source: Nano) -> Result<DeviceModel> {
+    pub fn upload<S: triblespace::prelude::BlobStoreGet + Sync>(
+        self,
+        source: Nano<S>,
+    ) -> Result<DeviceModel> {
         self.upload_timed(source).map(|(model, _)| model)
     }
-    /// Same as [`Self::upload`], returning per-phase wall timings.
-    pub fn upload_timed(self, source: Nano) -> Result<(DeviceModel, LoadTiming)> {
+    /// Single-pass parallel streaming upload: each tensor blob is fetched,
+    /// BLAKE3-verified, shape-checked, and uploaded to device exactly once.
+    pub fn upload_timed<S: triblespace::prelude::BlobStoreGet + Sync>(
+        self,
+        source: Nano<S>,
+    ) -> Result<(DeviceModel, LoadTiming)> {
         let mut timing = LoadTiming::default();
         let t0 = Instant::now();
-        validate(&source.weights)?;
+        validate_handles(&source.handles)?;
+        let shapes = expected_shapes();
         timing.validate_s = t0.elapsed().as_secs_f64();
         let g = self.0;
         let mut vectors = HashMap::new();
         let mut matrices = HashMap::new();
-        let weights = source.weights;
+        let Nano {
+            store,
+            handles,
+            tokenizer,
+        } = source;
+
+        let load_checked = |name: &str| -> Result<Leaf> {
+            let leaf = handles[name]
+                .load(&store)
+                .with_context(|| format!("load Nano tensor {name}"))?;
+            let (ty, dims) = &shapes[name];
+            ensure!(
+                leaf.elem() == *ty && leaf.dims() == dims.as_slice(),
+                "wrong type or shape for {name}"
+            );
+            Ok(leaf)
+        };
 
         let t_dense = Instant::now();
-        for (name, leaf) in &weights {
+        let mut big_names: Vec<&str> = Vec::new();
+        let mut dense_names: Vec<&str> = Vec::new();
+        for name in handles.keys() {
             if name.contains(".experts.") || name.ends_with("qscale_weight") {
                 continue;
             }
-            let h = g.upload(leaf.payload());
-            if let [n, k] = leaf.shape()[..]
-                && k % 32 == 0
-                && name != "tok_embeddings.weight"
-            {
-                let key = name.strip_suffix(".weight").context("matrix name")?;
-                let q = weights
-                    .get(&format!("{key}.qscale_weight"))
-                    .map(|v| g.upload(v.payload()));
-                let (w, s) = if let Some(sc) = q {
-                    let (w, s) = g.pack(&h, n * k, Some(&sc));
-                    (w, Some(s))
-                } else {
-                    (h, None)
-                };
-                matrices.insert(key.to_string(), Matrix { w, s, n, k });
+            if name == "tok_embeddings.weight" || name == "output.weight" {
+                big_names.push(name.as_str());
             } else {
-                vectors.insert(name.clone(), h);
+                dense_names.push(name.as_str());
             }
+        }
+        dense_names.sort_unstable();
+        big_names.sort_unstable();
+
+        let dense_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(4);
+        let handles_ref = &handles;
+        let load_ref = &load_checked;
+        let mut upload_batch = |batch: &[&str]| -> Result<()> {
+            let loaded: Vec<Result<(&str, Leaf, Option<Leaf>)>> = std::thread::scope(|s| {
+                let mut workers = Vec::with_capacity(batch.len());
+                for &name in batch {
+                    workers.push(s.spawn(move || {
+                        let leaf = load_ref(name)?;
+                        let scale = if let [_, k] = leaf.shape()[..]
+                            && k % 32 == 0
+                            && name != "tok_embeddings.weight"
+                            && let Some(key) = name.strip_suffix(".weight")
+                        {
+                            let sname = format!("{key}.qscale_weight");
+                            if handles_ref.contains_key(&sname) {
+                                Some(load_ref(&sname)?)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        Ok((name, leaf, scale))
+                    }));
+                }
+                workers.into_iter().map(|w| w.join().unwrap()).collect()
+            });
+            for item in loaded {
+                let (name, leaf, scale) = item?;
+                let h = g.upload(leaf.payload());
+                if let [n, k] = leaf.shape()[..]
+                    && k % 32 == 0
+                    && name != "tok_embeddings.weight"
+                {
+                    let key = name.strip_suffix(".weight").context("matrix name")?;
+                    let (w, s) = if let Some(sc_leaf) = scale {
+                        let sc = g.upload(sc_leaf.payload());
+                        let (w, s) = g.pack(&h, n * k, Some(&sc));
+                        (w, Some(s))
+                    } else {
+                        (h, None)
+                    };
+                    matrices.insert(key.to_string(), Matrix { w, s, n, k });
+                } else {
+                    vectors.insert(name.to_string(), h);
+                }
+            }
+            Ok(())
+        };
+
+        if !big_names.is_empty() {
+            upload_batch(&big_names)?;
+        }
+        for batch in dense_names.chunks(dense_threads) {
+            upload_batch(batch)?;
         }
         timing.dense_upload_s = t_dense.elapsed().as_secs_f64();
 
+        let expert_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 12))
+            .unwrap_or(4);
         for prefix in slots()
             .filter(|s| s.2)
             .map(|(i, _, _)| format!("layers.{i}"))
             .chain(["mtp_layers.0".to_owned()])
         {
             for (name, n, k) in [("w1", 4096, 768), ("w2", 768, 4096)] {
-                let mut gather_and_upload = |suffix: &str| {
+                let mut gather_and_upload = |suffix: &str| -> Result<Handle> {
                     let tg = Instant::now();
-                    let mut bytes =
-                        Vec::with_capacity(n * k * 512 / if suffix == "weight" { 2 } else { 32 });
-                    for i in 0..512 {
-                        bytes.extend_from_slice(
-                            weights[&format!("{prefix}.experts.{i}.{name}.{suffix}")].payload(),
-                        );
+                    let stride = n * k / if suffix == "weight" { 2 } else { 32 };
+                    let mut bytes = vec![0u8; 512 * stride];
+                    let experts_per_worker = 512usize.div_ceil(expert_threads);
+                    let chunk_bytes = experts_per_worker * stride;
+                    let results: Vec<Result<()>> = std::thread::scope(|s| {
+                        let mut workers = Vec::new();
+                        for (w_idx, dst_group) in bytes.chunks_mut(chunk_bytes).enumerate() {
+                            let start_i = w_idx * experts_per_worker;
+                            let prefix = &prefix;
+                            workers.push(s.spawn(move || {
+                                for (local_i, dst) in dst_group.chunks_exact_mut(stride).enumerate() {
+                                    let i = start_i + local_i;
+                                    let tname = format!("{prefix}.experts.{i}.{name}.{suffix}");
+                                    let leaf = load_checked(&tname)?;
+                                    ensure!(
+                                        leaf.payload().len() == stride,
+                                        "unexpected byte length for {tname}"
+                                    );
+                                    dst.copy_from_slice(leaf.payload());
+                                }
+                                Ok(())
+                            }));
+                        }
+                        workers.into_iter().map(|w| w.join().unwrap()).collect()
+                    });
+                    for res in results {
+                        res?;
                     }
                     timing.expert_gather_s += tg.elapsed().as_secs_f64();
                     let tu = Instant::now();
                     let h = g.upload(&bytes);
                     timing.expert_upload_s += tu.elapsed().as_secs_f64();
-                    h
+                    Ok(h)
                 };
                 matrices.insert(
                     format!("{prefix}.experts.{name}"),
                     Matrix {
-                        w: gather_and_upload("weight"),
-                        s: Some(gather_and_upload("weight_scale")),
+                        w: gather_and_upload("weight")?,
+                        s: Some(gather_and_upload("weight_scale")?),
                         n,
                         k,
                     },
@@ -297,7 +395,7 @@ impl Loader {
                 g,
                 vectors,
                 matrices,
-                tokenizer: source.tokenizer,
+                tokenizer,
             },
             timing,
         ))
@@ -1275,7 +1373,7 @@ fn checkpoint_forward() -> Result<()> {
     );
 
     let t2 = Instant::now();
-    let nano = Nano::from_snapshot(&snap, root)?;
+    let (nano, st) = Nano::from_snapshot_timed(&snap, root)?;
     let from_snap_s = t2.elapsed().as_secs_f64();
     let text = "Café 1234567 猫";
     let encoded = nano.tokenizer.encode_ordinary(text);
@@ -1284,9 +1382,13 @@ fn checkpoint_forward() -> Result<()> {
         "Tekken roundtrip"
     );
     eprintln!(
-        "reloaded {} tensors and {} tokens in {from_snap_s:.2}s, roundtrip={encoded:?}",
-        nano.weights.len(),
-        nano.tokenizer.n_vocab()
+        "indexed {} tensors and {} tokens in {from_snap_s:.2}s (config={:.2}s tokenizer={:.2}s graph_index={:.2}s layout_check={:.2}s), roundtrip={encoded:?}",
+        nano.tensor_count(),
+        nano.tokenizer.n_vocab(),
+        st.config_s,
+        st.tokenizer_s,
+        st.graph_index_s,
+        st.layout_check_s,
     );
     let ids = nano.tokenizer.encode_ordinary("2 + 3 =");
     eprintln!("input {ids:?} root={root:X}");

@@ -998,6 +998,46 @@ pub fn load_tiktoken_ranks(
     .collect()
 }
 
+/// Parallel [`load_tiktoken_ranks`] for `Sync` blob stores (e.g. `PileSnapshot`).
+pub fn load_tiktoken_ranks_par(
+    tribles: &TribleSet,
+    blobs: &(impl BlobStoreGet + Sync),
+    tok_id: Id,
+) -> Vec<(Vec<u8>, u64)> {
+    let entries: Vec<_> = find!(
+        (p, i: u64),
+        pattern!(tribles, [
+            { tok_id @ attrs::vocab: _?entry },
+            { _?entry @ attrs::piece_bytes: ?p, attrs::token_id: ?i },
+        ])
+    )
+    .collect();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(4);
+    let chunk = entries.len().div_ceil(threads).max(1);
+    let parts: Vec<Vec<(Vec<u8>, u64)>> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for slice in entries.chunks(chunk) {
+            handles.push(s.spawn(move || {
+                slice
+                    .iter()
+                    .map(|&(bh, rank)| {
+                        let b: anybytes::Bytes = blobs.get(bh).expect("piece_bytes blob");
+                        (b.to_vec(), rank)
+                    })
+                    .collect()
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut out = Vec::with_capacity(entries.len());
+    for part in parts {
+        out.extend(part);
+    }
+    out
+}
+
 /// The pre-tokenizer pattern string a tokenizer's pre-tokenizer node carries
 /// (`attrs::pattern`), if it has one. For a `TIKTOKEN` tokenizer this is the
 /// whole pre-tokenizer: the regex IS the algorithm.
