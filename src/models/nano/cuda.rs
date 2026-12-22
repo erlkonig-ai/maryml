@@ -5,13 +5,16 @@ use super::*;
 use crate::nn::raw_cuda::{RawArgs, RawCudaKernel};
 use cubecl::{
     client::ComputeClient,
-    cuda::{CudaDevice, CudaRuntime},
+    cuda::CudaRuntime,
     prelude::*,
     server::Handle,
 };
+use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Instant;
+
+pub use cubecl::cuda::{BoundedDevicePool, CudaDevice};
 
 mod vision;
 const SOURCE: &str = include_str!("decode.cu");
@@ -211,9 +214,17 @@ pub struct DeviceModel {
 pub struct Loader(Gpu);
 impl Loader {
     pub fn new(device: CudaDevice) -> Result<Self> {
-        cubecl::cuda::configure_bounded_host_uploads(
-            std::num::NonZeroUsize::new(2usize << 30).unwrap(),
-        )?;
+        Self::new_with_upload_limit(
+            device,
+            NonZeroUsize::new(2usize << 30).expect("non-zero default upload limit"),
+        )
+    }
+
+    pub fn new_with_upload_limit(
+        device: CudaDevice,
+        host_upload_bytes: NonZeroUsize,
+    ) -> Result<Self> {
+        cubecl::cuda::configure_bounded_host_uploads(host_upload_bytes)?;
         let client = CudaRuntime::client(&device);
         let probe = client.create_from_slice(&[0; 4]);
         client

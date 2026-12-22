@@ -159,6 +159,29 @@ pub struct ToolDefinition {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tools {
     definitions: Vec<ToolDefinition>,
+    /// When `Some`, only names in `detailed` render with full description and
+    /// parameter schema in `[AVAILABLE_TOOLS]`; every other declared tool
+    /// renders as name + first-sentence summary + `{"type":"object"}` stub
+    /// while remaining fully callable and parseable.
+    detailed: Option<Vec<String>>,
+}
+
+fn first_sentence(text: &str) -> &str {
+    let trimmed = text.trim();
+    for (idx, ch) in trimmed.char_indices() {
+        if ch == '\n' {
+            return trimmed[..idx].trim_end();
+        }
+        if ch == '.' {
+            let after = idx + 1;
+            if after == trimmed.len()
+                || trimmed[after..].starts_with(char::is_whitespace)
+            {
+                return &trimmed[..after];
+            }
+        }
+    }
+    trimmed
 }
 
 impl Tools {
@@ -177,7 +200,32 @@ impl Tools {
                 def.name
             );
         }
-        Ok(Self { definitions })
+        Ok(Self {
+            definitions,
+            detailed: None,
+        })
+    }
+
+    /// Declare all tools for calling/parsing while presenting only `detailed`
+    /// with full schemas in `[AVAILABLE_TOOLS]` and every other tool as a
+    /// compact first-sentence index entry (reduces large catalogs from ~70K
+    /// tokens down to a few thousand while keeping `tool_lookup` available).
+    pub fn indexed(definitions: Vec<ToolDefinition>, detailed: &[&str]) -> Result<Self> {
+        let tools = Self::new(definitions)?;
+        for name in detailed {
+            ensure!(
+                tools.contains(name),
+                "detailed tool {name:?} is not declared"
+            );
+        }
+        Ok(Self {
+            detailed: Some(detailed.iter().map(|name| (*name).to_owned()).collect()),
+            ..tools
+        })
+    }
+
+    pub fn is_indexed(&self) -> bool {
+        self.detailed.is_some()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -195,17 +243,28 @@ impl Tools {
     /// Render the OpenAI/Mistral function-list JSON string matching
     /// `mistral-common`'s `_TOOLS_BEFORE_FIRST_USER_TEXT` key layout.
     pub fn render_json(&self) -> Result<String> {
+        let stub_params = serde_json::json!({"type": "object"});
         let mut out = String::from("[");
         for (i, def) in self.definitions.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
+            let full = self
+                .detailed
+                .as_ref()
+                .is_none_or(|names| names.iter().any(|n| n == &def.name));
+            let desc = if full {
+                def.description.as_str()
+            } else {
+                first_sentence(&def.description)
+            };
+            let params = if full { &def.parameters } else { &stub_params };
             out.push_str("{\"type\": \"function\", \"function\": {\"name\": ");
             out.push_str(&serde_json::to_string(&def.name)?);
             out.push_str(", \"description\": ");
-            out.push_str(&serde_json::to_string(&def.description)?);
+            out.push_str(&serde_json::to_string(desc)?);
             out.push_str(", \"parameters\": ");
-            out.push_str(&serde_json::to_string(&def.parameters)?);
+            out.push_str(&serde_json::to_string(params)?);
             out.push_str("}}");
         }
         out.push(']');
@@ -1070,5 +1129,40 @@ mod tests {
             p2.ids.starts_with(&p1.ids),
             "first User message arrival moved preamble"
         );
+    }
+
+    #[test]
+    fn indexed_tools_render_compact_index_while_parsing_all_declared_calls() {
+        let defs = vec![
+            ToolDefinition {
+                name: "exec".into(),
+                description: "Propose a shell command. Extra detail kept.".into(),
+                parameters: serde_json::json!({"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}),
+            },
+            ToolDefinition {
+                name: "goals_list".into(),
+                description: "List goals in kanban columns. Extra details omitted in index.".into(),
+                parameters: serde_json::json!({"type": "object", "properties": {"statuses": {"type": "array"}}}),
+            },
+        ];
+        assert!(Tools::indexed(defs.clone(), &["missing"]).is_err());
+        let tools = Tools::indexed(defs, &["exec"]).unwrap();
+        assert!(tools.is_indexed());
+        let rendered = tools.render_json().unwrap();
+        assert!(rendered.contains("Extra detail kept."));
+        assert!(rendered.contains("\"command\""));
+        assert!(rendered.contains("List goals in kanban columns."));
+        assert!(!rendered.contains("Extra details omitted in index."));
+        assert!(!rendered.contains("\"statuses\""));
+        // Parsing still accepts indexed tools directly.
+        let codec = ChatCodec::new(Arc::new(test_tokenizer())).unwrap();
+        let mut emitted = vec![codec.marker_id(Marker::ToolCalls)];
+        emitted.extend(codec.tokenizer().encode_ordinary("goals_list"));
+        emitted.push(codec.marker_id(Marker::Args));
+        emitted.extend(codec.tokenizer().encode_ordinary("{\"statuses\":[\"doing\"]}"));
+        emitted.push(codec.eos_id());
+        let parsed = codec.parse_completion(&emitted, &tools).unwrap();
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name(), "goals_list");
     }
 }
