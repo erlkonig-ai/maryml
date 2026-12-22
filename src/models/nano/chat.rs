@@ -164,6 +164,10 @@ pub struct Tools {
     /// renders as name + first-sentence summary + `{"type":"object"}` stub
     /// while remaining fully callable and parseable.
     detailed: Option<Vec<String>>,
+    /// Names omitted from `[AVAILABLE_TOOLS]` (never advertised to the model)
+    /// that still parse as [`Invocation`]s if echoed from historical context,
+    /// allowing the host shell to return a non-terminal refusal tool result.
+    unlisted: Vec<String>,
 }
 
 fn first_sentence(text: &str) -> &str {
@@ -203,6 +207,7 @@ impl Tools {
         Ok(Self {
             definitions,
             detailed: None,
+            unlisted: Vec::new(),
         })
     }
 
@@ -224,6 +229,34 @@ impl Tools {
         })
     }
 
+    /// Accept `names` when parsing live completions without advertising them in
+    /// `[AVAILABLE_TOOLS]`. Used for historical wake/resume names (such as
+    /// `exec` on a shell-less node or `tool_schema` after switching to full
+    /// schemas) so an accidental echo receives a clean host refusal instead of
+    /// terminating the resident with a protocol error.
+    pub fn with_unlisted(mut self, names: &[&str]) -> Result<Self> {
+        let mut seen: std::collections::HashSet<&str> = self
+            .unlisted
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut extra = Vec::with_capacity(names.len());
+        for &name in names {
+            ensure!(!name.is_empty(), "unlisted tool name cannot be empty");
+            ensure!(
+                !self.contains(name),
+                "tool {name:?} cannot be both declared and unlisted"
+            );
+            ensure!(
+                seen.insert(name),
+                "duplicate unlisted tool name {name:?}"
+            );
+            extra.push(name.to_owned());
+        }
+        self.unlisted.extend(extra);
+        Ok(self)
+    }
+
     pub fn is_indexed(&self) -> bool {
         self.detailed.is_some()
     }
@@ -238,6 +271,10 @@ impl Tools {
 
     pub fn contains(&self, name: &str) -> bool {
         self.definitions.iter().any(|d| d.name == name)
+    }
+
+    pub fn is_parseable(&self, name: &str) -> bool {
+        self.contains(name) || self.unlisted.iter().any(|u| u == name)
     }
 
     /// Render the OpenAI/Mistral function-list JSON string matching
@@ -309,7 +346,7 @@ impl Invocation {
     pub fn parse_args(name: &str, raw_json: &str, tools: &Tools) -> Result<Self> {
         let name = name.trim();
         ensure!(
-            tools.contains(name),
+            tools.is_parseable(name),
             "model invoked undeclared Nano tool {name:?}"
         );
         Self::parse_history_args(name, raw_json)
@@ -1164,5 +1201,62 @@ mod tests {
         let parsed = codec.parse_completion(&emitted, &tools).unwrap();
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].name(), "goals_list");
+    }
+
+    #[test]
+    fn unlisted_tools_stay_out_of_available_tools_while_parsing_for_host_refusal() {
+        let defs = vec![ToolDefinition {
+            name: "orient_wake".into(),
+            description: "Assemble the memory cover, Knowledge and goals.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"chars": {"type": "integer"}}
+            }),
+        }];
+        assert!(Tools::new(defs.clone()).unwrap().with_unlisted(&["orient_wake"]).is_err());
+        assert!(Tools::new(defs.clone()).unwrap().with_unlisted(&[""]).is_err());
+        assert!(Tools::new(defs.clone()).unwrap().with_unlisted(&["exec", "exec"]).is_err());
+
+        let tools = Tools::new(defs)
+            .unwrap()
+            .with_unlisted(&["exec", "tool_schema"])
+            .unwrap();
+        assert!(!tools.is_indexed());
+        assert!(tools.contains("orient_wake"));
+        assert!(!tools.contains("exec"));
+        assert!(!tools.contains("tool_schema"));
+        assert!(tools.is_parseable("exec"));
+        assert!(tools.is_parseable("tool_schema"));
+        assert!(!tools.is_parseable("wiki_show"));
+
+        let rendered = tools.render_json().unwrap();
+        assert!(rendered.contains("orient_wake"));
+        assert!(rendered.contains("\"chars\""));
+        assert!(!rendered.contains("exec"));
+        assert!(!rendered.contains("tool_schema"));
+
+        let codec = ChatCodec::new(Arc::new(test_tokenizer())).unwrap();
+        for (name, args) in [
+            ("orient_wake", r#"{"chars":240000}"#),
+            ("exec", r#"{"command":"ls"}"#),
+            ("tool_schema", r#"{"name":"orient_wake"}"#),
+        ] {
+            let mut emitted = vec![codec.marker_id(Marker::ToolCalls)];
+            emitted.extend(codec.tokenizer().encode_ordinary(name));
+            emitted.push(codec.marker_id(Marker::Args));
+            emitted.extend(codec.tokenizer().encode_ordinary(args));
+            emitted.push(codec.eos_id());
+            let parsed = codec.parse_completion(&emitted, &tools).unwrap();
+            assert_eq!(parsed.tool_calls.len(), 1);
+            assert_eq!(parsed.tool_calls[0].name(), name);
+        }
+
+        // Genuinely undeclared / retired tools are still rejected.
+        let mut bad = vec![codec.marker_id(Marker::ToolCalls)];
+        bad.extend(codec.tokenizer().encode_ordinary("wiki_show"));
+        bad.push(codec.marker_id(Marker::Args));
+        bad.extend(codec.tokenizer().encode_ordinary("{}"));
+        bad.push(codec.eos_id());
+        assert!(codec.parse_completion(&bad, &tools).is_err());
     }
 }
