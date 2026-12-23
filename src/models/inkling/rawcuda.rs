@@ -187,6 +187,17 @@ impl RawCudaKernel {
     pub fn new(name: impl Into<String>, source: impl Into<String>, cube_dim: CubeDim) -> Self {
         let source: Arc<str> = source.into().into();
         let source_hash = fnv1a(source.as_bytes());
+        Self::from_prehashed(name, source, source_hash, cube_dim)
+    }
+
+    /// Construct from a pre-shared, pre-hashed source buffer so hot launch loops
+    /// neither copy the CUDA source string nor re-hash it on every launch.
+    pub fn from_prehashed(
+        name: impl Into<String>,
+        source: Arc<str>,
+        source_hash: u64,
+        cube_dim: CubeDim,
+    ) -> Self {
         Self {
             name: name.into(),
             source,
@@ -194,6 +205,11 @@ impl RawCudaKernel {
             cube_dim,
             shared_bytes: 0,
         }
+    }
+
+    /// Compute the stable FNV-1a source digest expected by [`Self::from_prehashed`].
+    pub fn source_hash(source: &str) -> u64 {
+        fnv1a(source.as_bytes())
     }
 
     /// Ask for `bytes` of dynamic shared memory (`extern __shared__`).
@@ -519,6 +535,10 @@ mod tests {
         assert_ne!(a.id(), smem.id());
         assert_eq!(a.id().stable_hash(), same.id().stable_hash());
         assert_ne!(a.id().stable_hash(), text.id().stable_hash());
+        let src: Arc<str> = Arc::from("// a");
+        let pre = RawCudaKernel::from_prehashed("k", src, RawCudaKernel::source_hash("// a"), CubeDim::new_1d(64));
+        assert_eq!(a.id(), pre.id());
+        assert_eq!(a.id().stable_hash(), pre.id().stable_hash());
     }
 
     /// Deterministic values in `[-1, 1)`, the same bytes on every machine.

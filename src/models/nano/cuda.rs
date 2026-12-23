@@ -70,6 +70,16 @@ pub struct LoadTiming {
     pub drain_s: f64,
 }
 
+fn nano_source() -> (Arc<str>, u64) {
+    static CACHED: std::sync::OnceLock<(Arc<str>, u64)> = std::sync::OnceLock::new();
+    let (src, hash) = CACHED.get_or_init(|| {
+        let src: Arc<str> = Arc::from(SOURCE);
+        let hash = RawCudaKernel::source_hash(&src);
+        (src, hash)
+    });
+    (Arc::clone(src), *hash)
+}
+
 struct Gpu(ComputeClient<CudaRuntime>);
 impl Gpu {
     // All callers are private, with sizes determined by the verified layout.
@@ -90,8 +100,9 @@ impl Gpu {
         for &v in params {
             args = args.u32(v.try_into().unwrap());
         }
+        let (src, hash) = nano_source();
         unsafe {
-            RawCudaKernel::new(name, SOURCE, CubeDim::new_1d(threads)).launch(
+            RawCudaKernel::from_prehashed(name, src, hash, CubeDim::new_1d(threads)).launch(
                 &self.0,
                 CubeCount::Static(blocks.try_into().unwrap(), batch as u32, 1),
                 args,
