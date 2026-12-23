@@ -1188,7 +1188,7 @@ impl Consult {
 /// place, before and after the transport was deleted. See
 /// [`TurnEnd::first_token_secs`] for the framing rule that makes the warm-turn
 /// number mean anything.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct TurnEnd {
     /// Turn ordinal on this session, from 0.
     pub turn: usize,
@@ -1254,6 +1254,21 @@ pub struct TurnEnd {
     pub turn_secs: f64,
     /// Positions the KV cache holds after this turn.
     pub position: usize,
+    /// Number of speculative verification steps executed during this turn (`0`
+    /// for non-speculative models).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub speculative_steps: usize,
+    /// Total draft tokens proposed across all speculative steps in this turn.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub draft_proposed_tokens: usize,
+    /// Total draft tokens accepted by the target model across all speculative
+    /// steps in this turn (excludes the always-accepted leading target token).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub draft_accepted_tokens: usize,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 /// Mean over the scored entries: a `NaN` entry is a row that was not scored

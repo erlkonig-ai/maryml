@@ -1620,6 +1620,7 @@ impl Engine {
             first_token_secs,
             turn_secs: started.elapsed().as_secs_f64(),
             position: self.session.position(),
+            ..Default::default()
         })
     }
 

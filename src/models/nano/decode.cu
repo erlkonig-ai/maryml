@@ -731,27 +731,92 @@ KERNEL void choose(const float *scores,unsigned *ids,INFO(Pair)){
 // Batched sparse MQA attention: blockIdx.x = head [0..16), blockIdx.y = query row r.
 // p.a = start_pos + off, p.b = draft, p.c = use_ids, p.d = off.
 KERNEL void attend(const bf *q,byte *cache,const unsigned *ids,bf *out,INFO(Quad)){
-    unsigned i=threadIdx.x, h=blockIdx.x, r=blockIdx.y;
+    unsigned i=threadIdx.x, w=i/32, l=i%32, h=blockIdx.x, r=blockIdx.y;
     unsigned n_r=min(p.a+r+1,2048u);
     const bf *qr=q+((p.d+r)*16+h)*256;
     const unsigned *id_row=ids+r*2048;
+    // Hoist each lane's 8 query coordinates into registers once across all n_r keys.
+    float q0[4], q1[4];
+    unsigned qoff=l*4;
+    for(int t=0;t<4;t++){
+        q0[t]=f(qr[qoff+t]);
+        q1[t]=f(qr[128+qoff+t]);
+    }
     __shared__ float scores[2048];
-    for(unsigned j=i/32;j<n_r;j+=8){
+    __shared__ float wbuf[8];
+    for(unsigned j=w;j<n_r;j+=8){
         unsigned key_id=p.c?id_row[j]:j;
+        Group *gr=row(cache,key_id,p.b);
         float dot=0;
-        for(unsigned k=i%32;k<256;k+=32)dot+=f(qr[k])*cached(row(cache,key_id,p.b),k,p.b);
+        if(p.b){
+            const bf *kb=(const bf*)(gr+1);
+            for(int t=0;t<4;t++){
+                dot+=q0[t]*f(kb[qoff+t])+q1[t]*f(kb[128+qoff+t]);
+            }
+        }else{
+            Group *g0=gr+1, *g1=gr+2;
+            unsigned w0=*(const unsigned*)(g0->code+qoff);
+            unsigned w1=*(const unsigned*)(g1->code+qoff);
+            unsigned p00,p01,p10,p11;
+            asm("cvt.rn.f16x2.e4m3x2 %0,%1;":"=r"(p00):"h"((bf)(w0&0xffffu)));
+            asm("cvt.rn.f16x2.e4m3x2 %0,%1;":"=r"(p01):"h"((bf)(w0>>16)));
+            asm("cvt.rn.f16x2.e4m3x2 %0,%1;":"=r"(p10):"h"((bf)(w1&0xffffu)));
+            asm("cvt.rn.f16x2.e4m3x2 %0,%1;":"=r"(p11):"h"((bf)(w1>>16)));
+            float f0,f1,f2,f3;
+            asm("cvt.f32.f16 %0,%1;":"=f"(f0):"h"((bf)(p00&0xffffu)));
+            asm("cvt.f32.f16 %0,%1;":"=f"(f1):"h"((bf)(p00>>16)));
+            asm("cvt.f32.f16 %0,%1;":"=f"(f2):"h"((bf)(p01&0xffffu)));
+            asm("cvt.f32.f16 %0,%1;":"=f"(f3):"h"((bf)(p01>>16)));
+            float d0=q0[0]*f0+q0[1]*f1+q0[2]*f2+q0[3]*f3;
+            asm("cvt.f32.f16 %0,%1;":"=f"(f0):"h"((bf)(p10&0xffffu)));
+            asm("cvt.f32.f16 %0,%1;":"=f"(f1):"h"((bf)(p10>>16)));
+            asm("cvt.f32.f16 %0,%1;":"=f"(f2):"h"((bf)(p11&0xffffu)));
+            asm("cvt.f32.f16 %0,%1;":"=f"(f3):"h"((bf)(p11>>16)));
+            float d1=q1[0]*f0+q1[1]*f1+q1[2]*f2+q1[3]*f3;
+            dot=d0*g0->s+d1*g1->s;
+        }
         dot=warp_sum(dot);
-        if(i%32==0)scores[j]=dot/16.f;
+        if(l==0)scores[j]=dot/16.f;
     }
     __syncthreads();
-    float mx=-1.f/0.f;
-    for(unsigned j=0;j<n_r;j++)mx=fmaxf(mx,scores[j]);
-    float den=0,v=0;
-    for(unsigned j=0;j<n_r;j++){
-        unsigned key_id=p.c?id_row[j]:j;
-        float a=expf(scores[j]-mx);den+=a;v+=a*cached(row(cache,key_id,p.b),256+i,p.b);
+    // Block-parallel max reduction across n_r scores.
+    float lmx=-1.f/0.f;
+    for(unsigned j=i;j<n_r;j+=256)lmx=fmaxf(lmx,scores[j]);
+    for(int off=16;off;off/=2)lmx=fmaxf(lmx,__shfl_xor_sync(0xffffffff,lmx,off));
+    if(l==0)wbuf[w]=lmx;
+    __syncthreads();
+    float mx=wbuf[0];
+    for(int k=1;k<8;k++)mx=fmaxf(mx,wbuf[k]);
+    __syncthreads();
+    // Block-parallel expf + denominator sum once per key (256x fewer expf calls).
+    float lden=0;
+    for(unsigned j=i;j<n_r;j+=256){
+        float a=expf(scores[j]-mx);
+        scores[j]=a;
+        lden+=a;
     }
-    out[((p.d+r)*16+h)*256+i]=b(v/den);
+    lden=warp_sum(lden);
+    if(l==0)wbuf[w]=lden;
+    __syncthreads();
+    float den=0;
+    for(int k=0;k<8;k++)den+=wbuf[k];
+    float inv_den=1.f/den;
+    float v=0;
+    unsigned vgrp=3+(i>>7), voff=i&127;
+    if(p.b){
+        for(unsigned j=0;j<n_r;j++){
+            unsigned key_id=p.c?id_row[j]:j;
+            const bf *vb=(const bf*)(row(cache,key_id,1)+1);
+            v+=scores[j]*f(vb[256+i]);
+        }
+    }else{
+        for(unsigned j=0;j<n_r;j++){
+            unsigned key_id=p.c?id_row[j]:j;
+            Group *vg=row(cache,key_id,0)+vgrp;
+            v+=scores[j]*(unpack(vg->code[voff])*vg->s);
+        }
+    }
+    out[((p.d+r)*16+h)*256+i]=b(v*inv_den);
 }
 
 // Unscaled GDP, latent, router, output and vision projections. One warp

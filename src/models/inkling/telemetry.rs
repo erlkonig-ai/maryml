@@ -145,6 +145,16 @@ pub mod schema {
         /// Resident context epoch installed by the acknowledged replacement.
         /// Minted 2026-08-28: D650C79F1FC0FE6ACE0E4EA85050DB7F.
         "D650C79F1FC0FE6ACE0E4EA85050DB7F" as pub context_epoch: U256BE;
+        /// Total draft tokens proposed across speculative verification steps in this turn.
+        /// Minted 2026-12-23: 68D16BF44C4E7625072A7FD54C718165.
+        "68D16BF44C4E7625072A7FD54C718165" as pub draft_proposed_tokens: U256BE;
+        /// Total draft tokens accepted by the target model across speculative steps in this turn
+        /// (excludes the always-accepted leading target token).
+        /// Minted 2026-12-23: 3C5D4C0D6C76F2A15EC62330C378C279.
+        "3C5D4C0D6C76F2A15EC62330C378C279" as pub draft_accepted_tokens: U256BE;
+        /// Number of speculative verification steps executed in this turn.
+        /// Minted 2026-12-23: 9932B7F34687B5048A48AE44C2A4D7A2.
+        "9932B7F34687B5048A48AE44C2A4D7A2" as pub speculative_steps: U256BE;
     }
 
     /// A READY announcement from a loaded resident runtime.
@@ -242,6 +252,11 @@ pub fn turn_end_fragment(end: &TurnEnd) -> Fragment {
     };
     let frozen = (end.delta_nll_frozen.len() == end.delta_nll.len() && scored.is_some())
         .then(|| finite(&end.delta_nll_frozen).0);
+    let spec = (end.speculative_steps > 0).then_some((
+        end.speculative_steps as u128,
+        end.draft_proposed_tokens as u128,
+        end.draft_accepted_tokens as u128,
+    ));
     fragment += entity! { _ @
         metadata::tag: schema::kind_turn_end,
         schema::turn: end.turn as u128,
@@ -255,6 +270,9 @@ pub fn turn_end_fragment(end: &TurnEnd) -> Fragment {
         schema::delta_nll_nats?: scored.map(|(nats, _)| nats),
         schema::delta_scored_tokens?: scored.map(|(_, count)| count),
         schema::delta_nll_frozen_nats?: frozen,
+        schema::speculative_steps?: spec.map(|(steps, _, _)| steps),
+        schema::draft_proposed_tokens?: spec.map(|(_, proposed, _)| proposed),
+        schema::draft_accepted_tokens?: spec.map(|(_, _, accepted)| accepted),
     };
     fragment
 }
@@ -413,6 +431,7 @@ mod tests {
             first_token_secs: 0.25,
             turn_secs: 1.5,
             position: 1_024,
+            ..Default::default()
         });
         let root = fragment.root().expect("TurnEnd root");
         let measurements: Vec<(u128, f64)> = find!(
@@ -425,6 +444,33 @@ mod tests {
         )
         .collect();
         assert_eq!(measurements, [(11, 1.5)]);
+
+        let spec_fragment = turn_end_fragment(&TurnEnd {
+            turn: 8,
+            tokens: 12,
+            delta_tokens: 4,
+            carried: 1,
+            stopped: "stop_token".to_string(),
+            first_token_secs: 0.2,
+            turn_secs: 0.8,
+            position: 1_040,
+            speculative_steps: 4,
+            draft_proposed_tokens: 11,
+            draft_accepted_tokens: 7,
+            ..Default::default()
+        });
+        let sroot = spec_fragment.root().expect("spec TurnEnd root");
+        let spec_rows: Vec<(u128, u128, u128)> = find!(
+            (steps: u128, prop: u128, acc: u128),
+            pattern!(&spec_fragment, [{
+                sroot @
+                    schema::speculative_steps: ?steps,
+                    schema::draft_proposed_tokens: ?prop,
+                    schema::draft_accepted_tokens: ?acc
+            }])
+        )
+        .collect();
+        assert_eq!(spec_rows, [(4, 11, 7)]);
     }
 
     #[test]
