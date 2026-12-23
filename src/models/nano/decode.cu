@@ -535,65 +535,78 @@ KERNEL void pack_index_q(const bf *q,const bf *w,unsigned *q_code,float *qw,INFO
                    |(unsigned(fp8pair(f(qr[base+2])/s,f(qr[base+3])/s))<<16);
     if(!l)qw[rh]=f(w[rh])*s;
 }
-// Tensor-core batched indexer scoring: shares each 8-key cache tile across up to 16 queries
-// (4 warps x 4 queries x 4 heads = 64 M-rows) via FP8 m16n8k32 MMA + 2-shuffle 4-head reduce.
+// Tensor-core batched indexer scoring: hoists up to 16 queries (4 warps x 4 queries x 4 heads
+// = 64 M-rows) into registers once per block and scores up to 64 keys (8 x 8-key cache tiles)
+// via FP8 m16n8k32 MMA + 2-shuffle 4-head reduce.
 // Quad: a = start_pos + off, b = stride, c = (s << 1) | draft, d = off.
 KERNEL void index_scores_tc(const unsigned *q_code,const float *qw,byte *cache,float *scores,INFO(Quad)){
-    unsigned pos_base=blockIdx.x*8;
+    unsigned block_base=blockIdx.x*64;
     unsigned s=p.c>>1, draft=p.c&1u;
     unsigned tid=threadIdx.x, w=tid/32, lane=tid%32;
     unsigned group=lane/4, j=lane%4;
     __shared__ unsigned sk_code[8][32];
     __shared__ float sk_s[8];
-    for(unsigned idx=tid;idx<256;idx+=blockDim.x){
-        unsigned k=idx/32, word=idx%32;
-        unsigned pos=min(pos_base+k,p.b-1);
-        Group *gr=row(cache,pos,draft);
-        sk_code[k][word]=((const unsigned*)gr->code)[word];
-        if(word==0)sk_s[k]=gr->s;
-    }
-    __syncthreads();
     unsigned m0=min(w*16+group,s*4-1);
     unsigned m1=min(w*16+group+8,s*4-1);
     unsigned rh0=p.d*4+m0, rh1=p.d*4+m1;
-    float c0=0,c1=0,c2=0,c3=0;
-    unsigned sa=127u, sb=127u;
-    bf z=0;
-    for(unsigned tw=0;tw<32;tw+=8){
-        unsigned a0=q_code[rh0*32+tw+j];
-        unsigned a1=q_code[rh1*32+tw+j];
-        unsigned a2=q_code[rh0*32+tw+j+4];
-        unsigned a3=q_code[rh1*32+tw+j+4];
-        unsigned b0=sk_code[group][tw+j];
-        unsigned b1=sk_code[group][tw+j+4];
-        asm volatile(
-            "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%12,%12},{%11},{%12,%12};"
-            :"+f"(c0),"+f"(c1),"+f"(c2),"+f"(c3)
-            :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1),"r"(sa),"r"(sb),"h"(z));
+    unsigned a0[4], a1[4], a2[4], a3[4];
+    #pragma unroll
+    for(unsigned tw=0;tw<4;tw++){
+        unsigned base=tw*8+j;
+        a0[tw]=q_code[rh0*32+base];
+        a1[tw]=q_code[rh1*32+base];
+        a2[tw]=q_code[rh0*32+base+4];
+        a3[tw]=q_code[rh1*32+base+4];
     }
     float w0=qw[rh0], w1=qw[rh1];
-    c0=w0*fmaxf(0.f,c0); c1=w0*fmaxf(0.f,c1);
-    c2=w1*fmaxf(0.f,c2); c3=w1*fmaxf(0.f,c3);
-    c0+=__shfl_xor_sync(0xffffffff,c0,4); c1+=__shfl_xor_sync(0xffffffff,c1,4);
-    c2+=__shfl_xor_sync(0xffffffff,c2,4); c3+=__shfl_xor_sync(0xffffffff,c3,4);
-    c0+=__shfl_xor_sync(0xffffffff,c0,8); c1+=__shfl_xor_sync(0xffffffff,c1,8);
-    c2+=__shfl_xor_sync(0xffffffff,c2,8); c3+=__shfl_xor_sync(0xffffffff,c3,8);
-    if((group&3)==0){
-        unsigned r_lo=w*4+(group>>2);
-        unsigned r_hi=r_lo+2;
-        unsigned pos0=pos_base+2*j, pos1=pos0+1;
-        float s0=sk_s[2*j], s1=sk_s[2*j+1];
-        if(r_lo<s){
-            unsigned n_lo=p.a+r_lo+1;
-            if(pos0<n_lo)scores[r_lo*p.b+pos0]=c0*s0;
-            if(pos1<n_lo)scores[r_lo*p.b+pos1]=c1*s1;
+    unsigned sa=127u, sb=127u;
+    bf z=0;
+    for(unsigned step=0;step<8;step++){
+        unsigned pos_base=block_base+step*8;
+        if(pos_base>=p.b)break;
+        for(unsigned idx=tid;idx<256;idx+=blockDim.x){
+            unsigned k=idx/32, word=idx%32;
+            unsigned pos=min(pos_base+k,p.b-1);
+            Group *gr=row(cache,pos,draft);
+            sk_code[k][word]=((const unsigned*)gr->code)[word];
+            if(word==0)sk_s[k]=gr->s;
         }
-        if(r_hi<s){
-            unsigned n_hi=p.a+r_hi+1;
-            if(pos0<n_hi)scores[r_hi*p.b+pos0]=c2*s0;
-            if(pos1<n_hi)scores[r_hi*p.b+pos1]=c3*s1;
+        __syncthreads();
+        float c0=0,c1=0,c2=0,c3=0;
+        #pragma unroll
+        for(unsigned tw=0;tw<4;tw++){
+            unsigned base=tw*8+j;
+            unsigned b0=sk_code[group][base];
+            unsigned b1=sk_code[group][base+4];
+            asm volatile(
+                "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%12,%12},{%11},{%12,%12};"
+                :"+f"(c0),"+f"(c1),"+f"(c2),"+f"(c3)
+                :"r"(a0[tw]),"r"(a1[tw]),"r"(a2[tw]),"r"(a3[tw]),"r"(b0),"r"(b1),"r"(sa),"r"(sb),"h"(z));
         }
+        c0=w0*fmaxf(0.f,c0); c1=w0*fmaxf(0.f,c1);
+        c2=w1*fmaxf(0.f,c2); c3=w1*fmaxf(0.f,c3);
+        c0+=__shfl_xor_sync(0xffffffff,c0,4); c1+=__shfl_xor_sync(0xffffffff,c1,4);
+        c2+=__shfl_xor_sync(0xffffffff,c2,4); c3+=__shfl_xor_sync(0xffffffff,c3,4);
+        c0+=__shfl_xor_sync(0xffffffff,c0,8); c1+=__shfl_xor_sync(0xffffffff,c1,8);
+        c2+=__shfl_xor_sync(0xffffffff,c2,8); c3+=__shfl_xor_sync(0xffffffff,c3,8);
+        if((group&3)==0){
+            unsigned r_lo=w*4+(group>>2);
+            unsigned r_hi=r_lo+2;
+            unsigned pos0=pos_base+2*j, pos1=pos0+1;
+            float s0=sk_s[2*j], s1=sk_s[2*j+1];
+            if(r_lo<s){
+                unsigned n_lo=p.a+r_lo+1;
+                if(pos0<n_lo)scores[r_lo*p.b+pos0]=c0*s0;
+                if(pos1<n_lo)scores[r_lo*p.b+pos1]=c1*s1;
+            }
+            if(r_hi<s){
+                unsigned n_hi=p.a+r_hi+1;
+                if(pos0<n_hi)scores[r_hi*p.b+pos0]=c2*s0;
+                if(pos1<n_hi)scores[r_hi*p.b+pos1]=c3*s1;
+            }
+        }
+        __syncthreads();
     }
 }
 // Multi-block (64 blocks/row) 3-pass 11+11+10-bit radix selection + 2-pass parallel collector.

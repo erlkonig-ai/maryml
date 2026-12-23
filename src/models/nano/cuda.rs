@@ -891,7 +891,7 @@ impl DeviceModel {
                 let warps = s.div_ceil(4);
                 g.run(
                     "index_scores_tc",
-                    stride.div_ceil(8),
+                    stride.div_ceil(64),
                     1,
                     (warps * 32) as u32,
                     &[&q_code, &qw, cache, scores],
@@ -2974,10 +2974,11 @@ fn index_scores_tc_and_choose_par_edge_cases() {
         }
     }
 
-    // 2. index_scores_tc partial-warp queries (s = 1, 3, 5, 16) + both target (660B) and draft (1156B) cache strides.
+    // 2. index_scores_tc partial-warp queries (s = 1, 3, 5, 16), partial/multi-64-key blocks
+    //    (stride = 19, 71), and both target (660B) and draft (1156B) cache strides.
     for draft in 0..=1usize {
         let row_bytes = if draft == 1 { 1156 } else { 660 };
-        let stride = 19usize;
+        for stride in [19usize, 71usize] {
         let mut cache_bytes = vec![0u8; stride * row_bytes];
         for pos in 0..stride {
             let off = pos * row_bytes;
@@ -3010,7 +3011,7 @@ fn index_scores_tc_and_choose_par_edge_cases() {
             g.run("pack_index_q", (s * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[s * 4]);
             g.run(
                 "index_scores_tc",
-                stride.div_ceil(8),
+                stride.div_ceil(64),
                 1,
                 (warps * 32) as u32,
                 &[&q_code, &qw, &cache, &scores],
@@ -3032,9 +3033,10 @@ fn index_scores_tc_and_choose_par_edge_cases() {
                     }
                     let o = (r * stride + pos) * 4;
                     let got = f32::from_le_bytes(sc_b[o..o + 4].try_into().unwrap());
-                    assert_eq!(got, exp, "index_scores_tc mismatch draft={draft} s={s} r={r} pos={pos}");
+                    assert_eq!(got, exp, "index_scores_tc mismatch draft={draft} stride={stride} s={s} r={r} pos={pos}");
                 }
             }
+        }
         }
     }
 }
@@ -3117,7 +3119,7 @@ fn long_context_sparse_profile() {
         let qw = g.buf(s * 16);
         let scores = g.buf(s * stride * 4);
         g.run("pack_index_q", (s * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[s * 4]);
-        g.run("index_scores_tc", stride.div_ceil(8), 1, 128, &[&q_code, &qw, &cache, &scores], &[stride - s, stride, s << 1, 0]);
+        g.run("index_scores_tc", stride.div_ceil(64), 1, 128, &[&q_code, &qw, &cache, &scores], &[stride - s, stride, s << 1, 0]);
         let qc_b = g.0.read_one(q_code).unwrap();
         let qw_b = g.0.read_one(qw).unwrap();
         let sc_b = g.0.read_one(scores).unwrap();
@@ -3178,7 +3180,7 @@ fn long_context_sparse_profile() {
                 g.run("choose_write", 64, s, 256, &[&scores, &state, &blk_cnt, &ids_p], &[start_pos, stride]);
             };
             g.run("pack_index_q", (s * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[s * 4]);
-            g.run("index_scores_tc", stride.div_ceil(8), 1, (warps * 32) as u32, &[&q_code, &qw, &cache, &scores], &[start_pos, stride, s << 1, 0]);
+            g.run("index_scores_tc", stride.div_ceil(64), 1, (warps * 32) as u32, &[&q_code, &qw, &cache, &scores], &[start_pos, stride, s << 1, 0]);
             g.run("choose", 1, s, 256, &[&scores, &ids_s], &[start_pos, stride]);
             run_choose_par();
             g.run("attend", 16, s, 256, &[&wq, &cache, &ids_p, &y], &[start_pos, 0, 1, 0]);
@@ -3230,7 +3232,7 @@ fn long_context_sparse_profile() {
             let t0 = Instant::now();
             for _ in 0..iters {
                 g.run("pack_index_q", (s * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[s * 4]);
-                g.run("index_scores_tc", stride.div_ceil(8), 1, (warps * 32) as u32, &[&q_code, &qw, &cache, &scores], &[start_pos, stride, s << 1, 0]);
+                g.run("index_scores_tc", stride.div_ceil(64), 1, (warps * 32) as u32, &[&q_code, &qw, &cache, &scores], &[start_pos, stride, s << 1, 0]);
             }
             sync(&sync_buf);
             let idx_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
