@@ -364,3 +364,106 @@ fn packed_timings(m: &DeviceModel) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "GB10"]
+fn rewind_checkpoint_matches_clean_suffix_and_empty_boundary_draft() -> Result<()> {
+    let m = Arc::new(fixture());
+    let g = &m.g;
+    let prefix = [3u32, 7, 11, 15, 19];
+    let suffix_a = [23u32, 27, 31];
+    let suffix_b = [41u32, 45, 49];
+
+    // Negative control: capture at pos 0 fails cleanly.
+    let s_zero = m.session(64)?;
+    assert!(s_zero.capture_rewind().is_err());
+
+    // Arm 1: P -> A -> rewind(P) -> B -> draft_propose -> speculative_verify -> commit -> append
+    let mut rewound = m.session(64)?;
+    rewound.append(&prefix)?;
+    let ckpt_p = rewound.capture_rewind()?;
+    assert_eq!(ckpt_p.position(), prefix.len());
+    assert_eq!(ckpt_p.byte_len(), 28_416_000);
+
+    rewound.append(&suffix_a)?;
+    assert_eq!(rewound.position(), prefix.len() + suffix_a.len());
+    let ckpt_after_a = rewound.capture_rewind()?;
+    assert_eq!(ckpt_after_a.position(), prefix.len() + suffix_a.len());
+
+    rewound.restore_rewind(&ckpt_p)?;
+    assert_eq!(rewound.position(), prefix.len());
+    // Negative control: restoring a future checkpoint (> current pos) fails without mutating pos.
+    assert!(rewound.restore_rewind(&ckpt_after_a).is_err());
+    assert_eq!(rewound.position(), prefix.len());
+
+    let logits_b_rew = rewound.append(&suffix_b)?;
+    let draft_b_rew = rewound.draft_propose(53, 3)?;
+    let verify_ids_b = [53u32, draft_b_rew[0], draft_b_rew[1], draft_b_rew[2]];
+    let verify_b_rew = rewound.speculative_verify(&verify_ids_b)?;
+    // Negative control: capture/restore rejected while speculative batch is pending.
+    assert!(rewound.capture_rewind().is_err());
+    assert!(rewound.restore_rewind(&ckpt_p).is_err());
+    rewound.commit_speculative(2)?;
+    let after_b_rew = rewound.append(&[61])?;
+    let draft_cache_rew = g.0.read_one(rewound.draft_cache.clone()).unwrap();
+
+    let mut clean = m.session(64)?;
+    clean.append(&prefix)?;
+    let logits_b_cln = clean.append(&suffix_b)?;
+    let draft_b_cln = clean.draft_propose(53, 3)?;
+    let verify_b_cln =
+        clean.speculative_verify(&[53, draft_b_cln[0], draft_b_cln[1], draft_b_cln[2]])?;
+    clean.commit_speculative(2)?;
+    let after_b_cln = clean.append(&[61])?;
+    let draft_cache_cln = g.0.read_one(clean.draft_cache.clone()).unwrap();
+
+    assert_eq!(logits_b_rew, logits_b_cln, "forked suffix B target logits diverged");
+    assert_eq!(draft_b_rew, draft_b_cln, "forked suffix B MTP draft proposals diverged");
+    assert_eq!(verify_b_rew, verify_b_cln, "forked suffix B speculative_verify logits diverged");
+    assert_eq!(after_b_rew, after_b_cln, "forked suffix B post-commit logits diverged");
+    // Explicitly verify draft row P - 1 (= 4) and all populated draft rows [0..pos - 1) match byte-for-byte.
+    let valid_draft_bytes = (rewound.position() - 1) * 1156;
+    assert_eq!(
+        &draft_cache_rew[4 * 1156..5 * 1156],
+        &draft_cache_cln[4 * 1156..5 * 1156],
+        "draft cache row P-1 diverged after rewind + replacement suffix B"
+    );
+    assert_eq!(
+        &draft_cache_rew[..valid_draft_bytes],
+        &draft_cache_cln[..valid_draft_bytes],
+        "populated draft cache prefix diverged after rewind + replacement suffix B"
+    );
+
+    // Arm 2: Empty-suffix exact-boundary reuse (P -> A -> rewind(P) -> draft_propose directly).
+    let mut rewound2 = m.session(64)?;
+    rewound2.append(&prefix)?;
+    let ckpt2 = rewound2.capture_rewind()?;
+    rewound2.append(&suffix_a)?;
+    rewound2.restore_rewind(&ckpt2)?;
+    let draft2_rew = rewound2.draft_propose(53, 3)?;
+    let verify2_rew =
+        rewound2.speculative_verify(&[53, draft2_rew[0], draft2_rew[1], draft2_rew[2]])?;
+    rewound2.commit_speculative(3)?;
+    let after2_rew = rewound2.append(&[67])?;
+    let dc2_rew = g.0.read_one(rewound2.draft_cache.clone()).unwrap();
+
+    let mut clean2 = m.session(64)?;
+    clean2.append(&prefix)?;
+    let draft2_cln = clean2.draft_propose(53, 3)?;
+    let verify2_cln =
+        clean2.speculative_verify(&[53, draft2_cln[0], draft2_cln[1], draft2_cln[2]])?;
+    clean2.commit_speculative(3)?;
+    let after2_cln = clean2.append(&[67])?;
+    let dc2_cln = g.0.read_one(clean2.draft_cache.clone()).unwrap();
+
+    assert_eq!(draft2_rew, draft2_cln, "empty-suffix rewind draft proposals diverged");
+    assert_eq!(verify2_rew, verify2_cln, "empty-suffix rewind speculative_verify diverged");
+    assert_eq!(after2_rew, after2_cln, "empty-suffix rewind post-commit logits diverged");
+    let valid2 = (rewound2.position() - 1) * 1156;
+    assert_eq!(
+        &dc2_rew[..valid2],
+        &dc2_cln[..valid2],
+        "empty-suffix rewind draft cache diverged"
+    );
+    Ok(())
+}

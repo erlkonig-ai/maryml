@@ -1011,6 +1011,31 @@ struct PendingSpeculative {
     len: usize,
 }
 
+/// Host-side snapshot of Mistral 5 Nano's recurrent state at position `pos`:
+/// all 32 Product (GDP) layers' 4 buffers (`28,409,856` bytes) plus `Session.last`
+/// (`6,144` bytes BF16 hidden row used by `draft_cache_fill` for row `pos - 1`),
+/// totaling `28,416,000` bytes (`27.1 MiB`) in host RAM with zero GPU VRAM cost.
+///
+/// Valid only for same-session rewind to `ckpt.pos <= session.position()` while
+/// the session's append-only Sparse KV (`[0, pos)`) and Draft KV (`[0, pos - 1)`)
+/// caches remain intact and no earlier rewind has overwritten rows `< ckpt.pos`.
+#[derive(Clone)]
+pub struct RewindCheckpoint {
+    pos: usize,
+    gdp: Vec<Vec<u8>>,
+    last: Vec<u8>,
+}
+
+impl RewindCheckpoint {
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.gdp.iter().map(Vec::len).sum::<usize>() + self.last.len()
+    }
+}
+
 pub struct Session<M: Deref<Target = DeviceModel>> {
     model: M,
     state: Vec<Vec<Handle>>,
@@ -1025,6 +1050,107 @@ pub struct Session<M: Deref<Target = DeviceModel>> {
 impl<M: Deref<Target = DeviceModel>> Session<M> {
     pub fn position(&self) -> usize {
         self.pos
+    }
+    /// Snapshot all 32 Product (GDP) recurrent states and `Session.last` into host RAM
+    /// so a later prefix mismatch can rewind to `self.pos` without wiping intact Sparse
+    /// KV (`[0, pos)`) and Draft KV (`[0, pos - 1)`) rows.
+    pub fn capture_rewind(&self) -> Result<RewindCheckpoint> {
+        ensure!(
+            self.pending.is_none(),
+            "cannot capture rewind checkpoint with uncommitted speculative batch"
+        );
+        ensure!(
+            self.pos > 0,
+            "cannot capture rewind checkpoint at position 0; use reset() instead"
+        );
+        let last_h = self
+            .last
+            .as_ref()
+            .context("Nano session missing last hidden row at position > 0")?;
+        let g = &self.model.g;
+        let mut gdp = Vec::with_capacity(32 * GDP_STATE_BYTES.len());
+        for ((_, kind, _), state) in slots().zip(&self.state) {
+            if kind == Mixer::Product {
+                for (buf, &expected_bytes) in state.iter().zip(&GDP_STATE_BYTES) {
+                    let bytes = g
+                        .0
+                        .read_one(buf.clone())
+                        .map_err(|e| anyhow::anyhow!("read GDP rewind buffer: {e:?}"))?;
+                    ensure!(
+                        bytes.len() == expected_bytes,
+                        "unexpected GDP buffer length {} (expected {expected_bytes})",
+                        bytes.len()
+                    );
+                    gdp.push(bytes.to_vec());
+                }
+            }
+        }
+        let last = g
+            .0
+            .read_one(last_h.clone())
+            .map_err(|e| anyhow::anyhow!("read Session.last rewind buffer: {e:?}"))?;
+        ensure!(
+            last.len() == 3072 * 2,
+            "unexpected Session.last length {} (expected 6144)",
+            last.len()
+        );
+        Ok(RewindCheckpoint {
+            pos: self.pos,
+            gdp,
+            last: last.to_vec(),
+        })
+    }
+    /// Restore all 32 Product (GDP) recurrent states, `Session.last`, and `self.pos`
+    /// from a same-session [`RewindCheckpoint`], leaving append-only Sparse KV rows
+    /// `[0, ckpt.pos)` and Draft KV rows `[0, ckpt.pos - 1)` intact.
+    pub fn restore_rewind(&mut self, ckpt: &RewindCheckpoint) -> Result<()> {
+        ensure!(
+            self.pending.is_none(),
+            "cannot restore rewind checkpoint with uncommitted speculative batch"
+        );
+        ensure!(
+            ckpt.pos > 0 && ckpt.pos <= self.pos,
+            "rewind checkpoint position {} out of valid range 1..={}",
+            ckpt.pos,
+            self.pos
+        );
+        ensure!(
+            ckpt.last.len() == 3072 * 2,
+            "invalid rewind checkpoint last-hidden byte length {} (expected 6144)",
+            ckpt.last.len()
+        );
+        let expected_bufs = 32 * GDP_STATE_BYTES.len();
+        ensure!(
+            ckpt.gdp.len() == expected_bufs,
+            "invalid rewind checkpoint GDP buffer count {} (expected {expected_bufs})",
+            ckpt.gdp.len()
+        );
+        let mut check_idx = 0usize;
+        for (_, kind, _) in slots() {
+            if kind == Mixer::Product {
+                for &expected_bytes in &GDP_STATE_BYTES {
+                    let got = ckpt.gdp[check_idx].len();
+                    ensure!(
+                        got == expected_bytes,
+                        "invalid rewind checkpoint GDP buffer {check_idx} length {got} (expected {expected_bytes})"
+                    );
+                    check_idx += 1;
+                }
+            }
+        }
+        let g = &self.model.g;
+        let mut idx = 0usize;
+        for ((_, kind, _), state) in slots().zip(&mut self.state) {
+            if kind == Mixer::Product {
+                for buf in state.iter_mut() {
+                    *buf = g.upload(&ckpt.gdp[idx]);
+                    idx += 1;
+                }
+            }
+        }
+        self.last = Some(g.upload(&ckpt.last));
+        self.pos = ckpt.pos;
+        Ok(())
     }
     /// Reset position, hidden state, and all 32 GDP conv+state buffers on device
     /// without reallocating the sparse KV caches.
