@@ -502,24 +502,39 @@ KERNEL void product_ckpt(const bf *q,const bf *k,const bf *v,const bf *decay,con
     for(int j=0;j<4;j++)state[col*128+l+j*32]=s[j];
 }
 
-// NoPE sparse MQA. Cache one 256-wide key/value pair and one index key
-// per position. Five independent E4M3 groups, each with a power-of-two scale.
+// NoPE sparse MQA. Split-IK layout:
+//   - ik_code:  [capacity, 128] E4M3 index keys (128-byte aligned per row, uint4 coalesced)
+//   - ik_scale: [capacity]      FP32 power-of-two index-key scales
+//   - kv:       [capacity, 528] target (4 x 132B E4M3+scale groups: K0, K1, V0, V1)
+//               [capacity, 1024] draft (512 x BF16: K[256], V[256])
 struct Group {byte code[128];float s;};
-// Both caches start each row with the FP8 index key. MTP keeps BF16 K/V.
-__device__ Group *row(byte *base,unsigned i,unsigned draft){
-    return (Group*)(base+i*(draft?1156:660));
+__device__ byte *row_kv(byte *kv,unsigned i,unsigned draft){
+    return kv+(size_t)i*(draft?1024u:528u);
 }
-__device__ float cached(Group *r,unsigned j,unsigned draft){
-    if(draft)return f(((bf*)(r+1))[j]);
-    Group *g=r+1+j/128;return unpack(g->code[j%128])*g->s;
-}
-KERNEL void cache_row(const bf *k,const bf *v,const bf *idx,byte *cache,INFO(Pair)){
+KERNEL void cache_row(const bf *k,const bf *v,const bf *idx,
+                      byte *ik_code,float *ik_scale,byte *kv,INFO(Pair)){
     unsigned g=blockIdx.x, r_off=blockIdx.y, i=threadIdx.x;
-    const bf *x=g==4?(idx+r_off*128):((g<2?k:v)+r_off*256+128*(g%2));
-    Group *r=row(cache,p.n+r_off,p.m);
-    if(p.m && g<4){for(int j=i;j<128;j+=32)((bf*)(r+1))[g*128+j]=x[j];return;}
-    Group *dst=r+(g+1)%5;
-    float a=g==4?1e-10f:0;
+    unsigned pos=p.n+r_off;
+    if(g==4u){
+        const bf *x=idx+r_off*128u;
+        float a=1e-10f;
+        for(int j=i;j<128;j+=32)a=fmaxf(a,fabsf(f(x[j])));
+        for(int j=16;j;j/=2)a=fmaxf(a,__shfl_xor_sync(0xffffffff,a,j));
+        float s=scale(a);
+        if(!i)ik_scale[pos]=s;
+        byte *dst=ik_code+(size_t)pos*128u;
+        for(int j=i;j<128;j+=32)dst[j]=byte(fp8pair(s?f(x[j])/s:0,0));
+        return;
+    }
+    const bf *x=(g<2u?k:v)+r_off*256u+128u*(g&1u);
+    byte *row_ptr=row_kv(kv,pos,p.m);
+    if(p.m){
+        bf *dst=(bf*)row_ptr;
+        for(int j=i;j<128;j+=32)dst[g*128u+j]=x[j];
+        return;
+    }
+    Group *dst=((Group*)row_ptr)+g;
+    float a=0;
     for(int j=i;j<128;j+=32)a=fmaxf(a,fabsf(f(x[j])));
     for(int j=16;j;j/=2)a=fmaxf(a,__shfl_xor_sync(0xffffffff,a,j));
     float s=scale(a);
@@ -560,41 +575,50 @@ KERNEL void pack_index_q(const bf *q,const bf *w,unsigned *q_code,float *qw,INFO
                    |(unsigned(fp8pair(f(qr[base+2])/s,f(qr[base+3])/s))<<16);
     if(!l)qw[rh]=f(w[rh])*s;
 }
-// Tensor-core batched indexer scoring: hoists up to 64 queries (16 warps x 4 queries x 4 heads
-// = 256 M-rows) into registers once per block and scores up to 64 keys (8 x 8-key cache tiles)
-// via FP8 m16n8k32 MMA + 2-shuffle 4-head reduce.
-// Quad: a = start_pos + off, b = stride, c = (s << 1) | draft, d = off.
-KERNEL void index_scores_tc(const unsigned *q_code,const float *qw,byte *cache,float *scores,INFO(Quad)){
-    unsigned block_base=blockIdx.x*64;
-    unsigned s=p.c>>1, draft=p.c&1u;
-    unsigned tid=threadIdx.x, w=tid/32, lane=tid%32;
-    unsigned group=lane/4, j=lane%4;
+// Tensor-core batched indexer scoring over contiguous Split-IK buffers:
+// hoists up to 64 queries (16 warps x 4 queries x 4 heads = 256 M-rows) into registers
+// once per block and loads 8 contiguous 128-byte index keys via 64 coalesced uint4 reads
+// (identical layout for target and draft, zero draft branch).
+// Quad: a = start_pos + off, b = stride, c = s, d = off.
+KERNEL void index_scores_tc(const unsigned *q_code,const float *qw,
+                            const uint4 *ik_code,const float *ik_scale,
+                            float *scores,INFO(Quad)){
+    unsigned block_base=blockIdx.x*64u;
+    unsigned s=p.c;
+    unsigned tid=threadIdx.x, w=tid/32u, lane=tid%32u;
+    unsigned group=lane/4u, j=lane%4u;
     __shared__ unsigned sk_code[8][32];
     __shared__ float sk_s[8];
-    unsigned m0=min(w*16+group,s*4-1);
-    unsigned m1=min(w*16+group+8,s*4-1);
-    unsigned rh0=p.d*4+m0, rh1=p.d*4+m1;
+    unsigned m0=min(w*16u+group,s*4u-1u);
+    unsigned m1=min(w*16u+group+8u,s*4u-1u);
+    unsigned rh0=p.d*4u+m0, rh1=p.d*4u+m1;
     unsigned a0[4], a1[4], a2[4], a3[4];
     #pragma unroll
     for(unsigned tw=0;tw<4;tw++){
-        unsigned base=tw*8+j;
-        a0[tw]=q_code[rh0*32+base];
-        a1[tw]=q_code[rh1*32+base];
-        a2[tw]=q_code[rh0*32+base+4];
-        a3[tw]=q_code[rh1*32+base+4];
+        unsigned base=tw*8u+j;
+        a0[tw]=q_code[rh0*32u+base];
+        a1[tw]=q_code[rh1*32u+base];
+        a2[tw]=q_code[rh0*32u+base+4u];
+        a3[tw]=q_code[rh1*32u+base+4u];
     }
     float w0=qw[rh0], w1=qw[rh1];
     unsigned sa=127u, sb=127u;
     bf z=0;
     for(unsigned step=0;step<8;step++){
-        unsigned pos_base=block_base+step*8;
+        unsigned pos_base=block_base+step*8u;
         if(pos_base>=p.b)break;
-        for(unsigned idx=tid;idx<256;idx+=blockDim.x){
-            unsigned k=idx/32, word=idx%32;
-            unsigned pos=min(pos_base+k,p.b-1);
-            Group *gr=row(cache,pos,draft);
-            sk_code[k][word]=((const unsigned*)gr->code)[word];
-            if(word==0)sk_s[k]=gr->s;
+        for(unsigned idx=tid;idx<64u;idx+=blockDim.x){
+            unsigned k=idx>>3, w4=idx&7u;
+            unsigned pos=min(pos_base+k,p.b-1u);
+            uint4 v=ik_code[(size_t)pos*8u+w4];
+            sk_code[k][w4*4u+0u]=v.x;
+            sk_code[k][w4*4u+1u]=v.y;
+            sk_code[k][w4*4u+2u]=v.z;
+            sk_code[k][w4*4u+3u]=v.w;
+        }
+        if(tid<8u){
+            unsigned pos=min(pos_base+tid,p.b-1u);
+            sk_s[tid]=ik_scale[pos];
         }
         __syncthreads();
         float c0=0,c1=0,c2=0,c3=0;
@@ -855,9 +879,9 @@ KERNEL void choose(const float *scores,unsigned *ids,INFO(Pair)){
     }
 }
 
-// Batched sparse MQA attention: blockIdx.x = head [0..16), blockIdx.y = query row r.
+// Batched sparse MQA attention over Split-IK kv buffer: blockIdx.x = head [0..16), blockIdx.y = query row r.
 // p.a = start_pos + off, p.b = draft, p.c = use_ids, p.d = off.
-KERNEL void attend(const bf *q,byte *cache,const unsigned *ids,bf *out,INFO(Quad)){
+KERNEL void attend(const bf *q,byte *kv,const unsigned *ids,bf *out,INFO(Quad)){
     unsigned i=threadIdx.x, w=i/32, l=i%32, h=blockIdx.x, r=blockIdx.y;
     unsigned n_r=min(p.a+r+1,2048u);
     const bf *qr=q+((p.d+r)*16+h)*256;
@@ -873,15 +897,15 @@ KERNEL void attend(const bf *q,byte *cache,const unsigned *ids,bf *out,INFO(Quad
     __shared__ float wbuf[8];
     for(unsigned j=w;j<n_r;j+=8){
         unsigned key_id=p.c?id_row[j]:j;
-        Group *gr=row(cache,key_id,p.b);
+        byte *row_ptr=row_kv(kv,key_id,p.b);
         float dot=0;
         if(p.b){
-            const bf *kb=(const bf*)(gr+1);
+            const bf *kb=(const bf*)row_ptr;
             for(int t=0;t<4;t++){
                 dot+=q0[t]*f(kb[qoff+t])+q1[t]*f(kb[128+qoff+t]);
             }
         }else{
-            Group *g0=gr+1, *g1=gr+2;
+            Group *g0=(Group*)row_ptr, *g1=g0+1;
             unsigned w0=*(const unsigned*)(g0->code+qoff);
             unsigned w1=*(const unsigned*)(g1->code+qoff);
             unsigned p00,p01,p10,p11;
@@ -929,29 +953,29 @@ KERNEL void attend(const bf *q,byte *cache,const unsigned *ids,bf *out,INFO(Quad
     for(int k=0;k<8;k++)den+=wbuf[k];
     float inv_den=1.f/den;
     float v=0;
-    unsigned vgrp=3+(i>>7), voff=i&127;
+    unsigned vgrp=2u+(i>>7), voff=i&127u;
     if(p.b){
         for(unsigned j=0;j<n_r;j++){
             unsigned key_id=p.c?id_row[j]:j;
-            const bf *vb=(const bf*)(row(cache,key_id,1)+1);
+            const bf *vb=(const bf*)row_kv(kv,key_id,1);
             v+=scores[j]*f(vb[256+i]);
         }
     }else{
         for(unsigned j=0;j<n_r;j++){
             unsigned key_id=p.c?id_row[j]:j;
-            Group *vg=row(cache,key_id,0)+vgrp;
+            Group *vg=((Group*)row_kv(kv,key_id,0))+vgrp;
             v+=scores[j]*(unpack(vg->code[voff])*vg->s);
         }
     }
     out[((p.d+r)*16+h)*256+i]=b(v*inv_den);
 }
 
-// MQA 8-head shared-KV single-pass online-softmax sparse attention (for s >= 8):
-// blockIdx.x in [0..2) covers 8 heads (blockIdx.x * 8 .. +8), blockIdx.y = query row r.
+// MQA 8-head shared-KV single-pass online-softmax sparse attention (for s >= 8)
+// over Split-IK kv buffer: blockIdx.x in [0..2) covers 8 heads, blockIdx.y = query row r.
 // Loads each selected key's K and V once into 8 KiB shared memory (tiles of 4 keys)
-// for all 8 heads, cutting kv_cache global reads 8x vs per-head attend.
+// for all 8 heads, cutting kv global reads 8x vs per-head attend.
 // Quad: a = start_pos + off, b = draft, c = use_ids, d = off.
-KERNEL void attend_mqa8(const bf *q,byte *cache,const unsigned *ids,bf *out,INFO(Quad)){
+KERNEL void attend_mqa8(const bf *q,byte *kv,const unsigned *ids,bf *out,INFO(Quad)){
     __shared__ float sk[4][256];
     __shared__ float sv[4][256];
     unsigned i=threadIdx.x, w=i>>5, l=i&31u;
@@ -975,9 +999,9 @@ KERNEL void attend_mqa8(const bf *q,byte *cache,const unsigned *ids,bf *out,INFO
         unsigned cnt=min(4u,n_r-base);
         if(tk_load<cnt){
             unsigned key_id=p.c?id_row[base+tk_load]:(base+tk_load);
-            Group *gr=row(cache,key_id,p.b);
+            byte *row_ptr=row_kv(kv,key_id,p.b);
             if(p.b){
-                const bf *kb=(const bf*)(gr+1);
+                const bf *kb=(const bf*)row_ptr;
                 const bf *vb=kb+256u;
                 #pragma unroll
                 for(int t=0;t<4;t++){
@@ -987,8 +1011,9 @@ KERNEL void attend_mqa8(const bf *q,byte *cache,const unsigned *ids,bf *out,INFO
             }else{
                 unsigned grp_idx=c_off>>7;
                 unsigned in_grp=c_off&127u;
-                Group *gk=gr+1u+grp_idx;
-                Group *gv=gr+3u+grp_idx;
+                Group *gr=(Group*)row_ptr;
+                Group *gk=gr+grp_idx;
+                Group *gv=gr+2u+grp_idx;
                 unsigned wk=*(const unsigned*)(gk->code+in_grp);
                 unsigned wv=*(const unsigned*)(gv->code+in_grp);
                 float kscale=gk->s, vscale=gv->s;

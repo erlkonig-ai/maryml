@@ -820,7 +820,7 @@ impl DeviceModel {
         let y = g.norm(&y, w("o_norm.weight"), None, 64, 24, rows);
         self.project_rows(&format!("{p}.wo"), &y, rows, false)
     }
-    fn sparse_cache_only(&self, p: &str, x: &Handle, parts: &[(Span, &Handle)], rows: usize) {
+    fn sparse_cache_only(&self, p: &str, x: &Handle, parts: &[(Span, &[Handle])], rows: usize) {
         let packed = self.g.pack(x, rows * 3072, None);
         self.sparse_cache_only_with_packed(p, x, &packed, parts, rows);
     }
@@ -829,7 +829,7 @@ impl DeviceModel {
         p: &str,
         x: &Handle,
         packed: &(Handle, Handle),
-        parts: &[(Span, &Handle)],
+        parts: &[(Span, &[Handle])],
         rows: usize,
     ) {
         let g = &self.g;
@@ -854,7 +854,9 @@ impl DeviceModel {
                     &span.view(&k, 512),
                     &span.view(&v, 512),
                     &span.view(&ik, 256),
-                    cache,
+                    &cache[0],
+                    &cache[1],
+                    &cache[2],
                 ],
                 &[span.pos, draft],
             );
@@ -864,7 +866,7 @@ impl DeviceModel {
         &self,
         p: &str,
         x: &Handle,
-        parts: &[(Span, &Handle)],
+        parts: &[(Span, &[Handle])],
         score_cap: usize,
         rows: usize,
     ) -> Handle {
@@ -907,6 +909,7 @@ impl DeviceModel {
             let rows = span.len;
             let wq = span.view(&wq, 8192);
             let y = span.view(&y, 8192);
+            let (ik_code, ik_scale, kv) = (&cache[0], &cache[1], &cache[2]);
             if start_pos + rows <= 2048 {
                 if rows >= 8 {
                     g.run(
@@ -914,7 +917,7 @@ impl DeviceModel {
                         2,
                         rows,
                         256,
-                        &[&wq, cache, cache, &y],
+                        &[&wq, kv, kv, &y],
                         &[start_pos, draft, 0, 0],
                     );
                 } else {
@@ -923,7 +926,7 @@ impl DeviceModel {
                         16,
                         rows,
                         256,
-                        &[&wq, cache, cache, &y],
+                        &[&wq, kv, kv, &y],
                         &[start_pos, draft, 0, 0],
                     );
                 }
@@ -943,8 +946,8 @@ impl DeviceModel {
                     stride.div_ceil(64),
                     1,
                     (warps * 32) as u32,
-                    &[&q_code, &qw, cache, scores],
-                    &[start_pos + off, stride, (s << 1) | draft, off],
+                    &[&q_code, &qw, ik_code, ik_scale, scores],
+                    &[start_pos + off, stride, s, off],
                 );
                 g.run(
                     "choose",
@@ -960,7 +963,7 @@ impl DeviceModel {
                         2,
                         s,
                         256,
-                        &[&wq, cache, &ids, &y],
+                        &[&wq, kv, &ids, &y],
                         &[start_pos + off, draft, 1, off],
                     );
                 } else {
@@ -969,7 +972,7 @@ impl DeviceModel {
                         16,
                         s,
                         256,
-                        &[&wq, cache, &ids, &y],
+                        &[&wq, kv, &ids, &y],
                         &[start_pos + off, draft, 1, off],
                     );
                 }
@@ -978,13 +981,20 @@ impl DeviceModel {
         }
         self.project_rows(&format!("{p}.wo"), &y, rows, false)
     }
+    fn alloc_sparse_cache(&self, capacity: usize, draft: bool) -> [Handle; 3] {
+        [
+            self.g.persistent(capacity * 128),
+            self.g.persistent(capacity * 4),
+            self.g.persistent(capacity * if draft { 1024 } else { 528 }),
+        ]
+    }
     fn alloc_state(&self, capacity: usize) -> Vec<Vec<Handle>> {
         slots()
             .map(|(_, kind, _)| match kind {
                 Mixer::Product => GDP_STATE_BYTES
                     .map(|size| self.g.upload(&vec![0; size]))
                     .to_vec(),
-                Mixer::Sparse => vec![self.g.persistent(capacity * 660)],
+                Mixer::Sparse => self.alloc_sparse_cache(capacity, false).to_vec(),
                 Mixer::Dense => vec![],
             })
             .collect()
@@ -996,7 +1006,7 @@ impl DeviceModel {
         );
         Ok(Session {
             state: self.alloc_state(capacity),
-            draft_cache: self.g.persistent(capacity * 1156),
+            draft_cache: self.alloc_sparse_cache(capacity, true),
             model: self,
             pos: 0,
             last: None,
@@ -1013,7 +1023,7 @@ impl DeviceModel {
         );
         Ok(Session {
             state: self.alloc_state(capacity),
-            draft_cache: self.g.persistent(capacity * 1156),
+            draft_cache: self.alloc_sparse_cache(capacity, true),
             model: Arc::clone(self),
             pos: 0,
             last: None,
@@ -1060,7 +1070,7 @@ pub struct Session<M: Deref<Target = DeviceModel>> {
     state: Vec<Vec<Handle>>,
     pos: usize,
     last: Option<Handle>,
-    draft_cache: Handle,
+    draft_cache: [Handle; 3],
     capacity: usize,
     /// Lazily allocated 4-slot GDP checkpoints per Product layer (`108.375 MiB` total).
     spec_ckpts: Option<Vec<Option<[Handle; 4]>>>,
@@ -1268,7 +1278,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                     *n,
                     len,
                 );
-                parts.push((span, &s.draft_cache));
+                parts.push((span, s.draft_cache.as_slice()));
                 offset += len;
             }
             m.draft_cache_fill(&input, &parts, rows);
@@ -1419,7 +1429,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                     let parts: Vec<_> = group
                         .iter()
                         .zip(&spans)
-                        .map(|((s, _), &span)| (span, &s.state[layer_idx][0]))
+                        .map(|((s, _), &span)| (span, s.state[layer_idx].as_slice()))
                         .collect();
                     m.sparse(&a, &h, &parts, score_cap, rows)
                 };
@@ -1599,7 +1609,7 @@ impl DeviceModel {
                                 len: 1,
                                 pos: s.pos - 1 + step,
                             },
-                            &s.draft_cache,
+                            s.draft_cache.as_slice(),
                         )
                     })
                     .collect();
@@ -1693,7 +1703,7 @@ impl DeviceModel {
         );
     }
 
-    fn draft_cache_fill(&self, input: &Handle, parts: &[(Span, &Handle)], draft_rows: usize) {
+    fn draft_cache_fill(&self, input: &Handle, parts: &[(Span, &[Handle])], draft_rows: usize) {
         let g = &self.g;
         let x = self.project_rows("mtp_linear", input, draft_rows, false);
         let attn_in = g.norm(
@@ -1712,7 +1722,7 @@ impl DeviceModel {
         &self,
         ids: &[u32],
         previous: &Handle,
-        parts: &[(Span, &Handle)],
+        parts: &[(Span, &[Handle])],
         score_cap: usize,
     ) -> Handle {
         let rows = ids.len();
@@ -1785,7 +1795,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                 len: 1,
                 pos: self.pos - 1 + i,
             };
-            h = m.draft_step(&[id], &h, &[(span, &self.draft_cache)], self.capacity);
+            h = m.draft_step(&[id], &h, &[(span, self.draft_cache.as_slice())], self.capacity);
             out.push(m.logits(&h)?);
         }
         Ok(out)
@@ -2735,19 +2745,24 @@ fn checkpoint_forward() -> Result<()> {
     let _ = spec.draft_logits([1032, 1053, 1046])?;
     let t_dec10 = Instant::now();
     let _ = spec.append(&[diff_tok])?;
-    let spec_cache = m.g.0.read_one(spec.draft_cache.clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let spec_ik = m.g.0.read_one(spec.draft_cache[0].clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let spec_is = m.g.0.read_one(spec.draft_cache[1].clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let spec_kv = m.g.0.read_one(spec.draft_cache[2].clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let spec_next_draft = spec.draft_logits([1033, 1054, 1047])?;
 
     let mut clean = m.session(4120)?;
     let mut full_2049 = long_ids[..2048].to_vec();
     full_2049.push(diff_tok);
     let _ = clean.append(&full_2049)?;
-    let clean_cache = m.g.0.read_one(clean.draft_cache.clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let clean_ik = m.g.0.read_one(clean.draft_cache[0].clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let clean_is = m.g.0.read_one(clean.draft_cache[1].clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let clean_kv = m.g.0.read_one(clean.draft_cache[2].clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let clean_next_draft = clean.draft_logits([1033, 1054, 1047])?;
 
-    let row2047_off = 2047 * 1156;
     ensure!(
-        spec_cache[row2047_off..row2047_off + 1156] == clean_cache[row2047_off..row2047_off + 1156],
+        spec_ik[2047 * 128..2048 * 128] == clean_ik[2047 * 128..2048 * 128]
+            && spec_is[2047 * 4..2048 * 4] == clean_is[2047 * 4..2048 * 4]
+            && spec_kv[2047 * 1024..2048 * 1024] == clean_kv[2047 * 1024..2048 * 1024],
         "draft_cache row 2047 bytes differed after speculation + differing accepted token"
     );
     ensure!(
@@ -2914,7 +2929,9 @@ fn both_cache_formats_at_sparse_boundary() {
     let ones = 0x3f80u16.to_le_bytes().repeat(4096);
     let input = g.upload(&ones);
     for draft in 0..=1 {
-        let cache = g.buf(2049 * if draft == 0 { 660 } else { 1156 });
+        let ik_code = g.buf(2049 * 128);
+        let ik_scale = g.buf(2049 * 4);
+        let kv = g.buf(2049 * if draft == 0 { 528 } else { 1024 });
         // Only position 2048 is initialized. Check that the selected row
         // is actually read via the position, including the last value.
         g.run(
@@ -2922,7 +2939,7 @@ fn both_cache_formats_at_sparse_boundary() {
             5,
             1,
             32,
-            &[&input, &input, &input, &cache],
+            &[&input, &input, &input, &ik_code, &ik_scale, &kv],
             &[2048, draft],
         );
         let ids = g.upload(&2048u32.to_le_bytes());
@@ -2932,7 +2949,7 @@ fn both_cache_formats_at_sparse_boundary() {
             16,
             1,
             256,
-            &[&input, &cache, &ids, &y],
+            &[&input, &kv, &ids, &y],
             &[0, draft, 1, 0],
         );
         assert_eq!(&g.0.read_one(y).unwrap()[..], ones.as_slice());
@@ -2941,7 +2958,7 @@ fn both_cache_formats_at_sparse_boundary() {
             5,
             1,
             32,
-            &[&input, &input, &input, &cache],
+            &[&input, &input, &input, &ik_code, &ik_scale, &kv],
             &[0, draft],
         );
         let scores = g.buf(4);
@@ -2953,8 +2970,8 @@ fn both_cache_formats_at_sparse_boundary() {
             1,
             1,
             32,
-            &[&q_code, &qw, &cache, &scores],
-            &[0, 1, (1 << 1) | draft, 0],
+            &[&q_code, &qw, &ik_code, &ik_scale, &scores],
+            &[0, 1, 1, 0],
         );
         assert_eq!(&g.0.read_one(scores).unwrap()[..], 512f32.to_le_bytes());
     }
@@ -3167,22 +3184,21 @@ fn index_scores_tc_and_choose_par_edge_cases() {
         }
     }
 
-    // 2. index_scores_tc partial-warp queries (s = 1, 3, 5, 16), partial/multi-64-key blocks
-    //    (stride = 19, 71), and both target (660B) and draft (1156B) cache strides.
-    for draft in 0..=1usize {
-        let row_bytes = if draft == 1 { 1156 } else { 660 };
-        for stride in [19usize, 71usize] {
-        let mut cache_bytes = vec![0u8; stride * row_bytes];
+    // 2. index_scores_tc partial-warp queries (s = 1, 3, 5, 16) and partial/multi-64-key blocks
+    //    (stride = 19, 71) over contiguous Split-IK buffers (layout shared by target and draft).
+    for stride in [19usize, 71usize] {
+        let mut ik_code_bytes = vec![0u8; stride * 128];
+        let mut ik_scale_bytes = vec![0u8; stride * 4];
         for pos in 0..stride {
-            let off = pos * row_bytes;
             for b in 0..128 {
                 // Exact E4M3 values: +1.0 (0x38) or -1.0 (0xb8)
-                cache_bytes[off + b] = if (pos + b) % 3 == 0 { 0xb8 } else { 0x38 };
+                ik_code_bytes[pos * 128 + b] = if (pos + b) % 3 == 0 { 0xb8 } else { 0x38 };
             }
             let sk = if pos % 2 == 0 { 1.0f32 } else { 0.5f32 };
-            cache_bytes[off + 128..off + 132].copy_from_slice(&sk.to_le_bytes());
+            ik_scale_bytes[pos * 4..pos * 4 + 4].copy_from_slice(&sk.to_le_bytes());
         }
-        let cache = g.upload(&cache_bytes);
+        let ik_code = g.upload(&ik_code_bytes);
+        let ik_scale = g.upload(&ik_scale_bytes);
         for s in [1usize, 3, 5, 16] {
             let start_pos = stride - s;
             let mut iq_f = vec![0.0f32; s * 512];
@@ -3207,8 +3223,8 @@ fn index_scores_tc_and_choose_par_edge_cases() {
                 stride.div_ceil(64),
                 1,
                 (warps * 32) as u32,
-                &[&q_code, &qw, &cache, &scores],
-                &[start_pos, stride, (s << 1) | draft, 0],
+                &[&q_code, &qw, &ik_code, &ik_scale, &scores],
+                &[start_pos, stride, s, 0],
             );
             let sc_b = g.0.read_one(scores).unwrap();
             for r in 0..s {
@@ -3226,10 +3242,9 @@ fn index_scores_tc_and_choose_par_edge_cases() {
                     }
                     let o = (r * stride + pos) * 4;
                     let got = f32::from_le_bytes(sc_b[o..o + 4].try_into().unwrap());
-                    assert_eq!(got, exp, "index_scores_tc mismatch draft={draft} stride={stride} s={s} r={r} pos={pos}");
+                    assert_eq!(got, exp, "index_scores_tc mismatch stride={stride} s={s} r={r} pos={pos}");
                 }
             }
-        }
         }
     }
 
@@ -3241,16 +3256,17 @@ fn index_scores_tc_and_choose_par_edge_cases() {
         let off = 16usize;
         let s = 1usize;
         let start_pos = stride - total_rows;
-        let mut cache_bytes = vec![0u8; stride * 660];
+        let mut ik_code_bytes = vec![0u8; stride * 128];
+        let mut ik_scale_bytes = vec![0u8; stride * 4];
         for pos in 0..stride {
-            let co = pos * 660;
             for b in 0..128 {
-                cache_bytes[co + b] = if (pos + b) % 3 == 0 { 0xb8 } else { 0x38 };
+                ik_code_bytes[pos * 128 + b] = if (pos + b) % 3 == 0 { 0xb8 } else { 0x38 };
             }
             let sk = if pos % 2 == 0 { 1.0f32 } else { 0.5f32 };
-            cache_bytes[co + 128..co + 132].copy_from_slice(&sk.to_le_bytes());
+            ik_scale_bytes[pos * 4..pos * 4 + 4].copy_from_slice(&sk.to_le_bytes());
         }
-        let cache = g.upload(&cache_bytes);
+        let ik_code = g.upload(&ik_code_bytes);
+        let ik_scale = g.upload(&ik_scale_bytes);
         let mut iq_f = vec![0.0f32; total_rows * 512];
         let mut wp_f = vec![0.0f32; total_rows * 4];
         // Rows 0..16 carry distinct small values; row 16 carries a distinct sign/weight pattern.
@@ -3286,8 +3302,8 @@ fn index_scores_tc_and_choose_par_edge_cases() {
             stride.div_ceil(64),
             1,
             32,
-            &[&q_code, &qw, &cache, &scores],
-            &[start_pos + off, stride, s << 1, off],
+            &[&q_code, &qw, &ik_code, &ik_scale, &scores],
+            &[start_pos + off, stride, s, off],
         );
         let sc_b = g.0.read_one(scores).unwrap();
         for pos in 0..stride {
@@ -3330,9 +3346,11 @@ fn long_context_sparse_profile() {
     };
     let max_n = 524_288usize;
     let scales = [0.25f32, 0.5, 1.0, 2.0, 4.0];
-    // High-entropy 524,288-row target cache (660 B/row = 346 MiB): fresh xorshift64 byte per
-    // coordinate (valid finite E4M3FN) and varied power-of-two key scales.
-    let mut cache_bytes = vec![0u8; max_n * 660];
+    // High-entropy 524,288-row Split-IK target cache (128B ik_code + 4B ik_scale + 528B kv = 346 MiB):
+    // fresh xorshift64 byte per coordinate (valid finite E4M3FN) and varied power-of-two key scales.
+    let mut ik_code_bytes = vec![0u8; max_n * 128];
+    let mut ik_scale_bytes = vec![0u8; max_n * 4];
+    let mut kv_bytes = vec![0u8; max_n * 528];
     let mut st: u64 = 0x9e3779b97f4a7c15;
     let mut next_u64 = || -> u64 {
         st ^= st << 13;
@@ -3341,24 +3359,27 @@ fn long_context_sparse_profile() {
         st
     };
     for pos in 0..max_n {
-        let off = pos * 660;
+        let ik_off = pos * 128;
         for blk in 0..16 {
             let mut w = next_u64();
             for j in 0..8 {
                 let raw = ((w & 0xff) as u8) & 0xbf; // exponents 0..7 (finite, well-scaled)
                 let code = if (raw & 0x7f) == 0x7f { 0x38 } else { raw };
-                cache_bytes[off + blk * 8 + j] = code;
+                ik_code_bytes[ik_off + blk * 8 + j] = code;
                 w >>= 8;
             }
         }
         let sk = scales[pos % scales.len()];
-        cache_bytes[off + 128..off + 132].copy_from_slice(&sk.to_le_bytes());
-        for grp in 1..5 {
-            cache_bytes[off + grp * 132 + 128..off + grp * 132 + 132]
+        ik_scale_bytes[pos * 4..pos * 4 + 4].copy_from_slice(&sk.to_le_bytes());
+        let kv_off = pos * 528;
+        for grp in 0..4 {
+            kv_bytes[kv_off + grp * 132 + 128..kv_off + grp * 132 + 132]
                 .copy_from_slice(&1.0f32.to_le_bytes());
         }
     }
-    let cache = g.upload(&cache_bytes);
+    let ik_code = g.upload(&ik_code_bytes);
+    let ik_scale = g.upload(&ik_scale_bytes);
+    let kv = g.upload(&kv_bytes);
     let max_s = 16usize;
     let mut iq_f = vec![0.0f32; max_s * 512];
     for v in &mut iq_f {
@@ -3385,7 +3406,7 @@ fn long_context_sparse_profile() {
         let qw = g.buf(s * 16);
         let scores = g.buf(s * stride * 4);
         g.run("pack_index_q", (s * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[s * 4]);
-        g.run("index_scores_tc", stride.div_ceil(64), 1, 128, &[&q_code, &qw, &cache, &scores], &[stride - s, stride, s << 1, 0]);
+        g.run("index_scores_tc", stride.div_ceil(64), 1, 128, &[&q_code, &qw, &ik_code, &ik_scale, &scores], &[stride - s, stride, s, 0]);
         let qc_b = g.0.read_one(q_code).unwrap();
         let qw_b = g.0.read_one(qw).unwrap();
         let sc_b = g.0.read_one(scores).unwrap();
@@ -3394,14 +3415,14 @@ fn long_context_sparse_profile() {
         for r in 0..s {
             let n_r = (stride - s) + r + 1;
             for pos in 0..n_r {
-                let sk = f32::from_le_bytes(cache_bytes[pos * 660 + 128..pos * 660 + 132].try_into().unwrap());
+                let sk = f32::from_le_bytes(ik_scale_bytes[pos * 4..pos * 4 + 4].try_into().unwrap());
                 let mut ref_score = 0.0f32;
                 for h in 0..4 {
                     let rh = r * 4 + h;
                     let w_s = f32::from_le_bytes(qw_b[rh * 4..rh * 4 + 4].try_into().unwrap());
                     let mut dot = 0.0f32;
                     for j in 0..128 {
-                        dot += e4m3_to_f32(qc_b[rh * 128 + j]) * e4m3_to_f32(cache_bytes[pos * 660 + j]);
+                        dot += e4m3_to_f32(qc_b[rh * 128 + j]) * e4m3_to_f32(ik_code_bytes[pos * 128 + j]);
                     }
                     ref_score += w_s * dot.max(0.0);
                 }
@@ -3433,12 +3454,12 @@ fn long_context_sparse_profile() {
             let ids_p = g.buf(s * 2048 * 4);
             let warps = s.div_ceil(4);
             g.run("pack_index_q", (s * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[s * 4]);
-            g.run("index_scores_tc", stride.div_ceil(64), 1, (warps * 32) as u32, &[&q_code, &qw, &cache, &scores], &[start_pos, stride, s << 1, 0]);
+            g.run("index_scores_tc", stride.div_ceil(64), 1, (warps * 32) as u32, &[&q_code, &qw, &ik_code, &ik_scale, &scores], &[start_pos, stride, s, 0]);
             g.run("choose", 1, s, 256, &[&scores, &ids_p], &[start_pos, stride]);
             if s >= 8 {
-                g.run("attend_mqa8", 2, s, 256, &[&wq, &cache, &ids_p, &y], &[start_pos, 0, 1, 0]);
+                g.run("attend_mqa8", 2, s, 256, &[&wq, &kv, &ids_p, &y], &[start_pos, 0, 1, 0]);
             } else {
-                g.run("attend", 16, s, 256, &[&wq, &cache, &ids_p, &y], &[start_pos, 0, 1, 0]);
+                g.run("attend", 16, s, 256, &[&wq, &kv, &ids_p, &y], &[start_pos, 0, 1, 0]);
             }
             sync(&sync_buf);
 
@@ -3485,7 +3506,7 @@ fn long_context_sparse_profile() {
             let t0 = Instant::now();
             for _ in 0..iters {
                 g.run("pack_index_q", (s * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[s * 4]);
-                g.run("index_scores_tc", stride.div_ceil(64), 1, (warps * 32) as u32, &[&q_code, &qw, &cache, &scores], &[start_pos, stride, s << 1, 0]);
+                g.run("index_scores_tc", stride.div_ceil(64), 1, (warps * 32) as u32, &[&q_code, &qw, &ik_code, &ik_scale, &scores], &[start_pos, stride, s, 0]);
             }
             sync(&sync_buf);
             let idx_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
@@ -3500,9 +3521,9 @@ fn long_context_sparse_profile() {
             let t3 = Instant::now();
             for _ in 0..iters {
                 if s >= 8 {
-                    g.run("attend_mqa8", 2, s, 256, &[&wq, &cache, &ids_p, &y], &[start_pos, 0, 1, 0]);
+                    g.run("attend_mqa8", 2, s, 256, &[&wq, &kv, &ids_p, &y], &[start_pos, 0, 1, 0]);
                 } else {
-                    g.run("attend", 16, s, 256, &[&wq, &cache, &ids_p, &y], &[start_pos, 0, 1, 0]);
+                    g.run("attend", 16, s, 256, &[&wq, &kv, &ids_p, &y], &[start_pos, 0, 1, 0]);
                 }
             }
             sync(&sync_buf);

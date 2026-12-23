@@ -117,9 +117,9 @@ fn seeded(m: &DeviceModel, i: usize) -> Session<&DeviceModel> {
     for h in s
         .state
         .iter()
-        .filter(|layer| layer.len() == 1)
-        .map(|layer| &layer[0])
-        .chain([&s.draft_cache])
+        .filter(|layer| layer.len() == 3)
+        .flat_map(|layer| layer.iter())
+        .chain(s.draft_cache.iter())
     {
         let n = h.size() as usize / 4;
         m.g.run("zero_u32", n.div_ceil(256), 1, 256, &[h], &[n]);
@@ -140,14 +140,17 @@ fn same(a: &Session<&DeviceModel>, b: &Session<&DeviceModel>) {
                 assert!(read(p) == read(q), "GDP buffer {count}");
                 count += 1;
             }
-        } else if x.len() == 1 {
-            let n = a.pos * 660;
-            assert!(read(&x[0])[..n] == read(&y[0])[..n]);
+        } else if x.len() == 3 {
+            assert!(read(&x[0])[..a.pos * 128] == read(&y[0])[..a.pos * 128]);
+            assert!(read(&x[1])[..a.pos * 4] == read(&y[1])[..a.pos * 4]);
+            assert!(read(&x[2])[..a.pos * 528] == read(&y[2])[..a.pos * 528]);
         }
     }
     assert_eq!(count, 128);
-    let n = (a.pos - 1) * 1156;
-    assert!(read(&a.draft_cache)[..n] == read(&b.draft_cache)[..n]);
+    let d = a.pos - 1;
+    assert!(read(&a.draft_cache[0])[..d * 128] == read(&b.draft_cache[0])[..d * 128]);
+    assert!(read(&a.draft_cache[1])[..d * 4] == read(&b.draft_cache[1])[..d * 4]);
+    assert!(read(&a.draft_cache[2])[..d * 1024] == read(&b.draft_cache[2])[..d * 1024]);
 }
 
 #[test]
@@ -405,7 +408,7 @@ fn rewind_checkpoint_matches_clean_suffix_and_empty_boundary_draft() -> Result<(
     assert!(rewound.restore_rewind(&ckpt_p).is_err());
     rewound.commit_speculative(2)?;
     let after_b_rew = rewound.append(&[61])?;
-    let draft_cache_rew = g.0.read_one(rewound.draft_cache.clone()).unwrap();
+    let draft_rew: Vec<_> = rewound.draft_cache.iter().map(|h| g.0.read_one(h.clone()).unwrap()).collect();
 
     let mut clean = m.session(64)?;
     clean.append(&prefix)?;
@@ -415,24 +418,26 @@ fn rewind_checkpoint_matches_clean_suffix_and_empty_boundary_draft() -> Result<(
         clean.speculative_verify(&[53, draft_b_cln[0], draft_b_cln[1], draft_b_cln[2]])?;
     clean.commit_speculative(2)?;
     let after_b_cln = clean.append(&[61])?;
-    let draft_cache_cln = g.0.read_one(clean.draft_cache.clone()).unwrap();
+    let draft_cln: Vec<_> = clean.draft_cache.iter().map(|h| g.0.read_one(h.clone()).unwrap()).collect();
 
     assert_eq!(logits_b_rew, logits_b_cln, "forked suffix B target logits diverged");
     assert_eq!(draft_b_rew, draft_b_cln, "forked suffix B MTP draft proposals diverged");
     assert_eq!(verify_b_rew, verify_b_cln, "forked suffix B speculative_verify logits diverged");
     assert_eq!(after_b_rew, after_b_cln, "forked suffix B post-commit logits diverged");
     // Explicitly verify draft row P - 1 (= 4) and all populated draft rows [0..pos - 1) match byte-for-byte.
-    let valid_draft_bytes = (rewound.position() - 1) * 1156;
-    assert_eq!(
-        &draft_cache_rew[4 * 1156..5 * 1156],
-        &draft_cache_cln[4 * 1156..5 * 1156],
-        "draft cache row P-1 diverged after rewind + replacement suffix B"
-    );
-    assert_eq!(
-        &draft_cache_rew[..valid_draft_bytes],
-        &draft_cache_cln[..valid_draft_bytes],
-        "populated draft cache prefix diverged after rewind + replacement suffix B"
-    );
+    let valid_rows = rewound.position() - 1;
+    for (idx, stride) in [(0usize, 128usize), (1, 4), (2, 1024)] {
+        assert_eq!(
+            &draft_rew[idx][4 * stride..5 * stride],
+            &draft_cln[idx][4 * stride..5 * stride],
+            "draft cache buf {idx} row P-1 diverged after rewind + replacement suffix B"
+        );
+        assert_eq!(
+            &draft_rew[idx][..valid_rows * stride],
+            &draft_cln[idx][..valid_rows * stride],
+            "populated draft cache buf {idx} prefix diverged after rewind + replacement suffix B"
+        );
+    }
 
     // Arm 2: Empty-suffix exact-boundary reuse (P -> A -> rewind(P) -> draft_propose directly).
     let mut rewound2 = m.session(64)?;
@@ -445,7 +450,7 @@ fn rewind_checkpoint_matches_clean_suffix_and_empty_boundary_draft() -> Result<(
         rewound2.speculative_verify(&[53, draft2_rew[0], draft2_rew[1], draft2_rew[2]])?;
     rewound2.commit_speculative(3)?;
     let after2_rew = rewound2.append(&[67])?;
-    let dc2_rew = g.0.read_one(rewound2.draft_cache.clone()).unwrap();
+    let dc2_rew: Vec<_> = rewound2.draft_cache.iter().map(|h| g.0.read_one(h.clone()).unwrap()).collect();
 
     let mut clean2 = m.session(64)?;
     clean2.append(&prefix)?;
@@ -454,17 +459,19 @@ fn rewind_checkpoint_matches_clean_suffix_and_empty_boundary_draft() -> Result<(
         clean2.speculative_verify(&[53, draft2_cln[0], draft2_cln[1], draft2_cln[2]])?;
     clean2.commit_speculative(3)?;
     let after2_cln = clean2.append(&[67])?;
-    let dc2_cln = g.0.read_one(clean2.draft_cache.clone()).unwrap();
+    let dc2_cln: Vec<_> = clean2.draft_cache.iter().map(|h| g.0.read_one(h.clone()).unwrap()).collect();
 
     assert_eq!(draft2_rew, draft2_cln, "empty-suffix rewind draft proposals diverged");
     assert_eq!(verify2_rew, verify2_cln, "empty-suffix rewind speculative_verify diverged");
     assert_eq!(after2_rew, after2_cln, "empty-suffix rewind post-commit logits diverged");
-    let valid2 = (rewound2.position() - 1) * 1156;
-    assert_eq!(
-        &dc2_rew[..valid2],
-        &dc2_cln[..valid2],
-        "empty-suffix rewind draft cache diverged"
-    );
+    let valid2_rows = rewound2.position() - 1;
+    for (idx, stride) in [(0usize, 128usize), (1, 4), (2, 1024)] {
+        assert_eq!(
+            &dc2_rew[idx][..valid2_rows * stride],
+            &dc2_cln[idx][..valid2_rows * stride],
+            "empty-suffix rewind draft cache buf {idx} diverged"
+        );
+    }
     Ok(())
 }
 
@@ -556,24 +563,35 @@ fn attend_mqa8_and_mixed_grouped_prefill_match_reference() -> Result<()> {
     let m = Arc::new(fixture());
     let g = &m.g;
 
-    // 1. attend_mqa8 vs attend at s = 64 (both target FP8 and draft BF16 caches)
+    // 1. attend_mqa8 vs attend at s = 64 (both target FP8 and draft BF16 Split-IK caches)
+    //    with distinct per-head queries across all 16 heads (exercising blockIdx.x * 8 + w
+    //    head routing) plus explicit is_finite() and BF16 ULP + relative error assertions
+    //    (Pisib e1b26124, note 5d85de90).
+    let bf16_ordered = |u: u16| -> i32 {
+        if (u & 0x8000) != 0 {
+            -((u & 0x7fff) as i32)
+        } else {
+            u as i32
+        }
+    };
     for draft in 0..=1usize {
-        let row_bytes = if draft == 1 { 1156 } else { 660 };
+        let kv_row_bytes = if draft == 1 { 1024 } else { 528 };
         let stride = 2112usize; // > 2048, exercises indexed sparse path
         let s = 64usize;
         let start_pos = stride - s;
-        let mut cache_bytes = noise(stride * row_bytes);
-        for row in cache_bytes.chunks_exact_mut(row_bytes) {
-            for b in &mut row[..128] {
-                *b &= 0x7eu8;
-            }
-            row[128..132].copy_from_slice(&1.0f32.to_le_bytes());
+        let mut ik_code_bytes = noise(stride * 128);
+        for b in &mut ik_code_bytes {
+            *b &= 0x7eu8;
+        }
+        let ik_scale_bytes = 1.0f32.to_le_bytes().repeat(stride);
+        let mut kv_bytes = noise(stride * kv_row_bytes);
+        for row in kv_bytes.chunks_exact_mut(kv_row_bytes) {
             if draft == 1 {
-                for pair in row[132..].chunks_exact_mut(2) {
+                for pair in row.chunks_exact_mut(2) {
                     pair[1] = 0x3c | (pair[1] & 128);
                 }
             } else {
-                for g_idx in 1..5 {
+                for g_idx in 0..4 {
                     let grp = &mut row[g_idx * 132..(g_idx + 1) * 132];
                     for b in &mut grp[..128] {
                         *b &= 0x7eu8;
@@ -582,7 +600,9 @@ fn attend_mqa8_and_mixed_grouped_prefill_match_reference() -> Result<()> {
                 }
             }
         }
-        let cache = g.upload(&cache_bytes);
+        let ik_code = g.upload(&ik_code_bytes);
+        let ik_scale = g.upload(&ik_scale_bytes);
+        let kv = g.upload(&kv_bytes);
         let q_code = g.upload(&noise(s * 512));
         let qw = g.upload(
             &vec![0x3f800000u32; s * 4]
@@ -597,26 +617,64 @@ fn attend_mqa8_and_mixed_grouped_prefill_match_reference() -> Result<()> {
             stride.div_ceil(64),
             1,
             (s.div_ceil(4) * 32) as u32,
-            &[&q_code, &qw, &cache, &scores],
-            &[start_pos, stride, (s << 1) | draft, 0],
+            &[&q_code, &qw, &ik_code, &ik_scale, &scores],
+            &[start_pos, stride, s, 0],
         );
         g.run("choose", 1, s, 256, &[&scores, &ids], &[start_pos, stride]);
-        let wq = g.upload(&vec![0x3cu8; s * 8192]);
+        // Distinct per-head, per-row, per-coord BF16 queries so swapping any head fails immediately.
+        let mut wq_bytes = Vec::with_capacity(s * 16 * 256 * 2);
+        for r in 0..s {
+            for h in 0..16usize {
+                for d in 0..256usize {
+                    let sign = if ((r + h * 3 + d) & 1) == 0 { 1.0f32 } else { -1.0f32 };
+                    let mag = 0.25 + (((h * 17 + d * 5 + r) % 13) as f32) * 0.125;
+                    let bits = ((sign * mag).to_bits() >> 16) as u16;
+                    wq_bytes.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+        }
+        let wq = g.upload(&wq_bytes);
         let y_ref = g.buf(s * 8192);
         let y_mqa = g.buf(s * 8192);
-        g.run("attend", 16, s, 256, &[&wq, &cache, &ids, &y_ref], &[start_pos, draft, 1, 0]);
-        g.run("attend_mqa8", 2, s, 256, &[&wq, &cache, &ids, &y_mqa], &[start_pos, draft, 1, 0]);
+        g.run("attend", 16, s, 256, &[&wq, &kv, &ids, &y_ref], &[start_pos, draft, 1, 0]);
+        g.run("attend_mqa8", 2, s, 256, &[&wq, &kv, &ids, &y_mqa], &[start_pos, draft, 1, 0]);
         let r_ref = g.0.read_one(y_ref).unwrap();
         let r_mqa = g.0.read_one(y_mqa).unwrap();
+        // Verify distinct heads actually produced distinct reference outputs.
+        let row0_h0 = &r_ref[0..512];
+        let row0_h9 = &r_ref[9 * 512..10 * 512];
+        assert_ne!(
+            row0_h0, row0_h9,
+            "per-head wq failed to produce distinct reference outputs across head blocks (draft={draft})"
+        );
         let mut max_rel = 0.0f32;
-        for (a, b) in r_ref.chunks_exact(2).zip(r_mqa.chunks_exact(2)) {
-            let fa = f32::from_bits((u16::from_le_bytes([a[0], a[1]]) as u32) << 16);
-            let fb = f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16);
-            max_rel = max_rel.max((fa - fb).abs() / fa.abs().max(1.0));
+        let mut max_abs = 0.0f32;
+        let mut max_ulp = 0u32;
+        for (idx, (a, b)) in r_ref.chunks_exact(2).zip(r_mqa.chunks_exact(2)).enumerate() {
+            let ua = u16::from_le_bytes([a[0], a[1]]);
+            let ub = u16::from_le_bytes([b[0], b[1]]);
+            let fa = f32::from_bits((ua as u32) << 16);
+            let fb = f32::from_bits((ub as u32) << 16);
+            assert!(
+                fa.is_finite() && fb.is_finite(),
+                "non-finite attend output at elem {idx} (draft={draft}): ref={fa} mqa8={fb}"
+            );
+            let abs_e = (fa - fb).abs();
+            let ulp = bf16_ordered(ua).abs_diff(bf16_ordered(ub));
+            assert!(
+                abs_e <= 1e-4 || ulp <= 2,
+                "attend_mqa8 diverged at elem {idx} (draft={draft}): ref={fa} mqa8={fb} abs={abs_e} ulp={ulp}"
+            );
+            max_abs = max_abs.max(abs_e);
+            max_rel = max_rel.max(abs_e / fa.abs().max(1.0));
+            max_ulp = max_ulp.max(ulp);
         }
+        eprintln!(
+            "attend_mqa8 vs attend (draft={draft}, 16 distinct heads x s={s}): max_ulp={max_ulp} max_abs={max_abs:.3e} max_rel={max_rel:.3e}"
+        );
         assert!(
-            max_rel <= 1e-2,
-            "attend_mqa8 diverged from attend (draft={draft}): max_rel={max_rel}"
+            max_abs <= 1e-2 && max_rel <= 1e-3,
+            "attend_mqa8 diverged from attend (draft={draft}): max_ulp={max_ulp} max_abs={max_abs} max_rel={max_rel}"
         );
     }
 
