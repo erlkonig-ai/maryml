@@ -178,14 +178,49 @@ impl Matrix {
     fn dense(&self, g: &Gpu, x: &Handle, rows: usize) -> Handle {
         assert!(self.s.is_none());
         let y = g.buf(rows * self.n * 4);
-        g.run(
-            "dense",
-            self.n.div_ceil(64),
-            rows.div_ceil(16),
-            256,
-            &[x, &self.w, &y],
-            &[self.k, self.n, rows],
-        );
+        if rows > 16 {
+            g.run(
+                "dense_m64",
+                self.n.div_ceil(64),
+                rows.div_ceil(64),
+                256,
+                &[x, &self.w, &y],
+                &[self.k, self.n, rows],
+            );
+        } else {
+            g.run(
+                "dense",
+                self.n.div_ceil(64),
+                rows.div_ceil(16),
+                256,
+                &[x, &self.w, &y],
+                &[self.k, self.n, rows],
+            );
+        }
+        y
+    }
+    fn apply_packed_mxfp8(&self, g: &Gpu, xq: &Handle, xs: &Handle, rows: usize) -> Handle {
+        let ws = self.s.as_ref().expect("MXFP8 matrix requires weight scales");
+        let y = g.buf(rows * self.n * 4);
+        if rows > 16 {
+            g.run(
+                "linear_mxfp8_m64",
+                self.n.div_ceil(64),
+                rows.div_ceil(64),
+                256,
+                &[xq, xs, &self.w, ws, &y],
+                &[self.k, self.n, rows],
+            );
+        } else {
+            g.run(
+                "linear_mxfp8",
+                self.n.div_ceil(64),
+                rows.div_ceil(16),
+                256,
+                &[xq, xs, &self.w, ws, &y],
+                &[self.k, self.n, rows],
+            );
+        }
         y
     }
     fn apply_rows(&self, g: &Gpu, x: &Handle, rows: usize) -> Handle {
@@ -193,16 +228,7 @@ impl Matrix {
             return self.dense(g, x, rows);
         }
         let (xq, xs) = g.pack(x, rows * self.k, None);
-        let y = g.buf(rows * self.n * 4);
-        g.run(
-            "linear_mxfp8",
-            self.n.div_ceil(64),
-            rows.div_ceil(16),
-            256,
-            &[&xq, &xs, &self.w, self.s.as_ref().unwrap(), &y],
-            &[self.k, self.n, rows],
-        );
-        y
+        self.apply_packed_mxfp8(g, &xq, &xs, rows)
     }
     fn apply(&self, g: &Gpu, x: &Handle, mode: usize, route: Option<&Handle>) -> Handle {
         if self.s.is_none() {
@@ -519,6 +545,14 @@ impl DeviceModel {
             },
         )
     }
+    fn project_packed_mxfp8(&self, key: &str, xq: &Handle, xs: &Handle, rows: usize) -> Handle {
+        let m = &self.matrices[key];
+        self.g.cast(
+            &m.apply_packed_mxfp8(&self.g, xq, xs, rows),
+            rows * m.n,
+            Activation::Identity,
+        )
+    }
     fn read(&self, x: &Handle, key: &str, norm: &str, rows: usize) -> Handle {
         let y = self.g.buf(rows * 6144);
         self.g
@@ -740,19 +774,29 @@ impl DeviceModel {
         self.project_rows(&format!("{p}.wo"), &y, rows, false)
     }
     fn sparse_cache_only(&self, p: &str, x: &Handle, parts: &[(Span, &Handle)], rows: usize) {
+        let packed = self.g.pack(x, rows * 3072, None);
+        self.sparse_cache_only_with_packed(p, x, &packed, parts, rows);
+    }
+    fn sparse_cache_only_with_packed(
+        &self,
+        p: &str,
+        x: &Handle,
+        packed: &(Handle, Handle),
+        parts: &[(Span, &Handle)],
+        rows: usize,
+    ) {
         let g = &self.g;
         let draft = usize::from(p == "mtp_layers.0.attention");
-        let proj = |key: &str| self.project_rows(&format!("{p}.{key}"), x, rows, false);
         let ik = g.norm(
-            &proj("indexer.wk"),
+            &self.project_rows(&format!("{p}.indexer.wk"), x, rows, false),
             &self.vectors[&format!("{p}.indexer.k_norm.weight")],
             Some(&self.vectors[&format!("{p}.indexer.k_norm.bias")]),
             128,
             1,
             rows,
         );
-        let k = proj("wk");
-        let v = proj("wv");
+        let k = self.project_packed_mxfp8(&format!("{p}.wk"), &packed.0, &packed.1, rows);
+        let v = self.project_packed_mxfp8(&format!("{p}.wv"), &packed.0, &packed.1, rows);
         for &(span, cache) in parts {
             g.run(
                 "cache_row",
@@ -779,8 +823,9 @@ impl DeviceModel {
     ) -> Handle {
         let g = &self.g;
         let draft = usize::from(p == "mtp_layers.0.attention");
-        self.sparse_cache_only(p, x, parts, rows);
-        let wq = self.project_rows(&format!("{p}.wq"), x, rows, false);
+        let packed = g.pack(x, rows * 3072, None);
+        self.sparse_cache_only_with_packed(p, x, &packed, parts, rows);
+        let wq = self.project_packed_mxfp8(&format!("{p}.wq"), &packed.0, &packed.1, rows);
         let y = g.buf(rows * 8192);
         let index = parts.iter().any(|(s, _)| s.pos + s.len > 2048).then(|| {
             let iq = self.project_rows(
@@ -1694,8 +1739,14 @@ mod tests {
             n,
             k,
         };
+        let dense_mat = Matrix {
+            w: w_h,
+            s: None,
+            n,
+            k,
+        };
 
-        for rows in [1usize, 7, 16, 17, 33] {
+        for rows in [1usize, 7, 16, 17, 33, 64, 65, 128] {
             let mut x_bf = vec![0u8; rows * k * 2];
             for row in 0..rows {
                 let row_scale = 2f32.powi((row % 5) as i32 - 2);
@@ -1708,14 +1759,19 @@ mod tests {
             }
             let x_all = g.upload(&x_bf);
             let y_batched = g.0.read_one(mat.apply_rows(&g, &x_all, rows)).unwrap();
+            let d_batched = g.0.read_one(dense_mat.apply_rows(&g, &x_all, rows)).unwrap();
 
             let mut y_single = Vec::with_capacity(rows * n * 4);
+            let mut d_single = Vec::with_capacity(rows * n * 4);
             for row in 0..rows {
                 let x_one = g.upload(&x_bf[row * k * 2..(row + 1) * k * 2]);
                 let out = g.0.read_one(mat.apply(&g, &x_one, 0, None)).unwrap();
                 y_single.extend_from_slice(&out);
+                let dout = g.0.read_one(dense_mat.apply(&g, &x_one, 0, None)).unwrap();
+                d_single.extend_from_slice(&dout);
             }
             assert_eq!(&y_batched[..], y_single.as_slice(), "MXFP8 mismatch at rows={rows}");
+            assert_eq!(&d_batched[..], d_single.as_slice(), "BF16 dense mismatch at rows={rows}");
         }
     }
 
