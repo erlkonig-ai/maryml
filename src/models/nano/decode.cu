@@ -83,8 +83,8 @@ KERNEL void linear_mxfp8(const unsigned *x,const byte *xs,const unsigned *w,cons
     }
     unsigned c=col+2*j;
     if(c<p.n){
-        if(m+group<p.mode){unsigned o=(m+group)*p.n+c; y[o]=c0; y[o+1]=c1;}
-        if(m+group+8<p.mode){unsigned o=(m+group+8)*p.n+c; y[o]=c2; y[o+1]=c3;}
+        if(m+group<p.mode){unsigned o=(m+group)*p.n+c; y[o]=c0; if(c+1<p.n)y[o+1]=c1;}
+        if(m+group+8<p.mode){unsigned o=(m+group+8)*p.n+c; y[o]=c2; if(c+1<p.n)y[o+1]=c3;}
     }
 }
 
@@ -128,8 +128,8 @@ KERNEL void linear_mxfp8_m64(const unsigned *x,const byte *xs,const unsigned *w,
         #pragma unroll
         for(unsigned tm=0;tm<4;tm++){
             unsigned mb=m+tm*16;
-            if(mb+group<p.mode){unsigned o=(mb+group)*p.n+c; y[o]=c0[tm]; y[o+1]=c1[tm];}
-            if(mb+group+8<p.mode){unsigned o=(mb+group+8)*p.n+c; y[o]=c2[tm]; y[o+1]=c3[tm];}
+            if(mb+group<p.mode){unsigned o=(mb+group)*p.n+c; y[o]=c0[tm]; if(c+1<p.n)y[o+1]=c1[tm];}
+            if(mb+group+8<p.mode){unsigned o=(mb+group+8)*p.n+c; y[o]=c2[tm]; if(c+1<p.n)y[o+1]=c3[tm];}
         }
     }
 }
@@ -163,7 +163,7 @@ KERNEL void linear(const unsigned *x,const byte *xs,const byte *w,const byte *ws
     }
     if(lane<4 && col+2*j<p.n){
         y[e*p.n+col+2*j]=c0;
-        y[e*p.n+col+2*j+1]=c1;
+        if(col+2*j+1<p.n)y[e*p.n+col+2*j+1]=c1;
     }
 }
 
@@ -236,11 +236,11 @@ KERNEL void linear_moe_grouped(const unsigned *x,const byte *xs,const bf *w,cons
         if(c<p.n){
             if(group<cnt){
                 unsigned dst=p.mode==1?(base+group):((pairs[base+group]>>4)*10+(pairs[base+group]&15));
-                y[dst*p.n+c]=c0; y[dst*p.n+c+1]=c1;
+                y[dst*p.n+c]=c0; if(c+1<p.n)y[dst*p.n+c+1]=c1;
             }
             if(group+8<cnt){
                 unsigned dst=p.mode==1?(base+group+8):((pairs[base+group+8]>>4)*10+(pairs[base+group+8]&15));
-                y[dst*p.n+c]=c2; y[dst*p.n+c+1]=c3;
+                y[dst*p.n+c]=c2; if(c+1<p.n)y[dst*p.n+c+1]=c3;
             }
         }
     }
@@ -895,8 +895,8 @@ KERNEL void dense(const bf *x,const bf *w,float *out,INFO(Linear)){
     }
     unsigned col=n+2*j;
     if(col<p.n){
-        if(m+group<p.mode){unsigned r=(m+group)*p.n+col;out[r]=c0;out[r+1]=c1;}
-        if(m+group+8<p.mode){unsigned r=(m+group+8)*p.n+col;out[r]=c2;out[r+1]=c3;}
+        if(m+group<p.mode){unsigned r=(m+group)*p.n+col;out[r]=c0;if(col+1<p.n)out[r+1]=c1;}
+        if(m+group+8<p.mode){unsigned r=(m+group+8)*p.n+col;out[r]=c2;if(col+1<p.n)out[r+1]=c3;}
     }
 }
 
@@ -935,8 +935,8 @@ KERNEL void dense_m64(const bf *x,const bf *w,float *out,INFO(Linear)){
         #pragma unroll
         for(unsigned tm=0;tm<4;tm++){
             unsigned mb=m+tm*16;
-            if(mb+group<p.mode){unsigned r=(mb+group)*p.n+col;out[r]=c0[tm];out[r+1]=c1[tm];}
-            if(mb+group+8<p.mode){unsigned r=(mb+group+8)*p.n+col;out[r]=c2[tm];out[r+1]=c3[tm];}
+            if(mb+group<p.mode){unsigned r=(mb+group)*p.n+col;out[r]=c0[tm];if(col+1<p.n)out[r+1]=c1[tm];}
+            if(mb+group+8<p.mode){unsigned r=(mb+group+8)*p.n+col;out[r]=c2[tm];if(col+1<p.n)out[r+1]=c3[tm];}
         }
     }
 }

@@ -1790,6 +1790,7 @@ mod tests {
     fn dense_small_matches_dense_across_small_batches_and_odd_n() {
         let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
         let bf = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+        let bf_f32 = |v: f32| f32::from_bits(v.to_bits() & 0xffff_0000);
         let read_f32 = |h: Handle| -> Vec<f32> {
             g.0.read_one(h)
                 .unwrap()
@@ -1797,12 +1798,20 @@ mod tests {
                 .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
                 .collect()
         };
+        const SENTINEL: f32 = 12345.5;
+        let sentinel_buf = |len: usize| -> Handle {
+            let mut bytes = vec![0u8; (len + 1) * 4];
+            bytes[len * 4..].copy_from_slice(&SENTINEL.to_le_bytes());
+            g.upload(&bytes)
+        };
         for (k, n) in [(256usize, 17usize), (512, 256)] {
             let mut w_bf = vec![0u8; n * k * 2];
+            let mut w_vals = vec![0.0f32; n * k];
             for r in 0..n {
                 for c in 0..k {
                     let sign = if (r * 5 + c * 3) % 2 == 0 { 1.0f32 } else { -1.0f32 };
                     let val = sign * (((r + c) % 7 + 1) as f32) * 0.125;
+                    w_vals[r * k + c] = bf_f32(val);
                     let at = (r * k + c) * 2;
                     w_bf[at..at + 2].copy_from_slice(&bf(val));
                 }
@@ -1811,17 +1820,19 @@ mod tests {
             let mat = Matrix { w: w_h.clone(), s: None, n, k };
             for rows in [1usize, 2, 3, 4] {
                 let mut x_bf = vec![0u8; rows * k * 2];
+                let mut x_vals = vec![0.0f32; rows * k];
                 for row in 0..rows {
                     for c in 0..k {
                         let sign = if (row * 11 + c) % 3 == 0 { -1.0f32 } else { 1.0f32 };
                         let val = sign * (((row + c * 2) % 5 + 1) as f32) * 0.25;
+                        x_vals[row * k + c] = bf_f32(val);
                         let at = (row * k + c) * 2;
                         x_bf[at..at + 2].copy_from_slice(&bf(val));
                     }
                 }
                 let x_h = g.upload(&x_bf);
                 let got = read_f32(mat.apply_rows(&g, &x_h, rows));
-                let y_ref = g.buf(rows * n * 4);
+                let y_ref = sentinel_buf(rows * n);
                 g.run(
                     "dense",
                     n.div_ceil(64),
@@ -1830,17 +1841,105 @@ mod tests {
                     &[&x_h, &w_h, &y_ref],
                     &[k, n, rows],
                 );
-                let expected = read_f32(y_ref);
+                let expected_with_sentinel = read_f32(y_ref);
+                assert_eq!(
+                    expected_with_sentinel[rows * n], SENTINEL,
+                    "dense overwrote trailing sentinel at k={k} n={n} rows={rows}"
+                );
+                let expected = &expected_with_sentinel[..rows * n];
                 assert_eq!(got.len(), expected.len());
                 let mut max_rel = 0.0f32;
-                for (idx, (&a, &b)) in got.iter().zip(&expected).enumerate() {
-                    assert!(a.is_finite(), "non-finite at k={k} n={n} rows={rows} idx={idx}");
-                    let rel = (a - b).abs() / b.abs().max(1.0);
-                    max_rel = max_rel.max(rel);
+                for row in 0..rows {
+                    for col in 0..n {
+                        let idx = row * n + col;
+                        let a = got[idx];
+                        let b = expected[idx];
+                        assert!(a.is_finite(), "non-finite at k={k} n={n} rows={rows} idx={idx}");
+                        let exact: f32 = (0..k)
+                            .map(|c| x_vals[row * k + c] * w_vals[col * k + c])
+                            .sum();
+                        let rel_small = (a - exact).abs() / exact.abs().max(1.0);
+                        let rel_dense = (b - exact).abs() / exact.abs().max(1.0);
+                        max_rel = max_rel.max(rel_small).max(rel_dense);
+                    }
                 }
                 assert!(
                     max_rel < 1e-5,
-                    "dense_small diverged at k={k} n={n} rows={rows}: max_rel={max_rel:.3e}"
+                    "dense/dense_small diverged at k={k} n={n} rows={rows}: max_rel={max_rel:.3e}"
+                );
+            }
+            if n == 17 {
+                // Also verify odd-N non-OOB sentinel safety and row-0 non-clobbering for
+                // dense_m64, linear_mxfp8, and linear_mxfp8_m64 (rows = 17 crosses >16).
+                let rows = 17usize;
+                let mut x_bf = vec![0u8; rows * k * 2];
+                let mut x_m64 = vec![0.0f32; rows * k];
+                for row in 0..rows {
+                    for c in 0..k {
+                        let val = if (row + c) % 2 == 0 { 0.25f32 } else { -0.25f32 };
+                        x_m64[row * k + c] = val;
+                        let at = (row * k + c) * 2;
+                        x_bf[at..at + 2].copy_from_slice(&bf(val));
+                    }
+                }
+                let (xr, wr) = (x_m64.as_slice(), w_vals.as_slice());
+                let exact_m64: Vec<f32> = (0..rows)
+                    .flat_map(|row| {
+                        (0..n).map(move |col| {
+                            (0..k)
+                                .map(|c| xr[row * k + c] * wr[col * k + c])
+                                .sum::<f32>()
+                        })
+                    })
+                    .collect();
+                let x_h = g.upload(&x_bf);
+                let y_m64 = sentinel_buf(rows * n);
+                g.run(
+                    "dense_m64",
+                    n.div_ceil(64),
+                    rows.div_ceil(64),
+                    256,
+                    &[&x_h, &w_h, &y_m64],
+                    &[k, n, rows],
+                );
+                let got_m64 = read_f32(y_m64);
+                assert_eq!(got_m64[rows * n], SENTINEL, "dense_m64 overwrote sentinel");
+                assert_eq!(&got_m64[..rows * n], exact_m64.as_slice(), "dense_m64 odd-N mismatch");
+
+                let (wq, ws) = g.pack(&w_h, n * k, None);
+                let (xq, xs) = g.pack(&x_h, rows * k, None);
+                let y_fp8 = sentinel_buf(rows * n);
+                g.run(
+                    "linear_mxfp8",
+                    n.div_ceil(64),
+                    rows.div_ceil(16),
+                    256,
+                    &[&xq, &xs, &wq, &ws, &y_fp8],
+                    &[k, n, rows],
+                );
+                let got_fp8 = read_f32(y_fp8);
+                assert_eq!(got_fp8[rows * n], SENTINEL, "linear_mxfp8 overwrote sentinel");
+                assert_eq!(&got_fp8[..rows * n], exact_m64.as_slice(), "linear_mxfp8 odd-N mismatch");
+
+                let y_fp8_m64 = sentinel_buf(rows * n);
+                g.run(
+                    "linear_mxfp8_m64",
+                    n.div_ceil(64),
+                    rows.div_ceil(64),
+                    256,
+                    &[&xq, &xs, &wq, &ws, &y_fp8_m64],
+                    &[k, n, rows],
+                );
+                let got_fp8_m64 = read_f32(y_fp8_m64);
+                assert_eq!(
+                    got_fp8_m64[rows * n],
+                    SENTINEL,
+                    "linear_mxfp8_m64 overwrote sentinel"
+                );
+                assert_eq!(
+                    &got_fp8_m64[..rows * n],
+                    exact_m64.as_slice(),
+                    "linear_mxfp8_m64 odd-N mismatch"
                 );
             }
         }
