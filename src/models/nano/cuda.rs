@@ -692,10 +692,12 @@ impl DeviceModel {
             let max_active = (rows * 10).min(512);
             let w1 = &self.matrices[&format!("{p}.experts.w1")];
             let w2 = &self.matrices[&format!("{p}.experts.w2")];
+            assert_eq!(w1.n % 32, 0);
             let (xq, xs) = g.pack(x, rows * w1.k, None);
-            let mid_fp32 = g.buf(rows * 10 * w1.n * 4);
+            let mq = g.buf(rows * 10 * w1.n);
+            let ms = g.buf(rows * 10 * w1.n / 32);
             g.run(
-                "linear_moe_grouped",
+                "linear_moe_w1_pack",
                 w1.n.div_ceil(64),
                 max_active,
                 256,
@@ -706,15 +708,14 @@ impl DeviceModel {
                     w1.s.as_ref().unwrap(),
                     &offsets,
                     &pairs,
-                    &mid_fp32,
+                    &mq,
+                    &ms,
                 ],
-                &[w1.k, w1.n, 1],
+                &[w1.k, w1.n],
             );
-            let mid_bf16 = g.cast(&mid_fp32, rows * 10 * w1.n, Activation::Routed);
-            let (mq, ms) = g.pack(&mid_bf16, rows * 10 * w2.k, None);
             let out_fp32 = g.buf(rows * 10 * w2.n * 4);
             g.run(
-                "linear_moe_grouped",
+                "linear_moe_w2",
                 w2.n.div_ceil(64),
                 max_active,
                 256,
@@ -727,7 +728,7 @@ impl DeviceModel {
                     &pairs,
                     &out_fp32,
                 ],
-                &[w2.k, w2.n, 2],
+                &[w2.k, w2.n],
             );
             out_fp32
         }
@@ -2127,9 +2128,11 @@ mod tests {
     fn grouped_moe_matches_single_token_with_collisions() {
         let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
         let bf = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
-        // 512 experts, small N/K = 64/32, B = 19 tokens (forces >16 tokens onto
-        // popular experts so the `base += 16` loop and tail handling both execute).
-        let (rows, k1, n1) = (19usize, 32usize, 64usize);
+        // 512 experts, K = 32, N in {64, 96} (exercises both full 64-col blocks and
+        // 32-col half-block tails where gcol < n), B = 19 tokens (forces >16 tokens
+        // onto popular experts so multi-tile and tail handling both execute).
+        let (rows, k1) = (19usize, 32usize);
+        for n1 in [64usize, 96usize] {
         let mut w1_raw = vec![0u8; 512 * n1 * (k1 / 2)];
         let mut s1_raw = vec![127u8; 512 * n1 * (k1 / 32)];
         let mut w2_raw = vec![0u8; 512 * k1 * (n1 / 2)];
@@ -2199,25 +2202,24 @@ mod tests {
         g.run("bucket_routes", 1, 1, 256, &[&r_h, &offsets, &pairs], &[rows]);
         let max_active = (rows * 10).min(512);
         let (xq, xs) = g.pack(&x_h, rows * k1, None);
-        let mid_fp32 = g.buf(rows * 10 * n1 * 4);
+        let mq = g.buf(rows * 10 * n1);
+        let ms = g.buf(rows * 10 * n1 / 32);
         g.run(
-            "linear_moe_grouped",
+            "linear_moe_w1_pack",
             n1.div_ceil(64),
             max_active,
             256,
-            &[&xq, &xs, &w1.w, w1.s.as_ref().unwrap(), &offsets, &pairs, &mid_fp32],
-            &[k1, n1, 1],
+            &[&xq, &xs, &w1.w, w1.s.as_ref().unwrap(), &offsets, &pairs, &mq, &ms],
+            &[k1, n1],
         );
-        let mid_bf16 = g.cast(&mid_fp32, rows * 10 * n1, Activation::Routed);
-        let (mq, ms) = g.pack(&mid_bf16, rows * 10 * n1, None);
         let out_grouped = g.buf(rows * 10 * k1 * 4);
         g.run(
-            "linear_moe_grouped",
+            "linear_moe_w2",
             k1.div_ceil(64),
             max_active,
             256,
             &[&mq, &ms, &w2.w, w2.s.as_ref().unwrap(), &offsets, &pairs, &out_grouped],
-            &[n1, k1, 2],
+            &[n1, k1],
         );
         let grouped_bytes = g.0.read_one(out_grouped).unwrap();
 
@@ -2230,7 +2232,12 @@ mod tests {
             let m2 = w2.apply(&g, &m1_bf, 2, Some(&r_one));
             single_bytes.extend_from_slice(&g.0.read_one(m2).unwrap());
         }
-        assert_eq!(&grouped_bytes[..], single_bytes.as_slice(), "grouped MoE != single-token MoE");
+        assert_eq!(
+            &grouped_bytes[..],
+            single_bytes.as_slice(),
+            "grouped MoE != single-token MoE for n1={n1}"
+        );
+        }
     }
 
     #[test]
@@ -2567,8 +2574,9 @@ mod tests {
                         off += s;
                     }
                 }
-                // MoE runs after sparse() drops its scores slab, reusing the 256 MiB bucket.
-                let _mid = g.buf(rows * 10 * 4096 * 4);
+                // MoE runs after sparse() drops its scores slab, allocating only packed mq (40 MiB -> 64 MiB) + ms (1.25 MiB -> 2 MiB) + out_fp32 (30 MiB -> 32 MiB).
+                let _mq = g.buf(rows * 10 * 4096);
+                let _ms = g.buf(rows * 10 * 4096 / 32);
                 let _out = g.buf(rows * 10 * 768 * 4);
                 if flush_per_chunk {
                     g.0.flush().expect("flush after prefill chunk");
@@ -2590,7 +2598,8 @@ mod tests {
                 g.run("zero_u32", 1, 1, 32, &[scores_ref], &[1]);
                 let _ids = g.buf(s * 2048 * 4);
                 drop(fixed_scores);
-                let _mid = g.buf(tail_rows * 10 * 4096 * 4);
+                let _mq = g.buf(tail_rows * 10 * 4096);
+                let _ms = g.buf(tail_rows * 10 * 4096 / 32);
                 let _out = g.buf(tail_rows * 10 * 768 * 4);
                 if flush_per_chunk {
                     g.0.flush().expect("flush after tail chunk");

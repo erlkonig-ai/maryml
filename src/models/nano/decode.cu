@@ -198,21 +198,28 @@ KERNEL void bucket_routes(const Route *routes,unsigned *offsets,unsigned *pairs,
     }
 }
 
-// Grouped batched MXFP8 x MXFP4 MoE projection across all 512 experts.
-// Steps up to 4 stacked 16-row MMA tiles (64 tokens) per weight load so hot
-// experts and large PREFILL_BATCH chunks read each expert matrix once.
-// mode=1 (w1): gathers x[tok] -> writes expert-sorted y[pos].
-// mode=2 (w2): reads expert-sorted x[pos] -> scatters y[tok*10+slot].
-KERNEL void linear_moe_grouped(const unsigned *x,const byte *xs,const bf *w,const byte *ws,
+__device__ bf routed_act(float v){
+    float c=16.f*tanhf(f(b(v))/16.f);
+    // Routed experts round the clamp before squaring (moe.py clamped_relu2).
+    v=fmaxf(0.f,f(b(c)));
+    return b(v*v);
+}
+
+// Grouped batched MXFP8 x MXFP4 MoE w1 projection fused with clamped_relu2 and
+// MXFP8 quantization (requires n % 32 == 0). Writes expert-sorted packed
+// (mq, ms) directly, eliminating mid_fp32, mid_bf16, cast_row and quant.
+KERNEL void linear_moe_w1_pack(const unsigned *x,const byte *xs,const bf *w,const byte *ws,
                                const unsigned *offsets,const unsigned *pairs,
-                               float *y,INFO(Linear)){
+                               unsigned *mq,byte *ms,INFO(Pair)){
     if(blockIdx.y>=offsets[513])return;
     unsigned e=offsets[514+blockIdx.y];
     unsigned start=offsets[e], end=offsets[e+1];
     if(start==end)return;
-    unsigned lane=threadIdx.x%32, group=lane/4, j=lane%4, col=IDX/32*8;
-    if(col>=p.n)return;
-    unsigned w_row=e*p.n+min(col+group,p.n-1);
+    __shared__ bf smem[16][64];
+    unsigned warp=threadIdx.x>>5, lane=threadIdx.x&31u, group=lane>>2, j=lane&3u;
+    unsigned k=p.n, n=p.m;
+    unsigned n_block=blockIdx.x*64u, col=n_block+warp*8u;
+    unsigned w_row=e*n+min(col+group,n-1u);
     for(unsigned base=start;base<end;base+=64){
         unsigned rem=min(64u,end-base);
         unsigned tiles=(rem+15u)>>4;
@@ -221,27 +228,27 @@ KERNEL void linear_moe_grouped(const unsigned *x,const byte *xs,const bf *w,cons
         #pragma unroll
         for(unsigned tm=0;tm<4;tm++){
             if(tm<tiles){
-                unsigned tb=base+tm*16;
+                unsigned tb=base+tm*16u;
                 unsigned cnt=min(16u,end-tb);
-                unsigned p0=tb+min(group,cnt-1);
-                unsigned p1=tb+min(group+8,cnt-1);
-                unsigned ps=tb+min(group+(lane&1)*8,cnt-1);
-                r0[tm]=p.mode==1?(pairs[p0]>>4):p0;
-                r1[tm]=p.mode==1?(pairs[p1]>>4):p1;
-                sa_row[tm]=p.mode==1?(pairs[ps]>>4):ps;
+                unsigned p0=tb+min(group,cnt-1u);
+                unsigned p1=tb+min(group+8u,cnt-1u);
+                unsigned ps=tb+min(group+(lane&1u)*8u,cnt-1u);
+                r0[tm]=pairs[p0]>>4;
+                r1[tm]=pairs[p1]>>4;
+                sa_row[tm]=pairs[ps]>>4;
             }
         }
-        for(unsigned t=0;t<p.k;t+=32){
-            unsigned r=(w_row*p.k+t)/4+j;
+        for(unsigned t=0;t<k;t+=32){
+            unsigned r=(w_row*k+t)/4+j;
             unsigned b0=expand4(w[r]), b1=expand4(w[r+4]);
-            unsigned sb=ws[(w_row*p.k+t)/32];
+            unsigned sb=ws[(w_row*k+t)/32];
             bf z=0;
             #pragma unroll
             for(unsigned tm=0;tm<4;tm++){
                 if(tm<tiles){
-                    unsigned l0=(r0[tm]*p.k+t)/4+j, l1=(r1[tm]*p.k+t)/4+j;
+                    unsigned l0=(r0[tm]*k+t)/4+j, l1=(r1[tm]*k+t)/4+j;
                     unsigned a0=x[l0], a1=x[l1], a2=x[l0+4], a3=x[l1+4];
-                    unsigned sa=xs[(sa_row[tm]*p.k+t)/32];
+                    unsigned sa=xs[(sa_row[tm]*k+t)/32];
                     asm volatile(
                         "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
                         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%12,%12},{%11},{%12,%12};"
@@ -250,20 +257,103 @@ KERNEL void linear_moe_grouped(const unsigned *x,const byte *xs,const bf *w,cons
                 }
             }
         }
-        unsigned c=col+2*j;
-        if(c<p.n){
+        unsigned c_local=warp*8u+2u*j;
+        #pragma unroll
+        for(unsigned tm=0;tm<4;tm++){
+            if(tm<tiles){
+                unsigned tb=base+tm*16u;
+                unsigned cnt=min(16u,end-tb);
+                if(group<cnt){
+                    smem[group][c_local]=routed_act(c0[tm]);
+                    smem[group][c_local+1u]=routed_act(c1[tm]);
+                }
+                if(group+8u<cnt){
+                    smem[group+8u][c_local]=routed_act(c2[tm]);
+                    smem[group+8u][c_local+1u]=routed_act(c3[tm]);
+                }
+                __syncthreads();
+                for(unsigned b_idx=warp;b_idx<cnt*2u;b_idx+=8u){
+                    unsigned rl=b_idx>>1, half=b_idx&1u;
+                    unsigned gcol=n_block+half*32u;
+                    if(gcol<n){
+                        float a=fabsf(f(smem[rl][half*32u+lane]));
+                        for(int s_off=16;s_off;s_off/=2)
+                            a=fmaxf(a,__shfl_xor_sync(0xffffffff,a,s_off));
+                        float s=scale(a);
+                        unsigned dst=tb+rl;
+                        if(!lane)ms[(dst*n+gcol)/32u]=s==0?127:(__float_as_uint(s)>>23);
+                        if(!(lane&3u))mq[(dst*n+gcol+lane)/4u]=pack4(&smem[rl][half*32u+lane],s);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+}
+
+// Grouped batched MXFP8 x MXFP4 MoE w2 projection across all 512 experts.
+// Reads expert-sorted packed (mq, ms) -> scatters y[tok*10+slot].
+KERNEL void linear_moe_w2(const unsigned *x,const byte *xs,const bf *w,const byte *ws,
+                          const unsigned *offsets,const unsigned *pairs,
+                          float *y,INFO(Pair)){
+    if(blockIdx.y>=offsets[513])return;
+    unsigned e=offsets[514+blockIdx.y];
+    unsigned start=offsets[e], end=offsets[e+1];
+    if(start==end)return;
+    unsigned lane=threadIdx.x%32, group=lane/4, j=lane%4, col=IDX/32*8;
+    unsigned k=p.n, n=p.m;
+    if(col>=n)return;
+    unsigned w_row=e*n+min(col+group,n-1u);
+    for(unsigned base=start;base<end;base+=64){
+        unsigned rem=min(64u,end-base);
+        unsigned tiles=(rem+15u)>>4;
+        unsigned r0[4], r1[4], sa_row[4];
+        float c0[4]={0,0,0,0}, c1[4]={0,0,0,0}, c2[4]={0,0,0,0}, c3[4]={0,0,0,0};
+        #pragma unroll
+        for(unsigned tm=0;tm<4;tm++){
+            if(tm<tiles){
+                unsigned tb=base+tm*16u;
+                unsigned cnt=min(16u,end-tb);
+                r0[tm]=tb+min(group,cnt-1u);
+                r1[tm]=tb+min(group+8u,cnt-1u);
+                sa_row[tm]=tb+min(group+(lane&1u)*8u,cnt-1u);
+            }
+        }
+        for(unsigned t=0;t<k;t+=32){
+            unsigned r=(w_row*k+t)/4+j;
+            unsigned b0=expand4(w[r]), b1=expand4(w[r+4]);
+            unsigned sb=ws[(w_row*k+t)/32];
+            bf z=0;
             #pragma unroll
             for(unsigned tm=0;tm<4;tm++){
                 if(tm<tiles){
-                    unsigned tb=base+tm*16;
+                    unsigned l0=(r0[tm]*k+t)/4+j, l1=(r1[tm]*k+t)/4+j;
+                    unsigned a0=x[l0], a1=x[l1], a2=x[l0+4], a3=x[l1+4];
+                    unsigned sa=xs[(sa_row[tm]*k+t)/32];
+                    asm volatile(
+                        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+                        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%12,%12},{%11},{%12,%12};"
+                        :"+f"(c0[tm]),"+f"(c1[tm]),"+f"(c2[tm]),"+f"(c3[tm])
+                        :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1),"r"(sa),"r"(sb),"h"(z));
+                }
+            }
+        }
+        unsigned c=col+2u*j;
+        if(c<n){
+            #pragma unroll
+            for(unsigned tm=0;tm<4;tm++){
+                if(tm<tiles){
+                    unsigned tb=base+tm*16u;
                     unsigned cnt=min(16u,end-tb);
                     if(group<cnt){
-                        unsigned dst=p.mode==1?(tb+group):((pairs[tb+group]>>4)*10+(pairs[tb+group]&15));
-                        y[dst*p.n+c]=c0[tm]; if(c+1<p.n)y[dst*p.n+c+1]=c1[tm];
+                        unsigned pr=pairs[tb+group];
+                        unsigned dst=(pr>>4)*10u+(pr&15u);
+                        y[dst*n+c]=c0[tm]; if(c+1u<n)y[dst*n+c+1u]=c1[tm];
                     }
-                    if(group+8<cnt){
-                        unsigned dst=p.mode==1?(tb+group+8):((pairs[tb+group+8]>>4)*10+(pairs[tb+group+8]&15));
-                        y[dst*p.n+c]=c2[tm]; if(c+1<p.n)y[dst*p.n+c+1]=c3[tm];
+                    if(group+8u<cnt){
+                        unsigned pr=pairs[tb+group+8u];
+                        unsigned dst=(pr>>4)*10u+(pr&15u);
+                        y[dst*n+c]=c2[tm]; if(c+1u<n)y[dst*n+c+1u]=c3[tm];
                     }
                 }
             }

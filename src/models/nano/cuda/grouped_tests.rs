@@ -501,8 +501,8 @@ fn dense_m256_and_moe_m64_match_reference_and_multichunk_append() -> Result<()> 
         assert_eq!(r_ref, r_256, "dense_m256 diverged for rows={rows} n={n} k={k}");
     }
 
-    // 2. linear_moe_grouped multi-tile (expert 7 gets 67 tokens -> 64 + 3 across two outer loops;
-    //    expert 13 gets 19 tokens -> 16 + 3; others 1..5 tokens) vs single-token routed(rows=1).
+    // 2. linear_moe_w1_pack + linear_moe_w2 multi-tile (expert 7 gets 67 tokens -> 64 + 3 across two
+    //    outer loops; expert 13 gets 19 tokens -> 16 + 3; others 1..5 tokens) vs single-token routed(rows=1).
     let (moe_i, _, _) = slots().find(|s| s.2).unwrap();
     let moe_p = format!("layers.{moe_i}");
     let rows = 67usize;
@@ -536,7 +536,7 @@ fn dense_m256_and_moe_m64_match_reference_and_multichunk_append() -> Result<()> 
         let r1 = g.upload(&rbytes[tok * 80..(tok + 1) * 80]);
         let out_1 = g.0.read_one(m.routed(&moe_p, &x1, &r1, 1)).unwrap();
         let slice_grp = &out_grp[tok * 10 * 768 * 4..(tok + 1) * 10 * 768 * 4];
-        assert_eq!(slice_grp, &out_1[..], "linear_moe_grouped m64 diverged at tok={tok}");
+        assert_eq!(slice_grp, &out_1[..], "linear_moe_w1_pack + linear_moe_w2 diverged at tok={tok}");
     }
 
     // 3. End-to-end 1171-token append (exercises 1024 + 128 + 19 chunk ladder across
