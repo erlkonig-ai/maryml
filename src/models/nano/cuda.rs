@@ -631,7 +631,7 @@ impl DeviceModel {
             let x = g.cast(&x, 40960, Activation::Routed);
             self.matrices[&format!("{p}.experts.w2")].apply(g, &x, 2, Some(routes))
         } else {
-            let offsets = g.buf(513 * 4);
+            let offsets = g.buf(1026 * 4);
             let pairs = g.buf(rows * 10 * 4);
             g.run(
                 "bucket_routes",
@@ -641,6 +641,7 @@ impl DeviceModel {
                 &[routes, &offsets, &pairs],
                 &[rows],
             );
+            let max_active = (rows * 10).min(512);
             let w1 = &self.matrices[&format!("{p}.experts.w1")];
             let w2 = &self.matrices[&format!("{p}.experts.w2")];
             let (xq, xs) = g.pack(x, rows * w1.k, None);
@@ -648,7 +649,7 @@ impl DeviceModel {
             g.run(
                 "linear_moe_grouped",
                 w1.n.div_ceil(64),
-                512,
+                max_active,
                 256,
                 &[
                     &xq,
@@ -667,7 +668,7 @@ impl DeviceModel {
             g.run(
                 "linear_moe_grouped",
                 w2.n.div_ceil(64),
-                512,
+                max_active,
                 256,
                 &[
                     &mq,
@@ -1917,15 +1918,16 @@ mod tests {
         }
         let x_h = g.upload(&x_bf);
         let r_h = g.upload(&routes_raw);
-        let offsets = g.buf(513 * 4);
+        let offsets = g.buf(1026 * 4);
         let pairs = g.buf(rows * 10 * 4);
         g.run("bucket_routes", 1, 1, 256, &[&r_h, &offsets, &pairs], &[rows]);
+        let max_active = (rows * 10).min(512);
         let (xq, xs) = g.pack(&x_h, rows * k1, None);
         let mid_fp32 = g.buf(rows * 10 * n1 * 4);
         g.run(
             "linear_moe_grouped",
             n1.div_ceil(64),
-            512,
+            max_active,
             256,
             &[&xq, &xs, &w1.w, w1.s.as_ref().unwrap(), &offsets, &pairs, &mid_fp32],
             &[k1, n1, 1],
@@ -1936,7 +1938,7 @@ mod tests {
         g.run(
             "linear_moe_grouped",
             k1.div_ceil(64),
-            512,
+            max_active,
             256,
             &[&mq, &ms, &w2.w, w2.s.as_ref().unwrap(), &offsets, &pairs, &out_grouped],
             &[n1, k1, 2],

@@ -178,14 +178,16 @@ KERNEL void bucket_routes(const Route *routes,unsigned *offsets,unsigned *pairs,
         atomicAdd(&count[routes[idx/10].ids[idx%10]],1u);
     __syncthreads();
     if(!lane){
-        unsigned acc=0;
+        unsigned acc=0, active=0;
         for(unsigned e=0;e<512;e++){
             offsets[e]=acc;
             unsigned c=count[e];
             count[e]=acc;
             acc+=c;
+            if(c)offsets[514+active++]=e;
         }
         offsets[512]=acc;
+        offsets[513]=active;
     }
     __syncthreads();
     for(unsigned idx=lane;idx<total;idx+=256){
@@ -202,7 +204,8 @@ KERNEL void bucket_routes(const Route *routes,unsigned *offsets,unsigned *pairs,
 KERNEL void linear_moe_grouped(const unsigned *x,const byte *xs,const bf *w,const byte *ws,
                                const unsigned *offsets,const unsigned *pairs,
                                float *y,INFO(Linear)){
-    unsigned e=blockIdx.y;
+    if(blockIdx.y>=offsets[513])return;
+    unsigned e=offsets[514+blockIdx.y];
     unsigned start=offsets[e], end=offsets[e+1];
     if(start==end)return;
     unsigned lane=threadIdx.x%32, group=lane/4, j=lane%4, col=IDX/32*8;
