@@ -1121,7 +1121,7 @@ KERNEL void choose_collect_par(const float *scores,unsigned *work,unsigned *ids,
     if(!meta[5])return;
     unsigned gt_w=ldcg(&g_meta[0]);
     unsigned c_w=ldcg(&g_meta[1]);
-    if(lane==0u){meta[4]=gt_w; meta[5]=0u;}
+    if(lane==0u)meta[4]=gt_w;
     unsigned *s_gt=buf;
     unsigned *sh=buf+2048u;
     unsigned *s_ci=buf+4096u;
