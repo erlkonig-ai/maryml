@@ -106,9 +106,11 @@ impl<M: std::ops::Deref<Target = DeviceModel>> Session<M> {
         );
         let features = self.model.vision(patches, width, height)?;
         let ids = vec![10; cols];
+        let scores = self.model.g.buf(SPARSE_SCORE_SUBBATCH * self.capacity * 4);
         for row in 0..rows {
-            self.append_inner(&ids, Some((&features, row * cols)), None)?;
-            self.append_inner(&[if row + 1 == rows { 13 } else { 12 }], None, None)?;
+            Self::forward_chunk(&mut [(self, &ids)], false, &scores, Some((&features, row * cols)))?;
+            let marker = if row + 1 == rows { 13 } else { 12 };
+            Self::forward_chunk(&mut [(self, &[marker])], false, &scores, None)?;
         }
         self.model.logits(self.last.as_ref().unwrap())
     }

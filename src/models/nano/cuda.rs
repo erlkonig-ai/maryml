@@ -1,4 +1,4 @@
-//! Single-sequence decode and batched prefill on GB10. A DeviceModel can be
+//! Packed multi-session decode and batched prefill on GB10. A DeviceModel can be
 //! shared across sequences. Mutable convolution, GDP and sparse attention state
 //! cannot.
 use super::*;
@@ -89,6 +89,23 @@ impl Gpu {
                 args,
             );
         }
+    }
+    fn gather(&self, rows: &[&Handle]) -> Handle {
+        if rows.len() == 1 {
+            return rows[0].clone();
+        }
+        let out = self.buf(rows.len() * 6144);
+        for (i, h) in rows.iter().enumerate() {
+            self.run(
+                "copy_row",
+                12,
+                1,
+                256,
+                &[h, &out.clone().offset_start((i * 6144) as u64)],
+                &[3072, 0],
+            );
+        }
+        out
     }
     fn buf(&self, n: usize) -> Handle {
         self.0.empty(n)
@@ -211,6 +228,22 @@ impl Matrix {
             &[self.k, self.n, mode],
         );
         y
+    }
+}
+
+// Row offsets address packed activations. Cache positions are session-local.
+#[derive(Clone, Copy)]
+struct Span {
+    offset: usize,
+    len: usize,
+    pos: usize,
+}
+impl Span {
+    fn view(self, h: &Handle, bytes: usize) -> Handle {
+        let end = ((self.offset + self.len) * bytes) as u64;
+        h.clone()
+            .offset_start((self.offset * bytes) as u64)
+            .offset_end(h.size_in_used() - end)
     }
 }
 
@@ -523,18 +556,51 @@ impl DeviceModel {
             ],
             &[],
         );
-        let x = self.project_rows(&format!("{p}.routed_expert_down_proj"), shortcut, rows, false);
-        let routed_out = if rows == 1 {
-            let x = self.matrices[&format!("{p}.experts.w1")].apply(g, &x, 1, Some(&routes));
+        let x = self.project_rows(
+            &format!("{p}.routed_expert_down_proj"),
+            shortcut,
+            rows,
+            false,
+        );
+        let routed_out = self.routed(p, &x, &routes, rows);
+        let sum = g.buf(rows * 1536);
+        g.run("combine", 3, rows, 256, &[&routed_out, &routes, &sum], &[]);
+        let sum = g.norm(
+            &sum,
+            &self.vectors[&format!("{p}.routed_expert_norm.weight")],
+            None,
+            768,
+            1,
+            rows,
+        );
+        let y = self.project_rows(&format!("{p}.routed_expert_up_proj"), &sum, rows, false);
+        let shared = self.project_rows(&format!("{p}.shared_experts.w1"), ffn, rows, true);
+        g.add(
+            &y,
+            &self.project_rows(&format!("{p}.shared_experts.w2"), &shared, rows, false),
+            rows * 3072,
+        )
+    }
+    fn routed(&self, p: &str, x: &Handle, routes: &Handle, rows: usize) -> Handle {
+        let g = &self.g;
+        if rows == 1 {
+            let x = self.matrices[&format!("{p}.experts.w1")].apply(g, x, 1, Some(routes));
             let x = g.cast(&x, 40960, Activation::Routed);
-            self.matrices[&format!("{p}.experts.w2")].apply(g, &x, 2, Some(&routes))
+            self.matrices[&format!("{p}.experts.w2")].apply(g, &x, 2, Some(routes))
         } else {
             let offsets = g.buf(513 * 4);
             let pairs = g.buf(rows * 10 * 4);
-            g.run("bucket_routes", 1, 1, 256, &[&routes, &offsets, &pairs], &[rows]);
+            g.run(
+                "bucket_routes",
+                1,
+                1,
+                256,
+                &[routes, &offsets, &pairs],
+                &[rows],
+            );
             let w1 = &self.matrices[&format!("{p}.experts.w1")];
             let w2 = &self.matrices[&format!("{p}.experts.w2")];
-            let (xq, xs) = g.pack(&x, rows * w1.k, None);
+            let (xq, xs) = g.pack(x, rows * w1.k, None);
             let mid_fp32 = g.buf(rows * 10 * w1.n * 4);
             g.run(
                 "linear_moe_grouped",
@@ -572,31 +638,13 @@ impl DeviceModel {
                 &[w2.k, w2.n, 2],
             );
             out_fp32
-        };
-        let sum = g.buf(rows * 1536);
-        g.run("combine", 3, rows, 256, &[&routed_out, &routes, &sum], &[]);
-        let sum = g.norm(
-            &sum,
-            &self.vectors[&format!("{p}.routed_expert_norm.weight")],
-            None,
-            768,
-            1,
-            rows,
-        );
-        let y = self.project_rows(&format!("{p}.routed_expert_up_proj"), &sum, rows, false);
-        let shared = self.project_rows(&format!("{p}.shared_experts.w1"), ffn, rows, true);
-        g.add(
-            &y,
-            &self.project_rows(&format!("{p}.shared_experts.w2"), &shared, rows, false),
-            rows * 3072,
-        )
+        }
     }
     fn product(
         &self,
         p: &str,
         x: &Handle,
-        state: &[Handle],
-        ckpt: Option<&[Handle; 4]>,
+        parts: &[(Span, &[Handle], Option<&[Handle; 4]>)],
         rows: usize,
     ) -> Handle {
         let g = &self.g;
@@ -604,24 +652,28 @@ impl DeviceModel {
         let w = |key: &str| &self.vectors[&format!("{p}.{key}")];
         let conv = |key: &str, n: usize, i: usize| {
             let y = proj(&format!("w{key}"));
-            if let Some(ck) = ckpt {
-                g.run(
-                    "conv_batch_ckpt",
-                    n / 256,
-                    1,
-                    256,
-                    &[&y, w(&format!("{key}_conv1d.weight")), &state[i], &ck[i]],
-                    &[n, rows],
-                );
-            } else {
-                g.run(
-                    "conv_batch",
-                    n / 256,
-                    1,
-                    256,
-                    &[&y, w(&format!("{key}_conv1d.weight")), &state[i]],
-                    &[n, rows],
-                );
+            for &(span, state, ckpt) in parts {
+                let rows = span.len;
+                let y = span.view(&y, n * 2);
+                if let Some(ck) = ckpt {
+                    g.run(
+                        "conv_batch_ckpt",
+                        n / 256,
+                        1,
+                        256,
+                        &[&y, w(&format!("{key}_conv1d.weight")), &state[i], &ck[i]],
+                        &[n, rows],
+                    );
+                } else {
+                    g.run(
+                        "conv_batch",
+                        n / 256,
+                        1,
+                        256,
+                        &[&y, w(&format!("{key}_conv1d.weight")), &state[i]],
+                        &[n, rows],
+                    );
+                }
             }
             y
         };
@@ -632,59 +684,62 @@ impl DeviceModel {
         let wd = proj("w_decay");
         let wb = proj("w_beta");
         let wg = proj("wo_gate");
-        if let Some(cp) = ckpt {
-            g.run(
-                "product_ckpt",
-                192,
-                1,
-                256,
-                &[
-                    &cq,
-                    &ck,
-                    &cv,
-                    &wd,
-                    &wb,
-                    w("decay.A_log"),
-                    w("decay.dt_bias"),
-                    &wg,
-                    &state[3],
-                    &cp[3],
-                    &y,
-                ],
-                &[rows],
-            );
-        } else {
-            g.run(
-                "product",
-                192,
-                1,
-                256,
-                &[
-                    &cq,
-                    &ck,
-                    &cv,
-                    &wd,
-                    &wb,
-                    w("decay.A_log"),
-                    w("decay.dt_bias"),
-                    &wg,
-                    &state[3],
-                    &y,
-                ],
-                &[rows],
-            );
+        for &(span, state, ckpt) in parts {
+            let rows = span.len;
+            let cq = span.view(&cq, 6144);
+            let ck = span.view(&ck, 18432);
+            let cv = span.view(&cv, 9216);
+            let wd = span.view(&wd, 48);
+            let wb = span.view(&wb, 144);
+            let wg = span.view(&wg, 3072);
+            let y = span.view(&y, 3072);
+            if let Some(cp) = ckpt {
+                g.run(
+                    "product_ckpt",
+                    192,
+                    1,
+                    256,
+                    &[
+                        &cq,
+                        &ck,
+                        &cv,
+                        &wd,
+                        &wb,
+                        w("decay.A_log"),
+                        w("decay.dt_bias"),
+                        &wg,
+                        &state[3],
+                        &cp[3],
+                        &y,
+                    ],
+                    &[rows],
+                );
+            } else {
+                g.run(
+                    "product",
+                    192,
+                    1,
+                    256,
+                    &[
+                        &cq,
+                        &ck,
+                        &cv,
+                        &wd,
+                        &wb,
+                        w("decay.A_log"),
+                        w("decay.dt_bias"),
+                        &wg,
+                        &state[3],
+                        &y,
+                    ],
+                    &[rows],
+                );
+            }
         }
         let y = g.norm(&y, w("o_norm.weight"), None, 64, 24, rows);
         self.project_rows(&format!("{p}.wo"), &y, rows, false)
     }
-    fn sparse_cache_only(
-        &self,
-        p: &str,
-        x: &Handle,
-        cache: &Handle,
-        start_pos: usize,
-        rows: usize,
-    ) {
+    fn sparse_cache_only(&self, p: &str, x: &Handle, parts: &[(Span, &Handle)], rows: usize) {
         let g = &self.g;
         let draft = usize::from(p == "mtp_layers.0.attention");
         let proj = |key: &str| self.project_rows(&format!("{p}.{key}"), x, rows, false);
@@ -696,39 +751,38 @@ impl DeviceModel {
             1,
             rows,
         );
-        g.run(
-            "cache_row",
-            5,
-            rows,
-            32,
-            &[&proj("wk"), &proj("wv"), &ik, cache],
-            &[start_pos, draft],
-        );
+        let k = proj("wk");
+        let v = proj("wv");
+        for &(span, cache) in parts {
+            g.run(
+                "cache_row",
+                5,
+                span.len,
+                32,
+                &[
+                    &span.view(&k, 512),
+                    &span.view(&v, 512),
+                    &span.view(&ik, 256),
+                    cache,
+                ],
+                &[span.pos, draft],
+            );
+        }
     }
     fn sparse(
         &self,
         p: &str,
         x: &Handle,
-        cache: &Handle,
+        parts: &[(Span, &Handle)],
         scores: &Handle,
-        start_pos: usize,
         rows: usize,
     ) -> Handle {
         let g = &self.g;
         let draft = usize::from(p == "mtp_layers.0.attention");
-        self.sparse_cache_only(p, x, cache, start_pos, rows);
+        self.sparse_cache_only(p, x, parts, rows);
         let wq = self.project_rows(&format!("{p}.wq"), x, rows, false);
         let y = g.buf(rows * 8192);
-        if start_pos + rows <= 2048 {
-            g.run(
-                "attend",
-                16,
-                rows,
-                256,
-                &[&wq, cache, cache, &y],
-                &[start_pos, draft, 0, 0],
-            );
-        } else {
+        let index = parts.iter().any(|(s, _)| s.pos + s.len > 2048).then(|| {
             let iq = self.project_rows(
                 &format!("{p}.indexer.wq_b"),
                 &g.norm(
@@ -753,6 +807,27 @@ impl DeviceModel {
                 &[&iq, &wp, &q_code, &qw],
                 &[rows * 4],
             );
+            (q_code, qw)
+        });
+        for &(span, cache) in parts {
+            let start_pos = span.pos;
+            let rows = span.len;
+            let wq = span.view(&wq, 8192);
+            let y = span.view(&y, 8192);
+            if start_pos + rows <= 2048 {
+                g.run(
+                    "attend",
+                    16,
+                    rows,
+                    256,
+                    &[&wq, cache, cache, &y],
+                    &[start_pos, draft, 0, 0],
+                );
+                continue;
+            }
+            let (q_code, qw) = index.as_ref().unwrap();
+            let q_code = span.view(q_code, 512);
+            let qw = span.view(qw, 16);
             let mut off = 0;
             while off < rows {
                 let s = (rows - off).min(SPARSE_SCORE_SUBBATCH);
@@ -848,7 +923,6 @@ impl DeviceModel {
         Ok(Session {
             state: self.alloc_state(capacity),
             draft_cache: self.g.buf(capacity * 1156),
-            scores: self.g.buf(SPARSE_SCORE_SUBBATCH * capacity * 4),
             model: self,
             pos: 0,
             last: None,
@@ -866,7 +940,6 @@ impl DeviceModel {
         Ok(Session {
             state: self.alloc_state(capacity),
             draft_cache: self.g.buf(capacity * 1156),
-            scores: self.g.buf(SPARSE_SCORE_SUBBATCH * capacity * 4),
             model: Arc::clone(self),
             pos: 0,
             last: None,
@@ -889,12 +962,8 @@ pub struct Session<M: Deref<Target = DeviceModel>> {
     pos: usize,
     last: Option<Handle>,
     draft_cache: Handle,
-    /// Reusable sparse-attention score scratch (`SPARSE_SCORE_SUBBATCH * capacity * 4`,
-    /// 64 MiB at 1M capacity) so long prefills never allocate growing per-stride pages
-    /// under `CUBECL_MEMORY_CONFIG=exclusive`.
-    scores: Handle,
     capacity: usize,
-    /// Lazily allocated 4-slot GDP checkpoints per Product layer (`~113.5 MiB` total).
+    /// Lazily allocated 4-slot GDP checkpoints per Product layer (`108.375 MiB` total).
     spec_ckpts: Option<Vec<Option<[Handle; 4]>>>,
     pending: Option<PendingSpeculative>,
 }
@@ -921,12 +990,9 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
     }
     /// Teacher-forced input only. Read back the last row of logits, never sample.
     pub fn append(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
-        ensure!(
-            self.pending.is_none(),
-            "uncommitted speculative verification batch"
-        );
-        self.append_inner(ids, None, None)?;
-        self.model.logits(self.last.as_ref().unwrap())
+        Ok(DeviceModel::forward_grouped(&mut [(self, ids)], false)?
+            .remove(0)
+            .remove(0))
     }
     fn ensure_spec_ckpts(&mut self) {
         if self.spec_ckpts.is_some() {
@@ -935,9 +1001,8 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         let g = &self.model.g;
         let ckpts = slots()
             .map(|(_, kind, _)| {
-                (kind == Mixer::Product).then(|| {
-                    GDP_STATE_BYTES.map(|bytes| g.buf(MAX_SPECULATIVE_BATCH * bytes))
-                })
+                (kind == Mixer::Product)
+                    .then(|| GDP_STATE_BYTES.map(|bytes| g.buf(MAX_SPECULATIVE_BATCH * bytes)))
             })
             .collect();
         self.spec_ckpts = Some(ckpts);
@@ -947,34 +1012,18 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
     /// checkpoints. Follow with [`Self::commit_speculative`] (`1..=ids.len()`) before
     /// any further operation.
     pub fn speculative_verify(&mut self, ids: &[u32]) -> Result<Vec<Vec<f32>>> {
-        ensure!(
-            self.pending.is_none(),
-            "uncommitted speculative verification batch"
-        );
-        ensure!(
-            (1..=MAX_SPECULATIVE_BATCH).contains(&ids.len())
-                && ids.len() <= self.capacity - self.pos
-                && ids.iter().all(|&id| id < VOCAB as u32),
-            "invalid speculative verification batch"
-        );
-        self.ensure_spec_ckpts();
-        let ckpts = self.spec_ckpts.take().unwrap();
-        let res = self.append_inner(ids, None, Some(&ckpts));
-        self.spec_ckpts = Some(ckpts);
-        let (emb, target_h) = res?;
-        let logits = self.model.logits_rows(&target_h, ids.len())?;
-        self.pending = Some(PendingSpeculative {
-            emb,
-            target_h,
-            len: ids.len(),
-        });
-        Ok(logits)
+        Ok(DeviceModel::forward_grouped(&mut [(self, ids)], true)?.remove(0))
     }
+
     /// Commit the accepted prefix (`1..=pending_len`) of the active
     /// [`Self::speculative_verify`] batch, rewinding GDP state on device if
     /// `accepted < pending_len` and writing exact `draft_cache` rows for the
     /// accepted tokens only.
     pub fn commit_speculative(&mut self, accepted: usize) -> Result<()> {
+        DeviceModel::commit_grouped(&mut [(self, accepted)])
+    }
+
+    pub fn check_commit(&self, accepted: usize) -> Result<()> {
         let pending_len = self
             .pending
             .as_ref()
@@ -985,11 +1034,51 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             "accepted count {accepted} out of 1..={pending_len}"
         );
         if accepted < pending_len {
-            ensure!(
-                self.spec_ckpts.is_some(),
-                "missing speculative checkpoints"
-            );
+            ensure!(self.spec_ckpts.is_some(), "missing speculative checkpoints");
         }
+        Ok(())
+    }
+
+    fn accept(group: &mut [(&mut Self, usize)]) {
+        let m = &*group[0].0.model;
+        let rows: usize = group
+            .iter()
+            .map(|(s, n)| n - usize::from(s.last.is_none()))
+            .sum();
+        if rows > 0 {
+            let input = m.g.buf(rows * 12288);
+            let mut offset = 0;
+            let mut parts = Vec::with_capacity(group.len());
+            for (s, n) in group.iter() {
+                let pending = s.pending.as_ref().unwrap();
+                let len = n - usize::from(s.last.is_none());
+                if len == 0 {
+                    continue;
+                }
+                let span = Span {
+                    offset,
+                    len,
+                    pos: s.pos.saturating_sub(1),
+                };
+                m.draft_pairs(
+                    &pending.emb,
+                    s.last.as_ref(),
+                    &pending.target_h,
+                    &span.view(&input, 12288),
+                    *n,
+                    len,
+                );
+                parts.push((span, &s.draft_cache));
+                offset += len;
+            }
+            m.draft_cache_fill(&input, &parts, rows);
+        }
+        for (s, n) in group {
+            s.advance(*n);
+        }
+    }
+
+    fn advance(&mut self, accepted: usize) {
         let pending = self.pending.take().unwrap();
         let m = &*self.model;
         let g = &m.g;
@@ -1013,15 +1102,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                 }
             }
         }
-        m.draft_cache_fill(
-            &pending.emb,
-            self.last.as_ref(),
-            &pending.target_h,
-            &self.draft_cache,
-            self.pos,
-            accepted,
-        );
-        self.last = Some(if pending.len == 1 {
+        self.last = Some(if pending.target_h.size() == 6144 {
             pending.target_h
         } else {
             let last_row = g.buf(6144);
@@ -1036,138 +1117,293 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             last_row
         });
         self.pos += accepted;
-        Ok(())
     }
-    fn append_inner(
-        &mut self,
-        ids: &[u32],
-        image: Option<(&Handle, usize)>,
-        spec_ckpts: Option<&[Option<[Handle; 4]>]>,
-    ) -> Result<(Handle, Handle)> {
+    pub fn check_input(&self, ids: &[u32], verify: bool) -> Result<()> {
+        ensure!(
+            self.pending.is_none(),
+            "uncommitted speculative verification batch"
+        );
         ensure!(
             !ids.is_empty()
                 && ids.len() <= self.capacity - self.pos
+                && (!verify || ids.len() <= MAX_SPECULATIVE_BATCH)
                 && ids.iter().all(|&id| id < VOCAB as u32),
             "invalid Nano input"
         );
-        if spec_ckpts.is_some() {
-            ensure!(
-                ids.len() <= MAX_SPECULATIVE_BATCH && image.is_none(),
-                "speculative checkpoint pass accepts 1..=4 text tokens"
-            );
-        }
-        let m = &*self.model;
-        let g = &m.g;
-        let mut off = 0;
-        let mut last_pair = None;
-        while off < ids.len() {
-            let rows = (ids.len() - off).min(PREFILL_BATCH);
-            let x = g.buf(rows * 3 * 6144);
-            let emb = g.buf(rows * 6144);
-            if let Some((features, start)) = image {
-                g.run(
-                    "image_rows",
-                    36,
-                    rows,
-                    256,
-                    &[features, &x, &emb],
-                    &[start + off],
-                );
-            } else {
-                let id_bytes: Vec<u8> = ids[off..off + rows]
-                    .iter()
-                    .flat_map(|id| id.to_le_bytes())
-                    .collect();
-                let id_buf = g.upload(&id_bytes);
-                g.run(
-                    "embed_rows",
-                    36,
-                    rows,
-                    256,
-                    &[&m.vectors["tok_embeddings.weight"], &id_buf, &x, &emb],
-                    &[],
-                );
-            }
-            for (layer_idx, ((i, kind, experts), state)) in slots().zip(&self.state).enumerate() {
-                let p = format!("layers.{i}");
-                let read = |b: &str| {
-                    m.read(
-                        &x,
-                        &format!("{p}.{b}_connection.reader.read_logit"),
-                        &format!("{p}.{b}_norm.weight"),
-                        rows,
-                    )
+        Ok(())
+    }
+
+    fn forward_chunk(
+        group: &mut [(&mut Self, &[u32])],
+        verify: bool,
+        scores: &Handle,
+        image: Option<(&Handle, usize)>,
+    ) -> Result<Handle> {
+        let mut rows = 0;
+        let spans: Vec<_> = group
+            .iter_mut()
+            .map(|(s, ids)| {
+                if verify {
+                    s.ensure_spec_ckpts();
+                }
+                let span = Span {
+                    offset: rows,
+                    len: ids.len(),
+                    pos: s.pos,
                 };
-                let shortcut = experts.then(|| {
-                    m.read(
-                        &x,
-                        &format!("{p}.shortcut_moe_reader.read_logit"),
-                        &format!("{p}.shortcut_moe_pre_norm.weight"),
-                        rows,
-                    )
-                });
-                if kind != Mixer::Dense {
-                    let h = read("attention");
-                    let a = format!("{p}.attention");
-                    let y = if kind == Mixer::Product {
-                        let ck = spec_ckpts.and_then(|all| all[layer_idx].as_ref());
-                        m.product(&a, &h, state, ck, rows)
-                    } else {
-                        m.sparse(&a, &h, &state[0], &self.scores, self.pos, rows)
-                    };
-                    m.write(&x, &format!("{p}.attention_connection.writer"), &y, rows);
-                }
-                if kind == Mixer::Dense || experts {
-                    let h = read("ffn");
-                    let y = if let Some(s) = shortcut {
-                        m.moe(&p, &s, &h, rows)
-                    } else {
-                        let h = m.project_rows(&format!("{p}.ffn.ffn.w1"), &h, rows, true);
-                        m.project_rows(&format!("{p}.ffn.ffn.w2"), &h, rows, false)
-                    };
-                    m.write(&x, &format!("{p}.ffn_connection.writer"), &y, rows);
-                }
-            }
-            let target_h = m.read(&x, "wide_residual_readout.read_logit", "norm.weight", rows);
-            if spec_ckpts.is_some() {
-                last_pair = Some((emb, target_h));
-                off += rows;
-                continue;
-            }
-            m.draft_cache_fill(
-                &emb,
-                self.last.as_ref(),
-                &target_h,
-                &self.draft_cache,
-                self.pos,
+                rows += ids.len();
+                span
+            })
+            .collect();
+        let m = &*group[0].0.model;
+        let g = &m.g;
+        let x = g.buf(rows * 3 * 6144);
+        let emb = g.buf(rows * 6144);
+        if let Some((features, start)) = image {
+            g.run("image_rows", 36, rows, 256, &[features, &x, &emb], &[start]);
+        } else {
+            let bytes: Vec<_> = group
+                .iter()
+                .flat_map(|(_, ids)| ids.iter().flat_map(|id| id.to_le_bytes()))
+                .collect();
+            g.run(
+                "embed_rows",
+                36,
                 rows,
+                256,
+                &[
+                    &m.vectors["tok_embeddings.weight"],
+                    &g.upload(&bytes),
+                    &x,
+                    &emb,
+                ],
+                &[],
             );
-            self.last = Some(if rows == 1 {
-                target_h.clone()
-            } else {
-                let last_row = g.buf(6144);
-                g.run(
-                    "copy_row",
-                    12,
-                    1,
-                    256,
-                    &[&target_h, &last_row],
-                    &[3072, rows - 1],
-                );
-                last_row
+        }
+        for (layer_idx, (i, kind, experts)) in slots().enumerate() {
+            let p = format!("layers.{i}");
+            let read = |b: &str| {
+                m.read(
+                    &x,
+                    &format!("{p}.{b}_connection.reader.read_logit"),
+                    &format!("{p}.{b}_norm.weight"),
+                    rows,
+                )
+            };
+            let shortcut = experts.then(|| {
+                m.read(
+                    &x,
+                    &format!("{p}.shortcut_moe_reader.read_logit"),
+                    &format!("{p}.shortcut_moe_pre_norm.weight"),
+                    rows,
+                )
             });
-            last_pair = Some((emb, target_h));
-            self.pos += rows;
-            off += rows;
-            if ids.len() > PREFILL_BATCH {
-                g.0.flush()
-                    .map_err(|e| anyhow::anyhow!("flush after prefill chunk: {e:?}"))?;
+            if kind != Mixer::Dense {
+                let h = read("attention");
+                let a = format!("{p}.attention");
+                let y = if kind == Mixer::Product {
+                    let parts: Vec<_> = group
+                        .iter()
+                        .zip(&spans)
+                        .map(|((s, _), &span)| {
+                            let cp = if verify {
+                                s.spec_ckpts.as_ref().unwrap()[layer_idx].as_ref()
+                            } else {
+                                None
+                            };
+                            (span, s.state[layer_idx].as_slice(), cp)
+                        })
+                        .collect();
+                    m.product(&a, &h, &parts, rows)
+                } else {
+                    let parts: Vec<_> = group
+                        .iter()
+                        .zip(&spans)
+                        .map(|((s, _), &span)| (span, &s.state[layer_idx][0]))
+                        .collect();
+                    m.sparse(&a, &h, &parts, scores, rows)
+                };
+                m.write(&x, &format!("{p}.attention_connection.writer"), &y, rows);
+            }
+            if kind == Mixer::Dense || experts {
+                let h = read("ffn");
+                let y = if let Some(s) = shortcut {
+                    m.moe(&p, &s, &h, rows)
+                } else {
+                    let h = m.project_rows(&format!("{p}.ffn.ffn.w1"), &h, rows, true);
+                    m.project_rows(&format!("{p}.ffn.ffn.w2"), &h, rows, false)
+                };
+                m.write(&x, &format!("{p}.ffn_connection.writer"), &y, rows);
             }
         }
-        Ok(last_pair.unwrap())
+
+        let target_h = m.read(&x, "wide_residual_readout.read_logit", "norm.weight", rows);
+
+        for ((s, _), span) in group.iter_mut().zip(spans) {
+            s.pending = Some(PendingSpeculative {
+                emb: span.view(&emb, 6144),
+                target_h: span.view(&target_h, 6144),
+                len: span.len,
+            });
+        }
+        if !verify {
+            let mut accepted: Vec<_> = group
+                .iter_mut()
+                .map(|(s, ids)| (&mut **s, ids.len()))
+                .collect();
+            Self::accept(&mut accepted);
+        }
+        Ok(target_h)
     }
 }
 impl DeviceModel {
+    /// Check every prefix before consuming any pending verification. GDP
+    /// restores are private, but accepted draft projections share one pass.
+    pub fn commit_grouped<M: Deref<Target = DeviceModel>>(
+        group: &mut [(&mut Session<M>, usize)],
+    ) -> Result<()> {
+        let m = &*group.first().context("empty group")?.0.model;
+        for (s, n) in group.iter() {
+            ensure!(std::ptr::eq(m, &*s.model), "mixed device models");
+            s.check_commit(*n)?;
+        }
+        for group in group.chunks_mut(PREFILL_BATCH / MAX_SPECULATIVE_BATCH) {
+            Session::accept(group);
+        }
+        Ok(())
+    }
+
+    /// One final logit row per append, or all rows per speculative verification.
+    /// Preflight the entire group before mutating any session.
+    pub fn forward_grouped<M: Deref<Target = DeviceModel>>(
+        group: &mut [(&mut Session<M>, &[u32])],
+        verify: bool,
+    ) -> Result<Vec<Vec<Vec<f32>>>> {
+        let m = &*group.first().context("empty group")?.0.model;
+        for (s, ids) in group.iter() {
+            ensure!(std::ptr::eq(m, &*s.model), "mixed device models");
+            s.check_input(ids, verify)?;
+        }
+        let mut results = Vec::with_capacity(group.len());
+        // Keep the existing prefill working-set bound. Never split a verification.
+        for group in group.chunks_mut(if verify {
+            PREFILL_BATCH / MAX_SPECULATIVE_BATCH
+        } else {
+            PREFILL_BATCH
+        }) {
+            // One fixed score buffer for the entire group and all its chunks.
+            // Never allocate by growing stride in the exclusive CUDA pool.
+            let scores = group[0].0.model.g.buf(
+                SPARSE_SCORE_SUBBATCH * group.iter().map(|(s, _)| s.capacity).max().unwrap() * 4,
+            );
+            let mut off = 0;
+            let mut hidden = None;
+            while group.iter().any(|(_, ids)| ids.len() > off) {
+                let chunk = PREFILL_BATCH / group.len();
+                let mut active: Vec<_> = group
+                    .iter_mut()
+                    .filter(|(_, ids)| ids.len() > off)
+                    .map(|(s, ids)| (&mut **s, &ids[off..ids.len().min(off + chunk)]))
+                    .collect();
+                hidden = Some(Session::forward_chunk(&mut active, verify, &scores, None)?);
+                off += chunk;
+                if group.iter().any(|(_, ids)| ids.len() > off) {
+                    group[0]
+                        .0
+                        .model
+                        .g
+                        .0
+                        .flush()
+                        .map_err(|e| anyhow::anyhow!("prefill flush: {e:?}"))?;
+                }
+            }
+            let m = &*group[0].0.model;
+            let h = if verify {
+                hidden.unwrap()
+            } else {
+                m.g.gather(
+                    &group
+                        .iter()
+                        .map(|(s, _)| s.last.as_ref().unwrap())
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let rows = if verify {
+                group.iter().map(|(_, ids)| ids.len()).sum()
+            } else {
+                group.len()
+            };
+            let mut logits = m.logits_rows(&h, rows)?.into_iter();
+            for (_, ids) in group.iter() {
+                results.push(
+                    logits
+                        .by_ref()
+                        .take(if verify { ids.len() } else { 1 })
+                        .collect(),
+                );
+            }
+        }
+        Ok(results)
+    }
+
+    /// Compact away completed requests between draft steps.
+    pub fn draft_grouped<M: Deref<Target = DeviceModel>>(
+        group: &mut [(&mut Session<M>, u32, usize)],
+    ) -> Result<Vec<Vec<u32>>> {
+        let m = &*group.first().context("empty group")?.0.model;
+        for (s, id, n) in group.iter() {
+            ensure!(std::ptr::eq(m, &*s.model), "mixed device models");
+            s.check_draft(*id, *n)?;
+        }
+        let mut results = Vec::new();
+        for group in group.chunks(PREFILL_BATCH) {
+            let scores = m.g.buf(
+                SPARSE_SCORE_SUBBATCH * group.iter().map(|(s, _, _)| s.capacity).max().unwrap() * 4,
+            );
+            let mut hidden: Vec<_> = group
+                .iter()
+                .map(|(s, _, _)| s.last.clone().unwrap())
+                .collect();
+            let mut drafts = vec![Vec::new(); group.len()];
+            for step in 0..3 {
+                let active: Vec<_> = (0..group.len()).filter(|&i| group[i].2 > step).collect();
+                if active.is_empty() {
+                    break;
+                }
+                let previous =
+                    m.g.gather(&active.iter().map(|&i| &hidden[i]).collect::<Vec<_>>());
+                let ids: Vec<_> = active
+                    .iter()
+                    .map(|&i| drafts[i].last().copied().unwrap_or(group[i].1))
+                    .collect();
+                let parts: Vec<_> = active
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, &i)| {
+                        let s = &group[i].0;
+                        (
+                            Span {
+                                offset,
+                                len: 1,
+                                pos: s.pos - 1 + step,
+                            },
+                            &s.draft_cache,
+                        )
+                    })
+                    .collect();
+                let h = m.draft_step(&ids, &previous, &parts, &scores);
+                for ((&i, (span, _)), id) in
+                    active.iter().zip(&parts).zip(m.argmax_rows(&h, ids.len())?)
+                {
+                    drafts[i].push(id);
+                    hidden[i] = span.view(&h, 6144);
+                }
+            }
+            results.extend(drafts);
+        }
+        Ok(results)
+    }
+
     fn logits(&self, h: &Handle) -> Result<Vec<f32>> {
         let mut rows = self.logits_rows(h, 1)?;
         Ok(rows.pop().unwrap())
@@ -1178,13 +1414,13 @@ impl DeviceModel {
         let logits = m.matrices["output"].apply_rows(g, h, rows);
         let bytes = g.0.read_one(logits).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let mut out = Vec::with_capacity(rows);
-        for chunk in bytes.chunks_exact(VOCAB * 4) {
+        for chunk in bytes.chunks_exact(m.matrices["output"].n * 4) {
             let values: Vec<_> = chunk
                 .chunks_exact(4)
                 .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
                 .collect();
             ensure!(
-                values.len() == VOCAB && values.iter().all(|x| x.is_finite()),
+                values.len() == m.matrices["output"].n && values.iter().all(|x| x.is_finite()),
                 "invalid logits"
             );
             out.push(values);
@@ -1192,38 +1428,37 @@ impl DeviceModel {
         ensure!(out.len() == rows, "unexpected logit row count");
         Ok(out)
     }
-    fn argmax_id(&self, h: &Handle) -> Result<u32> {
+    fn argmax_rows(&self, h: &Handle, rows: usize) -> Result<Vec<u32>> {
         let g = &self.g;
-        let logits = self.matrices["output"].apply_rows(g, h, 1);
-        let out = g.buf(4);
-        g.run("argmax_row", 1, 1, 256, &[&logits, &out], &[VOCAB]);
+        let width = self.matrices["output"].n;
+        let logits = self.matrices["output"].apply_rows(g, h, rows);
+        let out = g.buf(rows * 4);
+        g.run("argmax_row", 1, rows, 256, &[&logits, &out], &[width]);
         let bytes = g.0.read_one(out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let id = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-        ensure!((id as usize) < VOCAB, "invalid draft argmax id {id}");
-        Ok(id)
+        let ids: Vec<_> = bytes
+            .chunks_exact(4)
+            .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
+            .collect();
+        ensure!(
+            ids.len() == rows && ids.iter().all(|&id| (id as usize) < width),
+            "invalid draft argmax"
+        );
+        Ok(ids)
     }
 
     // Accepted history tokens only need the draft KV + index-key cache row;
     // skipping draft index_scores/choose/attend/wo and the 512-expert draft MoE
     // preserves draft_cache byte-for-byte for subsequent draft_logits calls.
-    fn draft_cache_fill(
+    fn draft_pairs(
         &self,
         emb: &Handle,
         prev_last: Option<&Handle>,
         target_h: &Handle,
-        cache: &Handle,
-        start_pos: usize,
+        input: &Handle,
         rows: usize,
+        draft_rows: usize,
     ) {
         let has_prev = usize::from(prev_last.is_some());
-        let draft_rows = if has_prev == 1 {
-            rows
-        } else {
-            rows.saturating_sub(1)
-        };
-        if draft_rows == 0 {
-            return;
-        }
         let g = &self.g;
         let ne = g.norm(emb, &self.vectors["mtp_norm_e.weight"], None, 3072, 1, rows);
         let nh = g.norm(
@@ -1234,18 +1469,21 @@ impl DeviceModel {
             1,
             rows,
         );
-        let nlast = prev_last
-            .map(|h| g.norm(h, &self.vectors["mtp_norm_h.weight"], None, 3072, 1, 1));
-        let input = g.buf(draft_rows * 12288);
+        let nlast =
+            prev_last.map(|h| g.norm(h, &self.vectors["mtp_norm_h.weight"], None, 3072, 1, 1));
         g.run(
             "concat_draft_pairs",
             12,
             draft_rows,
             256,
-            &[&ne, nlast.as_ref().unwrap_or(&nh), &nh, &input],
+            &[&ne, nlast.as_ref().unwrap_or(&nh), &nh, input],
             &[has_prev],
         );
-        let x = self.project_rows("mtp_linear", &input, draft_rows, false);
+    }
+
+    fn draft_cache_fill(&self, input: &Handle, parts: &[(Span, &Handle)], draft_rows: usize) {
+        let g = &self.g;
+        let x = self.project_rows("mtp_linear", input, draft_rows, false);
         let attn_in = g.norm(
             &x,
             &self.vectors["mtp_layers.0.attention_norm.weight"],
@@ -1254,55 +1492,63 @@ impl DeviceModel {
             1,
             draft_rows,
         );
-        let draft_start = if has_prev == 1 {
-            start_pos - 1
-        } else {
-            start_pos
-        };
-        self.sparse_cache_only("mtp_layers.0.attention", &attn_in, cache, draft_start, draft_rows);
+        self.sparse_cache_only("mtp_layers.0.attention", &attn_in, parts, draft_rows);
     }
 
     // MTP shares one SparseMQA + shortcut MoE block across the three speculative steps.
     fn draft_step(
         &self,
-        embedding: &Handle,
+        ids: &[u32],
         previous: &Handle,
-        cache: &Handle,
+        parts: &[(Span, &Handle)],
         scores: &Handle,
-        pos: usize,
     ) -> Handle {
+        let rows = ids.len();
         let g = &self.g;
-        let norm = |h: &Handle, n: &str| g.norm(h, &self.vectors[n], None, 3072, 1, 1);
-        let input = g.buf(12288);
+        let norm = |h: &Handle, n: &str| g.norm(h, &self.vectors[n], None, 3072, 1, rows);
+        let embedding = g.buf(6144 * rows);
+        let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        g.run(
+            "draft_embed",
+            12,
+            rows,
+            256,
+            &[
+                &self.vectors["tok_embeddings.weight"],
+                &g.upload(&bytes),
+                &embedding,
+            ],
+            &[],
+        );
+        let input = g.buf(12288 * rows);
         g.run(
             "concat_rows",
             12,
-            1,
+            rows,
             256,
             &[
-                &norm(embedding, "mtp_norm_e.weight"),
+                &norm(&embedding, "mtp_norm_e.weight"),
                 &norm(previous, "mtp_norm_h.weight"),
                 &input,
             ],
             &[],
         );
-        let x = self.project_rows("mtp_linear", &input, 1, false);
+        let x = self.project_rows("mtp_linear", &input, rows, false);
         let a = self.sparse(
             "mtp_layers.0.attention",
             &norm(&x, "mtp_layers.0.attention_norm.weight"),
-            cache,
+            parts,
             scores,
-            pos,
-            1,
+            rows,
         );
-        let h = g.add(&x, &a, 3072);
+        let h = g.add(&x, &a, 3072 * rows);
         let y = self.moe(
             "mtp_layers.0",
             &norm(&x, "mtp_layers.0.shortcut_moe_pre_norm.weight"),
             &norm(&h, "mtp_layers.0.ffn_norm.weight"),
-            1,
+            rows,
         );
-        norm(&g.add(&h, &y, 3072), "mtp_norm.weight")
+        norm(&g.add(&h, &y, 3072 * rows), "mtp_norm.weight")
     }
 }
 
@@ -1321,17 +1567,14 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         let m = &*self.model;
         let mut h = self.last.clone().context("missing target row")?;
         let mut out = Vec::new();
+        let scores = m.g.buf(SPARSE_SCORE_SUBBATCH * self.capacity * 4);
         for (i, id) in ids.into_iter().enumerate() {
-            let e = m.g.buf(6144);
-            m.g.run(
-                "embed",
-                12,
-                1,
-                256,
-                &[&m.vectors["tok_embeddings.weight"], &e],
-                &[id as usize],
-            );
-            h = m.draft_step(&e, &h, &self.draft_cache, &self.scores, self.pos - 1 + i);
+            let span = Span {
+                offset: 0,
+                len: 1,
+                pos: self.pos - 1 + i,
+            };
+            h = m.draft_step(&[id], &h, &[(span, &self.draft_cache)], &scores);
             out.push(m.logits(&h)?);
         }
         Ok(out)
@@ -1341,39 +1584,24 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
     /// using on-device `argmax_row` (4-byte D2H per draft step). Leaves target
     /// `pos` and `last` untouched; only the draft cache suffix is overwritten.
     pub fn draft_propose(&mut self, first_id: u32, count: usize) -> Result<Vec<u32>> {
+        Ok(DeviceModel::draft_grouped(&mut [(self, first_id, count)])?.remove(0))
+    }
+
+    pub fn check_draft(&self, id: u32, count: usize) -> Result<()> {
         ensure!(
-            self.pending.is_none(),
-            "uncommitted speculative verification batch"
-        );
-        ensure!(
-            (1..=3).contains(&count)
-                && self.pos >= 1
+            self.pending.is_none()
+                && (1..=3).contains(&count)
+                && self.last.is_some()
                 && self.capacity - self.pos >= count
-                && (first_id as usize) < VOCAB,
+                && (id as usize) < VOCAB,
             "invalid draft proposal state"
         );
-        let m = &*self.model;
-        let mut h = self.last.clone().context("missing target row")?;
-        let mut cur = first_id;
-        let mut drafts = Vec::with_capacity(count);
-        for i in 0..count {
-            let e = m.g.buf(6144);
-            m.g.run(
-                "embed",
-                12,
-                1,
-                256,
-                &[&m.vectors["tok_embeddings.weight"], &e],
-                &[cur as usize],
-            );
-            h = m.draft_step(&e, &h, &self.draft_cache, &self.scores, self.pos - 1 + i);
-            let next_id = m.argmax_id(&h)?;
-            drafts.push(next_id);
-            cur = next_id;
-        }
-        Ok(drafts)
+        Ok(())
     }
 }
+
+#[cfg(test)]
+mod grouped_tests;
 
 #[cfg(test)]
 mod tests {

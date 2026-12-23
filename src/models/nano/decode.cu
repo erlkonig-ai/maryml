@@ -209,6 +209,9 @@ KERNEL void cast_row(const float *x,bf *out,INFO(Pair)){
     out[i]=b(v);
 }
 KERNEL void embed(const bf *w,bf *x,INFO(One)){x[IDX]=w[p.n*3072+IDX%3072];}
+KERNEL void draft_embed(const bf *w,const unsigned *ids,bf *emb){
+    emb[blockIdx.y*3072+IDX]=w[ids[blockIdx.y]*3072+IDX];
+}
 KERNEL void embed_rows(const bf *w,const unsigned *ids,bf *x,bf *emb){
     unsigned r=blockIdx.y, i=IDX, col=i%3072;
     bf v=w[ids[r]*3072+col];
@@ -248,6 +251,7 @@ KERNEL void copy_u32(const unsigned *src,unsigned *dst,INFO(Pair)){
 // Block-parallel argmax over p.n floats (earliest index wins ties, NaNs ignored).
 KERNEL void argmax_row(const float *logits,unsigned *out_id,INFO(One)){
     unsigned lane=threadIdx.x;
+    logits+=blockIdx.y*p.n; out_id+=blockIdx.y;
     float best=-1.f/0.f; unsigned id=0;
     for(unsigned i=lane;i<p.n;i+=256){
         float v=logits[i];
@@ -783,7 +787,8 @@ KERNEL void dense(const bf *x,const bf *w,float *out,INFO(Linear)){
 }
 
 KERNEL void concat_rows(const bf *e,const bf *h,bf *out){
-    out[IDX]=e[IDX]; out[3072+IDX]=h[IDX];
+    unsigned i=blockIdx.y*3072+IDX, dst=blockIdx.y*6144+IDX;
+    out[dst]=e[i]; out[3072+dst]=h[i];
 }
 // Build [draft_rows, 6144] pairs of (norm_e, norm_h) for batched MTP cache fill.
 // p.n = has_prev (0 or 1); blockIdx.y = r in [0..draft_rows).
