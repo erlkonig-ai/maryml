@@ -749,23 +749,13 @@ fn fused_bf16_proj_matches_f32_plus_cast() -> Result<()> {
         }
     }
 
-    // Explicitly exercise strong +/-16 and +/-64 dot products so `16 * tanh(v / 16)`
-    // saturation in `ProjOut::Bf16Shared` is verified bit-exact (closing 603898e1).
+    // Explicitly exercise strong +/-16, +/-32, and +/-64 dot products across all
+    // dispatch arms (rows = 4 dense_small/mxfp8, 16 dense/mxfp8, 19 dense_m64/mxfp8_m64,
+    // 131 dense_m256/mxfp8_m64 at n = 256) so `16 * tanh(v / 16)` saturation in
+    // `ProjOut::Bf16Shared` is verified bit-exact (closing 603898e1 & Astra 5b568487).
     {
         let bf_bytes = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
-        let (rows, n, k) = (4usize, 64usize, 256usize);
-        let mut x_raw = Vec::with_capacity(rows * k * 2);
-        for r in 0..rows {
-            let val = match r {
-                0 => 0.25f32,
-                1 => -0.25f32,
-                2 => 0.5f32,
-                _ => -0.5f32,
-            };
-            for _ in 0..k {
-                x_raw.extend_from_slice(&bf_bytes(val));
-            }
-        }
+        let (n, k) = (256usize, 256usize);
         let mut w_raw = Vec::with_capacity(n * k * 2);
         for col in 0..n {
             let val = if col % 2 == 0 { 0.5f32 } else { -0.5f32 };
@@ -773,20 +763,37 @@ fn fused_bf16_proj_matches_f32_plus_cast() -> Result<()> {
                 w_raw.extend_from_slice(&bf_bytes(val));
             }
         }
-        let x = g.upload(&x_raw);
         let w_bf = g.upload(&w_raw);
         let dense_m = Matrix { w: w_bf.clone(), s: None, n, k };
         let (wq, ws) = g.pack(&w_bf, n * k, None);
         let mxfp8_m = Matrix { w: wq, s: Some(ws), n, k };
-        for (name, mat) in [("dense_sat", &dense_m), ("mxfp8_sat", &mxfp8_m)] {
-            let ref_f32 = mat.apply_rows(g, &x, rows);
-            let ref_bf = g.cast(&ref_f32, rows * n, Activation::Shared);
-            let fused_bf = mat.apply_rows_out(g, &x, rows, ProjOut::Bf16Shared);
-            assert_eq!(
-                g.0.read_one(fused_bf).unwrap(),
-                g.0.read_one(ref_bf).unwrap(),
-                "saturated shared_act diverged for {name}"
-            );
+        for &rows in &[4usize, 16, 19, 131] {
+            let mut x_raw = Vec::with_capacity(rows * k * 2);
+            for r in 0..rows {
+                // With k = 256 and w = +/-0.5, these produce exact +/-16, +/-32, +/-64 dot products.
+                let val = match r % 6 {
+                    0 => 0.125f32,
+                    1 => -0.125f32,
+                    2 => 0.25f32,
+                    3 => -0.25f32,
+                    4 => 0.5f32,
+                    _ => -0.5f32,
+                };
+                for _ in 0..k {
+                    x_raw.extend_from_slice(&bf_bytes(val));
+                }
+            }
+            let x = g.upload(&x_raw);
+            for (name, mat) in [("dense_sat", &dense_m), ("mxfp8_sat", &mxfp8_m)] {
+                let ref_f32 = mat.apply_rows(g, &x, rows);
+                let ref_bf = g.cast(&ref_f32, rows * n, Activation::Shared);
+                let fused_bf = mat.apply_rows_out(g, &x, rows, ProjOut::Bf16Shared);
+                assert_eq!(
+                    g.0.read_one(fused_bf).unwrap(),
+                    g.0.read_one(ref_bf).unwrap(),
+                    "saturated shared_act diverged for {name} rows={rows}"
+                );
+            }
         }
     }
 
@@ -822,5 +829,167 @@ fn fused_bf16_proj_matches_f32_plus_cast() -> Result<()> {
         assert_eq!(chained2[0], ref1, "device-chained batch[0] diverged");
         assert_eq!(chained2[1], ref2, "device-chained batch[1] diverged");
     }
+    Ok(())
+}
+
+/// Teacher-forced (zero sampled turns) end-to-end implementation parity check across the
+/// full 36-layer production schedule + MTP draft layer on fixed synthetic inputs crossing
+/// the 2,048-token sparse-attention threshold:
+///   1. Part 1 (`0..60`): `rows=1` vs `rows=4` (both `dense_small + attend`) -> exact `0.0`.
+///   2. Part 2 (`0..2104` crossing `pos=2048`): `chunk=8` (`dense`, `linear_mxfp8`, `choose_par`,
+///      `attend_mqa8`) vs full `1024+1016+64` prefill (`dense_m256`, `dense_m64`, `linear_mxfp8_m64`,
+///      fused MoE multi-tile, `choose`, `attend_mqa8`) -> exact `0.0` bit-for-bit parity.
+///   3. Part 3 (`2104..2120` strictly `>2048` sparse, starting from the exact bit-identical
+///      `pos=2104` state): `1-by-1` (`rows=1`) vs 6 rounds of device-chained `draft_propose` +
+///      `speculative_verify(4)` + mixed partial/full `commit_speculative` rollbacks
+///      (`accepted: 4, 2, 1, 3, 4, 2`) -> exact `0.0` bit-for-bit parity on all 16 tokens,
+///      final `draft_propose`, and final `draft_logits`.
+#[test]
+#[ignore = "GB10"]
+fn full_session_sparse_and_speculative_matches_serial_one_by_one() -> Result<()> {
+    let m = Arc::new(fixture());
+    let ids: Vec<u32> = (0..2124).map(|i| ((i * 53 + 11) % 256) as u32).collect();
+
+    let stats = |a: &[f32], b: &[f32]| -> (f32, f32, f32, f64) {
+        assert_eq!(a.len(), b.len());
+        let mut max_abs = 0.0f32;
+        let mut max_mag = 0.0f32;
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b) {
+            assert!(x.is_finite() && y.is_finite(), "non-finite logit: {x} vs {y}");
+            max_abs = max_abs.max((x - y).abs());
+            max_mag = max_mag.max(x.abs()).max(y.abs());
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        let rel = max_abs / max_mag.max(1.0);
+        let cos = if na > 0.0 && nb > 0.0 {
+            dot / (na.sqrt() * nb.sqrt())
+        } else {
+            1.0
+        };
+        (max_abs, max_mag, rel, cos)
+    };
+    let argmax = |v: &[f32]| -> usize {
+        v.iter()
+            .enumerate()
+            .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &x)| {
+                if x > bv { (i, x) } else { (bi, bv) }
+            })
+            .0
+    };
+
+    // --- Part 1: rows=1 vs rows=4 (both dense_small+attend) ---
+    {
+        let mut s_one = m.session(128)?;
+        let mut s_four = m.session(128)?;
+        let mut l_one = Vec::new();
+        for &id in &ids[..60] {
+            l_one = s_one.append(&[id])?;
+        }
+        let mut l_four = Vec::new();
+        for chunk in ids[..60].chunks(4) {
+            l_four = s_four.append(chunk)?;
+        }
+        let (d14, m14, r14, c14) = stats(&l_one, &l_four);
+        eprintln!(
+            "Part 1 (0..60, rows=1 vs rows=4, both dense_small+attend): max_abs={d14:.4e} max_mag={m14:.4e} rel={r14:.4e} cos={c14:.8} argmax=({},{})",
+            argmax(&l_one),
+            argmax(&l_four)
+        );
+        assert_eq!(d14, 0.0, "Part 1 (rows=1 vs rows=4) diverged: {d14}");
+    }
+
+    // --- Part 2: Exact bit-for-bit parity across 0..2104 (crossing pos=2048 sparse boundary) ---
+    // Arm A: 263 x 8-token chunks (dense, linear_mxfp8, choose_par [s=8 <= 8], attend_mqa8 [rows=8 >= 8]).
+    // Arm B: 1024 + 1016 + 64 (dense_m256, dense_m64, linear_mxfp8_m64, fused MoE multi-tile, choose, attend_mqa8).
+    let mut s_ref = m.session(2200)?;
+    let mut s_acc = m.session(2200)?;
+    let mut l_ref_2040 = Vec::new();
+    for chunk in ids[..2040].chunks(8) {
+        l_ref_2040 = s_ref.append(chunk)?;
+    }
+    let l_acc_2040 = s_acc.append(&ids[..2040])?;
+    let (d2a, m2a, r2a, c2a) = stats(&l_ref_2040, &l_acc_2040);
+    eprintln!(
+        "Part 2a (0..2040, chunk=8 vs 1024+1016 dense_m256+MoE): max_abs={d2a:.4e} max_mag={m2a:.4e} rel={r2a:.4e} cos={c2a:.8} argmax=({},{})",
+        argmax(&l_ref_2040),
+        argmax(&l_acc_2040)
+    );
+
+    let mut l_ref_2104 = Vec::new();
+    for chunk in ids[2040..2104].chunks(8) {
+        l_ref_2104 = s_ref.append(chunk)?;
+    }
+    let l_acc_2104 = s_acc.append(&ids[2040..2104])?;
+    let (d2b, m2b, r2b, c2b) = stats(&l_ref_2104, &l_acc_2104);
+    eprintln!(
+        "Part 2b (2040..2104 crossing 2048, chunk=8 choose_par vs batch=64 choose+m64): max_abs={d2b:.4e} max_mag={m2b:.4e} rel={r2b:.4e} cos={c2b:.8} argmax=({},{})",
+        argmax(&l_ref_2104),
+        argmax(&l_acc_2104)
+    );
+    assert_eq!(d2a, 0.0, "Part 2a (0..2040 chunk=8 vs dense_m256) diverged: {d2a}");
+    assert_eq!(d2b, 0.0, "Part 2b (2040..2104 sparse crossing choose_par vs choose) diverged: {d2b}");
+
+    // --- Part 3: Strictly >2048 sparse decode: 1-by-1 serial vs speculative_verify(4) + rollbacks ---
+    // Both s_ref and s_acc are now bit-identical at pos=2104 (verified above!).
+    let mut serial_rows = Vec::with_capacity(16);
+    for &id in &ids[2104..2120] {
+        serial_rows.push(s_ref.append(&[id])?);
+    }
+
+    let plan: &[usize] = &[4, 2, 1, 3, 4, 2];
+    let mut cursor = 2104usize;
+    let mut max_spec_diff = 0.0f32;
+    let mut spec_argmax_mismatches = 0usize;
+    for &accept in plan {
+        let primary = ids[cursor];
+        let drafts = s_acc.draft_propose(primary, 3)?;
+        assert_eq!(drafts.len(), 3);
+        let mut batch = Vec::with_capacity(4);
+        batch.push(primary);
+        for k in 1..4 {
+            if k < accept {
+                batch.push(ids[cursor + k]);
+            } else {
+                batch.push((ids[cursor + k] + 17) % 256);
+            }
+        }
+        let verified = s_acc.speculative_verify(&batch)?;
+        assert_eq!(verified.len(), 4);
+        for k in 0..accept {
+            let rel = (cursor + k) - 2104;
+            let (d, _, _, _) = stats(&serial_rows[rel], &verified[k]);
+            max_spec_diff = max_spec_diff.max(d);
+            if argmax(&serial_rows[rel]) != argmax(&verified[k]) {
+                spec_argmax_mismatches += 1;
+            }
+        }
+        s_acc.commit_speculative(accept)?;
+        cursor += accept;
+    }
+    assert_eq!(cursor, 2120);
+    assert_eq!(s_acc.position(), s_ref.position());
+
+    let probe_seed = 77u32;
+    let serial_draft_ids = s_ref.draft_propose(probe_seed, 3)?;
+    let accel_draft_ids = s_acc.draft_propose(probe_seed, 3)?;
+    let serial_draft_logits = s_ref.draft_logits([11, 22, 33])?;
+    let accel_draft_logits = s_acc.draft_logits([11, 22, 33])?;
+    let draft_diff = serial_draft_logits
+        .iter()
+        .zip(&accel_draft_logits)
+        .map(|(a, b)| stats(a, b).0)
+        .fold(0.0f32, f32::max);
+    eprintln!(
+        "Part 3 (2104..2120 sparse >2048, 1-by-1 vs 6 spec/rollback rounds): max_spec_diff={max_spec_diff:.6e} argmax_mismatches={spec_argmax_mismatches} post_draft_diff={draft_diff:.6e} draft_ids=({serial_draft_ids:?},{accel_draft_ids:?})"
+    );
+    assert_eq!(max_spec_diff, 0.0, "Part 3 (spec/rollback >2048) diverged: {max_spec_diff}");
+    assert_eq!(spec_argmax_mismatches, 0, "Part 3 argmax mismatches");
+    assert_eq!(serial_draft_ids, accel_draft_ids, "post-2120 draft_propose diverged");
+    assert_eq!(draft_diff, 0.0, "post-2120 draft_logits diverged: {draft_diff}");
     Ok(())
 }
