@@ -14,7 +14,7 @@ use anyhow::{Result, ensure};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-/// Temperature, then top-k, then top-p, then a categorical draw.
+/// Temperature, then top-k / min-p (relative to peak), then top-p, then a categorical draw.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SamplingConfig {
     /// Zero selects greedy decoding; otherwise finite and positive.
@@ -23,8 +23,12 @@ pub struct SamplingConfig {
     /// count, disables the cut. Equal logits prefer the lower token id.
     pub top_k: usize,
     /// Keep the smallest prefix reaching this fraction of probability mass
-    /// AFTER the top-k cut. Must be in (0, 1]; one disables the cut.
+    /// AFTER the top-k and min-p cuts. Must be in (0, 1]; one disables the cut.
     pub top_p: f32,
+    /// Keep only tokens whose post-temperature probability is at least
+    /// `min_p * p_max` (equivalently `exp((logit - max) / temperature) >= min_p`).
+    /// Must be in [0, 1]; zero disables the cut. Peak tokens always survive.
+    pub min_p: f32,
 }
 
 impl SamplingConfig {
@@ -33,6 +37,7 @@ impl SamplingConfig {
             temperature: 0.0,
             top_k: 0,
             top_p: 1.0,
+            min_p: 0.0,
         }
     }
 
@@ -49,6 +54,10 @@ impl SamplingConfig {
             self.top_p.is_finite() && self.top_p > 0.0 && self.top_p <= 1.0,
             "sampling top_p must be finite and in (0, 1]"
         );
+        ensure!(
+            self.min_p.is_finite() && self.min_p >= 0.0 && self.min_p <= 1.0,
+            "sampling min_p must be finite and in [0, 1]"
+        );
         Ok(())
     }
 }
@@ -59,6 +68,7 @@ impl Default for SamplingConfig {
             temperature: 1.0,
             top_k: 0,
             top_p: 1.0,
+            min_p: 0.0,
         }
     }
 }
@@ -155,14 +165,18 @@ impl Sampler {
         let temperature = self.cfg.temperature as f64;
         let cut_k = self.cfg.top_k > 0 && self.cfg.top_k < eligible;
         let cut_p = self.cfg.top_p < 1.0;
+        let cut_min_p = self.cfg.min_p > 0.0;
+        let min_p = self.cfg.min_p as f64;
         self.indices.clear();
         if !cut_k && !cut_p {
-            // Common SDFT path: preserve vocabulary order, no candidate list,
-            // no sort, and no per-token allocation after the workspace grows.
+            // Common SDFT and min-p-only path: preserve vocabulary order, no
+            // candidate list, no sort, and no per-token allocation after warmup.
             let mut sum = 0.0;
             for value in &mut self.weights {
-                *value = ((*value - max) / temperature).exp();
-                sum += *value;
+                let w = ((*value - max) / temperature).exp();
+                let w = if cut_min_p && w < min_p { 0.0 } else { w };
+                *value = w;
+                sum += w;
             }
             return Ok(draw(self.weights.iter().copied().enumerate(), sum, &mut self.rng));
         }
@@ -189,8 +203,10 @@ impl Sampler {
         let mut sum = 0.0;
         for &id in &self.indices {
             let value = &mut self.weights[id];
-            *value = ((*value - max) / temperature).exp();
-            sum += *value;
+            let w = ((*value - max) / temperature).exp();
+            let w = if cut_min_p && w < min_p { 0.0 } else { w };
+            *value = w;
+            sum += w;
         }
         if cut_p {
             let threshold = sum * self.cfg.top_p as f64;
@@ -247,6 +263,7 @@ mod tests {
         assert_eq!(cfg.temperature, 1.0);
         assert_eq!(cfg.top_k, 0);
         assert_eq!(cfg.top_p, 1.0);
+        assert_eq!(cfg.min_p, 0.0);
         assert!(!cfg.is_greedy());
     }
 
@@ -258,6 +275,74 @@ mod tests {
         for top_p in [0.0, -1.0, 1.1, f32::NAN, f32::INFINITY] {
             assert!(Sampler::new(SamplingConfig { top_p, ..Default::default() }, 0).is_err());
         }
+        for min_p in [-0.01, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(Sampler::new(SamplingConfig { min_p, ..Default::default() }, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn min_p_is_relative_to_peak_and_preserves_no_sort_fast_path() {
+        // 1. Astra's [0, -2, -6] contrast: T=0.6/top_p=0.95 collapses to token 0,
+        //    while T=1.0/top_p=1.0/min_p=0.005 keeps tokens 0 & 1 (~11.92% on token 1) and cuts 2.
+        let logits_a = [0.0f32, -2.0, -6.0];
+        let sharp = sequence(
+            SamplingConfig { temperature: 0.6, top_p: 0.95, ..Default::default() },
+            7,
+            &logits_a,
+            2000,
+        );
+        assert!(sharp.iter().all(|&id| id == 0));
+
+        let minp_draws = sequence(
+            SamplingConfig { temperature: 1.0, top_p: 1.0, min_p: 0.005, top_k: 0 },
+            7,
+            &logits_a,
+            4000,
+        );
+        assert!(minp_draws.iter().all(|&id| id == 0 || id == 1));
+        let ones = minp_draws.iter().filter(|&&id| id == 1).count() as f64 / 4000.0;
+        let expected_one = (-2.0f64).exp() / (1.0 + (-2.0f64).exp()); // ~0.1192
+        assert!(
+            (ones - expected_one).abs() < 0.02,
+            "expected token-1 rate near {expected_one:.4}, got {ones:.4}"
+        );
+
+        // 2. Relative vs absolute min_p: on [0, 0, -5, -6] at T=1, token 2 has
+        //    relative weight exp(-5) = 0.006738 >= 0.005 (despite absolute prob 0.003354 < 0.005),
+        //    while token 3 has relative weight exp(-6) = 0.002479 < 0.005 and must be cut.
+        let logits_b = [0.0f32, 0.0, -5.0, -6.0];
+        let draws_b = sequence(
+            SamplingConfig { temperature: 1.0, top_p: 1.0, min_p: 0.005, top_k: 0 },
+            19,
+            &logits_b,
+            6000,
+        );
+        assert!(draws_b.contains(&2), "relative min_p must keep token 2 (w=0.006738 >= 0.005)");
+        assert!(!draws_b.contains(&3), "relative min_p must exclude token 3 (w=0.002479 < 0.005)");
+
+        // 3. Combined top_k + top_p + min_p must still cut below-min_p tokens.
+        let draws_combo = sequence(
+            SamplingConfig { temperature: 1.0, top_k: 4, top_p: 0.9999, min_p: 0.005 },
+            19,
+            &logits_b,
+            6000,
+        );
+        assert!(draws_combo.contains(&2));
+        assert!(!draws_combo.contains(&3));
+
+        // 4. min_p = 1.0 keeps only tied maxima; min_p = 0.0 matches Default bit-for-bit.
+        let ties = sequence(
+            SamplingConfig { min_p: 1.0, ..Default::default() },
+            23,
+            &logits_b,
+            256,
+        );
+        assert!(ties.iter().all(|&id| id == 0 || id == 1));
+        assert!(ties.contains(&0) && ties.contains(&1));
+        assert_eq!(
+            sequence(SamplingConfig { min_p: 0.0, ..Default::default() }, 99, &logits_b, 128),
+            sequence(SamplingConfig::default(), 99, &logits_b, 128)
+        );
     }
 
     #[test]
