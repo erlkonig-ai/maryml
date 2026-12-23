@@ -3039,6 +3039,79 @@ fn index_scores_tc_and_choose_par_edge_cases() {
         }
         }
     }
+
+    // 3. index_scores_tc nonzero subbatch query offset (p.d = off = 16, s = 1) with a
+    //    distinct 17th query so losing p.d during register hoisting fails immediately.
+    {
+        let stride = 71usize;
+        let total_rows = 17usize;
+        let off = 16usize;
+        let s = 1usize;
+        let start_pos = stride - total_rows;
+        let mut cache_bytes = vec![0u8; stride * 660];
+        for pos in 0..stride {
+            let co = pos * 660;
+            for b in 0..128 {
+                cache_bytes[co + b] = if (pos + b) % 3 == 0 { 0xb8 } else { 0x38 };
+            }
+            let sk = if pos % 2 == 0 { 1.0f32 } else { 0.5f32 };
+            cache_bytes[co + 128..co + 132].copy_from_slice(&sk.to_le_bytes());
+        }
+        let cache = g.upload(&cache_bytes);
+        let mut iq_f = vec![0.0f32; total_rows * 512];
+        let mut wp_f = vec![0.0f32; total_rows * 4];
+        // Rows 0..16 carry distinct small values; row 16 carries a distinct sign/weight pattern.
+        for r in 0..16 {
+            for h in 0..4 {
+                wp_f[r * 4 + h] = 0.25;
+                for j in 0..128 {
+                    iq_f[(r * 4 + h) * 128 + j] = -1.0;
+                }
+            }
+        }
+        for h in 0..4 {
+            wp_f[off * 4 + h] = 0.5 * (h + 1) as f32;
+            for j in 0..128 {
+                iq_f[(off * 4 + h) * 128 + j] = if (h + j) % 4 == 0 { -2.0 } else { 1.5 };
+            }
+        }
+        let iq = g.upload(&iq_f.iter().flat_map(|&v| bf(v)).collect::<Vec<_>>());
+        let wp = g.upload(&wp_f.iter().flat_map(|&v| bf(v)).collect::<Vec<_>>());
+        let q_code = g.buf(total_rows * 512);
+        let qw = g.buf(total_rows * 16);
+        let scores = g.buf(s * stride * 4);
+        g.run(
+            "pack_index_q",
+            (total_rows * 4).div_ceil(8),
+            1,
+            256,
+            &[&iq, &wp, &q_code, &qw],
+            &[total_rows * 4],
+        );
+        g.run(
+            "index_scores_tc",
+            stride.div_ceil(64),
+            1,
+            32,
+            &[&q_code, &qw, &cache, &scores],
+            &[start_pos + off, stride, s << 1, off],
+        );
+        let sc_b = g.0.read_one(scores).unwrap();
+        for pos in 0..stride {
+            let sk = if pos % 2 == 0 { 1.0f32 } else { 0.5f32 };
+            let mut exp = 0.0f32;
+            for h in 0..4 {
+                let mut dot = 0.0f32;
+                for j in 0..128 {
+                    let kv = if (pos + j) % 3 == 0 { -1.0f32 } else { 1.0f32 };
+                    dot += iq_f[(off * 4 + h) * 128 + j] * kv * sk;
+                }
+                exp += wp_f[off * 4 + h] * dot.max(0.0);
+            }
+            let got = f32::from_le_bytes(sc_b[pos * 4..pos * 4 + 4].try_into().unwrap());
+            assert_eq!(got, exp, "index_scores_tc off=16 mismatch pos={pos}");
+        }
+    }
 }
 
 #[test]
