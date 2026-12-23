@@ -8,7 +8,7 @@ impl DeviceModel {
         let n = width * height;
         let linear = |key: &str, x: &Handle, rows| {
             let mat = &self.matrices[key];
-            g.cast(&mat.dense(g, x, rows), rows * mat.n, Activation::Identity)
+            mat.dense_out(g, x, rows, ProjOut::Bf16)
         };
         let norm = |key: &str, x: &Handle| {
             let y = g.buf(n * 4096);

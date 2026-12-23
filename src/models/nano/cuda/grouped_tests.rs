@@ -748,5 +748,79 @@ fn fused_bf16_proj_matches_f32_plus_cast() -> Result<()> {
             }
         }
     }
+
+    // Explicitly exercise strong +/-16 and +/-64 dot products so `16 * tanh(v / 16)`
+    // saturation in `ProjOut::Bf16Shared` is verified bit-exact (closing 603898e1).
+    {
+        let bf_bytes = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+        let (rows, n, k) = (4usize, 64usize, 256usize);
+        let mut x_raw = Vec::with_capacity(rows * k * 2);
+        for r in 0..rows {
+            let val = match r {
+                0 => 0.25f32,
+                1 => -0.25f32,
+                2 => 0.5f32,
+                _ => -0.5f32,
+            };
+            for _ in 0..k {
+                x_raw.extend_from_slice(&bf_bytes(val));
+            }
+        }
+        let mut w_raw = Vec::with_capacity(n * k * 2);
+        for col in 0..n {
+            let val = if col % 2 == 0 { 0.5f32 } else { -0.5f32 };
+            for _ in 0..k {
+                w_raw.extend_from_slice(&bf_bytes(val));
+            }
+        }
+        let x = g.upload(&x_raw);
+        let w_bf = g.upload(&w_raw);
+        let dense_m = Matrix { w: w_bf.clone(), s: None, n, k };
+        let (wq, ws) = g.pack(&w_bf, n * k, None);
+        let mxfp8_m = Matrix { w: wq, s: Some(ws), n, k };
+        for (name, mat) in [("dense_sat", &dense_m), ("mxfp8_sat", &mxfp8_m)] {
+            let ref_f32 = mat.apply_rows(g, &x, rows);
+            let ref_bf = g.cast(&ref_f32, rows * n, Activation::Shared);
+            let fused_bf = mat.apply_rows_out(g, &x, rows, ProjOut::Bf16Shared);
+            assert_eq!(
+                g.0.read_one(fused_bf).unwrap(),
+                g.0.read_one(ref_bf).unwrap(),
+                "saturated shared_act diverged for {name}"
+            );
+        }
+    }
+
+    // End-to-end bit-exact parity of zero-sync device-chained draft_grouped (rows=1 & rows=2,
+    // steps=3) vs step-by-step draft_step + argmax_rows, plus unified routed(rows=1) check.
+    {
+        let mut s1 = m.session(64)?;
+        let mut s2 = m.session(64)?;
+        let _ = s1.append(&[1, 2, 3])?;
+        let _ = s2.append(&[4, 5, 6])?;
+        let mut ref1 = Vec::new();
+        let mut h1 = s1.last.clone().unwrap();
+        let mut id1 = 7u32;
+        for step in 0..3 {
+            let parts = [(Span { offset: 0, len: 1, pos: s1.pos - 1 + step }, s1.draft_cache.as_slice())];
+            h1 = m.draft_step(&[id1], &h1, &parts, s1.capacity);
+            id1 = m.argmax_rows(&h1, 1)?[0];
+            ref1.push(id1);
+        }
+        let chained1 = DeviceModel::draft_grouped(&mut [(&mut s1, 7u32, 3)])?;
+        assert_eq!(chained1[0], ref1, "device-chained single-session draft_grouped diverged");
+
+        let mut ref2 = Vec::new();
+        let mut h2 = s2.last.clone().unwrap();
+        let mut id2 = 9u32;
+        for step in 0..3 {
+            let parts = [(Span { offset: 0, len: 1, pos: s2.pos - 1 + step }, s2.draft_cache.as_slice())];
+            h2 = m.draft_step(&[id2], &h2, &parts, s2.capacity);
+            id2 = m.argmax_rows(&h2, 1)?[0];
+            ref2.push(id2);
+        }
+        let chained2 = DeviceModel::draft_grouped(&mut [(&mut s1, 7u32, 3), (&mut s2, 9u32, 3)])?;
+        assert_eq!(chained2[0], ref1, "device-chained batch[0] diverged");
+        assert_eq!(chained2[1], ref2, "device-chained batch[1] diverged");
+    }
     Ok(())
 }

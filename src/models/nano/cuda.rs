@@ -388,6 +388,7 @@ impl Matrix {
     fn apply_rows(&self, g: &Gpu, x: &Handle, rows: usize) -> Handle {
         self.apply_rows_out(g, x, rows, ProjOut::F32)
     }
+    #[cfg(test)]
     fn apply(&self, g: &Gpu, x: &Handle, mode: usize, route: Option<&Handle>) -> Handle {
         if self.s.is_none() {
             assert_eq!(mode, 0);
@@ -766,64 +767,58 @@ impl DeviceModel {
     }
     fn routed(&self, p: &str, x: &Handle, routes: &Handle, rows: usize) -> Handle {
         let g = &self.g;
-        if rows == 1 {
-            let x = self.matrices[&format!("{p}.experts.w1")].apply(g, x, 1, Some(routes));
-            let x = g.cast(&x, 40960, Activation::Routed);
-            self.matrices[&format!("{p}.experts.w2")].apply(g, &x, 2, Some(routes))
-        } else {
-            let offsets = g.buf(1026 * 4);
-            let pairs = g.buf(rows * 10 * 4);
-            g.run(
-                "bucket_routes",
-                1,
-                1,
-                256,
-                &[routes, &offsets, &pairs],
-                &[rows],
-            );
-            let max_active = (rows * 10).min(512);
-            let w1 = &self.matrices[&format!("{p}.experts.w1")];
-            let w2 = &self.matrices[&format!("{p}.experts.w2")];
-            assert_eq!(w1.n % 32, 0);
-            let (xq, xs) = g.pack(x, rows * w1.k, None);
-            let mq = g.buf(rows * 10 * w1.n);
-            let ms = g.buf(rows * 10 * w1.n / 32);
-            g.run(
-                "linear_moe_w1_pack",
-                w1.n.div_ceil(64),
-                max_active,
-                256,
-                &[
-                    &xq,
-                    &xs,
-                    &w1.w,
-                    w1.s.as_ref().unwrap(),
-                    &offsets,
-                    &pairs,
-                    &mq,
-                    &ms,
-                ],
-                &[w1.k, w1.n],
-            );
-            let out_fp32 = g.buf(rows * 10 * w2.n * 4);
-            g.run(
-                "linear_moe_w2",
-                w2.n.div_ceil(64),
-                max_active,
-                256,
-                &[
-                    &mq,
-                    &ms,
-                    &w2.w,
-                    w2.s.as_ref().unwrap(),
-                    &offsets,
-                    &pairs,
-                    &out_fp32,
-                ],
-                &[w2.k, w2.n],
-            );
-            out_fp32
-        }
+        let offsets = g.buf(1026 * 4);
+        let pairs = g.buf(rows * 10 * 4);
+        g.run(
+            "bucket_routes",
+            1,
+            1,
+            256,
+            &[routes, &offsets, &pairs],
+            &[rows],
+        );
+        let max_active = (rows * 10).min(512);
+        let w1 = &self.matrices[&format!("{p}.experts.w1")];
+        let w2 = &self.matrices[&format!("{p}.experts.w2")];
+        assert_eq!(w1.n % 32, 0);
+        let (xq, xs) = g.pack(x, rows * w1.k, None);
+        let mq = g.buf(rows * 10 * w1.n);
+        let ms = g.buf(rows * 10 * w1.n / 32);
+        g.run(
+            "linear_moe_w1_pack",
+            w1.n.div_ceil(64),
+            max_active,
+            256,
+            &[
+                &xq,
+                &xs,
+                &w1.w,
+                w1.s.as_ref().unwrap(),
+                &offsets,
+                &pairs,
+                &mq,
+                &ms,
+            ],
+            &[w1.k, w1.n],
+        );
+        let out_fp32 = g.buf(rows * 10 * w2.n * 4);
+        g.run(
+            "linear_moe_w2",
+            w2.n.div_ceil(64),
+            max_active,
+            256,
+            &[
+                &mq,
+                &ms,
+                &w2.w,
+                w2.s.as_ref().unwrap(),
+                &offsets,
+                &pairs,
+                &out_fp32,
+            ],
+            &[w2.k, w2.n],
+        );
+        out_fp32
     }
     fn product(
         &self,
@@ -1005,7 +1000,14 @@ impl DeviceModel {
                 &[&iq, &wp, &q_code, &qw],
                 &[rows * 4],
             );
-            let scores = g.buf(SPARSE_SCORE_SUBBATCH * score_cap * 4);
+            let max_s = parts
+                .iter()
+                .map(|(s, _)| s.len)
+                .max()
+                .unwrap_or(0)
+                .min(SPARSE_SCORE_SUBBATCH)
+                .max(1);
+            let scores = g.buf(max_s * score_cap * 4);
             (q_code, qw, scores)
         });
         for &(span, cache) in parts {
@@ -1679,6 +1681,71 @@ impl DeviceModel {
         let mut results = Vec::new();
         for group in group.chunks(PREFILL_SMALL_BATCH) {
             let score_cap = group.iter().map(|(s, _, _)| s.capacity).max().unwrap();
+            let steps = group[0].2;
+            if steps > 0 && group.iter().all(|(_, _, n)| *n == steps) {
+                // Zero-sync device-chained drafting: keep winning draft token IDs and
+                // hidden states on device across all `steps` iterations, then read back
+                // all `steps * rows` u32 IDs in a single host transfer at the end.
+                let rows = group.len();
+                let mut prev = if rows == 1 {
+                    group[0].0.last.clone().unwrap()
+                } else {
+                    m.g.gather(
+                        &group
+                            .iter()
+                            .map(|(s, _, _)| s.last.as_ref().unwrap())
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                let init_bytes: Vec<u8> = group
+                    .iter()
+                    .flat_map(|(_, id, _)| id.to_le_bytes())
+                    .collect();
+                let mut cur_ids = m.g.upload(&init_bytes);
+                let all_ids = m.g.buf(steps * rows * 4);
+                let width = m.matrices["output"].n;
+                for step in 0..steps {
+                    let parts: Vec<_> = group
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, (s, _, _))| {
+                            (
+                                Span {
+                                    offset,
+                                    len: 1,
+                                    pos: s.pos - 1 + step,
+                                },
+                                s.draft_cache.as_slice(),
+                            )
+                        })
+                        .collect();
+                    let h = m.draft_step_dev(&cur_ids, rows, &prev, &parts, score_cap);
+                    let dst = all_ids
+                        .clone()
+                        .offset_start((step * rows * 4) as u64)
+                        .offset_end(((steps - 1 - step) * rows * 4) as u64);
+                    m.argmax_rows_into(&h, rows, &dst);
+                    cur_ids = dst;
+                    prev = h;
+                }
+                let bytes = m
+                    .g
+                    .0
+                    .read_one(all_ids)
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                let flat: Vec<u32> = bytes
+                    .chunks_exact(4)
+                    .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
+                    .collect();
+                ensure!(
+                    flat.len() == steps * rows && flat.iter().all(|&id| (id as usize) < width),
+                    "invalid draft argmax"
+                );
+                for i in 0..rows {
+                    results.push((0..steps).map(|step| flat[step * rows + i]).collect());
+                }
+                continue;
+            }
             let mut hidden: Vec<_> = group
                 .iter()
                 .map(|(s, _, _)| s.last.clone().unwrap())
@@ -1747,12 +1814,17 @@ impl DeviceModel {
         ensure!(out.len() == rows, "unexpected logit row count");
         Ok(out)
     }
-    fn argmax_rows(&self, h: &Handle, rows: usize) -> Result<Vec<u32>> {
+    fn argmax_rows_into(&self, h: &Handle, rows: usize, out: &Handle) {
         let g = &self.g;
         let width = self.matrices["output"].n;
         let logits = self.matrices["output"].apply_rows(g, h, rows);
+        g.run("argmax_row", 1, rows, 256, &[&logits, out], &[width]);
+    }
+    fn argmax_rows(&self, h: &Handle, rows: usize) -> Result<Vec<u32>> {
+        let g = &self.g;
+        let width = self.matrices["output"].n;
         let out = g.buf(rows * 4);
-        g.run("argmax_row", 1, rows, 256, &[&logits, &out], &[width]);
+        self.argmax_rows_into(h, rows, &out);
         let bytes = g.0.read_one(out).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let ids: Vec<_> = bytes
             .chunks_exact(4)
@@ -1822,11 +1894,22 @@ impl DeviceModel {
         parts: &[(Span, &[Handle])],
         score_cap: usize,
     ) -> Handle {
-        let rows = ids.len();
+        let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        let ids_buf = self.g.upload(&bytes);
+        self.draft_step_dev(&ids_buf, ids.len(), previous, parts, score_cap)
+    }
+
+    fn draft_step_dev(
+        &self,
+        ids_buf: &Handle,
+        rows: usize,
+        previous: &Handle,
+        parts: &[(Span, &[Handle])],
+        score_cap: usize,
+    ) -> Handle {
         let g = &self.g;
         let norm = |h: &Handle, n: &str| g.norm(h, &self.vectors[n], None, 3072, 1, rows);
         let embedding = g.buf(6144 * rows);
-        let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
         g.run(
             "draft_embed",
             12,
@@ -1834,7 +1917,7 @@ impl DeviceModel {
             256,
             &[
                 &self.vectors["tok_embeddings.weight"],
-                &g.upload(&bytes),
+                ids_buf,
                 &embedding,
             ],
             &[],
