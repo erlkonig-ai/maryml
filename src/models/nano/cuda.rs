@@ -185,6 +185,50 @@ impl Gpu {
         self.run("plus_rows", n / 256, 1, 256, &[x, y, &out], &[]);
         out
     }
+    fn choose_par(
+        &self,
+        scores: &Handle,
+        ids: &Handle,
+        start_pos: usize,
+        stride: usize,
+        s: usize,
+    ) {
+        const WORK_ROW_WORDS: usize = 14_352;
+        let blocks = (48 / s).max(1);
+        let words = s * WORK_ROW_WORDS;
+        let work = self.buf(words * 4);
+        self.run("zero_u32", words.div_ceil(256), 1, 256, &[&work], &[words]);
+        self.run(
+            "choose_hist_par",
+            blocks,
+            s,
+            256,
+            &[scores, &work],
+            &[start_pos, stride],
+        );
+        self.run(
+            "choose_collect_par",
+            blocks,
+            s,
+            256,
+            &[scores, &work, ids],
+            &[start_pos, stride],
+        );
+    }
+    fn choose(
+        &self,
+        scores: &Handle,
+        ids: &Handle,
+        start_pos: usize,
+        stride: usize,
+        s: usize,
+    ) {
+        if s <= 8 && stride >= 131_072 {
+            self.choose_par(scores, ids, start_pos, stride, s);
+        } else {
+            self.run("choose", 1, s, 256, &[scores, ids], &[start_pos, stride]);
+        }
+    }
     fn norm(
         &self,
         x: &Handle,
@@ -961,14 +1005,7 @@ impl DeviceModel {
                     &[&q_code, &qw, ik_code, ik_scale, scores],
                     &[start_pos + off, stride, s, off],
                 );
-                g.run(
-                    "choose",
-                    1,
-                    s,
-                    256,
-                    &[scores, &ids],
-                    &[start_pos + off, stride],
-                );
+                g.choose(scores, &ids, start_pos + off, stride, s);
                 if s >= 8 {
                     g.run(
                         "attend_mqa8",
@@ -2597,6 +2634,8 @@ mod tests {
                     .unwrap();
                 g.run("zero_u32", 1, 1, 32, &[scores_ref], &[1]);
                 let _ids = g.buf(s * 2048 * 4);
+                let _choose_work = (s <= 8 && stride >= 131_072).then(|| g.buf(s * 14_352 * 4));
+                drop(_choose_work);
                 drop(fixed_scores);
                 let _mq = g.buf(tail_rows * 10 * 4096);
                 let _ms = g.buf(tail_rows * 10 * 4096 / 32);
@@ -3193,6 +3232,9 @@ fn index_scores_tc_and_choose_par_edge_cases() {
         let ids_gpu = g.buf(s * 2048 * 4);
         g.run("choose", 1, s, 256, &[&sc, &ids_gpu], &[start_pos, stride]);
         let b_gpu = g.0.read_one(ids_gpu).unwrap();
+        let ids_par = g.buf(s * 2048 * 4);
+        g.choose_par(&sc, &ids_par, start_pos, stride, s);
+        let b_par = g.0.read_one(ids_par).unwrap();
         for r in 0..s {
             let exp = host_choose_ref(&sc_bits[r]);
             let off = r * 2048 * 4;
@@ -3200,7 +3242,12 @@ fn index_scores_tc_and_choose_par_edge_cases() {
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
                 .collect();
+            let got_par: Vec<u32> = b_par[off..off + exp.len() * 4]
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
             assert_eq!(got, exp, "choose mismatch vs CPU ref on case {ci} row {r}");
+            assert_eq!(got_par, exp, "choose_par mismatch vs CPU ref on case {ci} row {r}");
         }
     }
 
@@ -3364,7 +3411,7 @@ fn long_context_sparse_profile() {
             sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp as i32 - 7)
         }
     };
-    let max_n = 524_288usize;
+    let max_n = 1_031_149usize;
     let scales = [0.25f32, 0.5, 1.0, 2.0, 4.0];
     // High-entropy 524,288-row Split-IK target cache (128B ik_code + 4B ik_scale + 528B kv = 346 MiB):
     // fresh xorshift64 byte per coordinate (valid finite E4M3FN) and varied power-of-two key scales.
@@ -3463,19 +3510,21 @@ fn long_context_sparse_profile() {
         assert!(max_rel < 1e-4, "index_scores_tc diverged from FP32 ref: abs={max_abs} rel={max_rel}");
     }
 
-    // 2. High-entropy 64K-512K timing & host-verified choose check.
-    for &n in &[65_536usize, 262_144, 524_288] {
-        for &s in &[1usize, 4, 16] {
+    // 2. High-entropy 64K-1.031M timing & bit-exact choose vs choose_par check.
+    for &n in &[65_536usize, 262_144, 524_288, 1_031_149] {
+        for &s in &[1usize, 4, 8, 16] {
             let start_pos = n - s;
             let stride = n;
             let q_code = g.buf(s * 512);
             let qw = g.buf(s * 16);
             let scores = g.buf(s * stride * 4);
+            let ids_1 = g.buf(s * 2048 * 4);
             let ids_p = g.buf(s * 2048 * 4);
             let warps = s.div_ceil(4);
             g.run("pack_index_q", (s * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[s * 4]);
             g.run("index_scores_tc", stride.div_ceil(64), 1, (warps * 32) as u32, &[&q_code, &qw, &ik_code, &ik_scale, &scores], &[start_pos, stride, s, 0]);
-            g.run("choose", 1, s, 256, &[&scores, &ids_p], &[start_pos, stride]);
+            g.run("choose", 1, s, 256, &[&scores, &ids_1], &[start_pos, stride]);
+            g.choose(&scores, &ids_p, start_pos, stride, s);
             if s >= 8 {
                 g.run("attend_mqa8", 2, s, 256, &[&wq, &kv, &ids_p, &y], &[start_pos, 0, 1, 0]);
             } else {
@@ -3483,7 +3532,9 @@ fn long_context_sparse_profile() {
             }
             sync(&sync_buf);
 
+            let b1 = g.0.read_one(ids_1.clone()).unwrap();
             let bp = g.0.read_one(ids_p.clone()).unwrap();
+            assert_eq!(bp, b1, "choose_par diverged from single-block choose at n={n} s={s}");
             let distinct_note = if s == 1 {
                 let sc0 = g.0.read_one(scores.clone()).unwrap();
                 let ordered_u32 = |bits: u32| -> u32 {
@@ -3506,15 +3557,23 @@ fn long_context_sparse_profile() {
                     .unwrap();
                 let mut gt_cut = 0usize;
                 let mut eq_cut = 0usize;
+                let mut b11 = [0u32; 2048];
+                let mut b13 = [0u32; 8192];
                 for chunk in sc0.chunks_exact(4) {
                     let o = ordered_u32(u32::from_le_bytes(chunk.try_into().unwrap()));
+                    b11[(o >> 21) as usize] += 1;
+                    b13[(o >> 19) as usize] += 1;
                     if o > cutoff_ord { gt_cut += 1; } else if o == cutoff_ord { eq_cut += 1; }
                 }
+                let bcnt11 = b11[(cutoff_ord >> 21) as usize];
+                let bcnt13 = b13[(cutoff_ord >> 19) as usize];
                 let admitted_eq = 2048usize.saturating_sub(gt_cut);
                 format!(
-                    " | row0_distinct={} (zeros={}, cutoff_ties={}, admitted_ties={})",
+                    " | row0_distinct={} (zeros={}, bcnt11={}, bcnt13={}, cutoff_ties={}, admitted_ties={})",
                     set.len(),
                     zeros,
+                    bcnt11,
+                    bcnt13,
                     eq_cut,
                     admitted_eq
                 )
@@ -3533,10 +3592,17 @@ fn long_context_sparse_profile() {
 
             let t1 = Instant::now();
             for _ in 0..iters {
-                g.run("choose", 1, s, 256, &[&scores, &ids_p], &[start_pos, stride]);
+                g.run("choose", 1, s, 256, &[&scores, &ids_1], &[start_pos, stride]);
             }
             sync(&sync_buf);
-            let ch_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+            let ch1_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+            let t2 = Instant::now();
+            for _ in 0..iters {
+                g.choose(&scores, &ids_p, start_pos, stride, s);
+            }
+            sync(&sync_buf);
+            let chp_ms = t2.elapsed().as_secs_f64() * 1e3 / iters as f64;
 
             let t3 = Instant::now();
             for _ in 0..iters {
@@ -3549,9 +3615,10 @@ fn long_context_sparse_profile() {
             sync(&sync_buf);
             let att_ms = t3.elapsed().as_secs_f64() * 1e3 / iters as f64;
 
-            let sum = idx_ms + ch_ms + att_ms;
+            let sum = idx_ms + chp_ms + att_ms;
             eprintln!(
-                "HIGH-ENTROPY n={n:6} s={s:2} | index_tc={idx_ms:6.3}ms choose={ch_ms:6.3}ms attend={att_ms:6.3}ms | sum={sum:6.3}ms/layer{distinct_note}",
+                "HIGH-ENTROPY n={n:7} s={s:2} | index_tc={idx_ms:6.3}ms choose_1={ch1_ms:6.3}ms choose_p={chp_ms:6.3}ms ({:.2}x) attend={att_ms:6.3}ms | sum={sum:6.3}ms/layer{distinct_note}",
+                ch1_ms / chp_ms,
             );
         }
     }
