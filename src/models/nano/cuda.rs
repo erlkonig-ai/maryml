@@ -257,13 +257,32 @@ struct Matrix {
     n: usize,
     k: usize,
 }
+#[derive(Clone, Copy)]
+enum ProjOut {
+    F32,
+    Bf16,
+    Bf16Shared,
+}
+impl ProjOut {
+    fn elem_bytes(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::Bf16 | Self::Bf16Shared => 2,
+        }
+    }
+}
 impl Matrix {
-    fn dense(&self, g: &Gpu, x: &Handle, rows: usize) -> Handle {
+    fn dense_out(&self, g: &Gpu, x: &Handle, rows: usize, out: ProjOut) -> Handle {
         assert!(self.s.is_none());
-        let y = g.buf(rows * self.n * 4);
+        let y = g.buf(rows * self.n * out.elem_bytes());
         if rows <= 4 && self.k % 256 == 0 {
+            let kernel = match out {
+                ProjOut::F32 => "dense_small",
+                ProjOut::Bf16 => "dense_small_bf",
+                ProjOut::Bf16Shared => "dense_small_act_bf",
+            };
             g.run(
-                "dense_small",
+                kernel,
                 self.n.div_ceil(8),
                 1,
                 256,
@@ -271,8 +290,13 @@ impl Matrix {
                 &[self.k, self.n, rows],
             );
         } else if rows >= 128 && self.n >= 256 && self.k % 16 == 0 {
+            let kernel = match out {
+                ProjOut::F32 => "dense_m256",
+                ProjOut::Bf16 => "dense_m256_bf",
+                ProjOut::Bf16Shared => "dense_m256_act_bf",
+            };
             g.run(
-                "dense_m256",
+                kernel,
                 self.n.div_ceil(32),
                 rows.div_ceil(256),
                 256,
@@ -280,8 +304,13 @@ impl Matrix {
                 &[self.k, self.n, rows],
             );
         } else if rows > 16 {
+            let kernel = match out {
+                ProjOut::F32 => "dense_m64",
+                ProjOut::Bf16 => "dense_m64_bf",
+                ProjOut::Bf16Shared => "dense_m64_act_bf",
+            };
             g.run(
-                "dense_m64",
+                kernel,
                 self.n.div_ceil(64),
                 rows.div_ceil(64),
                 256,
@@ -289,8 +318,13 @@ impl Matrix {
                 &[self.k, self.n, rows],
             );
         } else {
+            let kernel = match out {
+                ProjOut::F32 => "dense",
+                ProjOut::Bf16 => "dense_bf",
+                ProjOut::Bf16Shared => "dense_act_bf",
+            };
             g.run(
-                "dense",
+                kernel,
                 self.n.div_ceil(64),
                 rows.div_ceil(16),
                 256,
@@ -300,12 +334,27 @@ impl Matrix {
         }
         y
     }
-    fn apply_packed_mxfp8(&self, g: &Gpu, xq: &Handle, xs: &Handle, rows: usize) -> Handle {
+    fn dense(&self, g: &Gpu, x: &Handle, rows: usize) -> Handle {
+        self.dense_out(g, x, rows, ProjOut::F32)
+    }
+    fn apply_packed_mxfp8_out(
+        &self,
+        g: &Gpu,
+        xq: &Handle,
+        xs: &Handle,
+        rows: usize,
+        out: ProjOut,
+    ) -> Handle {
         let ws = self.s.as_ref().expect("MXFP8 matrix requires weight scales");
-        let y = g.buf(rows * self.n * 4);
+        let y = g.buf(rows * self.n * out.elem_bytes());
         if rows > 16 {
+            let kernel = match out {
+                ProjOut::F32 => "linear_mxfp8_m64",
+                ProjOut::Bf16 => "linear_mxfp8_m64_bf",
+                ProjOut::Bf16Shared => "linear_mxfp8_m64_act_bf",
+            };
             g.run(
-                "linear_mxfp8_m64",
+                kernel,
                 self.n.div_ceil(64),
                 rows.div_ceil(64),
                 256,
@@ -313,8 +362,13 @@ impl Matrix {
                 &[self.k, self.n, rows],
             );
         } else {
+            let kernel = match out {
+                ProjOut::F32 => "linear_mxfp8",
+                ProjOut::Bf16 => "linear_mxfp8_bf",
+                ProjOut::Bf16Shared => "linear_mxfp8_act_bf",
+            };
             g.run(
-                "linear_mxfp8",
+                kernel,
                 self.n.div_ceil(64),
                 rows.div_ceil(16),
                 256,
@@ -324,12 +378,15 @@ impl Matrix {
         }
         y
     }
-    fn apply_rows(&self, g: &Gpu, x: &Handle, rows: usize) -> Handle {
+    fn apply_rows_out(&self, g: &Gpu, x: &Handle, rows: usize, out: ProjOut) -> Handle {
         if self.s.is_none() {
-            return self.dense(g, x, rows);
+            return self.dense_out(g, x, rows, out);
         }
         let (xq, xs) = g.pack(x, rows * self.k, None);
-        self.apply_packed_mxfp8(g, &xq, &xs, rows)
+        self.apply_packed_mxfp8_out(g, &xq, &xs, rows, out)
+    }
+    fn apply_rows(&self, g: &Gpu, x: &Handle, rows: usize) -> Handle {
+        self.apply_rows_out(g, x, rows, ProjOut::F32)
     }
     fn apply(&self, g: &Gpu, x: &Handle, mode: usize, route: Option<&Handle>) -> Handle {
         if self.s.is_none() {
@@ -635,24 +692,15 @@ impl Loader {
 }
 impl DeviceModel {
     fn project_rows(&self, key: &str, x: &Handle, rows: usize, relu: bool) -> Handle {
-        let m = &self.matrices[key];
-        self.g.cast(
-            &m.apply_rows(&self.g, x, rows),
-            rows * m.n,
-            if relu {
-                Activation::Shared
-            } else {
-                Activation::Identity
-            },
-        )
+        let out = if relu {
+            ProjOut::Bf16Shared
+        } else {
+            ProjOut::Bf16
+        };
+        self.matrices[key].apply_rows_out(&self.g, x, rows, out)
     }
     fn project_packed_mxfp8(&self, key: &str, xq: &Handle, xs: &Handle, rows: usize) -> Handle {
-        let m = &self.matrices[key];
-        self.g.cast(
-            &m.apply_packed_mxfp8(&self.g, xq, xs, rows),
-            rows * m.n,
-            Activation::Identity,
-        )
+        self.matrices[key].apply_packed_mxfp8_out(&self.g, xq, xs, rows, ProjOut::Bf16)
     }
     fn read(&self, x: &Handle, key: &str, norm: &str, rows: usize) -> Handle {
         let y = self.g.buf(rows * 6144);

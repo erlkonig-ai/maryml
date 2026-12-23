@@ -56,11 +56,23 @@ __device__ unsigned expand4(bf w){
 }
 struct Route { unsigned ids[10]; float coeff[10]; };
 
+__device__ bf shared_act(float v){
+    float c=16.f*tanhf(f(b(v))/16.f);
+    v=fmaxf(0.f,c);
+    return b(v*v);
+}
+template<typename Out, int Act>
+__device__ inline void store_proj(Out *y, unsigned o, float v);
+template<> __device__ inline void store_proj<float, 0>(float *y, unsigned o, float v){ y[o]=v; }
+template<> __device__ inline void store_proj<bf, 0>(bf *y, unsigned o, float v){ y[o]=b(v); }
+template<> __device__ inline void store_proj<bf, 1>(bf *y, unsigned o, float v){ y[o]=shared_act(v); }
+
 // Batched MXFP8 x MXFP8 projection: x is [rows, k], w is [n, k], y is [rows, n].
 // One warp computes a 16x8 output tile via m16n8k32 e4m3 x e4m3.
 // For scale_vec::1X (bidA=0, tidA=0), lane l supplies row (l/4)+(l&1)*8 in byte 0.
-KERNEL void linear_mxfp8(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
-                         float *y,INFO(Linear)){
+template<typename Out, int Act>
+__device__ void linear_mxfp8_impl(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                  Out *y,Linear p){
     unsigned lane=threadIdx.x%32, group=lane/4, j=lane%4;
     unsigned m=blockIdx.y*16, col=IDX/32*8;
     if(col>=p.n)return;
@@ -83,16 +95,31 @@ KERNEL void linear_mxfp8(const unsigned *x,const byte *xs,const unsigned *w,cons
     }
     unsigned c=col+2*j;
     if(c<p.n){
-        if(m+group<p.mode){unsigned o=(m+group)*p.n+c; y[o]=c0; if(c+1<p.n)y[o+1]=c1;}
-        if(m+group+8<p.mode){unsigned o=(m+group+8)*p.n+c; y[o]=c2; if(c+1<p.n)y[o+1]=c3;}
+        if(m+group<p.mode){
+            unsigned o=(m+group)*p.n+c;
+            store_proj<Out, Act>(y,o,c0);
+            if(c+1<p.n)store_proj<Out, Act>(y,o+1,c1);
+        }
+        if(m+group+8<p.mode){
+            unsigned o=(m+group+8)*p.n+c;
+            store_proj<Out, Act>(y,o,c2);
+            if(c+1<p.n)store_proj<Out, Act>(y,o+1,c3);
+        }
     }
 }
+KERNEL void linear_mxfp8(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                         float *y,INFO(Linear)){ linear_mxfp8_impl<float,0>(x,xs,w,ws,y,p); }
+KERNEL void linear_mxfp8_bf(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                            bf *y,INFO(Linear)){ linear_mxfp8_impl<bf,0>(x,xs,w,ws,y,p); }
+KERNEL void linear_mxfp8_act_bf(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                bf *y,INFO(Linear)){ linear_mxfp8_impl<bf,1>(x,xs,w,ws,y,p); }
 
 // 4-M-tile (64-row) register-reusing MXFP8 x MXFP8 projection for prefill (rows > 16):
 // loads each weight tile once per K-step and reuses it across 4 stacked 16x8 MMA tiles,
 // cutting weight DRAM traffic 4x on PREFILL_BATCH = 128.
-KERNEL void linear_mxfp8_m64(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
-                             float *y,INFO(Linear)){
+template<typename Out, int Act>
+__device__ void linear_mxfp8_m64_impl(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                      Out *y,Linear p){
     unsigned lane=threadIdx.x%32, group=lane/4, j=lane%4;
     unsigned m=blockIdx.y*64, col=IDX/32*8;
     if(col>=p.n)return;
@@ -128,11 +155,25 @@ KERNEL void linear_mxfp8_m64(const unsigned *x,const byte *xs,const unsigned *w,
         #pragma unroll
         for(unsigned tm=0;tm<4;tm++){
             unsigned mb=m+tm*16;
-            if(mb+group<p.mode){unsigned o=(mb+group)*p.n+c; y[o]=c0[tm]; if(c+1<p.n)y[o+1]=c1[tm];}
-            if(mb+group+8<p.mode){unsigned o=(mb+group+8)*p.n+c; y[o]=c2[tm]; if(c+1<p.n)y[o+1]=c3[tm];}
+            if(mb+group<p.mode){
+                unsigned o=(mb+group)*p.n+c;
+                store_proj<Out, Act>(y,o,c0[tm]);
+                if(c+1<p.n)store_proj<Out, Act>(y,o+1,c1[tm]);
+            }
+            if(mb+group+8<p.mode){
+                unsigned o=(mb+group+8)*p.n+c;
+                store_proj<Out, Act>(y,o,c2[tm]);
+                if(c+1<p.n)store_proj<Out, Act>(y,o+1,c3[tm]);
+            }
         }
     }
 }
+KERNEL void linear_mxfp8_m64(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                             float *y,INFO(Linear)){ linear_mxfp8_m64_impl<float,0>(x,xs,w,ws,y,p); }
+KERNEL void linear_mxfp8_m64_bf(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                bf *y,INFO(Linear)){ linear_mxfp8_m64_impl<bf,0>(x,xs,w,ws,y,p); }
+KERNEL void linear_mxfp8_m64_act_bf(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                    bf *y,INFO(Linear)){ linear_mxfp8_m64_impl<bf,1>(x,xs,w,ws,y,p); }
 
 // Single-token MXFP8 x MXFP4 MoE projection (mode=1 w1, mode=2 w2) and
 // legacy mode=0 entry kept for single-row decode without bucket overhead.
@@ -1324,7 +1365,8 @@ KERNEL void attend_mqa8(const bf *q,byte *kv,const unsigned *ids,bf *out,INFO(Qu
 
 // Unscaled GDP, latent, router, output and vision projections. One warp
 // owns 16 input rows x 8 output channels. Patch projection has K=588.
-KERNEL void dense(const bf *x,const bf *w,float *out,INFO(Linear)){
+template<typename Out, int Act>
+__device__ void dense_impl(const bf *x,const bf *w,Out *out,Linear p){
     unsigned lane=threadIdx.x%32, group=lane/4, j=lane%4;
     unsigned m=blockIdx.y*16, n=IDX/32*8;
     if(n>=p.n)return;
@@ -1349,14 +1391,26 @@ KERNEL void dense(const bf *x,const bf *w,float *out,INFO(Linear)){
     }
     unsigned col=n+2*j;
     if(col<p.n){
-        if(m+group<p.mode){unsigned r=(m+group)*p.n+col;out[r]=c0;if(col+1<p.n)out[r+1]=c1;}
-        if(m+group+8<p.mode){unsigned r=(m+group+8)*p.n+col;out[r]=c2;if(col+1<p.n)out[r+1]=c3;}
+        if(m+group<p.mode){
+            unsigned r=(m+group)*p.n+col;
+            store_proj<Out, Act>(out,r,c0);
+            if(col+1<p.n)store_proj<Out, Act>(out,r+1,c1);
+        }
+        if(m+group+8<p.mode){
+            unsigned r=(m+group+8)*p.n+col;
+            store_proj<Out, Act>(out,r,c2);
+            if(col+1<p.n)store_proj<Out, Act>(out,r+1,c3);
+        }
     }
 }
+KERNEL void dense(const bf *x,const bf *w,float *out,INFO(Linear)){ dense_impl<float,0>(x,w,out,p); }
+KERNEL void dense_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_impl<bf,0>(x,w,out,p); }
+KERNEL void dense_act_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_impl<bf,1>(x,w,out,p); }
 
 // 4-M-tile (64-row) register-reusing BF16 dense projection for prefill (rows > 16):
 // loads each BF16 weight tile once per K-step and reuses it across 4 stacked 16x8 tiles.
-KERNEL void dense_m64(const bf *x,const bf *w,float *out,INFO(Linear)){
+template<typename Out, int Act>
+__device__ void dense_m64_impl(const bf *x,const bf *w,Out *out,Linear p){
     unsigned lane=threadIdx.x%32, group=lane/4, j=lane%4;
     unsigned m=blockIdx.y*64, n=IDX/32*8;
     if(n>=p.n)return;
@@ -1389,17 +1443,29 @@ KERNEL void dense_m64(const bf *x,const bf *w,float *out,INFO(Linear)){
         #pragma unroll
         for(unsigned tm=0;tm<4;tm++){
             unsigned mb=m+tm*16;
-            if(mb+group<p.mode){unsigned r=(mb+group)*p.n+col;out[r]=c0[tm];if(col+1<p.n)out[r+1]=c1[tm];}
-            if(mb+group+8<p.mode){unsigned r=(mb+group+8)*p.n+col;out[r]=c2[tm];if(col+1<p.n)out[r+1]=c3[tm];}
+            if(mb+group<p.mode){
+                unsigned r=(mb+group)*p.n+col;
+                store_proj<Out, Act>(out,r,c0[tm]);
+                if(col+1<p.n)store_proj<Out, Act>(out,r+1,c1[tm]);
+            }
+            if(mb+group+8<p.mode){
+                unsigned r=(mb+group+8)*p.n+col;
+                store_proj<Out, Act>(out,r,c2[tm]);
+                if(col+1<p.n)store_proj<Out, Act>(out,r+1,c3[tm]);
+            }
         }
     }
 }
+KERNEL void dense_m64(const bf *x,const bf *w,float *out,INFO(Linear)){ dense_m64_impl<float,0>(x,w,out,p); }
+KERNEL void dense_m64_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_m64_impl<bf,0>(x,w,out,p); }
+KERNEL void dense_m64_act_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_m64_impl<bf,1>(x,w,out,p); }
 
 // Shared-memory B-tiled 256x32 BF16 dense projection for large prefill batches
 // (rows >= 128, n >= 256, k % 16 == 0): 8 warps (4 M-warps x 2 N-warps) load
 // each 32x16 weight tile once into 1 KiB shared memory and reuse it across 256
 // rows (4x less weight DRAM traffic than dense_m64, 2x less activation reads).
-KERNEL void dense_m256(const bf *x,const bf *w,float *out,INFO(Linear)){
+template<typename Out, int Act>
+__device__ void dense_m256_impl(const bf *x,const bf *w,Out *out,Linear p){
     __shared__ unsigned sw[32][8];
     unsigned tid=threadIdx.x, wid=tid>>5, lane=tid&31u;
     unsigned wm=wid>>1, wn=wid&1u;
@@ -1451,18 +1517,21 @@ KERNEL void dense_m256(const bf *x,const bf *w,float *out,INFO(Linear)){
                 unsigned mb=m_base+tm*16u;
                 if(mb+group<p.mode){
                     unsigned r=(mb+group)*p.n+col;
-                    out[r]=c0[tm][tn];
-                    if(col+1u<p.n)out[r+1u]=c1[tm][tn];
+                    store_proj<Out, Act>(out,r,c0[tm][tn]);
+                    if(col+1u<p.n)store_proj<Out, Act>(out,r+1u,c1[tm][tn]);
                 }
                 if(mb+group+8u<p.mode){
                     unsigned r=(mb+group+8u)*p.n+col;
-                    out[r]=c2[tm][tn];
-                    if(col+1u<p.n)out[r+1u]=c3[tm][tn];
+                    store_proj<Out, Act>(out,r,c2[tm][tn]);
+                    if(col+1u<p.n)store_proj<Out, Act>(out,r+1u,c3[tm][tn]);
                 }
             }
         }
     }
 }
+KERNEL void dense_m256(const bf *x,const bf *w,float *out,INFO(Linear)){ dense_m256_impl<float,0>(x,w,out,p); }
+KERNEL void dense_m256_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_m256_impl<bf,0>(x,w,out,p); }
+KERNEL void dense_m256_act_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_m256_impl<bf,1>(x,w,out,p); }
 
 __device__ float bf2_dot(unsigned w_pair,unsigned x_pair){
     return f((bf)(w_pair&0xffffu))*f((bf)(x_pair&0xffffu))
@@ -1472,7 +1541,8 @@ __device__ float bf2_dot(unsigned w_pair,unsigned x_pair){
 // Coalesced 128-bit K-vectorized BF16 projection for small batches (1 <= rows <= 4,
 // k % 256 == 0): 1 warp per output column reads 512 contiguous bytes of weights per
 // step via uint4 and reuses them across all rows <= 4.
-KERNEL void dense_small(const bf *x,const bf *w,float *out,INFO(Linear)){
+template<typename Out, int Act>
+__device__ void dense_small_impl(const bf *x,const bf *w,Out *out,Linear p){
     unsigned w_id=threadIdx.x/32, lane=threadIdx.x%32;
     unsigned col=blockIdx.x*8+w_id;
     if(col>=p.n)return;
@@ -1503,11 +1573,14 @@ KERNEL void dense_small(const bf *x,const bf *w,float *out,INFO(Linear)){
         }
     }
     acc0=warp_sum(acc0);
-    if(lane==0)out[col]=acc0;
-    if(p.mode>1){acc1=warp_sum(acc1); if(lane==0)out[p.n+col]=acc1;}
-    if(p.mode>2){acc2=warp_sum(acc2); if(lane==0)out[2*p.n+col]=acc2;}
-    if(p.mode>3){acc3=warp_sum(acc3); if(lane==0)out[3*p.n+col]=acc3;}
+    if(lane==0)store_proj<Out, Act>(out,col,acc0);
+    if(p.mode>1){acc1=warp_sum(acc1); if(lane==0)store_proj<Out, Act>(out,p.n+col,acc1);}
+    if(p.mode>2){acc2=warp_sum(acc2); if(lane==0)store_proj<Out, Act>(out,2*p.n+col,acc2);}
+    if(p.mode>3){acc3=warp_sum(acc3); if(lane==0)store_proj<Out, Act>(out,3*p.n+col,acc3);}
 }
+KERNEL void dense_small(const bf *x,const bf *w,float *out,INFO(Linear)){ dense_small_impl<float,0>(x,w,out,p); }
+KERNEL void dense_small_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_small_impl<bf,0>(x,w,out,p); }
+KERNEL void dense_small_act_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_small_impl<bf,1>(x,w,out,p); }
 
 KERNEL void concat_rows(const bf *e,const bf *h,bf *out){
     unsigned i=blockIdx.y*3072+IDX, dst=blockIdx.y*6144+IDX;

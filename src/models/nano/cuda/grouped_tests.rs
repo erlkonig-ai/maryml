@@ -701,3 +701,52 @@ fn attend_mqa8_and_mixed_grouped_prefill_match_reference() -> Result<()> {
     assert_eq!(grp_out[1][0], ref_long, "mixed grouped long prefill diverged");
     Ok(())
 }
+
+#[test]
+#[ignore = "GB10"]
+fn fused_bf16_proj_matches_f32_plus_cast() -> Result<()> {
+    let m = Arc::new(fixture());
+    let g = &m.g;
+    // Bit-exact parity across ALL 6 projection kernels x {Identity, Shared}:
+    // rows = 1, 4 (dense_small / linear_mxfp8), 16 (dense / linear_mxfp8),
+    // 19 (dense_m64 / linear_mxfp8_m64), 131 (dense_m256 / linear_mxfp8_m64),
+    // plus odd n = 273 and k = 256.
+    for &(rows, n, k) in &[
+        (1usize, 273usize, 256usize),
+        (4, 273, 256),
+        (16, 273, 256),
+        (19, 273, 256),
+        (131, 273, 256),
+    ] {
+        let x_raw = noise(rows * k * 2)
+            .chunks_exact(2)
+            .flat_map(|c| [c[0], 0x3c | (c[1] & 128)])
+            .collect::<Vec<_>>();
+        let w_raw = noise(n * k * 2)
+            .chunks_exact(2)
+            .flat_map(|c| [c[0], 0x3b | (c[1] & 128)])
+            .collect::<Vec<_>>();
+        let x = g.upload(&x_raw);
+        let w_bf = g.upload(&w_raw);
+        let dense_m = Matrix { w: w_bf.clone(), s: None, n, k };
+        let (wq, ws) = g.pack(&w_bf, n * k, None);
+        let mxfp8_m = Matrix { w: wq, s: Some(ws), n, k };
+        for (name, mat) in [("dense", &dense_m), ("mxfp8", &mxfp8_m)] {
+            for (relu, out_kind, act) in [
+                (false, ProjOut::Bf16, Activation::Identity),
+                (true, ProjOut::Bf16Shared, Activation::Shared),
+            ] {
+                let ref_f32 = mat.apply_rows(g, &x, rows);
+                let ref_bf = g.cast(&ref_f32, rows * n, act);
+                let fused_bf = mat.apply_rows_out(g, &x, rows, out_kind);
+                let b_ref = g.0.read_one(ref_bf).unwrap();
+                let b_fus = g.0.read_one(fused_bf).unwrap();
+                assert_eq!(
+                    b_fus, b_ref,
+                    "fused bf16 diverged for {name} rows={rows} n={n} k={k} relu={relu}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
