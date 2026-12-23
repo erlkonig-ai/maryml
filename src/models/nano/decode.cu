@@ -938,6 +938,51 @@ KERNEL void dense_m64(const bf *x,const bf *w,float *out,INFO(Linear)){
     }
 }
 
+__device__ float bf2_dot(unsigned w_pair,unsigned x_pair){
+    return f((bf)(w_pair&0xffffu))*f((bf)(x_pair&0xffffu))
+         + f((bf)(w_pair>>16))*f((bf)(x_pair>>16));
+}
+
+// Coalesced 128-bit K-vectorized BF16 projection for small batches (1 <= rows <= 4,
+// k % 256 == 0): 1 warp per output column reads 512 contiguous bytes of weights per
+// step via uint4 and reuses them across all rows <= 4.
+KERNEL void dense_small(const bf *x,const bf *w,float *out,INFO(Linear)){
+    unsigned w_id=threadIdx.x/32, lane=threadIdx.x%32;
+    unsigned col=blockIdx.x*8+w_id;
+    if(col>=p.n)return;
+    float acc0=0, acc1=0, acc2=0, acc3=0;
+    const uint4 *w_row=(const uint4*)(w+col*p.k);
+    const uint4 *x0=(const uint4*)x;
+    const uint4 *x1=(const uint4*)(x+p.k);
+    const uint4 *x2=(const uint4*)(x+2*p.k);
+    const uint4 *x3=(const uint4*)(x+3*p.k);
+    unsigned steps=p.k/8;
+    for(unsigned i=lane;i<steps;i+=32){
+        uint4 wv=w_row[i];
+        {
+            uint4 xv=x0[i];
+            acc0+=bf2_dot(wv.x,xv.x)+bf2_dot(wv.y,xv.y)+bf2_dot(wv.z,xv.z)+bf2_dot(wv.w,xv.w);
+        }
+        if(p.mode>1){
+            uint4 xv=x1[i];
+            acc1+=bf2_dot(wv.x,xv.x)+bf2_dot(wv.y,xv.y)+bf2_dot(wv.z,xv.z)+bf2_dot(wv.w,xv.w);
+        }
+        if(p.mode>2){
+            uint4 xv=x2[i];
+            acc2+=bf2_dot(wv.x,xv.x)+bf2_dot(wv.y,xv.y)+bf2_dot(wv.z,xv.z)+bf2_dot(wv.w,xv.w);
+        }
+        if(p.mode>3){
+            uint4 xv=x3[i];
+            acc3+=bf2_dot(wv.x,xv.x)+bf2_dot(wv.y,xv.y)+bf2_dot(wv.z,xv.z)+bf2_dot(wv.w,xv.w);
+        }
+    }
+    acc0=warp_sum(acc0);
+    if(lane==0)out[col]=acc0;
+    if(p.mode>1){acc1=warp_sum(acc1); if(lane==0)out[p.n+col]=acc1;}
+    if(p.mode>2){acc2=warp_sum(acc2); if(lane==0)out[2*p.n+col]=acc2;}
+    if(p.mode>3){acc3=warp_sum(acc3); if(lane==0)out[3*p.n+col]=acc3;}
+}
+
 KERNEL void concat_rows(const bf *e,const bf *h,bf *out){
     unsigned i=blockIdx.y*3072+IDX, dst=blockIdx.y*6144+IDX;
     out[dst]=e[i]; out[3072+dst]=h[i];

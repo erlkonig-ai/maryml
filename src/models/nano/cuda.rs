@@ -178,7 +178,16 @@ impl Matrix {
     fn dense(&self, g: &Gpu, x: &Handle, rows: usize) -> Handle {
         assert!(self.s.is_none());
         let y = g.buf(rows * self.n * 4);
-        if rows > 16 {
+        if rows <= 4 && self.k % 256 == 0 {
+            g.run(
+                "dense_small",
+                self.n.div_ceil(8),
+                1,
+                256,
+                &[x, &self.w, &y],
+                &[self.k, self.n, rows],
+            );
+        } else if rows > 16 {
             g.run(
                 "dense_m64",
                 self.n.div_ceil(64),
@@ -1772,6 +1781,67 @@ mod tests {
             }
             assert_eq!(&y_batched[..], y_single.as_slice(), "MXFP8 mismatch at rows={rows}");
             assert_eq!(&d_batched[..], d_single.as_slice(), "BF16 dense mismatch at rows={rows}");
+        }
+    }
+
+    #[test]
+    #[ignore = "GB10"]
+    fn dense_small_matches_dense_across_small_batches_and_odd_n() {
+        let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
+        let bf = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+        let read_f32 = |h: Handle| -> Vec<f32> {
+            g.0.read_one(h)
+                .unwrap()
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        for (k, n) in [(256usize, 17usize), (512, 256)] {
+            let mut w_bf = vec![0u8; n * k * 2];
+            for r in 0..n {
+                for c in 0..k {
+                    let sign = if (r * 5 + c * 3) % 2 == 0 { 1.0f32 } else { -1.0f32 };
+                    let val = sign * (((r + c) % 7 + 1) as f32) * 0.125;
+                    let at = (r * k + c) * 2;
+                    w_bf[at..at + 2].copy_from_slice(&bf(val));
+                }
+            }
+            let w_h = g.upload(&w_bf);
+            let mat = Matrix { w: w_h.clone(), s: None, n, k };
+            for rows in [1usize, 2, 3, 4] {
+                let mut x_bf = vec![0u8; rows * k * 2];
+                for row in 0..rows {
+                    for c in 0..k {
+                        let sign = if (row * 11 + c) % 3 == 0 { -1.0f32 } else { 1.0f32 };
+                        let val = sign * (((row + c * 2) % 5 + 1) as f32) * 0.25;
+                        let at = (row * k + c) * 2;
+                        x_bf[at..at + 2].copy_from_slice(&bf(val));
+                    }
+                }
+                let x_h = g.upload(&x_bf);
+                let got = read_f32(mat.apply_rows(&g, &x_h, rows));
+                let y_ref = g.buf(rows * n * 4);
+                g.run(
+                    "dense",
+                    n.div_ceil(64),
+                    rows.div_ceil(16),
+                    256,
+                    &[&x_h, &w_h, &y_ref],
+                    &[k, n, rows],
+                );
+                let expected = read_f32(y_ref);
+                assert_eq!(got.len(), expected.len());
+                let mut max_rel = 0.0f32;
+                for (idx, (&a, &b)) in got.iter().zip(&expected).enumerate() {
+                    assert!(a.is_finite(), "non-finite at k={k} n={n} rows={rows} idx={idx}");
+                    let rel = (a - b).abs() / b.abs().max(1.0);
+                    max_rel = max_rel.max(rel);
+                }
+                assert!(
+                    max_rel < 1e-5,
+                    "dense_small diverged at k={k} n={n} rows={rows}: max_rel={max_rel:.3e}"
+                );
+            }
         }
     }
 
