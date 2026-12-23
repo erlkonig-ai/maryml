@@ -472,6 +472,16 @@ pub struct TypedLeafRef {
 }
 
 impl TypedLeafRef {
+    /// Content-addressed BLAKE3 handle bytes of this typed tensor blob.
+    pub fn raw_handle(&self) -> [u8; 32] {
+        self.raw
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(elem: Elem, rank: usize, raw: [u8; 32]) -> Self {
+        Self { elem, rank, raw }
+    }
+
     /// Fetch and decode this typed tensor blob (full BLAKE3 + header check).
     pub fn load(&self, blobs: &impl BlobStoreGet) -> Result<Leaf> {
         macro_rules! fetch {

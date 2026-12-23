@@ -303,6 +303,7 @@ impl Loader {
             store,
             handles,
             tokenizer,
+            content_digest: _,
         } = source;
 
         let load_checked = |name: &str| -> Result<Leaf> {

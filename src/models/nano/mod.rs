@@ -267,6 +267,12 @@ pub struct Nano<S = triblespace::core::repo::pile::PileSnapshot> {
     pub store: S,
     pub handles: HashMap<String, crate::leaf::TypedLeafRef>,
     pub tokenizer: crate::tiktoken::Tiktoken,
+    /// Deterministic BLAKE3 digest over the exact selected Nano content
+    /// (canonical config JSON, tokenizer pattern/ranks/specials, and sorted
+    /// `(name, elem, rank, blob_handle)` tensor table). Invariant to unrelated
+    /// commits in a shared model collection and sensitive to any change under
+    /// the selected root.
+    pub content_digest: [u8; 32],
 }
 
 #[cfg(feature = "k3tok")]
@@ -309,14 +315,7 @@ impl<S: triblespace::prelude::BlobStoreGet + Clone + Sync> Nano<S> {
             ranks.iter().all(|(_, n)| (1000..VOCAB as u64).contains(n)),
             "invalid rank"
         );
-        let tokenizer = crate::tiktoken::Tiktoken::new(
-            ranks.into_iter().map(|(b, n)| (b, n as u32)),
-            special.into_iter().map(|(s, n)| (s, n as u32)),
-            &pattern,
-        )
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-        ensure!(tokenizer.n_vocab() == VOCAB, "incomplete tokenizer");
-        timing.tokenizer_s = t1.elapsed().as_secs_f64();
+        let tokenizer_load = t1.elapsed();
 
         let t2 = Instant::now();
         let handles = crate::selection::index_typed_handles_for_root(facts, store, root)?;
@@ -324,13 +323,26 @@ impl<S: triblespace::prelude::BlobStoreGet + Clone + Sync> Nano<S> {
 
         let t3 = Instant::now();
         validate_handles(&handles)?;
+        let content_digest =
+            selected_content_digest(&params, &pattern, &ranks, &special, &handles);
         timing.layout_check_s = t3.elapsed().as_secs_f64();
+
+        let t1b = Instant::now();
+        let tokenizer = crate::tiktoken::Tiktoken::new(
+            ranks.into_iter().map(|(b, n)| (b, n as u32)),
+            special.into_iter().map(|(s, n)| (s, n as u32)),
+            &pattern,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        ensure!(tokenizer.n_vocab() == VOCAB, "incomplete tokenizer");
+        timing.tokenizer_s = (tokenizer_load + t1b.elapsed()).as_secs_f64();
 
         Ok((
             Self {
                 store: store.clone(),
                 handles,
                 tokenizer,
+                content_digest,
             },
             timing,
         ))
@@ -403,4 +415,164 @@ fn check_config(p: &serde_json::Value) -> Result<()> {
         "unsupported Nano configuration"
     );
     Ok(())
+}
+
+#[cfg(feature = "k3tok")]
+fn hash_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+#[cfg(feature = "k3tok")]
+fn hash_json(hasher: &mut blake3::Hasher, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Null => {
+            hasher.update(&[0]);
+        }
+        serde_json::Value::Bool(b) => {
+            hasher.update(&[1, u8::from(*b)]);
+        }
+        serde_json::Value::Number(n) => {
+            hasher.update(&[2]);
+            hash_bytes(hasher, n.to_string().as_bytes());
+        }
+        serde_json::Value::String(s) => {
+            hasher.update(&[3]);
+            hash_bytes(hasher, s.as_bytes());
+        }
+        serde_json::Value::Array(items) => {
+            hasher.update(&[4]);
+            hasher.update(&(items.len() as u64).to_le_bytes());
+            for item in items {
+                hash_json(hasher, item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            hasher.update(&[5]);
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            hasher.update(&(keys.len() as u64).to_le_bytes());
+            for key in keys {
+                hash_bytes(hasher, key.as_bytes());
+                hash_json(hasher, &map[key]);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "k3tok")]
+fn elem_tag(elem: Elem) -> u8 {
+    match elem {
+        Elem::F32 => 1,
+        Elem::F16 => 2,
+        Elem::Bf16 => 3,
+        Elem::Nvfp4 => 4,
+        Elem::U8 => 5,
+        Elem::E4m3 => 6,
+    }
+}
+
+/// Deterministic BLAKE3 digest over every piece of selected Nano data read from
+/// a `ModelSnapshot`: canonical config JSON, Tekken pattern/ranks/specials, and
+/// sorted `(name, elem, rank, blob_handle)` tensor table.
+#[cfg(feature = "k3tok")]
+pub fn selected_content_digest(
+    params: &serde_json::Value,
+    pattern: &str,
+    ranks: &[(Vec<u8>, u64)],
+    special: &[(String, u64)],
+    handles: &HashMap<String, crate::leaf::TypedLeafRef>,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hash_bytes(&mut hasher, b"mary.nano.selected_content.v1");
+    hash_json(&mut hasher, params);
+    hash_bytes(&mut hasher, pattern.as_bytes());
+
+    let mut sorted_ranks: Vec<(u64, &[u8])> =
+        ranks.iter().map(|(b, r)| (*r, b.as_slice())).collect();
+    sorted_ranks.sort_unstable();
+    hasher.update(&(sorted_ranks.len() as u64).to_le_bytes());
+    for (rank, bytes) in sorted_ranks {
+        hasher.update(&rank.to_le_bytes());
+        hash_bytes(&mut hasher, bytes);
+    }
+
+    let mut sorted_special: Vec<(u64, &str)> =
+        special.iter().map(|(s, id)| (*id, s.as_str())).collect();
+    sorted_special.sort_unstable();
+    hasher.update(&(sorted_special.len() as u64).to_le_bytes());
+    for (id, spelling) in sorted_special {
+        hasher.update(&id.to_le_bytes());
+        hash_bytes(&mut hasher, spelling.as_bytes());
+    }
+
+    let mut sorted_handles: Vec<(&str, crate::leaf::TypedLeafRef)> =
+        handles.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    sorted_handles.sort_unstable_by_key(|(k, _)| *k);
+    hasher.update(&(sorted_handles.len() as u64).to_le_bytes());
+    for (name, leaf) in sorted_handles {
+        hash_bytes(&mut hasher, name.as_bytes());
+        hasher.update(&[elem_tag(leaf.elem)]);
+        hasher.update(&(leaf.rank as u64).to_le_bytes());
+        hasher.update(&leaf.raw_handle());
+    }
+
+    *hasher.finalize().as_bytes()
+}
+
+#[cfg(all(test, feature = "k3tok"))]
+mod content_digest_tests {
+    use super::*;
+    use crate::leaf::TypedLeafRef;
+
+    #[test]
+    fn selected_content_digest_is_order_independent_and_sensitive_to_any_selected_change() {
+        let params_a = serde_json::json!({"dim": 3072, "n_layers": 72});
+        let params_b = serde_json::json!({"n_layers": 72, "dim": 3072});
+        let params_diff = serde_json::json!({"dim": 3072, "n_layers": 73});
+        let ranks_a = vec![(vec![65], 1000u64), (vec![66], 1001u64)];
+        let ranks_b = vec![(vec![66], 1001u64), (vec![65], 1000u64)];
+        let ranks_diff = vec![(vec![65], 1000u64), (vec![67], 1001u64)];
+        let special = vec![("<s>".to_owned(), 1u64)];
+        let mut h1 = HashMap::new();
+        h1.insert("a".to_owned(), TypedLeafRef::for_test(Elem::F32, 1, [1u8; 32]));
+        h1.insert("b".to_owned(), TypedLeafRef::for_test(Elem::Bf16, 2, [2u8; 32]));
+        let mut h2 = HashMap::new();
+        h2.insert("b".to_owned(), TypedLeafRef::for_test(Elem::Bf16, 2, [2u8; 32]));
+        h2.insert("a".to_owned(), TypedLeafRef::for_test(Elem::F32, 1, [1u8; 32]));
+        let mut h_diff_blob = h1.clone();
+        h_diff_blob.insert("a".to_owned(), TypedLeafRef::for_test(Elem::F32, 1, [9u8; 32]));
+        let mut h_diff_elem = h1.clone();
+        h_diff_elem.insert("a".to_owned(), TypedLeafRef::for_test(Elem::Bf16, 1, [1u8; 32]));
+        let mut h_diff_rank = h1.clone();
+        h_diff_rank.insert("a".to_owned(), TypedLeafRef::for_test(Elem::F32, 2, [1u8; 32]));
+
+        let d1 = selected_content_digest(&params_a, r"[\s\S]", &ranks_a, &special, &h1);
+        let d2 = selected_content_digest(&params_b, r"[\s\S]", &ranks_b, &special, &h2);
+        assert_eq!(d1, d2, "ordering must not affect selected_content_digest");
+        assert_ne!(
+            d1,
+            selected_content_digest(&params_diff, r"[\s\S]", &ranks_a, &special, &h1)
+        );
+        assert_ne!(
+            d1,
+            selected_content_digest(&params_a, r"\w+", &ranks_a, &special, &h1)
+        );
+        assert_ne!(
+            d1,
+            selected_content_digest(&params_a, r"[\s\S]", &ranks_diff, &special, &h1)
+        );
+        assert_ne!(
+            d1,
+            selected_content_digest(&params_a, r"[\s\S]", &ranks_a, &special, &h_diff_blob)
+        );
+        assert_ne!(
+            d1,
+            selected_content_digest(&params_a, r"[\s\S]", &ranks_a, &special, &h_diff_elem)
+        );
+        assert_ne!(
+            d1,
+            selected_content_digest(&params_a, r"[\s\S]", &ranks_a, &special, &h_diff_rank)
+        );
+    }
 }
