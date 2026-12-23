@@ -38,9 +38,16 @@ pub const MAX_SPECULATIVE_BATCH: usize = 4;
 /// Byte sizes of the 4 mutable buffers per Gated DeltaProduct layer.
 const GDP_STATE_BYTES: [usize; 4] = [3072 * 6, 9216 * 6, 4608 * 6, 1536 * 128 * 4];
 
-/// Tokens per batched prefill chunk. Keeps transient activations under ~45 MiB
-/// while filling 16x8 BF16/MXFP8 MMA tiles and grouping ~1,280 MoE routes.
-const PREFILL_BATCH: usize = 128;
+/// Tokens per large single-session prefill chunk. Amortizes the 28-layer
+/// MXFP4 MoE expert bank (`47.9 GiB`) across 1024 tokens (~20 tokens/expert on
+/// average, fitting in one 4-M-tile weight load) while keeping transient
+/// activations around ~330 MiB.
+const PREFILL_BATCH: usize = 1024;
+
+/// Chunk size for grouped multi-session forwards, speculative verify, and
+/// sub-1024 single-session remainders so CubeCL's exclusive pool never
+/// allocates arbitrary tail slabs between `129` and `1023`.
+const PREFILL_SMALL_BATCH: usize = 128;
 
 /// Maximum concurrent sparse-indexer query rows per sub-batch so the FP32 score
 /// scratch buffer stays <= 64 MiB even at full 1M context.
@@ -107,8 +114,28 @@ impl Gpu {
         }
         out
     }
-    fn buf(&self, n: usize) -> Handle {
+    /// Exact-sized persistent device allocation (KV caches, speculative
+    /// checkpoints). Never power-of-two padded so multi-hundred-MiB caches
+    /// waste zero VRAM.
+    fn persistent(&self, n: usize) -> Handle {
         self.0.empty(n)
+    }
+    /// Transient scratch buffer. Rounds allocations above 64 KiB up to the next
+    /// power of two and slices back to `n` via `offset_end` so CubeCL's
+    /// exclusive pool reuses a handful of fixed slabs across arbitrary turn
+    /// lengths (`1..127` tails + `128`/`1024` prefill chunks) instead of
+    /// pinning one permanent slab per distinct `rows` count.
+    fn buf(&self, n: usize) -> Handle {
+        if n <= 65_536 {
+            return self.0.empty(n);
+        }
+        let cap = n.next_power_of_two();
+        let h = self.0.empty(cap);
+        if cap == n {
+            h
+        } else {
+            h.offset_end((cap - n) as u64)
+        }
     }
     fn upload(&self, x: &[u8]) -> Handle {
         self.0.create_from_slice(x)
@@ -183,6 +210,15 @@ impl Matrix {
                 "dense_small",
                 self.n.div_ceil(8),
                 1,
+                256,
+                &[x, &self.w, &y],
+                &[self.k, self.n, rows],
+            );
+        } else if rows >= 128 && self.n >= 256 && self.k % 16 == 0 {
+            g.run(
+                "dense_m256",
+                self.n.div_ceil(32),
+                rows.div_ceil(256),
                 256,
                 &[x, &self.w, &y],
                 &[self.k, self.n, rows],
@@ -965,7 +1001,7 @@ impl DeviceModel {
                 Mixer::Product => GDP_STATE_BYTES
                     .map(|size| self.g.upload(&vec![0; size]))
                     .to_vec(),
-                Mixer::Sparse => vec![self.g.buf(capacity * 660)],
+                Mixer::Sparse => vec![self.g.persistent(capacity * 660)],
                 Mixer::Dense => vec![],
             })
             .collect()
@@ -977,7 +1013,7 @@ impl DeviceModel {
         );
         Ok(Session {
             state: self.alloc_state(capacity),
-            draft_cache: self.g.buf(capacity * 1156),
+            draft_cache: self.g.persistent(capacity * 1156),
             model: self,
             pos: 0,
             last: None,
@@ -994,7 +1030,7 @@ impl DeviceModel {
         );
         Ok(Session {
             state: self.alloc_state(capacity),
-            draft_cache: self.g.buf(capacity * 1156),
+            draft_cache: self.g.persistent(capacity * 1156),
             model: Arc::clone(self),
             pos: 0,
             last: None,
@@ -1183,7 +1219,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         let ckpts = slots()
             .map(|(_, kind, _)| {
                 (kind == Mixer::Product)
-                    .then(|| GDP_STATE_BYTES.map(|bytes| g.buf(MAX_SPECULATIVE_BATCH * bytes)))
+                    .then(|| GDP_STATE_BYTES.map(|bytes| g.persistent(MAX_SPECULATIVE_BATCH * bytes)))
             })
             .collect();
         self.spec_ckpts = Some(ckpts);
@@ -1283,7 +1319,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                 }
             }
         }
-        self.last = Some(if pending.target_h.size() == 6144 {
+        self.last = Some(if pending.target_h.size_in_used() == 6144 {
             pending.target_h
         } else {
             let last_row = g.buf(6144);
@@ -1448,7 +1484,7 @@ impl DeviceModel {
             ensure!(std::ptr::eq(m, &*s.model), "mixed device models");
             s.check_commit(*n)?;
         }
-        for group in group.chunks_mut(PREFILL_BATCH / MAX_SPECULATIVE_BATCH) {
+        for group in group.chunks_mut(PREFILL_SMALL_BATCH / MAX_SPECULATIVE_BATCH) {
             Session::accept(group);
         }
         Ok(())
@@ -1466,11 +1502,11 @@ impl DeviceModel {
             s.check_input(ids, verify)?;
         }
         let mut results = Vec::with_capacity(group.len());
-        // Keep the existing prefill working-set bound. Never split a verification.
+        // Keep the existing multi-session working-set bound. Never split a verification.
         for group in group.chunks_mut(if verify {
-            PREFILL_BATCH / MAX_SPECULATIVE_BATCH
+            PREFILL_SMALL_BATCH / MAX_SPECULATIVE_BATCH
         } else {
-            PREFILL_BATCH
+            PREFILL_SMALL_BATCH
         }) {
             // One fixed score buffer for the entire group and all its chunks.
             // Never allocate by growing stride in the exclusive CUDA pool.
@@ -1480,7 +1516,18 @@ impl DeviceModel {
             let mut off = 0;
             let mut hidden = None;
             while group.iter().any(|(_, ids)| ids.len() > off) {
-                let chunk = PREFILL_BATCH / group.len();
+                let chunk = if group.len() == 1 && !verify {
+                    let rem = group[0].1.len() - off;
+                    if rem >= PREFILL_BATCH {
+                        PREFILL_BATCH
+                    } else if rem >= PREFILL_SMALL_BATCH {
+                        PREFILL_SMALL_BATCH
+                    } else {
+                        rem
+                    }
+                } else {
+                    PREFILL_SMALL_BATCH / group.len()
+                };
                 let mut active: Vec<_> = group
                     .iter_mut()
                     .filter(|(_, ids)| ids.len() > off)
@@ -1537,7 +1584,7 @@ impl DeviceModel {
             s.check_draft(*id, *n)?;
         }
         let mut results = Vec::new();
-        for group in group.chunks(PREFILL_BATCH) {
+        for group in group.chunks(PREFILL_SMALL_BATCH) {
             let scores = m.g.buf(
                 SPARSE_SCORE_SUBBATCH * group.iter().map(|(s, _, _)| s.capacity).max().unwrap() * 4,
             );
@@ -2469,6 +2516,11 @@ mod tests {
         flush_per_chunk: bool,
         sweeps: usize,
     ) -> u64 {
+        // Ensure `ExclusivePages` is actually selected even under scrubbed runners
+        // (must be set before the first `CudaRuntime::client` init in this process).
+        unsafe {
+            std::env::set_var("CUBECL_MEMORY_CONFIG", "exclusive");
+        }
         let cap: u64 = 12 * 1024 * 1024 * 1024; // 12 GiB synthetic cap to measure growth cleanly
         let pool = BoundedDevicePool::install(std::num::NonZeroU64::new(cap).unwrap())
             .expect("install BoundedDevicePool");
@@ -2481,12 +2533,19 @@ mod tests {
         let sync_buf = g.buf(4);
         let mut stride_count = 0usize;
         for sweep in 0..sweeps {
-            // Simulate 171,722-token prefill across 128-token chunks (8 sparse layers per chunk)
+            // Simulate 171,722-token prefill across 1024-token + 128-token chunks (8 sparse layers per chunk)
             let mut pos = 2048usize;
             while pos < 171_722 {
-                let rows = (171_722 - pos).min(PREFILL_BATCH);
+                let rem = 171_722 - pos;
+                let rows = if rem >= PREFILL_BATCH {
+                    PREFILL_BATCH
+                } else if rem >= PREFILL_SMALL_BATCH {
+                    PREFILL_SMALL_BATCH
+                } else {
+                    rem
+                };
                 let _x = g.buf(rows * 3 * 6144);
-                let _mid = g.buf(rows * 10 * 1024 * 4);
+                let _mid = g.buf(rows * 10 * 4096 * 4);
                 let _out = g.buf(rows * 10 * 768 * 4);
                 for _layer in 0..sparse_layers {
                     let mut off = 0usize;
@@ -2516,9 +2575,9 @@ mod tests {
                 pos += rows;
             }
             // Exercise every short tail length rows = 1..=127 including sparse scores (Astra a66ed600 / 4c12e73b)
-            for tail_rows in 1..PREFILL_BATCH {
+            for tail_rows in 1..PREFILL_SMALL_BATCH {
                 let _x = g.buf(tail_rows * 3 * 6144);
-                let _mid = g.buf(tail_rows * 10 * 1024 * 4);
+                let _mid = g.buf(tail_rows * 10 * 4096 * 4);
                 let _out = g.buf(tail_rows * 10 * 768 * 4);
                 let s = tail_rows.min(SPARSE_SCORE_SUBBATCH);
                 let stride = 171_722 + tail_rows;
@@ -2564,8 +2623,8 @@ mod tests {
         let peak = run_exclusive_pool_sweep("C_fixed_scores_flush", true, true, 2);
         eprintln!("FINAL_PEAK arm=C bytes={peak} mib={:.2}", peak as f64 / (1024.0 * 1024.0));
         assert!(
-            peak <= 512 * 1024 * 1024,
-            "expected fixed-scores + flush peak <= 512 MiB across 2 full 171K sweeps + all 1..127 tails, got {} MiB",
+            peak <= 1024 * 1024 * 1024,
+            "expected fixed-scores + flush peak <= 1024 MiB across 2 full 171K sweeps (1024/128/1..127 with full 4096-wide mid_fp32), got {} MiB",
             peak as f64 / (1024.0 * 1024.0),
         );
     }

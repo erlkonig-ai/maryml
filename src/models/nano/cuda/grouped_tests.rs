@@ -467,3 +467,85 @@ fn rewind_checkpoint_matches_clean_suffix_and_empty_boundary_draft() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "GB10"]
+fn dense_m256_and_moe_m64_match_reference_and_multichunk_append() -> Result<()> {
+    let m = Arc::new(fixture());
+    let g = &m.g;
+    // 1. dense_m256 vs dense on non-tile-aligned rows (131, 257) and non-aligned N (273).
+    for &(rows, n, k) in &[(131usize, 273usize, 128usize), (257, 3072, 256)] {
+        let x_bytes = noise(rows * k * 2)
+            .chunks_exact(2)
+            .flat_map(|c| [c[0], 0x3c | (c[1] & 128)])
+            .collect::<Vec<_>>();
+        let w_bytes = noise(n * k * 2)
+            .chunks_exact(2)
+            .flat_map(|c| [c[0], 0x3c | (c[1] & 128)])
+            .collect::<Vec<_>>();
+        let x = g.upload(&x_bytes);
+        let w = g.upload(&w_bytes);
+        let y_ref = g.buf(rows * n * 4);
+        let y_256 = g.buf(rows * n * 4);
+        g.run("dense", n.div_ceil(64), rows.div_ceil(16), 256, &[&x, &w, &y_ref], &[k, n, rows]);
+        g.run("dense_m256", n.div_ceil(32), rows.div_ceil(256), 256, &[&x, &w, &y_256], &[k, n, rows]);
+        let r_ref = g.0.read_one(y_ref).unwrap();
+        let r_256 = g.0.read_one(y_256).unwrap();
+        assert_eq!(r_ref, r_256, "dense_m256 diverged for rows={rows} n={n} k={k}");
+    }
+
+    // 2. linear_moe_grouped multi-tile (expert 7 gets 67 tokens -> 64 + 3 across two outer loops;
+    //    expert 13 gets 19 tokens -> 16 + 3; others 1..5 tokens) vs single-token routed(rows=1).
+    let (moe_i, _, _) = slots().find(|s| s.2).unwrap();
+    let moe_p = format!("layers.{moe_i}");
+    let rows = 67usize;
+    let x_bytes = noise(rows * 768 * 2)
+        .chunks_exact(2)
+        .flat_map(|c| [c[0], 0x3c | (c[1] & 128)])
+        .collect::<Vec<_>>();
+    let x = g.upload(&x_bytes);
+    let mut rbytes = Vec::with_capacity(rows * 80);
+    for tok in 0..rows {
+        let mut ids = [0u32; 10];
+        ids[0] = 7; // all 67 tokens hit expert 7 -> 4 full tiles + 1 partial tile of 3!
+        ids[1] = if tok < 19 { 13 } else { 100 + (tok as u32) };
+        for s in 2..10 {
+            ids[s] = ((tok * 7 + s * 19 + 20) % 512) as u32;
+            while ids[..s].contains(&ids[s]) {
+                ids[s] = (ids[s] + 1) % 512;
+            }
+        }
+        for id in ids {
+            rbytes.extend_from_slice(&id.to_le_bytes());
+        }
+        for _ in 0..10 {
+            rbytes.extend_from_slice(&0.316f32.to_le_bytes());
+        }
+    }
+    let routes = g.upload(&rbytes);
+    let out_grp = g.0.read_one(m.routed(&moe_p, &x, &routes, rows)).unwrap();
+    for tok in [0usize, 15, 16, 18, 31, 63, 64, 66] {
+        let x1 = g.upload(&x_bytes[tok * 768 * 2..(tok + 1) * 768 * 2]);
+        let r1 = g.upload(&rbytes[tok * 80..(tok + 1) * 80]);
+        let out_1 = g.0.read_one(m.routed(&moe_p, &x1, &r1, 1)).unwrap();
+        let slice_grp = &out_grp[tok * 10 * 768 * 4..(tok + 1) * 10 * 768 * 4];
+        assert_eq!(slice_grp, &out_1[..], "linear_moe_grouped m64 diverged at tok={tok}");
+    }
+
+    // 3. End-to-end 1171-token append (exercises 1024 + 128 + 19 chunk ladder across
+    //    all layers) matches feeding the same tokens in 100-token chunks.
+    let ids: Vec<u32> = (0..1171).map(|i| ((i * 37 + 5) % 256) as u32).collect();
+    let mut s_big = m.session(1280)?;
+    let logits_big = s_big.append(&ids)?;
+    let mut s_ref = m.session(1280)?;
+    let mut logits_ref = Vec::new();
+    for chunk in ids.chunks(100) {
+        logits_ref = s_ref.append(chunk)?;
+    }
+    assert_eq!(s_big.position(), s_ref.position());
+    assert_eq!(
+        logits_big, logits_ref,
+        "1024+128+19 prefill chunk ladder diverged from 100-token chunks"
+    );
+    Ok(())
+}
