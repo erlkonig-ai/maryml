@@ -549,3 +549,97 @@ fn dense_m256_and_moe_m64_match_reference_and_multichunk_append() -> Result<()> 
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "GB10"]
+fn attend_mqa8_and_mixed_grouped_prefill_match_reference() -> Result<()> {
+    let m = Arc::new(fixture());
+    let g = &m.g;
+
+    // 1. attend_mqa8 vs attend at s = 64 (both target FP8 and draft BF16 caches)
+    for draft in 0..=1usize {
+        let row_bytes = if draft == 1 { 1156 } else { 660 };
+        let stride = 2112usize; // > 2048, exercises indexed sparse path
+        let s = 64usize;
+        let start_pos = stride - s;
+        let mut cache_bytes = noise(stride * row_bytes);
+        for row in cache_bytes.chunks_exact_mut(row_bytes) {
+            for b in &mut row[..128] {
+                *b &= 0x7eu8;
+            }
+            row[128..132].copy_from_slice(&1.0f32.to_le_bytes());
+            if draft == 1 {
+                for pair in row[132..].chunks_exact_mut(2) {
+                    pair[1] = 0x3c | (pair[1] & 128);
+                }
+            } else {
+                for g_idx in 1..5 {
+                    let grp = &mut row[g_idx * 132..(g_idx + 1) * 132];
+                    for b in &mut grp[..128] {
+                        *b &= 0x7eu8;
+                    }
+                    grp[128..132].copy_from_slice(&1.0f32.to_le_bytes());
+                }
+            }
+        }
+        let cache = g.upload(&cache_bytes);
+        let q_code = g.upload(&noise(s * 512));
+        let qw = g.upload(
+            &vec![0x3f800000u32; s * 4]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let scores = g.buf(s * stride * 4);
+        let ids = g.buf(s * 2048 * 4);
+        g.run(
+            "index_scores_tc",
+            stride.div_ceil(64),
+            1,
+            (s.div_ceil(4) * 32) as u32,
+            &[&q_code, &qw, &cache, &scores],
+            &[start_pos, stride, (s << 1) | draft, 0],
+        );
+        g.run("choose", 1, s, 256, &[&scores, &ids], &[start_pos, stride]);
+        let wq = g.upload(&vec![0x3cu8; s * 8192]);
+        let y_ref = g.buf(s * 8192);
+        let y_mqa = g.buf(s * 8192);
+        g.run("attend", 16, s, 256, &[&wq, &cache, &ids, &y_ref], &[start_pos, draft, 1, 0]);
+        g.run("attend_mqa8", 2, s, 256, &[&wq, &cache, &ids, &y_mqa], &[start_pos, draft, 1, 0]);
+        let r_ref = g.0.read_one(y_ref).unwrap();
+        let r_mqa = g.0.read_one(y_mqa).unwrap();
+        let mut max_rel = 0.0f32;
+        for (a, b) in r_ref.chunks_exact(2).zip(r_mqa.chunks_exact(2)) {
+            let fa = f32::from_bits((u16::from_le_bytes([a[0], a[1]]) as u32) << 16);
+            let fb = f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16);
+            max_rel = max_rel.max((fa - fb).abs() / fa.abs().max(1.0));
+        }
+        assert!(
+            max_rel <= 1e-2,
+            "attend_mqa8 diverged from attend (draft={draft}): max_rel={max_rel}"
+        );
+    }
+
+    // 2. Mixed grouped append: short 5-token request alongside a 1171-token prefill (Pisib 45057b35):
+    //    after the short request finishes on chunk 0, active_count drops to 1 and the surviving prefill
+    //    steps cleanly through the 1024+tail ladder, matching two independent sessions bit-for-bit
+    //    (5 tokens keeps both arms on MMA so dense_small's warp-reduction order doesn't confound parity).
+    let long_ids: Vec<u32> = (0..1171).map(|i| ((i * 29 + 3) % 256) as u32).collect();
+    let short_ids = [42u32, 43, 44, 45, 46];
+    let mut s_short_g = m.session(64)?;
+    let mut s_long_g = m.session(1280)?;
+    let grp_out = DeviceModel::forward_grouped(
+        &mut [
+            (&mut s_short_g, &short_ids[..]),
+            (&mut s_long_g, &long_ids[..]),
+        ],
+        false,
+    )?;
+    let mut s_short_r = m.session(64)?;
+    let mut s_long_r = m.session(1280)?;
+    let ref_short = s_short_r.append(&short_ids)?;
+    let ref_long = s_long_r.append(&long_ids)?;
+    assert_eq!(grp_out[0][0], ref_short, "mixed grouped short request diverged");
+    assert_eq!(grp_out[1][0], ref_long, "mixed grouped long prefill diverged");
+    Ok(())
+}

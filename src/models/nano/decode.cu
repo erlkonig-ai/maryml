@@ -560,8 +560,8 @@ KERNEL void pack_index_q(const bf *q,const bf *w,unsigned *q_code,float *qw,INFO
                    |(unsigned(fp8pair(f(qr[base+2])/s,f(qr[base+3])/s))<<16);
     if(!l)qw[rh]=f(w[rh])*s;
 }
-// Tensor-core batched indexer scoring: hoists up to 16 queries (4 warps x 4 queries x 4 heads
-// = 64 M-rows) into registers once per block and scores up to 64 keys (8 x 8-key cache tiles)
+// Tensor-core batched indexer scoring: hoists up to 64 queries (16 warps x 4 queries x 4 heads
+// = 256 M-rows) into registers once per block and scores up to 64 keys (8 x 8-key cache tiles)
 // via FP8 m16n8k32 MMA + 2-shuffle 4-head reduce.
 // Quad: a = start_pos + off, b = stride, c = (s << 1) | draft, d = off.
 KERNEL void index_scores_tc(const unsigned *q_code,const float *qw,byte *cache,float *scores,INFO(Quad)){
@@ -634,187 +634,227 @@ KERNEL void index_scores_tc(const unsigned *q_code,const float *qw,byte *cache,f
         __syncthreads();
     }
 }
-// Multi-block (64 blocks/row) 3-pass 11+11+10-bit radix selection + 2-pass parallel collector.
-// Bit-for-bit identical output to serial choose, saturating all SMs even at s = 1 and s = 4.
-KERNEL void choose_init(unsigned *hist,unsigned *state,INFO(One)){
-    unsigned idx=blockIdx.x*256+threadIdx.x, r=blockIdx.y;
-    if(idx<p.n)hist[r*2048+idx]=0;
-    if(idx==0){state[r*4]=0;state[r*4+1]=0;state[r*4+2]=2048;state[r*4+3]=0;}
-}
-KERNEL void choose_hist(const float *scores,const unsigned *state,unsigned *hist,INFO(Quad)){
-    unsigned lane=threadIdx.x, blk=blockIdx.x, r=blockIdx.y;
-    unsigned n_r=p.a+r+1;
-    if(n_r<=2048)return;
-    unsigned stride=p.b, shift=p.c, bins=p.d;
-    unsigned prefix=state[r*4], mask=state[r*4+1];
-    unsigned chunk=(n_r+63u)/64u;
-    unsigned lo=min(blk*chunk,n_r), hi=min(lo+chunk,n_r);
-    __shared__ unsigned sh[2048];
-    for(unsigned k=lane;k<bins;k+=256)sh[k]=0;
-    __syncthreads();
-    const float *s=scores+r*stride;
-    unsigned bmask=bins-1u;
-    for(unsigned base=lo;base<hi;base+=256){
-        unsigned j=base+lane;
-        unsigned u=(j<hi)?ordered(s[j]):0u;
-        bool active=(j<hi)&&((u&mask)==prefix);
-        unsigned active_mask=__ballot_sync(0xffffffff,active);
-        if(active){
-            unsigned bin=(u>>shift)&bmask;
-            unsigned eq_mask=__match_any_sync(active_mask,bin);
-            unsigned leader=__ffs(eq_mask)-1;
-            if((lane&31)==leader)atomicAdd(&sh[bin],__popc(eq_mask));
-        }
-    }
-    __syncthreads();
-    unsigned *h=hist+r*2048;
-    for(unsigned k=lane;k<bins;k+=256){
-        unsigned c=sh[k];
-        if(c)atomicAdd(&h[k],c);
-    }
-}
-KERNEL void choose_pick(unsigned *hist,unsigned *state,INFO(Triple)){
-    unsigned lane=threadIdx.x, r=blockIdx.y;
-    unsigned n_r=p.a+r+1;
-    if(n_r<=2048)return;
-    unsigned shift=p.b, bins=p.c;
-    unsigned *h=hist+r*2048, *st=state+r*4;
-    if(lane==0){
-        unsigned rem=st[2], gt=0, sel=0;
-        for(int b=(int)bins-1;b>=0;b--){
-            unsigned c=h[b];
-            if(gt+c>=rem){sel=(unsigned)b;break;}
-            gt+=c;
-        }
-        st[0]|=(sel<<shift);
-        st[1]|=((bins-1u)<<shift);
-        st[2]=rem-gt;
-    }
-    __syncthreads();
-    for(unsigned k=lane;k<bins;k+=256)h[k]=0;
-}
-KERNEL void choose_count(const float *scores,const unsigned *state,unsigned *blk_cnt,INFO(Pair)){
-    unsigned lane=threadIdx.x, blk=blockIdx.x, r=blockIdx.y;
-    unsigned n_r=p.n+r+1;
-    if(n_r<=2048)return;
-    unsigned key=state[r*4];
-    unsigned chunk=(n_r+63u)/64u;
-    unsigned lo=min(blk*chunk,n_r), hi=min(lo+chunk,n_r);
-    const float *s=scores+r*p.m;
-    unsigned gt=0, eq=0;
-    for(unsigned j=lo+lane;j<hi;j+=256){
-        unsigned u=ordered(s[j]);
-        gt+=(u>key);
-        eq+=(u==key);
-    }
-    __shared__ unsigned sg[256], se[256];
-    sg[lane]=gt; se[lane]=eq;
-    __syncthreads();
-    for(unsigned step=128;step;step/=2){
-        if(lane<step){sg[lane]+=sg[lane+step];se[lane]+=se[lane+step];}
-        __syncthreads();
-    }
-    if(lane==0){
-        blk_cnt[(r*64+blk)*2]=sg[0];
-        blk_cnt[(r*64+blk)*2+1]=se[0];
-    }
-}
-KERNEL void choose_write(const float *scores,const unsigned *state,const unsigned *blk_cnt,
-                         unsigned *ids,INFO(Pair)){
-    unsigned lane=threadIdx.x, blk=blockIdx.x, r=blockIdx.y;
-    unsigned n_r=p.n+r+1;
-    unsigned *out=ids+r*2048;
-    if(n_r<=2048){
-        if(blk==0){for(unsigned j=lane;j<n_r;j+=256)out[j]=j;}
-        return;
-    }
-    __shared__ unsigned meta[5];
-    if(lane==0){
-        unsigned gt_off=0, total_gt=0, eq_off=0, my_gt=0, my_eq=0;
-        for(unsigned b=0;b<64;b++){
-            unsigned g=blk_cnt[(r*64+b)*2], e=blk_cnt[(r*64+b)*2+1];
-            if(b<blk){gt_off+=g;eq_off+=e;}
-            if(b==blk){my_gt=g;my_eq=e;}
-            total_gt+=g;
-        }
-        meta[0]=gt_off; meta[1]=total_gt; meta[2]=eq_off; meta[3]=my_gt; meta[4]=my_eq;
-    }
-    __syncthreads();
-    unsigned gt_off=meta[0], total_gt=meta[1], eq_off=meta[2], my_gt=meta[3], my_eq=meta[4];
-    if(my_gt==0 && (my_eq==0 || total_gt+eq_off>=2048))return;
-    unsigned key=state[r*4];
-    unsigned chunk=(n_r+63u)/64u;
-    unsigned lo=min(blk*chunk,n_r), hi=min(lo+chunk,n_r);
-    const float *s=scores+r*p.m;
-    __shared__ unsigned ws[8];
-    if(my_gt>0){
-        unsigned pos=gt_off;
-        for(unsigned base=lo;base<hi;base+=256){
-            unsigned j=base+lane;
-            unsigned flag=(j<hi)&&(ordered(s[j])>key);
-            if(__syncthreads_or(flag)){
-                unsigned tot=0;
-                unsigned rk=block_scan(flag,lane,ws,tot);
-                if(flag)out[pos+rk]=j;
-                pos+=tot;
+__device__ void bitonic_sort_2048(unsigned *arr,unsigned lane){
+    for(unsigned k=2u;k<=2048u;k<<=1){
+        for(unsigned j=k>>1;j>0u;j>>=1){
+            for(unsigned step=0u;step<4u;step++){
+                unsigned idx=step*256u+lane;
+                unsigned pos=((idx&~(j-1u))<<1)|(idx&(j-1u));
+                unsigned ixj=pos^j;
+                unsigned a=arr[pos], b=arr[ixj];
+                bool asc=((pos&k)==0u);
+                if((a>b)==asc){arr[pos]=b;arr[ixj]=a;}
             }
-        }
-    }
-    if(my_eq>0 && total_gt+eq_off<2048){
-        unsigned pos=total_gt+eq_off;
-        for(unsigned base=lo;base<hi && pos<2048;base+=256){
-            unsigned j=base+lane;
-            unsigned flag=(j<hi)&&(ordered(s[j])==key);
-            if(__syncthreads_or(flag)){
-                unsigned tot=0;
-                unsigned rk=block_scan(flag,lane,ws,tot);
-                if(flag && pos+rk<2048)out[pos+rk]=j;
-                pos+=tot;
-            }
-        }
-    }
-}
-// Find the 2048th score by radix selection and compact in parallel across 256 threads.
-// Keeps earliest ties in ascending index order. blockIdx.y = query row r.
-// p.n = start_pos (n_r = start_pos + r + 1), p.m = score stride per query row.
-KERNEL void choose(const float *scores,unsigned *ids,INFO(Pair)){
-    unsigned lane=threadIdx.x, r=blockIdx.y;
-    unsigned n_r=p.n+r+1;
-    const float *s=scores+r*p.m;
-    unsigned *out=ids+r*2048;
-    if(n_r<=2048){for(unsigned j=lane;j<n_r;j+=256)out[j]=j;return;}
-    unsigned key=0,rank=2048;
-    __shared__ unsigned counts[256];
-    for(unsigned bit=1u<<31;bit;bit>>=1){
-        unsigned n=0;
-        for(unsigned j=lane;j<n_r;j+=256)n+=ordered(s[j])>=(key|bit);
-        counts[lane]=n;__syncthreads();
-        for(unsigned step=128;step;step/=2){
-            if(lane<step)counts[lane]+=counts[lane+step];
             __syncthreads();
         }
-        if(counts[0]>=rank)key|=bit;
-        __syncthreads();
-    }
-    __shared__ unsigned ws[8];
-    unsigned out_n=0;
-    for(unsigned base=0;base<n_r;base+=256){
-        unsigned j=base+lane;
-        unsigned flag=(j<n_r)&&(ordered(s[j])>key);
-        unsigned tot=0;
-        unsigned rk=block_scan(flag,lane,ws,tot);
-        if(flag)out[out_n+rk]=j;
-        out_n+=tot;
-    }
-    for(unsigned base=0;base<n_r && out_n<2048;base+=256){
-        unsigned j=base+lane;
-        unsigned flag=(j<n_r)&&(ordered(s[j])==key);
-        unsigned tot=0;
-        unsigned rk=block_scan(flag,lane,ws,tot);
-        if(flag && out_n+rk<2048)out[out_n+rk]=j;
-        out_n+=tot;
     }
 }
+
+// Single-launch per-row top-2048 selector (all batch sizes s = 1..64 and all strides):
+// 1 block per query row (s = 32..64 saturates GB10 SMs) with zero extra global
+// buffers and 1 kernel launch instead of 11. Pass 1 (uint4) builds an 11-bit
+// histogram in shared memory; when threshold bin bcnt <= 2048, Pass 2 (uint4)
+// collects all gt and b1 candidates directly in shared memory and finishes via
+// bitonic sort (2 global reads total). When bcnt > 2048 or eq_cnt > 2048, an
+// exact in-kernel fallback completes the remaining 21 bits with identical order
+// to serial choose.
+KERNEL void choose(const float *scores,unsigned *ids,INFO(Pair)){
+    unsigned lane=threadIdx.x, r=blockIdx.y;
+    unsigned n_r=p.n+r+1u;
+    unsigned *id_out=ids+r*2048u;
+    if(n_r<=2048u){
+        for(unsigned j=lane;j<n_r;j+=256u)id_out[j]=j;
+        return;
+    }
+    const float *s=scores+r*p.m;
+    __shared__ unsigned sh[2048];
+    __shared__ unsigned s_gt[2048];
+    __shared__ unsigned s_ci[2048];
+    __shared__ unsigned meta[6]; // [0]=b1/key, [1]=gt1/total_gt, [2]=rem, [3]=bcnt/eq_cnt, [4]=gt_w, [5]=c_w
+    unsigned mis=((unsigned)((unsigned long long)s>>2))&3u;
+    unsigned lead=(4u-mis)&3u;
+    unsigned lo4=min(lead,n_r);
+    unsigned hi4=lo4+((n_r-lo4)&~3u);
+
+    // Pass 1: top-11-bit histogram via coalesced uint4 loads.
+    for(unsigned k=lane;k<2048u;k+=256u)sh[k]=0u;
+    __syncthreads();
+    if(lane<lo4)atomicAdd(&sh[ordered(s[lane])>>21],1u);
+    for(unsigned base=lo4;base<hi4;base+=1024u){
+        unsigned j=base+lane*4u;
+        if(j<hi4){
+            uint4 v=*(const uint4*)(s+j);
+            unsigned u0=(v.x&0x80000000u)?~v.x:(v.x^0x80000000u);
+            unsigned u1=(v.y&0x80000000u)?~v.y:(v.y^0x80000000u);
+            unsigned u2=(v.z&0x80000000u)?~v.z:(v.z^0x80000000u);
+            unsigned u3=(v.w&0x80000000u)?~v.w:(v.w^0x80000000u);
+            atomicAdd(&sh[u0>>21],1u);
+            atomicAdd(&sh[u1>>21],1u);
+            atomicAdd(&sh[u2>>21],1u);
+            atomicAdd(&sh[u3>>21],1u);
+        }
+    }
+    if(hi4+lane<n_r)atomicAdd(&sh[ordered(s[hi4+lane])>>21],1u);
+    __syncthreads();
+    if(lane==0u){
+        unsigned gt=0u, sel=0u, bcnt=0u;
+        for(int b=2047;b>=0;b--){
+            unsigned c=sh[b];
+            if(gt+c>=2048u){sel=(unsigned)b;bcnt=c;break;}
+            gt+=c;
+        }
+        meta[0]=sel; meta[1]=gt; meta[2]=2048u-gt; meta[3]=bcnt; meta[4]=0u; meta[5]=0u;
+    }
+    __syncthreads();
+    unsigned b1=meta[0], bcnt=meta[3];
+
+    if(bcnt<=2048u){
+        // Fast path: collect all > b1 into s_gt and all == b1 into sh (u) + s_ci (idx).
+        for(unsigned k=lane;k<2048u;k+=256u){s_gt[k]=0xffffffffu; sh[k]=0u; s_ci[k]=0xffffffffu;}
+        __syncthreads();
+        if(lane<lo4){
+            unsigned u=ordered(s[lane]), bin=u>>21;
+            if(bin>b1){unsigned d=atomicAdd(&meta[4],1u); s_gt[d]=lane;}
+            else if(bin==b1){unsigned d=atomicAdd(&meta[5],1u); sh[d]=u; s_ci[d]=lane;}
+        }
+        for(unsigned base=lo4;base<hi4;base+=1024u){
+            unsigned j=base+lane*4u;
+            if(j<hi4){
+                uint4 v=*(const uint4*)(s+j);
+                unsigned us[4]={
+                    (v.x&0x80000000u)?~v.x:(v.x^0x80000000u),
+                    (v.y&0x80000000u)?~v.y:(v.y^0x80000000u),
+                    (v.z&0x80000000u)?~v.z:(v.z^0x80000000u),
+                    (v.w&0x80000000u)?~v.w:(v.w^0x80000000u),
+                };
+                #pragma unroll
+                for(unsigned k=0u;k<4u;k++){
+                    unsigned bin=us[k]>>21;
+                    if(bin>b1){unsigned d=atomicAdd(&meta[4],1u); s_gt[d]=j+k;}
+                    else if(bin==b1){unsigned d=atomicAdd(&meta[5],1u); sh[d]=us[k]; s_ci[d]=j+k;}
+                }
+            }
+        }
+        if(hi4+lane<n_r){
+            unsigned j=hi4+lane, u=ordered(s[j]), bin=u>>21;
+            if(bin>b1){unsigned d=atomicAdd(&meta[4],1u); s_gt[d]=j;}
+            else if(bin==b1){unsigned d=atomicAdd(&meta[5],1u); sh[d]=u; s_ci[d]=j;}
+        }
+        __syncthreads();
+        // Find exact 32-bit key among the <= 2048 candidates in sh[0..bcnt] via 21-bit binary radix.
+        unsigned key=b1<<21, rem=meta[2];
+        __shared__ unsigned counts[256];
+        for(unsigned bit=1u<<20;bit;bit>>=1){
+            unsigned n=0u;
+            for(unsigned k=lane;k<bcnt;k+=256u)n+=(sh[k]>=(key|bit));
+            counts[lane]=n;
+            __syncthreads();
+            for(unsigned step=128u;step;step>>=1){
+                if(lane<step)counts[lane]+=counts[lane+step];
+                __syncthreads();
+            }
+            if(counts[0]>=rem)key|=bit;
+            __syncthreads();
+        }
+        // Split candidates into > key (appended to s_gt) and == key (packed into id_out scratch then sorted in sh).
+        if(lane==0u){meta[0]=key; meta[5]=0u;}
+        __syncthreads();
+        for(unsigned k=lane;k<bcnt;k+=256u){
+            unsigned u=sh[k], idx=s_ci[k];
+            if(u>key){
+                unsigned d=atomicAdd(&meta[4],1u);
+                s_gt[d]=idx;
+            }else if(u==key){
+                unsigned d=atomicAdd(&meta[5],1u);
+                id_out[d]=idx;
+            }
+        }
+        __syncthreads();
+        unsigned total_gt=meta[4], eq_cnt=meta[5];
+        for(unsigned k=lane;k<2048u;k+=256u)sh[k]=(k<eq_cnt)?id_out[k]:0xffffffffu;
+        __syncthreads();
+        bitonic_sort_2048(s_gt,lane);
+        bitonic_sort_2048(sh,lane);
+        for(unsigned k=lane;k<2048u;k+=256u){
+            id_out[k]=(k<total_gt)?s_gt[k]:sh[k-total_gt];
+        }
+        return;
+    }
+
+    // Exact in-kernel fallback (bcnt > 2048): finish shift=10 and shift=0 via uint4,
+    // then compact > key and == key in ascending index order identically to serial choose.
+    unsigned prefix=b1<<21, mask=2047u<<21, rem=meta[2];
+    const unsigned shifts[2]={10u,0u};
+    const unsigned bcounts[2]={2048u,1024u};
+    for(unsigned pass=0u;pass<2u;pass++){
+        unsigned shift=shifts[pass], bins=bcounts[pass], bmask=bins-1u;
+        for(unsigned k=lane;k<bins;k+=256u)sh[k]=0u;
+        __syncthreads();
+        if(lane<lo4){
+            unsigned u=ordered(s[lane]);
+            if((u&mask)==prefix)atomicAdd(&sh[(u>>shift)&bmask],1u);
+        }
+        for(unsigned base=lo4;base<hi4;base+=1024u){
+            unsigned j=base+lane*4u;
+            if(j<hi4){
+                uint4 v=*(const uint4*)(s+j);
+                unsigned us[4]={
+                    (v.x&0x80000000u)?~v.x:(v.x^0x80000000u),
+                    (v.y&0x80000000u)?~v.y:(v.y^0x80000000u),
+                    (v.z&0x80000000u)?~v.z:(v.z^0x80000000u),
+                    (v.w&0x80000000u)?~v.w:(v.w^0x80000000u),
+                };
+                #pragma unroll
+                for(unsigned k=0u;k<4u;k++){
+                    if((us[k]&mask)==prefix)atomicAdd(&sh[(us[k]>>shift)&bmask],1u);
+                }
+            }
+        }
+        if(hi4+lane<n_r){
+            unsigned u=ordered(s[hi4+lane]);
+            if((u&mask)==prefix)atomicAdd(&sh[(u>>shift)&bmask],1u);
+        }
+        __syncthreads();
+        if(lane==0u){
+            unsigned gt=0u, sel=0u;
+            for(int b=(int)bins-1;b>=0;b--){
+                unsigned c=sh[b];
+                if(gt+c>=rem){sel=(unsigned)b;break;}
+                gt+=c;
+            }
+            meta[0]=prefix|(sel<<shift);
+            meta[2]=rem-gt;
+        }
+        __syncthreads();
+        prefix=meta[0];
+        rem=meta[2];
+        mask|=(bmask<<shift);
+    }
+    unsigned key=prefix;
+    __shared__ unsigned ws[8];
+    unsigned out_n=0u;
+    for(unsigned base=0u;base<n_r;base+=256u){
+        unsigned j=base+lane;
+        unsigned flag=(j<n_r)&&(ordered(s[j])>key);
+        if(__syncthreads_or(flag)){
+            unsigned tot=0u;
+            unsigned rk=block_scan(flag,lane,ws,tot);
+            if(flag)id_out[out_n+rk]=j;
+            out_n+=tot;
+        }
+    }
+    for(unsigned base=0u;base<n_r && out_n<2048u;base+=256u){
+        unsigned j=base+lane;
+        unsigned flag=(j<n_r)&&(ordered(s[j])==key);
+        if(__syncthreads_or(flag)){
+            unsigned tot=0u;
+            unsigned rk=block_scan(flag,lane,ws,tot);
+            if(flag && out_n+rk<2048u)id_out[out_n+rk]=j;
+            out_n+=tot;
+        }
+    }
+}
+
 // Batched sparse MQA attention: blockIdx.x = head [0..16), blockIdx.y = query row r.
 // p.a = start_pos + off, p.b = draft, p.c = use_ids, p.d = off.
 KERNEL void attend(const bf *q,byte *cache,const unsigned *ids,bf *out,INFO(Quad)){
@@ -904,6 +944,102 @@ KERNEL void attend(const bf *q,byte *cache,const unsigned *ids,bf *out,INFO(Quad
         }
     }
     out[((p.d+r)*16+h)*256+i]=b(v*inv_den);
+}
+
+// MQA 8-head shared-KV single-pass online-softmax sparse attention (for s >= 8):
+// blockIdx.x in [0..2) covers 8 heads (blockIdx.x * 8 .. +8), blockIdx.y = query row r.
+// Loads each selected key's K and V once into 8 KiB shared memory (tiles of 4 keys)
+// for all 8 heads, cutting kv_cache global reads 8x vs per-head attend.
+// Quad: a = start_pos + off, b = draft, c = use_ids, d = off.
+KERNEL void attend_mqa8(const bf *q,byte *cache,const unsigned *ids,bf *out,INFO(Quad)){
+    __shared__ float sk[4][256];
+    __shared__ float sv[4][256];
+    unsigned i=threadIdx.x, w=i>>5, l=i&31u;
+    unsigned h=blockIdx.x*8u+w, r=blockIdx.y;
+    unsigned n_r=min(p.a+r+1u,2048u);
+    const bf *qr=q+((p.d+r)*16u+h)*256u;
+    const unsigned *id_row=ids+r*2048u;
+    float q0[4], q1[4];
+    unsigned qoff=l*4u;
+    #pragma unroll
+    for(int t=0;t<4;t++){
+        q0[t]=f(qr[qoff+t]);
+        q1[t]=f(qr[128u+qoff+t]);
+    }
+    float mx=-1.f/0.f, den=0.f;
+    float a0[4]={0,0,0,0}, a1[4]={0,0,0,0};
+    unsigned tk_load=i>>6;
+    unsigned lane64=i&63u;
+    unsigned c_off=lane64*4u;
+    for(unsigned base=0;base<n_r;base+=4u){
+        unsigned cnt=min(4u,n_r-base);
+        if(tk_load<cnt){
+            unsigned key_id=p.c?id_row[base+tk_load]:(base+tk_load);
+            Group *gr=row(cache,key_id,p.b);
+            if(p.b){
+                const bf *kb=(const bf*)(gr+1);
+                const bf *vb=kb+256u;
+                #pragma unroll
+                for(int t=0;t<4;t++){
+                    sk[tk_load][c_off+t]=f(kb[c_off+t]);
+                    sv[tk_load][c_off+t]=f(vb[c_off+t]);
+                }
+            }else{
+                unsigned grp_idx=c_off>>7;
+                unsigned in_grp=c_off&127u;
+                Group *gk=gr+1u+grp_idx;
+                Group *gv=gr+3u+grp_idx;
+                unsigned wk=*(const unsigned*)(gk->code+in_grp);
+                unsigned wv=*(const unsigned*)(gv->code+in_grp);
+                float kscale=gk->s, vscale=gv->s;
+                unsigned pk0,pk1,pv0,pv1;
+                asm("cvt.rn.f16x2.e4m3x2 %0,%1;":"=r"(pk0):"h"((bf)(wk&0xffffu)));
+                asm("cvt.rn.f16x2.e4m3x2 %0,%1;":"=r"(pk1):"h"((bf)(wk>>16)));
+                asm("cvt.rn.f16x2.e4m3x2 %0,%1;":"=r"(pv0):"h"((bf)(wv&0xffffu)));
+                asm("cvt.rn.f16x2.e4m3x2 %0,%1;":"=r"(pv1):"h"((bf)(wv>>16)));
+                float f0,f1,f2,f3;
+                asm("cvt.f32.f16 %0,%1;":"=f"(f0):"h"((bf)(pk0&0xffffu)));
+                asm("cvt.f32.f16 %0,%1;":"=f"(f1):"h"((bf)(pk0>>16)));
+                asm("cvt.f32.f16 %0,%1;":"=f"(f2):"h"((bf)(pk1&0xffffu)));
+                asm("cvt.f32.f16 %0,%1;":"=f"(f3):"h"((bf)(pk1>>16)));
+                sk[tk_load][c_off+0]=f0*kscale; sk[tk_load][c_off+1]=f1*kscale;
+                sk[tk_load][c_off+2]=f2*kscale; sk[tk_load][c_off+3]=f3*kscale;
+                asm("cvt.f32.f16 %0,%1;":"=f"(f0):"h"((bf)(pv0&0xffffu)));
+                asm("cvt.f32.f16 %0,%1;":"=f"(f1):"h"((bf)(pv0>>16)));
+                asm("cvt.f32.f16 %0,%1;":"=f"(f2):"h"((bf)(pv1&0xffffu)));
+                asm("cvt.f32.f16 %0,%1;":"=f"(f3):"h"((bf)(pv1>>16)));
+                sv[tk_load][c_off+0]=f0*vscale; sv[tk_load][c_off+1]=f1*vscale;
+                sv[tk_load][c_off+2]=f2*vscale; sv[tk_load][c_off+3]=f3*vscale;
+            }
+        }
+        __syncthreads();
+        for(unsigned tk=0;tk<cnt;tk++){
+            float4 k0=*(const float4*)&sk[tk][qoff];
+            float4 k1=*(const float4*)&sk[tk][128u+qoff];
+            float dot=q0[0]*k0.x+q0[1]*k0.y+q0[2]*k0.z+q0[3]*k0.w
+                     +q1[0]*k1.x+q1[1]*k1.y+q1[2]*k1.z+q1[3]*k1.w;
+            float sc=warp_sum(dot)*(1.f/16.f);
+            float nmx=fmaxf(mx,sc);
+            float alpha=expf(mx-nmx);
+            float beta=expf(sc-nmx);
+            den=den*alpha+beta;
+            float4 v0=*(const float4*)&sv[tk][qoff];
+            float4 v1=*(const float4*)&sv[tk][128u+qoff];
+            a0[0]=a0[0]*alpha+beta*v0.x; a0[1]=a0[1]*alpha+beta*v0.y;
+            a0[2]=a0[2]*alpha+beta*v0.z; a0[3]=a0[3]*alpha+beta*v0.w;
+            a1[0]=a1[0]*alpha+beta*v1.x; a1[1]=a1[1]*alpha+beta*v1.y;
+            a1[2]=a1[2]*alpha+beta*v1.z; a1[3]=a1[3]*alpha+beta*v1.w;
+            mx=nmx;
+        }
+        __syncthreads();
+    }
+    float inv_den=1.f/den;
+    bf *orow=out+((p.d+r)*16u+h)*256u;
+    #pragma unroll
+    for(int t=0;t<4;t++){
+        orow[qoff+t]=b(a0[t]*inv_den);
+        orow[128u+qoff+t]=b(a1[t]*inv_den);
+    }
 }
 
 // Unscaled GDP, latent, router, output and vision projections. One warp
