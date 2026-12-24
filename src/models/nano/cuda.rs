@@ -49,9 +49,10 @@ const PREFILL_BATCH: usize = 1024;
 /// allocates arbitrary tail slabs between `129` and `1023`.
 const PREFILL_SMALL_BATCH: usize = 128;
 
-/// Maximum concurrent sparse-indexer query rows per sub-batch (`16` warps = `512`
-/// threads in `index_scores_tc`), allocating a `256 MiB` FP32 score slab at full
-/// 1M context that shares the `256 MiB` `Gpu::buf` bucket with MoE `mid_fp32`.
+/// Maximum query rows per sparse-indexer sub-batch. When indexing is needed,
+/// production requests `max_s * score_cap` FP32 scores. The longest span in
+/// the batch sets `max_s`, capped at 64. At full context capacity (2^20),
+/// the request ranges from 4 MiB for one row to 256 MiB for 64 rows.
 const SPARSE_SCORE_SUBBATCH: usize = 64;
 
 enum Activation {
@@ -2724,8 +2725,10 @@ mod tests {
                 };
                 let _x = g.buf(rows * 3 * 6144);
                 for _layer in 0..sparse_layers {
+                    // The fixed arm reserves all 64 rows (256 MiB) even for short
+                    // tails. Production sizes the request using the batch's max_s.
                     let fixed_scores =
-                        reuse_scores.then(|| g.buf(SPARSE_SCORE_SUBBATCH * CONTEXT * 4)); // 256 MiB, shares mid_fp32 bucket
+                        reuse_scores.then(|| g.buf(SPARSE_SCORE_SUBBATCH * CONTEXT * 4));
                     let mut off = 0usize;
                     while off < rows {
                         let s = (rows - off).min(SPARSE_SCORE_SUBBATCH);
@@ -2807,7 +2810,7 @@ mod tests {
         eprintln!("FINAL_PEAK arm=C bytes={peak} mib={:.2}", peak as f64 / (1024.0 * 1024.0));
         assert!(
             peak <= 1024 * 1024 * 1024,
-            "expected fixed-scores + flush peak <= 1024 MiB across 2 full 171K sweeps (1024/128/1..127 with full 4096-wide mid_fp32), got {} MiB",
+            "expected peak <= 1024 MiB over two sweeps with fixed 64-row scores, packed MoE buffers and per-chunk flushes, got {} MiB",
             peak as f64 / (1024.0 * 1024.0),
         );
     }
