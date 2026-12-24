@@ -16,19 +16,6 @@ use std::time::Instant;
 
 pub use cubecl::cuda::{BoundedDevicePool, CudaDevice, configure_bounded_host_uploads};
 
-/// Return unused CubeCL CUDA pool pages to the driver and trim glibc's host
-/// heap without disturbing live allocations held by sibling in-process models
-/// (such as WeMM or Breeze/Voxtral).
-pub fn release_unused_device_memory(device: &CudaDevice) {
-    let client = <CudaRuntime as Runtime>::client(device);
-    client.memory_cleanup();
-    let _ = cubecl::future::block_on(client.sync());
-    #[cfg(target_os = "linux")]
-    unsafe {
-        libc::malloc_trim(0);
-    }
-}
-
 mod vision;
 const SOURCE: &str = include_str!("decode.cu");
 
