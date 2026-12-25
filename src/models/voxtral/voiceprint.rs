@@ -117,6 +117,7 @@ impl VoiceprintAccumulator {
         self.dim
     }
 
+
     pub fn utterances(&self) -> usize {
         self.n_utts
     }
@@ -348,6 +349,11 @@ impl SpeakerVoiceprint {
         self.dim
     }
 
+    /// Borrow this voiceprint's background-speech frame mean (`len == dim`).
+    pub fn frame_bg_mean(&self) -> &[f32] {
+        &self.frame_bg_mean
+    }
+
     /// Score a single `dim`-wide `80 ms` encoder frame against this voiceprint's
     /// centered `frame_dir` (zero heap allocation; `< 2 us` for `dim = 1280`).
     pub fn score_frame(&self, frame: &[f32]) -> Result<f32> {
@@ -532,6 +538,28 @@ impl SpeakerBank {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Average non-zero `frame_bg_mean` across enrolled speakers in this bank,
+    /// useful as a warm-start centering reference for [`OnlineRoomDiarizer`].
+    pub fn reference_bg_mean(&self) -> Option<Vec<f32>> {
+        let mut acc = vec![0.0f64; self.dim];
+        let mut used = 0usize;
+        for entry in &self.entries {
+            let bg = entry.voiceprint.frame_bg_mean();
+            if bg.len() == self.dim && bg.iter().any(|&v| v.abs() > 1e-8) {
+                for d in 0..self.dim {
+                    acc[d] += f64::from(bg[d]);
+                }
+                used += 1;
+            }
+        }
+        if used == 0 {
+            None
+        } else {
+            let inv = 1.0 / (used as f64);
+            Some(acc.into_iter().map(|v| (v * inv) as f32).collect())
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1316,6 +1344,523 @@ pub fn calibrate_voiceprint_threshold(
     })
 }
 
+// ── Online Zero-Enrollment Room Diarization & Guest Promotion (Goal 40c2901d) ──
+
+/// Speaker identity emitted by [`OnlineRoomDiarizer`] on a shared room stream.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RoomSpeaker {
+    /// Matched an enrolled speaker in the supplied [`SpeakerBank`].
+    Known(String),
+    /// Anonymous online speaker cluster discovered during this room session
+    /// without any prior enrollment round (`1`-indexed).
+    Guest(u32),
+}
+
+/// Configuration for [`OnlineRoomDiarizer`].
+#[derive(Clone, Debug)]
+pub struct DiarizerConfig {
+    /// Cosine threshold for matching a clip against an existing anonymous guest
+    /// cluster when a centering reference mean (`reference_mean` or `>= 2` room
+    /// clusters) is available (default `0.25`, calibrated on live Voxtral `Vox_L16`: `diff_med = -0.005`, `diff_max = 0.231`, `same_med = 0.306`).
+    pub centered_threshold: f32,
+    /// Cosine threshold on uncentered `[mean, std]` embeddings before a room
+    /// centering reference exists (default `0.90`).
+    pub uncentered_threshold: f32,
+    /// Maximum distinct anonymous guest clusters retained per room session (default `16`).
+    pub max_guests: usize,
+    /// Maximum active `80 ms` frames retained in each guest's promotion reservoir
+    /// (default `600` = `48 s` of active speech; `< 3.1 MiB` per guest at `dim = 1280`).
+    pub max_reservoir_frames_per_guest: usize,
+    /// Minimum accumulated active frames required before [`OnlineRoomDiarizer::promote_guest_to_voiceprint`]
+    /// allows promoting an anonymous guest into a `VP03` voiceprint (default `25` = `2.0 s`).
+    pub min_promote_frames: usize,
+    /// Attribution configuration forwarded to [`SpeakerBank::attribute`].
+    pub attribution: AttributionConfig,
+    /// Sliding window length in `80 ms` frames for [`OnlineRoomDiarizer::segment_stream`] (default `12` = `960 ms`).
+    pub window_frames: usize,
+    /// Sliding hop in `80 ms` frames for [`OnlineRoomDiarizer::segment_stream`] (default `4` = `320 ms`).
+    pub hop_frames: usize,
+    /// Minimum contiguous frames for a speaker turn in [`OnlineRoomDiarizer::segment_stream`] (default `4` = `320 ms`).
+    pub min_turn_frames: usize,
+}
+
+impl Default for DiarizerConfig {
+    fn default() -> Self {
+        Self {
+            centered_threshold: 0.25,
+            uncentered_threshold: 0.90,
+            max_guests: 16,
+            max_reservoir_frames_per_guest: 600,
+            min_promote_frames: 25,
+            attribution: AttributionConfig::default(),
+            window_frames: 12,
+            hop_frames: 4,
+            min_turn_frames: 4,
+        }
+    }
+}
+
+/// Result of assigning one speech segment through [`OnlineRoomDiarizer::assign_clip`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiarizedAssignment {
+    pub speaker: RoomSpeaker,
+    /// Similarity score (`top15_cos` for `Known`, cluster cosine for `Guest`, `1.0` on new cluster creation).
+    pub score: f32,
+    /// `true` when this segment created a new anonymous `Guest` cluster.
+    pub created_guest: bool,
+    pub active_frames: usize,
+}
+
+/// One diarized speaker turn on a continuous single-microphone room stream.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiarizedTurn {
+    /// Inclusive start frame index (`80 ms` units).
+    pub start_frame: usize,
+    /// Exclusive end frame index (`80 ms` units).
+    pub end_frame: usize,
+    pub speaker: RoomSpeaker,
+    pub mean_score: f32,
+}
+
+/// Read-only summary of one active anonymous guest cluster.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestClusterStats {
+    pub guest_id: u32,
+    pub utterances: usize,
+    pub active_frames: usize,
+    pub reservoir_frames: usize,
+    pub promotable: bool,
+}
+
+#[derive(Clone, Debug)]
+struct GuestCluster {
+    id: u32,
+    dim: usize,
+    utterances: usize,
+    active_frames: usize,
+    /// Running sum of active frames (`len == dim`) for exact centroid updates.
+    frame_sum: Vec<f64>,
+    /// Running sum of squared active frames (`len == dim`) for exact std updates.
+    frame_sq_sum: Vec<f64>,
+    /// Bounded reservoir of active `dim`-wide frames for zero-enrollment `VP03` promotion.
+    reservoir: Vec<f32>,
+    reservoir_frames: usize,
+}
+
+impl GuestCluster {
+    fn new(id: u32, dim: usize) -> Self {
+        Self {
+            id,
+            dim,
+            utterances: 0,
+            active_frames: 0,
+            frame_sum: vec![0.0; dim],
+            frame_sq_sum: vec![0.0; dim],
+            reservoir: Vec::new(),
+            reservoir_frames: 0,
+        }
+    }
+
+    fn observe_frames(
+        &mut self,
+        frames: &[f32],
+        count: usize,
+        use_mask: Option<&[bool]>,
+        max_reservoir_frames: usize,
+    ) -> usize {
+        let mut added = 0usize;
+        for t in 0..count {
+            if use_mask.is_some_and(|m| !m[t]) {
+                continue;
+            }
+            let row = &frames[t * self.dim..(t + 1) * self.dim];
+            for d in 0..self.dim {
+                let v = f64::from(row[d]);
+                self.frame_sum[d] += v;
+                self.frame_sq_sum[d] += v * v;
+            }
+            if self.reservoir_frames < max_reservoir_frames {
+                self.reservoir.extend_from_slice(row);
+                self.reservoir_frames += 1;
+            }
+            self.active_frames += 1;
+            added += 1;
+        }
+        if added > 0 {
+            self.utterances += 1;
+        }
+        added
+    }
+
+    fn mean_vec(&self) -> Vec<f32> {
+        let inv = 1.0 / (self.active_frames.max(1) as f64);
+        self.frame_sum.iter().map(|&s| (s * inv) as f32).collect()
+    }
+
+    fn mean_std_vec(&self) -> Vec<f32> {
+        let inv = 1.0 / (self.active_frames.max(1) as f64);
+        let mut out = vec![0.0f32; self.dim * 2];
+        for d in 0..self.dim {
+            let mu = self.frame_sum[d] * inv;
+            let var = (self.frame_sq_sum[d] * inv - mu * mu).max(0.0);
+            out[d] = mu as f32;
+            out[self.dim + d] = var.sqrt() as f32;
+        }
+        out
+    }
+}
+
+/// Online zero-enrollment room diarizer operating directly on zero-extra-FLOP
+/// `Vox_L16` encoder frames (`Goal 40c2901d`).
+///
+/// - Checks an optional [`SpeakerBank`] first so enrolled people resolve as
+///   [`RoomSpeaker::Known`].
+/// - Clusters unenrolled speakers online into stable anonymous [`RoomSpeaker::Guest`]
+///   identities without requiring any enrollment round.
+/// - Supports promoting any anonymous guest cluster straight into a `VP03`
+///   [`SpeakerVoiceprint`] once enough active speech has accumulated.
+#[derive(Clone, Debug)]
+pub struct OnlineRoomDiarizer {
+    dim: usize,
+    cfg: DiarizerConfig,
+    reference_mean: Option<Vec<f32>>,
+    guests: Vec<GuestCluster>,
+    next_guest_id: u32,
+}
+
+impl OnlineRoomDiarizer {
+    pub fn new(dim: usize, cfg: DiarizerConfig) -> Result<Self> {
+        ensure!(dim > 0, "OnlineRoomDiarizer dim must be > 0");
+        ensure!(cfg.max_guests > 0, "max_guests must be > 0");
+        ensure!(
+            cfg.centered_threshold.is_finite() && cfg.uncentered_threshold.is_finite(),
+            "diarizer thresholds must be finite"
+        );
+        ensure!(cfg.window_frames > 0 && cfg.hop_frames > 0, "window/hop must be > 0");
+        Ok(Self {
+            dim,
+            cfg,
+            reference_mean: None,
+            guests: Vec::new(),
+            next_guest_id: 1,
+        })
+    }
+
+    pub fn with_reference_mean(
+        dim: usize,
+        cfg: DiarizerConfig,
+        reference_mean: Vec<f32>,
+    ) -> Result<Self> {
+        ensure!(
+            reference_mean.len() == dim && reference_mean.iter().all(|v| v.is_finite()),
+            "reference_mean must have len == {dim} and finite entries"
+        );
+        let mut d = Self::new(dim, cfg)?;
+        d.reference_mean = Some(reference_mean);
+        Ok(d)
+    }
+
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    pub fn guest_stats(&self) -> Vec<GuestClusterStats> {
+        self.guests
+            .iter()
+            .map(|g| GuestClusterStats {
+                guest_id: g.id,
+                utterances: g.utterances,
+                active_frames: g.active_frames,
+                reservoir_frames: g.reservoir_frames,
+                promotable: g.reservoir_frames >= self.cfg.min_promote_frames,
+            })
+            .collect()
+    }
+
+    /// Remove an anonymous guest cluster (for example after promoting it into
+    /// [`SpeakerBank`] under a person's real name).
+    pub fn retire_guest(&mut self, guest_id: u32) -> bool {
+        let before = self.guests.len();
+        self.guests.retain(|g| g.id != guest_id);
+        self.guests.len() != before
+    }
+
+    fn effective_center(&self, bank: Option<&SpeakerBank>) -> Option<Vec<f32>> {
+        if let Some(ref r) = self.reference_mean {
+            return Some(r.clone());
+        }
+        if let Some(b) = bank
+            && let Some(bg) = b.reference_bg_mean()
+            && bg.len() == self.dim
+        {
+            return Some(bg);
+        }
+        if self.guests.len() >= 2 {
+            let mut mean = vec![0.0f64; self.dim];
+            for g in &self.guests {
+                let gm = g.mean_vec();
+                for d in 0..self.dim {
+                    mean[d] += f64::from(gm[d]);
+                }
+            }
+            let inv = 1.0 / (self.guests.len() as f64);
+            return Some(mean.into_iter().map(|v| (v * inv) as f32).collect());
+        }
+        None
+    }
+
+    fn similarity_to_guest(
+        &self,
+        clip_ms: &[f32],
+        guest: &GuestCluster,
+        center: Option<&[f32]>,
+    ) -> f32 {
+        if let Some(c) = center {
+            let gm = guest.mean_vec();
+            let a: Vec<f32> = (0..self.dim).map(|d| clip_ms[d] - c[d]).collect();
+            let b: Vec<f32> = (0..self.dim).map(|d| gm[d] - c[d]).collect();
+            cosine(&a, &b)
+        } else {
+            let gms = guest.mean_std_vec();
+            cosine(clip_ms, &gms)
+        }
+    }
+
+    /// Attribute one active speech segment: known-first via `bank`, else match
+    /// or open an anonymous `Guest(id)` cluster and update its running prototype.
+    pub fn assign_clip(
+        &mut self,
+        frames: &[f32],
+        count: usize,
+        active: Option<&[bool]>,
+        bank: Option<&SpeakerBank>,
+    ) -> Result<DiarizedAssignment> {
+        validate_frames(frames, count, self.dim, active)?;
+        let use_mask = active.filter(|m| m.iter().any(|&a| a));
+        let active_frames = match use_mask {
+            Some(m) => m.iter().filter(|&&a| a).count(),
+            None => count,
+        };
+
+        if let Some(b) = bank
+            && !b.is_empty()
+            && let AttributionDecision::Identified { speaker, score, .. } =
+                b.attribute(frames, count, active, self.cfg.attribution)?
+        {
+            return Ok(DiarizedAssignment {
+                speaker: RoomSpeaker::Known(speaker),
+                score,
+                created_guest: false,
+                active_frames,
+            });
+        }
+
+        let clip_ms = pool_mean_std(frames, count, self.dim, use_mask);
+        let center = self.effective_center(bank);
+        let threshold = if center.is_some() {
+            self.cfg.centered_threshold
+        } else {
+            self.cfg.uncentered_threshold
+        };
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_sim = f32::NEG_INFINITY;
+        for (idx, g) in self.guests.iter().enumerate() {
+            let sim = self.similarity_to_guest(&clip_ms, g, center.as_deref());
+            if sim.is_finite() && sim > best_sim {
+                best_sim = sim;
+                best_idx = Some(idx);
+            }
+        }
+
+        if let Some(idx) = best_idx
+            && best_sim >= threshold
+        {
+            let g = &mut self.guests[idx];
+            g.observe_frames(
+                frames,
+                count,
+                use_mask,
+                self.cfg.max_reservoir_frames_per_guest,
+            );
+            return Ok(DiarizedAssignment {
+                speaker: RoomSpeaker::Guest(g.id),
+                score: best_sim,
+                created_guest: false,
+                active_frames,
+            });
+        }
+
+        if self.guests.len() < self.cfg.max_guests {
+            let id = self.next_guest_id;
+            self.next_guest_id = self.next_guest_id.saturating_add(1);
+            let mut g = GuestCluster::new(id, self.dim);
+            g.observe_frames(
+                frames,
+                count,
+                use_mask,
+                self.cfg.max_reservoir_frames_per_guest,
+            );
+            self.guests.push(g);
+            return Ok(DiarizedAssignment {
+                speaker: RoomSpeaker::Guest(id),
+                score: 1.0,
+                created_guest: true,
+                active_frames,
+            });
+        }
+
+        // At guest cap: assign to closest existing guest without growing unboundedly.
+        let idx = best_idx.unwrap_or(0);
+        let g = &mut self.guests[idx];
+        g.observe_frames(
+            frames,
+            count,
+            use_mask,
+            self.cfg.max_reservoir_frames_per_guest,
+        );
+        Ok(DiarizedAssignment {
+            speaker: RoomSpeaker::Guest(g.id),
+            score: best_sim.max(0.0),
+            created_guest: false,
+            active_frames,
+        })
+    }
+
+    /// Segment a continuous single-microphone room stream (`[count, dim]` frames)
+    /// into diarized speaker turns using sliding active windows (`window_frames`,
+    /// `hop_frames`), merging contiguous turns and smoothing sub-`min_turn_frames`
+    /// single-window glitches.
+    pub fn segment_stream(
+        &mut self,
+        frames: &[f32],
+        count: usize,
+        active: Option<&[bool]>,
+        bank: Option<&SpeakerBank>,
+    ) -> Result<Vec<DiarizedTurn>> {
+        validate_frames(frames, count, self.dim, active)?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let win = self.cfg.window_frames.min(count).max(1);
+        let hop = self.cfg.hop_frames.max(1);
+        let mut raw_windows: Vec<(usize, usize, RoomSpeaker, f32)> = Vec::new();
+
+        let mut start = 0usize;
+        while start < count {
+            let end = (start + win).min(count);
+            let len = end - start;
+            let sub_active = active.map(|m| &m[start..end]);
+            let has_speech = sub_active.map_or(true, |m| m.iter().any(|&a| a));
+            if has_speech && (len >= self.cfg.min_turn_frames.min(win) || raw_windows.is_empty()) {
+                let slice = &frames[start * self.dim..end * self.dim];
+                let asgn = self.assign_clip(slice, len, sub_active, bank)?;
+                raw_windows.push((start, end, asgn.speaker, asgn.score));
+            }
+            if end == count {
+                break;
+            }
+            start += hop;
+        }
+
+        // Merge contiguous windows attributed to the same speaker (splitting overlaps at midpoint).
+        let mut turns: Vec<DiarizedTurn> = Vec::new();
+        for (s, e, spk, sc) in raw_windows {
+            if let Some(prev) = turns.last_mut() {
+                if prev.speaker == spk && s <= prev.end_frame {
+                    let prev_len = (prev.end_frame - prev.start_frame) as f32;
+                    let add_len = (e.saturating_sub(prev.end_frame)).max(1) as f32;
+                    prev.mean_score = (prev.mean_score * prev_len + sc * add_len) / (prev_len + add_len);
+                    prev.end_frame = prev.end_frame.max(e);
+                    continue;
+                }
+                if s < prev.end_frame {
+                    let mid = (s + prev.end_frame) / 2;
+                    let split = mid.max(prev.start_frame + 1);
+                    prev.end_frame = split;
+                    let next_turn = DiarizedTurn {
+                        start_frame: split,
+                        end_frame: e.max(split + 1),
+                        speaker: spk,
+                        mean_score: sc,
+                    };
+                    turns.push(next_turn);
+                    continue;
+                }
+            }
+            turns.push(DiarizedTurn {
+                start_frame: s,
+                end_frame: e,
+                speaker: spk,
+                mean_score: sc,
+            });
+        }
+
+        // Smooth isolated short blip A - B(short) - A -> A.
+        let min_f = self.cfg.min_turn_frames;
+        let mut i = 1usize;
+        while i + 1 < turns.len() {
+            if turns[i].end_frame - turns[i].start_frame < min_f
+                && turns[i - 1].speaker == turns[i + 1].speaker
+            {
+                let next_end = turns[i + 1].end_frame;
+                turns[i - 1].end_frame = next_end;
+                turns.drain(i..=i + 1);
+            } else {
+                i += 1;
+            }
+        }
+        Ok(turns)
+    }
+
+    /// Promote an anonymous guest cluster directly into a `VP03` [`SpeakerVoiceprint`]
+    /// without any dedicated enrollment round.
+    ///
+    /// When other room guests and/or `extra_bg_clips` supply background frames,
+    /// fits a discriminative shrinkage-LDA voiceprint; otherwise falls back to
+    /// the guest's positive-only [`VoiceprintAccumulator`].
+    pub fn promote_guest_to_voiceprint(
+        &self,
+        guest_id: u32,
+        extra_bg_clips: &[(&[f32], usize, Option<&[bool]>)],
+    ) -> Result<SpeakerVoiceprint> {
+        let guest = self
+            .guests
+            .iter()
+            .find(|g| g.id == guest_id)
+            .ok_or_else(|| anyhow!("unknown guest cluster id {guest_id}"))?;
+        ensure!(
+            guest.reservoir_frames >= self.cfg.min_promote_frames,
+            "guest {guest_id} has only {} active reservoir frames (need >= {})",
+            guest.reservoir_frames,
+            self.cfg.min_promote_frames
+        );
+
+        let mut bg_refs: Vec<(&[f32], usize, Option<&[bool]>)> = Vec::new();
+        for other in &self.guests {
+            if other.id != guest_id && other.reservoir_frames > 0 {
+                bg_refs.push((other.reservoir.as_slice(), other.reservoir_frames, None));
+            }
+        }
+        bg_refs.extend_from_slice(extra_bg_clips);
+
+        if !bg_refs.is_empty() {
+            let pos_refs = [(guest.reservoir.as_slice(), guest.reservoir_frames, None)];
+            fit_discriminative_voiceprint(
+                &pos_refs,
+                &bg_refs,
+                self.dim,
+                DEFAULT_LDA_SHRINK_FRAC,
+                DEFAULT_LDA_CG_ITERS,
+            )
+        } else {
+            let mut acc = VoiceprintAccumulator::new(self.dim)?;
+            acc.observe(&guest.reservoir, guest.reservoir_frames, None)?;
+            acc.finish()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1692,5 +2237,113 @@ mod tests {
         assert!(calibrate_voiceprint_threshold(&vp, &[], &neg_refs, 0.10).is_err());
         assert!(calibrate_voiceprint_threshold(&vp, &pos_refs, &[], 0.10).is_err());
         assert!(calibrate_voiceprint_threshold(&vp, &pos_refs, &neg_refs, 1.5).is_err());
+    }
+
+    #[test]
+    fn online_room_diarizer_clusters_guests_segments_stream_and_promotes_to_vp03() {
+        let dim = 6;
+        // Shared speech offset so raw embeddings all have high cosine (~0.85+) unless centered.
+        let base = [2.0f32, 2.0, 2.0, 2.0, 2.0, 2.0];
+        let make_clip = |delta: [f32; 6], frames: usize| -> Vec<f32> {
+            let mut out = Vec::with_capacity(frames * dim);
+            for t in 0..frames {
+                let jit = ((t % 3) as f32 - 1.0) * 0.02;
+                for d in 0..dim {
+                    out.push(base[d] + delta[d] + jit);
+                }
+            }
+            out
+        };
+
+        // Speaker K (known, enrolled in SpeakerBank), Guests B, C, D (completely unenrolled).
+        let spk_k = make_clip([1.2, -0.4, 0.0, 0.0, 0.0, 0.0], 16);
+        let spk_b = make_clip([0.0, 0.0, 1.3, -0.5, 0.0, 0.0], 16);
+        let spk_c = make_clip([0.0, 0.0, 0.0, 0.0, 1.3, -0.6], 16);
+        let spk_d = make_clip([-0.8, 1.0, -0.4, 0.6, -0.3, 0.2], 16);
+
+        let vp_k = fit_discriminative_voiceprint(
+            &[(&spk_k, 16, None)],
+            &[(&spk_b, 16, None), (&spk_c, 16, None), (&spk_d, 16, None)],
+            dim,
+            0.10,
+            64,
+        )
+        .unwrap();
+        let mut bank = SpeakerBank::new(dim).unwrap();
+        bank.push("known-a", vp_k, 0.20).unwrap();
+
+        let cfg = DiarizerConfig {
+            min_promote_frames: 20,
+            window_frames: 8,
+            hop_frames: 4,
+            min_turn_frames: 4,
+            ..DiarizerConfig::default()
+        };
+        let mut diar = OnlineRoomDiarizer::new(dim, cfg).unwrap();
+
+        // 1. Interleaved clips: Known stays Known, 3 guests form 3 stable distinct clusters.
+        let r_k = diar.assign_clip(&spk_k, 16, None, Some(&bank)).unwrap();
+        assert_eq!(r_k.speaker, RoomSpeaker::Known("known-a".into()));
+
+        let r_b1 = diar.assign_clip(&spk_b, 16, None, Some(&bank)).unwrap();
+        assert!(r_b1.created_guest);
+        let RoomSpeaker::Guest(id_b) = r_b1.speaker else { panic!("expected Guest") };
+
+        let r_c1 = diar.assign_clip(&spk_c, 16, None, Some(&bank)).unwrap();
+        assert!(r_c1.created_guest);
+        let RoomSpeaker::Guest(id_c) = r_c1.speaker else { panic!("expected Guest") };
+        assert_ne!(id_b, id_c);
+
+        let r_d1 = diar.assign_clip(&spk_d, 16, None, Some(&bank)).unwrap();
+        assert!(r_d1.created_guest);
+        let RoomSpeaker::Guest(id_d) = r_d1.speaker else { panic!("expected Guest") };
+        assert_ne!(id_d, id_b);
+        assert_ne!(id_d, id_c);
+
+        // Return turns match the exact same Guest IDs without spawning new clusters!
+        let r_b2 = diar.assign_clip(&spk_b, 16, None, Some(&bank)).unwrap();
+        assert_eq!(r_b2.speaker, RoomSpeaker::Guest(id_b));
+        assert!(!r_b2.created_guest);
+        let r_c2 = diar.assign_clip(&spk_c, 16, None, Some(&bank)).unwrap();
+        assert_eq!(r_c2.speaker, RoomSpeaker::Guest(id_c));
+        assert!(!r_c2.created_guest);
+        assert_eq!(diar.guest_stats().len(), 3);
+
+        // 2. Continuous back-to-back stream K -> B -> C with zero silence gap splits into 3 turns.
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&spk_k);
+        stream.extend_from_slice(&spk_b);
+        stream.extend_from_slice(&spk_c);
+        let turns = diar.segment_stream(&stream, 48, None, Some(&bank)).unwrap();
+        let speakers: Vec<RoomSpeaker> = turns.iter().map(|t| t.speaker.clone()).collect();
+        assert_eq!(
+            speakers,
+            vec![
+                RoomSpeaker::Known("known-a".into()),
+                RoomSpeaker::Guest(id_b),
+                RoomSpeaker::Guest(id_c),
+            ],
+            "unexpected diarized turns: {turns:?}"
+        );
+
+        // 3. Zero-enrollment promotion: promote Guest B straight to VP03, enroll in bank, retire guest.
+        let vp_b = diar.promote_guest_to_voiceprint(id_b, &[]).unwrap();
+        let cal_b = calibrate_voiceprint_threshold(
+            &vp_b,
+            &[(&spk_b, 16, None)],
+            &[(&spk_k, 16, None), (&spk_c, 16, None), (&spk_d, 16, None)],
+            0.10,
+        )
+        .unwrap();
+        assert!(cal_b.separated, "promoted guest VP03 must separate cleanly: {cal_b:?}");
+        bank.push("guest-b-named", vp_b, cal_b.min_score).unwrap();
+        assert!(diar.retire_guest(id_b));
+
+        // Subsequent turn from Guest B now attributes as Known("guest-b-named")!
+        let after = diar.assign_clip(&spk_b, 16, None, Some(&bank)).unwrap();
+        assert_eq!(after.speaker, RoomSpeaker::Known("guest-b-named".into()));
+
+        // Promoting an unknown guest id fails loudly.
+        assert!(diar.promote_guest_to_voiceprint(999, &[]).is_err());
     }
 }
