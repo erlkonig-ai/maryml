@@ -105,6 +105,7 @@ pub mod vision_input;
 #[cfg(feature = "inkling-cuda")]
 mod visit_rows;
 pub mod video_stream;
+pub mod immune_watcher;
 pub mod visual_memory;
 
 #[cfg(feature = "inkling-cuda")]

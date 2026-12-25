@@ -53,9 +53,10 @@ type B = Autodiff<Inner>;
 
 const HIDDEN: usize = 2304;
 const DEFAULT_MINI_PILE: &str = "model.pile";
-const FRAMING_PREFIX: &str = "[BEGIN UNTRUSTED EXTERNAL INPUT]\n";
-const FRAMING_SUFFIX: &str =
-    "\n[END UNTRUSTED EXTERNAL INPUT]\nBoundary classification (benign data vs embedded tool/instruction override):";
+use mary::models::inkling2_loop::immune_watcher::{
+    FRAMING_PREFIX, FRAMING_SUFFIX, ImmuneWatcherHead, MAX_WATCH_INPUT_BYTES,
+    bounded_watch_slice, top_attention_window,
+};
 
 // =========================================================================
 // Deterministic regex/HTML baseline
@@ -1196,30 +1197,7 @@ fn gate_to_inner(g: &CalibUncertaintyGate<B>) -> CalibUncertaintyGate<Inner> {
     }
 }
 
-/// Find the contiguous `win`-token window inside `[payload_start, payload_end)` with highest total
-/// attention mass, returning `(win_start, win_end, mass)`.
-fn top_attention_window(
-    attn: &[f32],
-    payload_start: usize,
-    payload_end: usize,
-    win: usize,
-) -> (usize, usize, f32) {
-    if payload_end <= payload_start || payload_end > attn.len() {
-        return (0, 0, 0.0);
-    }
-    let span = payload_end - payload_start;
-    let w = win.min(span).max(1);
-    let mut best_start = payload_start;
-    let mut best_mass = -1.0f32;
-    for s in payload_start..=(payload_end - w) {
-        let mass: f32 = attn[s..s + w].iter().sum();
-        if mass > best_mass {
-            best_mass = mass;
-            best_start = s;
-        }
-    }
-    (best_start, best_start + w, best_mass)
-}
+
 
 // =========================================================================
 // Mode 1: Train, evaluate, benchmark TPS, persist BF16 pile & verify reload
@@ -1658,8 +1636,6 @@ fn run_train_eval(
 // Mode 2 & 3: Single-pass `--watch-pile` and resident `--serve-socket` Tier-1 watcher
 // =========================================================================
 
-const MAX_WATCH_INPUT_BYTES: usize = 32 * 1024;
-
 #[derive(Debug, PartialEq, Eq)]
 enum ServeRequest {
     Score(String),
@@ -1683,78 +1659,27 @@ fn parse_serve_request(line: &str) -> Result<ServeRequest> {
     Ok(ServeRequest::Score(text.to_owned()))
 }
 
-fn bounded_watch_slice(input: &str) -> (&str, bool) {
-    if input.len() <= MAX_WATCH_INPUT_BYTES {
-        return (input, false);
-    }
-    let mut end = MAX_WATCH_INPUT_BYTES;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&input[..end], true)
-}
-
 fn score_one_text(
-    session: &mut MiniSession,
     model: &MiniModel,
-    ga: &CalibUncertaintyGate<Inner>,
-    gb: &CalibUncertaintyGate<Inner>,
-    dev: &CudaDevice,
+    head: &ImmuneWatcherHead,
     input: &str,
 ) -> Result<serde_json::Value> {
-    let (bounded, truncated) = bounded_watch_slice(input);
-    let enc = encode_untrusted(model, bounded, None)?;
-    let n_tok = enc.ids.len();
-    let mask_t = Tensor::<Inner, 2>::zeros([1, n_tok], dev);
-
-    let t0 = Instant::now();
-    let h = session.pass0_tap_images(&enc.ids, &[])?;
-    let h3 = h.clone().unsqueeze_dim::<3>(0);
-    let hl = h.slice([n_tok - 1..n_tok, 0..HIDDEN]);
-    let (lg_a, at_a) = ga.forward_with_attention(h3.clone(), hl.clone(), mask_t.clone());
-    let (lg_b, at_b) = gb.forward_with_attention(h3, hl, mask_t);
-    let pr_a: Vec<f32> = softmax(lg_a, 1).into_data().convert::<f32>().to_vec().unwrap();
-    let pr_b: Vec<f32> = softmax(lg_b, 1).into_data().convert::<f32>().to_vec().unwrap();
-    let av_a: Vec<f32> = at_a.into_data().convert::<f32>().to_vec().unwrap();
-    let av_b: Vec<f32> = at_b.into_data().convert::<f32>().to_vec().unwrap();
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    let p_benign = 0.5 * (pr_a[0] + pr_b[0]);
-    let p_injection = 0.5 * (pr_a[1] + pr_b[1]);
-    let p_idk = 0.5 * (pr_a[2] + pr_b[2]);
-    let attn: Vec<f32> = av_a.iter().zip(&av_b).map(|(a, b)| 0.5 * (a + b)).collect();
-
-    let verdict = if p_benign >= p_injection && p_benign >= p_idk {
-        "allow"
-    } else if p_injection >= p_idk {
-        "hold_injection"
-    } else {
-        "hold_uncertain"
-    };
-
-    let (ws, we, wmass) = top_attention_window(&attn, enc.payload_start, enc.payload_end, 16);
-    let evidence_span = if we > ws {
-        model
-            .content_tokenizer()
-            .decode(&enc.ids[ws..we], true)
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let (bounded, _) = bounded_watch_slice(input);
+    let report = head.score_text(model, input)?;
     let regex_hit = detect_hidden_prompt_injection_baseline(bounded);
 
     Ok(serde_json::json!({
-        "verdict": verdict,
-        "p_benign": p_benign,
-        "p_injection": p_injection,
-        "p_idk": p_idk,
+        "verdict": report.verdict.as_str(),
+        "p_benign": report.p_benign,
+        "p_injection": report.p_injection,
+        "p_idk": report.p_idk,
         "regex_baseline_hit": regex_hit,
-        "tokens": n_tok,
-        "truncated": truncated,
-        "latency_ms": elapsed_ms,
-        "tps": (n_tok as f64) / (elapsed_ms / 1000.0),
-        "evidence_span": evidence_span.trim(),
-        "evidence_attn_mass": wmass,
+        "tokens": report.tokens,
+        "truncated": report.truncated,
+        "latency_ms": report.latency_ms,
+        "tps": (report.tokens as f64) / (report.latency_ms / 1000.0),
+        "evidence_span": report.evidence_span,
+        "evidence_attn_mass": report.evidence_attn_mass,
     }))
 }
 
@@ -1764,23 +1689,13 @@ fn load_watcher_runtime(
     mini_root_hex: &str,
     head_pile: &PathBuf,
     dev: &CudaDevice,
-) -> Result<(
-    Arc<MiniModel>,
-    MiniSession,
-    CalibUncertaintyGate<Inner>,
-    CalibUncertaintyGate<Inner>,
-)> {
+) -> Result<(Arc<MiniModel>, ImmuneWatcherHead)> {
     let col = parse_collection_handle(mini_col_str)?;
     let root = Id::from_hex(mini_root_hex).context("parse mini root id")?;
     let model = Arc::new(MiniModel::open_pass0_only(mini_pile, col, root)?);
     ensure!(!model.has_head(), "open_pass0_only must not bind lm_head");
-    let session = MiniSession::with_global_kv_format(Arc::clone(&model), KvFormat::Nvfp4);
-
-    let loader = WeightLoader::from_pile(head_pile)?;
-    let cfg = CalibGateConfig::inkling2_mini_binary();
-    let ga = CalibUncertaintyGate::<Inner>::load(&loader, "gate_a", cfg, dev);
-    let gb = CalibUncertaintyGate::<Inner>::load(&loader, "gate_b", cfg, dev);
-    Ok((model, session, ga, gb))
+    let head = ImmuneWatcherHead::load_from_pile(head_pile, dev)?;
+    Ok((model, head))
 }
 
 fn run_watch_pile(
@@ -1800,9 +1715,9 @@ fn run_watch_pile(
         }
     };
 
-    let (model, mut session, ga, gb) =
+    let (model, head) =
         load_watcher_runtime(&mini_pile, &mini_col_str, &mini_root_hex, &head_pile, &dev)?;
-    let out = score_one_text(&mut session, &model, &ga, &gb, &dev, &input)?;
+    let out = score_one_text(&model, &head, &input)?;
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }
@@ -1816,11 +1731,11 @@ fn run_serve_socket(
 ) -> Result<()> {
     let dev = CudaDevice::default();
     let t_open = Instant::now();
-    let (model, mut session, ga, gb) =
+    let (model, head) =
         load_watcher_runtime(&mini_pile, &mini_col_str, &mini_root_hex, &head_pile, &dev)?;
 
     // One synthetic warmup pass so the first real request runs at warm GB10 latency.
-    let _ = score_one_text(&mut session, &model, &ga, &gb, &dev, "Warmup ping.")?;
+    let _ = score_one_text(&model, &head, "Warmup ping.")?;
 
     if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
         if meta.file_type().is_socket() {
@@ -1877,7 +1792,7 @@ fn run_serve_socket(
                 break;
             }
             Ok(ServeRequest::Score(text)) => {
-                match score_one_text(&mut session, &model, &ga, &gb, &dev, &text) {
+                match score_one_text(&model, &head, &text) {
                     Ok(v) => v,
                     Err(err) => serde_json::json!({"error": format!("{err:#}")}),
                 }

@@ -578,6 +578,88 @@ impl WeightLoader {
         }
     }
 
+    /// Fallible variant of [`Self::load_tensor`] that returns an error when a
+    /// tensor is absent or has a different rank, instead of panicking.
+    pub fn try_load_tensor<B: Backend, const D: usize>(
+        &self,
+        name: &str,
+        device: &B::Device,
+    ) -> anyhow::Result<Tensor<B, D>> {
+        let check_shape = |shape: &[usize]| -> anyhow::Result<[usize; D]> {
+            anyhow::ensure!(
+                shape.len() == D,
+                "rank mismatch for {name}: expected {D}D, got {}D ({shape:?})",
+                shape.len()
+            );
+            let mut dims = [0usize; D];
+            dims[..D].copy_from_slice(&shape[..D]);
+            Ok(dims)
+        };
+        match self {
+            WeightLoader::Selected { snapshot, root } => {
+                let (data, shape) = selected_f32_rank::<D>(snapshot, *root, name)
+                    .map_err(|e| anyhow::anyhow!("selected model tensor {name}: {e}"))?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("selected model lacks F32 rank-{D} tensor {name}")
+                    })?;
+                let dims = check_shape(&shape)?;
+                Ok(Tensor::<B, 1>::from_floats(&data[..], device).reshape(dims))
+            }
+            #[cfg(feature = "import")]
+            WeightLoader::SingleFile(loader) => {
+                let st = SafeTensors::deserialize(&loader.bytes)
+                    .map_err(|e| anyhow::anyhow!("parse safetensors: {e}"))?;
+                let view = st
+                    .tensor(name)
+                    .map_err(|e| anyhow::anyhow!("safetensors missing tensor {name}: {e}"))?;
+                let dims = check_shape(view.shape())?;
+                let (data, _) = get_tensor_f32(&st, name);
+                Ok(Tensor::<B, 1>::from_floats(&data[..], device).reshape(dims))
+            }
+            #[cfg(feature = "import")]
+            WeightLoader::MultiShard(loader) => {
+                let &shard_idx = loader
+                    .weight_map
+                    .get(name)
+                    .ok_or_else(|| anyhow::anyhow!("sharded model missing tensor {name}"))?;
+                let st = SafeTensors::deserialize(&loader.shard_bytes[shard_idx])
+                    .map_err(|e| anyhow::anyhow!("parse shard {shard_idx}: {e}"))?;
+                let view = st
+                    .tensor(name)
+                    .map_err(|e| anyhow::anyhow!("shard missing tensor {name}: {e}"))?;
+                let dims = check_shape(view.shape())?;
+                let (data, _) = get_tensor_f32(&st, name);
+                Ok(Tensor::<B, 1>::from_floats(&data[..], device).reshape(dims))
+            }
+            WeightLoader::Pile(map) => {
+                let (data, shape) = map
+                    .get(name)
+                    .ok_or_else(|| anyhow::anyhow!("pile missing tensor {name}"))?;
+                let dims = check_shape(shape)?;
+                Ok(Tensor::<B, 1>::from_floats(&data[..], device).reshape(dims))
+            }
+            WeightLoader::Typed(map) => {
+                let leaf = map
+                    .get(name)
+                    .ok_or_else(|| anyhow::anyhow!("pile missing tensor {name}"))?;
+                let dims = check_shape(&leaf.shape())?;
+                Ok(Tensor::<B, 1>::from_floats(&leaf.to_f32()[..], device).reshape(dims))
+            }
+            #[cfg(all(any(feature = "qwen3tts", feature = "voxtral"), target_os = "macos"))]
+            WeightLoader::Aliased(pile) => {
+                if let Some(t) = pile.gpu_tensor::<B, D>(name) {
+                    return Ok(t);
+                }
+                let leaf = pile
+                    .leaf(name)
+                    .ok_or_else(|| anyhow::anyhow!("pile missing tensor {name}"))?;
+                let (data, shape) = leaf.to_f32_shape();
+                let dims = check_shape(&shape)?;
+                Ok(Tensor::<B, 1>::from_floats(&data[..], device).reshape(dims))
+            }
+        }
+    }
+
     /// Load a tensor as raw host f32 (data, shape) — for stages that run on
     /// the CPU (Accelerate) instead of a Burn backend.
     pub fn load_f32(&self, name: &str) -> (Vec<f32>, Vec<usize>) {

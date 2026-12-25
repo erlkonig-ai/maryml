@@ -1232,7 +1232,7 @@ impl MiniModel {
             .clone()
     }
 
-    pub(super) fn device(&self) -> &Dev {
+    pub fn device(&self) -> &Dev {
         &self.dev
     }
 
