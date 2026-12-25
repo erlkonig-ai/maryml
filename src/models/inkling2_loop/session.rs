@@ -1469,6 +1469,7 @@ impl MiniModel {
         rows: usize,
         taps: Option<(&TapPoints, &mut Vec<Tensor<Bk, 2>>)>,
         steer: Option<&DeviceSteer>,
+        learned_bank: Option<&super::moe::Bank>,
     ) -> Logits {
         prof::at(usize::MAX, 0);
         let x = prof::span("embed", &self.dev, || {
@@ -1480,11 +1481,16 @@ impl MiniModel {
         } else {
             x
         };
+        let last_post_idx = self.post.len().saturating_sub(1);
         self.layer_rows(
             x,
             Vec::new(),
             rows,
-            &mut SingleCaches(caches),
+            &mut SingleCaches {
+                caches,
+                last_post_idx,
+                learned_bank,
+            },
             taps,
             steer.map(SteerApply::Single),
         )
@@ -1499,6 +1505,7 @@ impl MiniModel {
         rows: usize,
         taps: Option<(&TapPoints, &mut Vec<Tensor<Bk, 2>>)>,
         steer: Option<&DeviceSteer>,
+        learned_bank: Option<&super::moe::Bank>,
     ) -> Logits {
         prof::at(usize::MAX, 0);
         let x = prof::span("embed", &self.dev, || {
@@ -1510,11 +1517,16 @@ impl MiniModel {
         } else {
             x
         };
+        let last_post_idx = self.post.len().saturating_sub(1);
         self.layer_rows(
             x,
             Vec::new(),
             rows,
-            &mut SingleCaches(caches),
+            &mut SingleCaches {
+                caches,
+                last_post_idx,
+                learned_bank,
+            },
             taps,
             steer.map(SteerApply::Single),
         )
@@ -1699,7 +1711,11 @@ trait VisitCaches {
         messages: Option<&Tensor<Bk, 3>>,
     ) -> HiddenRows;
 }
-struct SingleCaches<'a>(&'a mut Caches);
+struct SingleCaches<'a> {
+    caches: &'a mut Caches,
+    last_post_idx: usize,
+    learned_bank: Option<&'a super::moe::Bank>,
+}
 impl VisitCaches for SingleCaches<'_> {
     fn outer(
         &mut self,
@@ -1709,13 +1725,29 @@ impl VisitCaches for SingleCaches<'_> {
         x: HiddenRows,
         blocks: &mut Vec<HiddenRows>,
     ) -> HiddenRows {
+        if !pre && index == self.last_post_idx {
+            if let Some(bank) = self.learned_bank {
+                let Outer::Full(fl) = layer else {
+                    panic!("final post-core layer is not FullLayer");
+                };
+                return fl
+                    .visit_rows_fast_with_tail(
+                        x,
+                        blocks,
+                        &mut self.caches.post[index],
+                        0,
+                        Some(bank),
+                    )
+                    .0;
+            }
+        }
         layer.forward(
             x,
             blocks,
             &mut (if pre {
-                &mut self.0.pre
+                &mut self.caches.pre
             } else {
-                &mut self.0.post
+                &mut self.caches.post
             })[index],
         )
     }
@@ -1730,7 +1762,7 @@ impl VisitCaches for SingleCaches<'_> {
         layer.visit_fast(
             x,
             blocks,
-            self.0
+            self.caches
                 .core
                 .visits
                 .get_mut(&id)
@@ -1849,6 +1881,10 @@ pub struct MiniSession {
     open: usize,
     /// Optional on-device residual steering applied during ordinary `append`/`prefill`/`decode`.
     steer: Option<DeviceSteer>,
+    /// Optional per-session mutable layer-23 MXFP8 tail for online learning.
+    learned_tail: Option<super::learn::LearnedTail>,
+    /// Bounded recent outgoing-token anchors captured with zero extra forward passes.
+    outgoing_anchors: std::collections::VecDeque<super::learn::AnchorState>,
 }
 
 impl MiniSession {
@@ -1871,6 +1907,8 @@ impl MiniSession {
             poisoned: false,
             open: 0,
             steer: None,
+            learned_tail: None,
+            outgoing_anchors: std::collections::VecDeque::new(),
         }
     }
 
@@ -1902,6 +1940,10 @@ impl MiniSession {
             !self.poisoned,
             "cannot fork a poisoned MiniSession; reset it first"
         );
+        ensure!(
+            self.learned_tail.is_none(),
+            "cannot fork a MiniSession with an active mutable LearnedTail into a shared prefix cache"
+        );
         Ok(MiniSession {
             model: Arc::clone(&self.model),
             caches: self.caches.fork(&self.model.dev),
@@ -1910,7 +1952,40 @@ impl MiniSession {
             poisoned: false,
             open: 0,
             steer: self.steer.clone(),
+            learned_tail: None,
+            outgoing_anchors: std::collections::VecDeque::new(),
         })
+    }
+
+    /// Enable per-session native Layer-23 MXFP8 online learning on this session
+    /// (idempotent; clones only layer-23 packed codes ~972 MiB sharing `Arc<MiniModel>` zero-copy).
+    pub fn enable_learning(&mut self) -> Result<()> {
+        if self.learned_tail.is_none() {
+            self.learned_tail = Some(super::learn::LearnedTail::new(&self.model)?);
+        }
+        Ok(())
+    }
+
+    /// True when this session owns a per-session mutable [`super::learn::LearnedTail`].
+    pub fn is_learning(&self) -> bool {
+        self.learned_tail.is_some()
+    }
+
+    pub fn learned_tail(&self) -> Option<&super::learn::LearnedTail> {
+        self.learned_tail.as_ref()
+    }
+
+    pub fn outgoing_anchor_count(&self) -> usize {
+        self.outgoing_anchors.len()
+    }
+
+    /// Export only layer-23 experts whose MXFP8 bytes moved relative to the frozen base model.
+    pub fn export_changed_experts(&self) -> Result<Vec<super::learn::LearnedMxfp8Expert>> {
+        let tail = self
+            .learned_tail
+            .as_ref()
+            .context("export_changed_experts requires enable_learning()")?;
+        tail.export_changed_experts()
     }
 
     /// Minimum number of leading full global KV segments shared by pointer
@@ -2188,7 +2263,11 @@ impl MiniSession {
             let h = model.cfg.text_config.hidden_size;
             let mut x = model.embed(ids);
             let mut blocks = Vec::new();
-            let mut single = SingleCaches(caches);
+            let mut single = SingleCaches {
+                caches,
+                last_post_idx: n_post - 1,
+                learned_bank: tail_bank,
+            };
             for (i, layer) in model.pre.iter().enumerate() {
                 x = single.outer(true, i, layer, x, &mut blocks);
             }
@@ -2216,11 +2295,11 @@ impl MiniSession {
             let (out, step_cap) = last_layer.visit_rows_fast_with_tail(
                 x,
                 &mut blocks,
-                &mut single.0.post[last_idx],
+                &mut single.caches.post[last_idx],
                 0,
                 tail_bank,
             );
-            if let Some(flag) = read_fault(&single.0.fault) {
+            if let Some(flag) = read_fault(&single.caches.fault) {
                 panic!("router logit is non-finite, logit {}", flag - 1);
             }
             let tail_slice = |v: Tensor<Bk, 2>| {
@@ -2264,6 +2343,247 @@ impl MiniSession {
                 ))
             }
         }
+    }
+
+    /// Attend to `ids` (with optional image rows and/or additive token deltas),
+    /// routing layer 23 through this session's attached [`super::learn::LearnedTail`]
+    /// when enabled, and returning `(logits, capture)`.
+    pub fn append_with_images_deltas_and_tail_capture(
+        &mut self,
+        ids: &[u32],
+        image_rows: Option<&[f32]>,
+        deltas: &[TokenDelta],
+        rows: Rows,
+    ) -> Result<(Logits, super::learn::LastLayerCapture)> {
+        if self.poisoned {
+            bail!("this session failed mid-forward and must be reset and replayed");
+        }
+        let image_rows = match image_rows {
+            Some(r) => {
+                self.model.check_input(ids, r)?;
+                r
+            }
+            None => {
+                ensure!(!ids.is_empty(), "append needs at least one token");
+                let limit = self.model.embedding_rows();
+                if let Some((i, &id)) = ids
+                    .iter()
+                    .enumerate()
+                    .find(|(_, id)| **id as usize >= limit)
+                {
+                    bail!("token {i} is id {id}, the embedding has {limit} rows");
+                }
+                &[]
+            }
+        };
+        if !deltas.is_empty() {
+            self.model
+                .check_token_deltas(ids, !image_rows.is_empty(), deltas)?;
+        }
+        let rows_n = match rows {
+            Rows::Last => 1,
+            Rows::Tail(n) => {
+                ensure!(
+                    (1..=MAX_LOGIT_ROWS).contains(&n) && n <= ids.len(),
+                    "Rows::Tail({n}): want 1..={} and at most the call's {} tokens",
+                    MAX_LOGIT_ROWS,
+                    ids.len()
+                );
+                n
+            }
+        };
+        let model = &self.model;
+        let head = model.head_ref()?;
+        let n_post = model.post.len();
+        ensure!(n_post > 0, "model has no post-core layers");
+        let tail_bank = self.learned_tail.as_ref().map(|t| t.bank());
+        let dev_steer = self.steer.as_ref();
+        let caches = &mut self.caches;
+        let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let n = ids.len();
+            let h = model.cfg.text_config.hidden_size;
+            let mut x = model.embed_merged_with_deltas(ids, image_rows, deltas);
+            let mut blocks = Vec::new();
+            let mut single = SingleCaches {
+                caches,
+                last_post_idx: n_post - 1,
+                learned_bank: tail_bank,
+            };
+            for (i, layer) in model.pre.iter().enumerate() {
+                x = single.outer(true, i, layer, x, &mut blocks);
+            }
+            let mut passes = model
+                .core
+                .forward_with(x, &blocks, None, |id, layer, x, bs, msgs| {
+                    let mut out = single.core(id, layer, x, bs, msgs);
+                    if let Some(s) = dev_steer {
+                        if id == s.target {
+                            out = s.apply(out);
+                        }
+                    }
+                    out
+                });
+            let last = passes.pop().expect("at least one core pass");
+            let (mut x, mut blocks) = (last.hidden, last.blocks);
+            for (i, layer) in model.post[..n_post - 1].iter().enumerate() {
+                x = single.outer(false, i, layer, x, &mut blocks);
+            }
+            let last_idx = n_post - 1;
+            let last_layer = match &model.post[last_idx] {
+                Outer::Full(fl) => fl,
+                Outer::Sliding(_) => panic!("final post-core layer is not FullLayer"),
+            };
+            let (out, step_cap) = last_layer.visit_rows_fast_with_tail(
+                x,
+                &mut blocks,
+                &mut single.caches.post[last_idx],
+                0,
+                tail_bank,
+            );
+            if let Some(flag) = read_fault(&single.caches.fault) {
+                panic!("router logit is non-finite, logit {}", flag - 1);
+            }
+            let tail_slice = |v: Tensor<Bk, 2>| {
+                if rows_n == n {
+                    v
+                } else {
+                    v.slice([n - rows_n..n, 0..h])
+                }
+            };
+            let logits_t = head.forward(
+                blocks.iter().cloned().map(tail_slice).collect(),
+                tail_slice(out.clone()),
+            );
+            let values = logits_t.into_data().convert::<f32>().to_vec().expect("f32");
+            let logits = Logits {
+                rows: rows_n,
+                vocab: head.vocab,
+                values,
+            };
+            let capture = super::learn::LastLayerCapture {
+                mn: step_cap.mn,
+                residual: step_cap.residual,
+                pre_conv_hist: step_cap.pre_conv_hist,
+                route: step_cap.route,
+                blocks,
+                out: step_cap.out,
+            };
+            (logits, capture)
+        }));
+        match call {
+            Ok(pair) => {
+                self.position += ids.len();
+                self.open = 0;
+                Ok(pair)
+            }
+            Err(cause) => {
+                self.poisoned = true;
+                Err(anyhow!(
+                    "MiniSession::append_with_images_deltas_and_tail_capture failed: {}",
+                    panic_text(&*cause)
+                ))
+            }
+        }
+    }
+
+    /// Attend `ids` (with optional image rows / prosody deltas), prequentially score
+    /// `target_positions_in_chunk` under both learned and frozen layer 23, take one
+    /// in-place MXFP8 online learning step (plus optional KL anchor over recorded
+    /// outgoing rows), and refresh layer-23 `mlp_sconv` tail + final-row logits so
+    /// subsequent steps match a cold-reloaded session bit-exact.
+    pub fn append_and_learn_targets(
+        &mut self,
+        ids: &[u32],
+        image_rows: Option<&[f32]>,
+        deltas: &[TokenDelta],
+        target_positions_in_chunk: &[usize],
+        cfg: &super::learn::LearnConfig,
+    ) -> Result<(
+        Logits,
+        super::learn::ScoreReport,
+        super::learn::LearnStepReport,
+        Option<super::learn::AnchorStepReport>,
+    )> {
+        ensure!(
+            self.learned_tail.is_some(),
+            "append_and_learn_targets requires enable_learning()"
+        );
+        let (logits_before, cap) =
+            self.append_with_images_deltas_and_tail_capture(ids, image_rows, deltas, Rows::Last)?;
+        let anchors: Vec<&super::learn::AnchorState> = self.outgoing_anchors.iter().collect();
+        let tail = self.learned_tail.as_ref().expect("checked learned_tail");
+        let (score, step, anchor_rep) = {
+            // Run score + learn + each recorded outgoing anchor in order.
+            let mut targets = Vec::with_capacity(target_positions_in_chunk.len());
+            ensure!(
+                !target_positions_in_chunk.is_empty(),
+                "append_and_learn_targets needs at least one target position"
+            );
+            for &pos in target_positions_in_chunk {
+                ensure!(
+                    pos >= 1 && pos < ids.len(),
+                    "target position {pos} must lie in 1..{}",
+                    ids.len()
+                );
+                targets.push((pos - 1, ids[pos]));
+            }
+            let score = tail.score_incoming_frozen_and_learned(&cap, &targets)?;
+            let step = tail.learn_incoming(&cap, &targets, cfg)?;
+            let anchor_rep = if cfg.anchor_weight > 0.0 && !anchors.is_empty() {
+                let mut total_rows = 0usize;
+                let mut weighted_kl = 0.0f64;
+                let mut total_ms = 0.0f64;
+                for anchor in anchors {
+                    let rep = tail.anchor_step(anchor, cfg)?;
+                    total_rows += rep.n_rows;
+                    weighted_kl += f64::from(rep.mean_kl_before) * rep.n_rows as f64;
+                    total_ms += rep.step_ms;
+                }
+                Some(super::learn::AnchorStepReport {
+                    n_rows: total_rows,
+                    mean_kl_before: if total_rows > 0 {
+                        (weighted_kl / total_rows as f64) as f32
+                    } else {
+                        0.0
+                    },
+                    step_ms: total_ms,
+                })
+            } else {
+                None
+            };
+            (score, step, anchor_rep)
+        };
+        // Refresh layer 23's mlp_sconv tail and final-row logits with the updated weights.
+        let (new_conv_hist, new_values) = tail.reeval_last_row_and_conv_hist(&cap)?;
+        let last_idx = self.caches.post.len() - 1;
+        self.caches.post[last_idx].conv[3] = new_conv_hist;
+        let logits_after = Logits {
+            rows: 1,
+            vocab: logits_before.vocab,
+            values: new_values,
+        };
+        Ok((logits_after, score, step, anchor_rep))
+    }
+
+    /// Decode one outgoing token and record its Layer-23 capture + already-computed
+    /// logits as a bounded outgoing KL anchor (`0` extra forward passes).
+    pub fn decode_recording_anchor(&mut self, id: u32, max_anchors: usize) -> Result<Logits> {
+        if max_anchors == 0 || self.learned_tail.is_none() {
+            return self.decode(id);
+        }
+        let (logits, cap) =
+            self.append_with_images_deltas_and_tail_capture(&[id], None, &[], Rows::Last)?;
+        let anchor = super::learn::AnchorState::from_capture_and_logits(
+            cap,
+            vec![0],
+            logits.values.clone(),
+            logits.vocab,
+        )?;
+        self.outgoing_anchors.push_back(anchor);
+        while self.outgoing_anchors.len() > max_anchors {
+            self.outgoing_anchors.pop_front();
+        }
+        Ok(logits)
     }
 
     /// [`Self::append`] with zero-extra-KV-token additive per-token embedding
@@ -2931,6 +3251,7 @@ impl MiniSession {
         let model = Arc::clone(&self.model);
         let caches = &mut self.caches;
         let steer = self.steer.as_ref();
+        let learned_bank = self.learned_tail.as_ref().map(|t| t.bank());
         self.open = 0;
         caches.states().for_each(|s| s.record(false));
         let mut taps = taps;
@@ -2942,6 +3263,7 @@ impl MiniSession {
                 rows,
                 taps.take(),
                 steer,
+                learned_bank,
             );
             caches.check_router();
             logits
@@ -3011,10 +3333,11 @@ impl MiniSession {
         let model = Arc::clone(&self.model);
         let caches = &mut self.caches;
         let steer = self.steer.as_ref();
+        let learned_bank = self.learned_tail.as_ref().map(|t| t.bank());
         self.open = 0;
         caches.states().for_each(|s| s.record(revocable));
         let call = || {
-            let logits = model.forward(ids, image_rows, deltas, caches, rows, taps, steer);
+            let logits = model.forward(ids, image_rows, deltas, caches, rows, taps, steer, learned_bank);
             caches.check_router();
             logits
         };
@@ -3346,6 +3669,10 @@ pub fn decode_grouped(
         };
         if let Some(reason) = refusal {
             results[slot] = Some(Err(anyhow!("{reason}")));
+        } else if session.is_learning() {
+            // Sessions with a per-session mutable LearnedTail run their own layer-23
+            // weights without affecting or blocking frozen grouped decode sessions.
+            results[slot] = Some(session.decode(id));
         } else {
             slots.push(slot);
             sessions.push(session);

@@ -820,7 +820,8 @@ pub struct LearnConfig {
 impl Default for LearnConfig {
     fn default() -> Self {
         Self {
-            lr: 1.0,
+            // Sky GB10 calibrated default for Inkling 2 Mini unscaled MXFP8 layer 23.
+            lr: 0.05,
             stochastic: true,
             anchor_weight: 1.0,
             seed: 0,
@@ -855,6 +856,35 @@ pub struct AnchorState {
     rows: Vec<usize>,
     /// Flat `[rows.len(), vocab]` softcapped reference logits captured when the rows were emitted.
     ref_logits: Vec<f32>,
+}
+
+impl AnchorState {
+    /// Construct an [`AnchorState`] directly from a captured decode/forward pass
+    /// and its already-computed softcapped logits (`0` extra `lm_head` passes).
+    pub fn from_capture_and_logits(
+        capture: LastLayerCapture,
+        rows: Vec<usize>,
+        ref_logits: Vec<f32>,
+        vocab: usize,
+    ) -> Result<Self> {
+        ensure!(!rows.is_empty(), "AnchorState needs at least one row");
+        ensure!(vocab > 0, "AnchorState vocab must be positive");
+        let n_rows = capture.rows();
+        for &r in &rows {
+            ensure!(r < n_rows, "anchor row {r} out of bounds for capture rows {n_rows}");
+        }
+        ensure!(
+            ref_logits.len() == rows.len() * vocab,
+            "anchor ref_logits len {} != {} * {vocab}",
+            ref_logits.len(),
+            rows.len()
+        );
+        Ok(Self {
+            capture,
+            rows,
+            ref_logits,
+        })
+    }
 }
 
 /// Outcome of one anchor step holding outgoing rows toward their recorded distribution.
@@ -936,9 +966,13 @@ impl LearnedTail {
         &self.bank
     }
 
-    /// Re-evaluate layer 23 (`bank` -> `mlp_sconv` -> `residual`) on captured `mn`
-    /// without mutating session caches.
-    fn eval_layer23_out(&self, bank: &Bank, cap: &LastLayerCapture) -> Result<Tensor<Bk, 2>> {
+    /// Re-evaluate layer 23 (`bank` -> `mlp_sconv` -> `residual`) on captured `mn`,
+    /// returning `(out, updated_conv_hist)` without mutating session caches.
+    fn eval_layer23_out_with_hist(
+        &self,
+        bank: &Bank,
+        cap: &LastLayerCapture,
+    ) -> Result<(Tensor<Bk, 2>, Tensor<Bk, 2>)> {
         let last = self.model.post_last_full()?;
         let acc = bank.forward_with_route(&cap.mn, &cap.route, &self.fault);
         if let Some(flag) = read_fault(&self.fault) {
@@ -952,7 +986,88 @@ impl LearnedTail {
             last.conv_scale(),
             Some(cap.residual.clone()),
         );
-        Ok(out)
+        Ok((out, hist))
+    }
+
+    /// Re-evaluate layer 23 (`bank` -> `mlp_sconv` -> `residual`) on captured `mn`
+    /// without mutating session caches.
+    fn eval_layer23_out(&self, bank: &Bank, cap: &LastLayerCapture) -> Result<Tensor<Bk, 2>> {
+        Ok(self.eval_layer23_out_with_hist(bank, cap)?.0)
+    }
+
+    /// Re-evaluate layer 23 on `cap` with the current (updated) `self.bank`,
+    /// returning `(updated_mlp_sconv_hist, updated_last_row_logits)` so a live
+    /// [`MiniSession`] stays bit-exact with a cold-reloaded session immediately
+    /// after an in-place expert update.
+    pub(super) fn reeval_last_row_and_conv_hist(
+        &self,
+        cap: &LastLayerCapture,
+    ) -> Result<(Tensor<Bk, 2>, Vec<f32>)> {
+        let head = self.model.head_ref()?;
+        let (out, hist) = self.eval_layer23_out_with_hist(&self.bank, cap)?;
+        let last_row = cap.rows().checked_sub(1).context("empty capture")?;
+        let logits = eval_head_logits_subset(head, &cap.blocks, &out, &[last_row])?;
+        Ok((hist, logits))
+    }
+
+    /// Prequentially score exact incoming target positions inside a captured chunk
+    /// (both learned and frozen control BEFORE update), apply one in-place MXFP8
+    /// update step, and optionally apply KL anchoring over `anchors`.
+    ///
+    /// Each `pos` in `target_positions_in_chunk` must satisfy `1 <= pos < chunk_ids.len()`;
+    /// row `pos - 1` predicts `chunk_ids[pos]`.
+    pub fn score_and_learn_targets(
+        &self,
+        cap: &LastLayerCapture,
+        chunk_ids: &[u32],
+        target_positions_in_chunk: &[usize],
+        cfg: &LearnConfig,
+        anchors: &[AnchorState],
+    ) -> Result<(ScoreReport, LearnStepReport, Option<AnchorStepReport>)> {
+        ensure!(
+            !target_positions_in_chunk.is_empty(),
+            "score_and_learn_targets needs at least one target position"
+        );
+        ensure!(
+            cap.rows() == chunk_ids.len(),
+            "capture rows {} != chunk_ids len {}",
+            cap.rows(),
+            chunk_ids.len()
+        );
+        let mut targets = Vec::with_capacity(target_positions_in_chunk.len());
+        for &pos in target_positions_in_chunk {
+            ensure!(
+                pos >= 1 && pos < chunk_ids.len(),
+                "target position {pos} must lie in 1..{}",
+                chunk_ids.len()
+            );
+            targets.push((pos - 1, chunk_ids[pos]));
+        }
+        let score = self.score_incoming_frozen_and_learned(cap, &targets)?;
+        let step = self.learn_incoming(cap, &targets, cfg)?;
+        let anchor_report = if cfg.anchor_weight > 0.0 && !anchors.is_empty() {
+            let mut total_rows = 0usize;
+            let mut weighted_kl = 0.0f64;
+            let mut total_ms = 0.0f64;
+            for anchor in anchors {
+                let rep = self.anchor_step(anchor, cfg)?;
+                total_rows += rep.n_rows;
+                weighted_kl += f64::from(rep.mean_kl_before) * rep.n_rows as f64;
+                total_ms += rep.step_ms;
+            }
+            Some(AnchorStepReport {
+                n_rows: total_rows,
+                mean_kl_before: if total_rows > 0 {
+                    (weighted_kl / total_rows as f64) as f32
+                } else {
+                    0.0
+                },
+                step_ms: total_ms,
+            })
+        } else {
+            None
+        };
+        Ok((score, step, anchor_report))
     }
 
     /// Exact prequential incoming-token NLL under BOTH `self` (learned) and `model` (frozen)
@@ -1333,52 +1448,48 @@ impl LearnedTail {
         Ok(cloned)
     }
 
-    /// Download layer 23's packed MXFP8 codes, unpack per expert, compare byte-for-byte
-    /// against `self.model`'s base [`MiniRoot`], and return ONLY the experts whose bytes moved.
+    /// Download layer 23's packed MXFP8 codes, compare byte-for-byte against
+    /// `self.model`'s actual loaded layer-23 `Bank` (which already includes any
+    /// `open_with_expert_overrides`), and unpack ONLY the experts whose bytes moved.
     pub fn export_changed_experts(&self) -> Result<Vec<LearnedMxfp8Expert>> {
         let last = self.model.post_last_full()?;
         let client = client_of(last.mlp_sconv_weight());
         let [(gc, _), (uc, _), (dc, _)] = self.bank.mxfp8_handles()?;
+        let [(bgc, _), (buc, _), (bdc, _)] = last.moe_bank().mxfp8_handles()?;
         let g_bytes = client.read_one(gc.clone()).map_err(|e| anyhow!("read gate: {e:?}"))?;
         let u_bytes = client.read_one(uc.clone()).map_err(|e| anyhow!("read up: {e:?}"))?;
         let d_bytes = client.read_one(dc.clone()).map_err(|e| anyhow!("read down: {e:?}"))?;
+        let bg_bytes = client.read_one(bgc.clone()).map_err(|e| anyhow!("read base gate: {e:?}"))?;
+        let bu_bytes = client.read_one(buc.clone()).map_err(|e| anyhow!("read base up: {e:?}"))?;
+        let bd_bytes = client.read_one(bdc.clone()).map_err(|e| anyhow!("read base down: {e:?}"))?;
 
         let experts = self.bank.experts();
         let h = self.bank.hidden();
         let inter = self.bank.inter();
-        let root = self.model.mini_root();
-
-        let base_w13_name = format!("model.llm.layers.{}.mlp.experts.w13_weight", self.layer);
-        let base_w2_name = format!("model.llm.layers.{}.mlp.experts.w2_weight", self.layer);
-        let (_, _, base_w13) = root.tensor(&base_w13_name).map_err(|e| anyhow!(e))?;
-        let (_, _, base_w2) = root.tensor(&base_w2_name).map_err(|e| anyhow!(e))?;
         let per13 = 2 * inter * h;
         let per2 = h * inter;
+        let g_per = g_bytes.len() / experts;
+        let u_per = u_bytes.len() / experts;
+        let d_per = d_bytes.len() / experts;
 
         let mut changed = Vec::new();
         for e in 0..experts {
-            let mut w13_rebuilt = vec![0u8; per13];
-            unpack_expert(&g_bytes, e, inter, h, 0, 2, &mut w13_rebuilt);
-            unpack_expert(&u_bytes, e, inter, h, 1, 2, &mut w13_rebuilt);
-            let ov13_name = format!("model.llm.layers.{}.mlp.experts.{e}.w13_weight", self.layer);
-            let orig13 = match root.model_leaves().get(&ov13_name) {
-                Some(leaf) => &leaf.payload()[..per13],
-                None => &base_w13[e * per13..(e + 1) * per13],
-            };
-            let w13_codes = if w13_rebuilt.as_slice() != orig13 {
+            let g_moved = g_bytes[e * g_per..(e + 1) * g_per] != bg_bytes[e * g_per..(e + 1) * g_per];
+            let u_moved = u_bytes[e * u_per..(e + 1) * u_per] != bu_bytes[e * u_per..(e + 1) * u_per];
+            let d_moved = d_bytes[e * d_per..(e + 1) * d_per] != bd_bytes[e * d_per..(e + 1) * d_per];
+
+            let w13_codes = if g_moved || u_moved {
+                let mut w13_rebuilt = vec![0u8; per13];
+                unpack_expert(&g_bytes, e, inter, h, 0, 2, &mut w13_rebuilt);
+                unpack_expert(&u_bytes, e, inter, h, 1, 2, &mut w13_rebuilt);
                 Some(w13_rebuilt)
             } else {
                 None
             };
 
-            let mut w2_rebuilt = vec![0u8; per2];
-            unpack_expert(&d_bytes, e, h, inter, 0, 1, &mut w2_rebuilt);
-            let ov2_name = format!("model.llm.layers.{}.mlp.experts.{e}.w2_weight", self.layer);
-            let orig2 = match root.model_leaves().get(&ov2_name) {
-                Some(leaf) => &leaf.payload()[..per2],
-                None => &base_w2[e * per2..(e + 1) * per2],
-            };
-            let w2_codes = if w2_rebuilt.as_slice() != orig2 {
+            let w2_codes = if d_moved {
+                let mut w2_rebuilt = vec![0u8; per2];
+                unpack_expert(&d_bytes, e, h, inter, 0, 1, &mut w2_rebuilt);
                 Some(w2_rebuilt)
             } else {
                 None
@@ -2956,5 +3067,85 @@ mod tests {
         let mean_kl1 = kls1.iter().sum::<f32>() / kls1.len() as f32;
         eprintln!("[STAGE 7c: KL after 5 steps] mean_kl1={mean_kl1:.6e}");
         assert!(mean_kl0.abs() < 1e-4 && mean_kl1 > 0.0);
+    }
+
+    #[test]
+    fn gpu_stage8_reeval_head_parity_diag() {
+        let dev = burn::backend::cuda::CudaDevice::default();
+        let h = 64usize;
+        let inter = 32usize;
+        let experts = 2usize;
+        let top_k = 2usize;
+        let vocab = 500usize;
+        let t = 36usize;
+        let kernel = 4usize;
+        let scale = 1.0f32 / (kernel as f32).sqrt();
+        let mk_vec = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n).map(|i| ((((i * 37 + seed * 17) % 101) as f32) - 50.0) * 0.015).collect()
+        };
+        let query = Tensor::<Bk, 1>::from_data(TensorData::new(mk_vec(h, 1), [h]), &dev);
+        let gain = Tensor::<Bk, 1>::from_data(TensorData::new(vec![1.0f32; h], [h]), &dev);
+        let client = client_of(&query);
+        let unembed_bf16: Vec<u8> = mk_vec(vocab * h, 2).iter().flat_map(|&v| bf16::from_f32(v).to_le_bytes()).collect();
+        let head = DeviceHead {
+            query,
+            gain,
+            unembed: Bf16W { h: client.create_from_slice(&unembed_bf16), n: vocab, k: h, align: 16 },
+            vocab,
+            eps: 1e-6,
+            cap: 30.0,
+        };
+        let router_bf16: Vec<u8> = mk_vec(experts * h, 4).iter().flat_map(|&v| bf16::from_f32(v).to_le_bytes()).collect();
+        let router = Bf16W { h: client.create_from_slice(&router_bf16), n: experts, k: h, align: 16 };
+        let bias = mk_vec(experts, 5);
+        let mk_codes = |len: usize, seed: usize| -> Vec<u8> {
+            (0..len).map(|i| { let m = ((i * 23 + seed * 13) % 45 + 12) as u8; if (i + seed) % 3 == 0 { m | 0x80 } else { m } }).collect()
+        };
+        let w13_raw = mk_codes(experts * 2 * inter * h, 6);
+        let s13_raw = vec![127u8; experts * 2 * inter * (h / 32)];
+        let w2_raw = mk_codes(experts * h * inter, 7);
+        let s2_raw = vec![127u8; experts * h * (inter / 32)];
+        let native = super::super::mxfp8::native_supported(&client);
+        let gate_p = super::super::mxfp8::bind(&client, &w13_raw, &s13_raw, experts, inter, h, 0, 2, native).unwrap();
+        let up_p = super::super::mxfp8::bind(&client, &w13_raw, &s13_raw, experts, inter, h, 1, 2, native).unwrap();
+        let down_p = super::super::mxfp8::bind(&client, &w2_raw, &s2_raw, experts, h, inter, 0, 1, native).unwrap();
+        let bank = Bank::new(&client, router, bias, [gate_p, up_p, down_p], top_k, 1.0, 4.0, 25.0);
+        let conv_w = Tensor::<Bk, 2>::from_data(TensorData::new(mk_vec(h * kernel, 11), [h, kernel]), &dev);
+        let mn = Tensor::<Bk, 2>::from_data(TensorData::new(mk_vec(t * h, 8), [t, h]), &dev).cast(FloatDType::BF16);
+        let residual = Tensor::<Bk, 2>::from_data(TensorData::new(mk_vec(t * h, 9), [t, h]), &dev);
+        let blk0 = Tensor::<Bk, 2>::from_data(TensorData::new(mk_vec(t * h, 12), [t, h]), &dev);
+        let pre_hist = Tensor::<Bk, 2>::zeros([kernel - 1, h], &dev);
+        let fault = fault_cell(&dev);
+
+        // Path A: eval_head_logits_subset on full [t, h] out
+        let (acc, route) = bank.forward(&mn, &fault);
+        let mut h1 = pre_hist.clone();
+        let out1 = conv_step_add(&mut h1, acc, &conv_w, scale, Some(residual.clone()));
+        let logits_sub = eval_head_logits_subset(&head, &[blk0.clone()], &out1, &[t - 1]).unwrap();
+
+        // Check whether conv_step_add mutated pre_hist's underlying clone!
+        let pre_hist_after: Vec<f32> = pre_hist.into_data().convert::<f32>().to_vec().unwrap();
+        let pre_hist_max: f32 = pre_hist_after.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let h1_after: Vec<f32> = h1.into_data().convert::<f32>().to_vec().unwrap();
+        let h1_max: f32 = h1_after.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        eprintln!("[STAGE 8] pre_hist_max_after_clone={pre_hist_max:.6e}, h1_max={h1_max:.6e}");
+
+        // Path D: bank.forward_with_route vs bank.forward
+        let acc2 = bank.forward_with_route(&mn, &route, &fault);
+        let mut h2 = Tensor::<Bk, 2>::zeros([kernel - 1, h], &dev);
+        let out2 = conv_step_add(&mut h2, acc2.clone(), &conv_w, scale, Some(residual));
+        let logits_d = eval_head_logits_subset(&head, &[blk0], &out2, &[t - 1]).unwrap();
+        let max_diff_ad: f32 = logits_sub.iter().zip(&logits_d).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("[STAGE 8] forward vs forward_with_route max_diff = {max_diff_ad:.6e}");
+        assert!(max_diff_ad == 0.0, "forward vs forward_with_route differed: {max_diff_ad}");
+
+        // Path E: clone_mxfp8_for_learning + read_one + unpack_expert + bind_with_overrides bit-exactness!
+        let cloned = bank.clone_mxfp8_for_learning(&client).unwrap();
+        let acc_c = cloned.forward_with_route(&mn, &route, &fault);
+        let a_orig: Vec<f32> = acc2.into_data().convert::<f32>().to_vec().unwrap();
+        let a_clon: Vec<f32> = acc_c.into_data().convert::<f32>().to_vec().unwrap();
+        let max_diff_clon: f32 = a_orig.iter().zip(&a_clon).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("[STAGE 8] bank vs clone_mxfp8_for_learning max_diff = {max_diff_clon:.6e}");
+        assert!(max_diff_clon == 0.0, "clone_mxfp8_for_learning differed: {max_diff_clon}");
     }
 }

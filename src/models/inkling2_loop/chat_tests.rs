@@ -295,6 +295,67 @@ fn a_literal_marker_in_content_stays_text() {
     assert_eq!(user.iter().filter(|id| **id == Marker::EndMessage.id()).count(), 1, "only the frame's own close");
     assert_eq!(codec.decode_text(&user[..user.len() - 1]).unwrap(), "say <|end_message|> please");
 }
+
+#[test]
+fn incoming_text_spans_cover_only_incoming_bodies_not_system_headers_or_assistant() {
+    let tools = Tools::new(vec![ToolDefinition {
+        name: "exec".into(),
+        description: "Run shell.".into(),
+        parameters: serde_json::json!({"type": "object"}),
+    }])
+    .unwrap();
+    let codec = tiny_codec(tools);
+    let img = ImagePart::new([7u8; 32], (1, 2)).unwrap();
+    let history = History {
+        system: "SYS_IGNORED".into(),
+        rendered_opening: None,
+        messages: vec![
+            Message::User("hello user".into()),
+            Message::Assistant {
+                reasoning: "secret thought".into(),
+                answer: "my reply".into(),
+                tool_calls: vec![],
+            },
+            Message::Tool {
+                name: "exec".into(),
+                content: "tool output".into(),
+            },
+            Message::ToolParts {
+                name: "exec".into(),
+                parts: vec![
+                    Part::SpokenText {
+                        text: "spoken line".into(),
+                        origin: [3u8; 32],
+                    },
+                    Part::Image(img),
+                    Part::Text("after image".into()),
+                ],
+            },
+        ],
+    };
+    let rendered = codec.render(&history).unwrap();
+    let decoded: Vec<(usize, String)> = rendered
+        .incoming_text
+        .iter()
+        .map(|s| {
+            let text = codec
+                .decode_text(&rendered.token_ids[s.start..s.start + s.len])
+                .unwrap();
+            assert_eq!(rendered.token_ids[s.start - 1], Marker::ContentText.id());
+            assert_eq!(rendered.token_ids[s.start + s.len], Marker::EndMessage.id());
+            (s.message, text)
+        })
+        .collect();
+    assert_eq!(
+        decoded,
+        vec![
+            (0, "hello user".to_owned()),
+            (2, "tool output".to_owned()),
+            (3, "spoken line".to_owned()),
+            (3, "after image".to_owned()),
+        ]
+    );
+}
 }
 
 fn index_fixture() -> Vec<ToolDefinition> {
