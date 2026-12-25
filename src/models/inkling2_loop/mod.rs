@@ -64,6 +64,7 @@ pub mod attend;
 #[cfg(feature = "inkling-cuda")]
 mod attend_mma;
 pub mod attention_pointer;
+pub mod binding;
 pub mod chat;
 pub mod checkpoint;
 pub mod config;
