@@ -537,6 +537,32 @@ impl Drop for OwnerIntentWatcher {
     }
 }
 
+/// Decode `erlkonig call body_intent_get --output json` envelope (`{"content":[...],"isError":false}`)
+/// and parse the exact lossless `Part::Text` stream without plain-stdout trailing newline padding.
+pub fn parse_owner_intent_call_json(raw_json: &str) -> Result<Option<IntentRecord>> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).context("parse erlkonig call --output json envelope")?;
+    ensure!(
+        !val.get("isError").and_then(|v| v.as_bool()).unwrap_or(false),
+        "erlkonig call body_intent_get returned isError=true"
+    );
+    let parts = val
+        .get("content")
+        .and_then(|v| v.as_array())
+        .context("malformed erlkonig call envelope: missing content array")?;
+    let mut combined = String::new();
+    for part in parts {
+        if part.get("type").and_then(|v| v.as_str()) == Some("text") {
+            let text = part
+                .get("text")
+                .and_then(|v| v.as_str())
+                .context("malformed text content part")?;
+            combined.push_str(text);
+        }
+    }
+    parse_owner_intent_meta(&combined)
+}
+
 fn poll_owner_once(
     erlkonig_bin: &Path,
     url: &str,
@@ -546,7 +572,15 @@ fn poll_owner_once(
     let out = Command::new(erlkonig_bin)
         .args(["call", "body_intent_get", "--data-dir"])
         .arg(data_dir)
-        .args(["--url", url, "--workspace", workspace, "--json"])
+        .args([
+            "--url",
+            url,
+            "--workspace",
+            workspace,
+            "--output",
+            "json",
+            "--json",
+        ])
         .arg(r#"{"include_meta":true}"#)
         .output()
         .with_context(|| format!("spawn {}", erlkonig_bin.display()))?;
@@ -557,7 +591,7 @@ fn poll_owner_once(
         String::from_utf8_lossy(&out.stderr).trim()
     );
     let stdout = String::from_utf8(out.stdout).context("body_intent_get stdout is not UTF-8")?;
-    parse_owner_intent_meta(&stdout)
+    parse_owner_intent_call_json(&stdout)
 }
 
 pub enum IntentSource {
@@ -1349,9 +1383,37 @@ mod tests {
         let id2 = Id::new([0x22; 16]).unwrap();
         let tai1: i128 = 3_900_000_000_000_000_000;
         let tai2: i128 = tai1 + 5_000_000_000;
+        let j_none = serde_json::json!({
+            "content": [{"type": "text", "text": "none\n"}],
+            "isError": false
+        })
+        .to_string();
+        let j_one = serde_json::json!({
+            "content": [
+                {"type": "text", "text": format!("id: {:x}\n", id1)},
+                {"type": "text", "text": format!("tai_ns: {tai1}\n")},
+                {"type": "text", "text": "created_at: 2026-12-25T11:00:00Z\n"},
+                {"type": "text", "text": "\n"},
+                {"type": "text", "text": "Look at the lamp\n"},
+            ],
+            "isError": false
+        })
+        .to_string();
+        let j_two = serde_json::json!({
+            "content": [{
+                "type": "text",
+                "text": format!("id: {:x}\ntai_ns: {tai2}\ncreated_at: 2026-12-25T11:00:05Z\n\nrest\n", id2)
+            }],
+            "isError": false
+        })
+        .to_string();
+        std::fs::write(dir.join("none.json"), &j_none).unwrap();
+        std::fs::write(dir.join("one.json"), &j_one).unwrap();
+        std::fs::write(dir.join("two.json"), &j_two).unwrap();
         let script = format!(
-            "#!/bin/sh\nmode=$(cat '{state}')\ncase \"$mode\" in\n  none) printf 'none\\n' ;;\n  one) printf 'id: {id1:x}\\ntai_ns: {tai1}\\ncreated_at: 2026-12-25T11:00:00Z\\n\\nLook at the lamp\\n' ;;\n  err) echo 'owner restarting' >&2; exit 1 ;;\n  two) printf 'id: {id2:x}\\ntai_ns: {tai2}\\ncreated_at: 2026-12-25T11:00:05Z\\n\\nrest\\n' ;;\nesac\n",
-            state = state_file.display()
+            "#!/bin/sh\ncase \" $* \" in *\" --output json \"*) ;; *) echo 'missing --output json' >&2; exit 2 ;; esac\nmode=$(cat '{state}')\ncase \"$mode\" in\n  none) cat '{d}/none.json' ;;\n  one) cat '{d}/one.json' ;;\n  err) echo 'owner restarting' >&2; exit 1 ;;\n  two) cat '{d}/two.json' ;;\nesac\n",
+            state = state_file.display(),
+            d = dir.display()
         );
         std::fs::write(&state_file, "none").unwrap();
         std::fs::write(&fake_bin, script).unwrap();
@@ -1422,5 +1484,40 @@ mod tests {
 
         drop(watcher);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_owner_intent_call_json_handles_none_multipart_and_is_error() {
+        assert_eq!(
+            parse_owner_intent_call_json(
+                r#"{"content":[{"type":"text","text":"none\n"}],"isError":false}"#
+            )
+            .unwrap(),
+            None
+        );
+        let id = Id::new([0x77; 16]).unwrap();
+        let tai: i128 = 3_975_648_837_000_000_000;
+        let multipart = serde_json::json!({
+            "content": [
+                {"type": "text", "text": format!("id: {:x}\n", id)},
+                {"type": "text", "text": format!("tai_ns: {tai}\n")},
+                {"type": "text", "text": "created_at: 2026-12-25T11:20:00Z\n"},
+                {"type": "text", "text": "\n"},
+                {"type": "text", "text": "Line 1\nLine 2\n\n"},
+            ],
+            "isError": false
+        })
+        .to_string();
+        let parsed = parse_owner_intent_call_json(&multipart).unwrap().unwrap();
+        assert_eq!(parsed.id, id);
+        assert_eq!(parsed.tai_ns, tai);
+        assert_eq!(parsed.text, "Line 1\nLine 2\n");
+
+        assert!(
+            parse_owner_intent_call_json(
+                r#"{"content":[{"type":"text","text":"boom"}],"isError":true}"#
+            )
+            .is_err()
+        );
     }
 }
