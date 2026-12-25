@@ -6,6 +6,11 @@ use anybytes::View;
 use mary::model_collection::{open_model_collection, snapshot_model_collection_for};
 use mary::persist::read_model_pile_snapshot_read_only;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use triblespace::core::attribute::Attribute;
 use triblespace::core::collection::CollectionHandle;
 use triblespace::core::inline::InlineEncoding;
@@ -380,6 +385,214 @@ impl IntentWatcher {
             self.reopens += 1;
         }
         Ok(self.cached.as_ref())
+    }
+}
+
+/// Strictly parse the output of `erlkonig call body_intent_get --json '{"include_meta":true}'`.
+/// Expects either exact `"none"` or:
+///   id: <32-hex>
+///   tai_ns: <i128>
+///   created_at: <ISO8601>
+///   <blank line>
+///   <verbatim text>
+pub fn parse_owner_intent_meta(raw: &str) -> Result<Option<IntentRecord>> {
+    let body = raw
+        .strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(raw);
+    if body == "none" {
+        return Ok(None);
+    }
+    let (l_id, rest) = body
+        .split_once('\n')
+        .context("malformed owner intent: missing id line")?;
+    let (l_tai, rest) = rest
+        .split_once('\n')
+        .context("malformed owner intent: missing tai_ns line")?;
+    let (l_created, rest) = rest
+        .split_once('\n')
+        .context("malformed owner intent: missing created_at line")?;
+    let (sep, text) = rest
+        .split_once('\n')
+        .context("malformed owner intent: missing header/body separator")?;
+    let id_hex = l_id
+        .trim_end_matches('\r')
+        .strip_prefix("id: ")
+        .context("malformed owner intent: expected 'id: ' prefix")?;
+    ensure!(
+        id_hex.len() == 32,
+        "malformed owner intent: id must be 32 hex chars, got {}",
+        id_hex.len()
+    );
+    let id = Id::from_hex(id_hex).context("malformed owner intent: invalid id hex")?;
+    let tai_str = l_tai
+        .trim_end_matches('\r')
+        .strip_prefix("tai_ns: ")
+        .context("malformed owner intent: expected 'tai_ns: ' prefix")?;
+    let tai_ns: i128 = tai_str
+        .parse()
+        .context("malformed owner intent: invalid tai_ns integer")?;
+    let created = l_created
+        .trim_end_matches('\r')
+        .strip_prefix("created_at: ")
+        .context("malformed owner intent: expected 'created_at: ' prefix")?;
+    ensure!(
+        !created.trim().is_empty(),
+        "malformed owner intent: empty created_at"
+    );
+    ensure!(
+        sep.trim_end_matches('\r').is_empty(),
+        "malformed owner intent: expected blank line after headers"
+    );
+    Ok(Some(IntentRecord {
+        id,
+        tai_ns,
+        text: text.to_owned(),
+    }))
+}
+
+#[derive(Default)]
+struct OwnerPollState {
+    cached: Option<IntentRecord>,
+    polls: u64,
+    consecutive_errors: u64,
+    total_errors: u64,
+    last_error: Option<String>,
+}
+
+/// Non-blocking background poller reading `body_intent_get` through the running Erlkonig owner
+/// (`erlkonig call`, zero direct opens of the 780 GB live `self.pile`). On transient owner error,
+/// retains the last cached record so `classify_intent`'s TTL expiry fails safe to `Hold(Expired)`.
+pub struct OwnerIntentWatcher {
+    state: Arc<Mutex<OwnerPollState>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl OwnerIntentWatcher {
+    pub fn spawn(
+        erlkonig_bin: PathBuf,
+        url: String,
+        data_dir: PathBuf,
+        workspace: String,
+        poll_interval: Duration,
+    ) -> Self {
+        let state = Arc::new(Mutex::new(OwnerPollState::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let st = Arc::clone(&state);
+        let st_stop = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            let sleep_slice = Duration::from_millis(20);
+            while !st_stop.load(Ordering::Relaxed) {
+                let res = poll_owner_once(&erlkonig_bin, &url, &data_dir, &workspace);
+                if let Ok(mut guard) = st.lock() {
+                    match res {
+                        Ok(rec) => {
+                            guard.cached = rec;
+                            guard.polls += 1;
+                            guard.consecutive_errors = 0;
+                            guard.last_error = None;
+                        }
+                        Err(err) => {
+                            guard.consecutive_errors += 1;
+                            guard.total_errors += 1;
+                            guard.last_error = Some(format!("{err:#}"));
+                        }
+                    }
+                }
+                let mut waited = Duration::ZERO;
+                while waited < poll_interval && !st_stop.load(Ordering::Relaxed) {
+                    let step = (poll_interval - waited).min(sleep_slice);
+                    thread::sleep(step);
+                    waited += step;
+                }
+            }
+        });
+        Self {
+            state,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    pub fn snapshot(&self) -> (Option<IntentRecord>, u64, u64, Option<String>) {
+        match self.state.lock() {
+            Ok(g) => (
+                g.cached.clone(),
+                g.polls,
+                g.total_errors,
+                g.last_error.clone(),
+            ),
+            Err(_) => (None, 0, 1, Some("owner intent state mutex poisoned".into())),
+        }
+    }
+}
+
+impl Drop for OwnerIntentWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn poll_owner_once(
+    erlkonig_bin: &Path,
+    url: &str,
+    data_dir: &Path,
+    workspace: &str,
+) -> Result<Option<IntentRecord>> {
+    let out = Command::new(erlkonig_bin)
+        .args(["call", "body_intent_get", "--data-dir"])
+        .arg(data_dir)
+        .args(["--url", url, "--workspace", workspace, "--json"])
+        .arg(r#"{"include_meta":true}"#)
+        .output()
+        .with_context(|| format!("spawn {}", erlkonig_bin.display()))?;
+    ensure!(
+        out.status.success(),
+        "erlkonig call body_intent_get exited {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let stdout = String::from_utf8(out.stdout).context("body_intent_get stdout is not UTF-8")?;
+    parse_owner_intent_meta(&stdout)
+}
+
+pub enum IntentSource {
+    Pile(IntentWatcher),
+    Owner(OwnerIntentWatcher),
+}
+
+impl IntentSource {
+    pub fn poll_snapshot(&mut self, poll_due: bool) -> Result<(Option<IntentRecord>, u64, u64)> {
+        match self {
+            IntentSource::Pile(w) => {
+                if poll_due {
+                    let _ = w.poll()?;
+                }
+                Ok((w.cached().cloned(), w.reopens, 0))
+            }
+            IntentSource::Owner(w) => {
+                let (rec, polls, errs, _last) = w.snapshot();
+                Ok((rec, polls, errs))
+            }
+        }
+    }
+
+    pub fn reopens_or_polls(&self) -> u64 {
+        match self {
+            IntentSource::Pile(w) => w.reopens,
+            IntentSource::Owner(w) => w.snapshot().1,
+        }
+    }
+
+    pub fn poll_errors(&self) -> u64 {
+        match self {
+            IntentSource::Pile(_) => 0,
+            IntentSource::Owner(w) => w.snapshot().2,
+        }
     }
 }
 
@@ -1078,5 +1291,136 @@ mod tests {
             classify_intent(Some(&rec), 1_500_000_000, Some(f64::NAN)),
             ActiveIntent::Hold(HoldReason::Expired { .. })
         ));
+    }
+
+    #[test]
+    fn parse_owner_intent_meta_handles_none_multiline_and_rejects_malformed() {
+        assert_eq!(parse_owner_intent_meta("none\n").unwrap(), None);
+        assert_eq!(parse_owner_intent_meta("none").unwrap(), None);
+
+        let id = Id::new([0x42; 16]).unwrap();
+        let tai: i128 = 2_208_988_837_000_000_000 + 1_766_660_000_000_000_000;
+        let text = "Look at the amber lamp\n@not-a-file  \n";
+        let formatted = format!(
+            "id: {:x}\ntai_ns: {tai}\ncreated_at: 2026-12-25T11:00:00Z\n\n{text}\n",
+            id
+        );
+        let parsed = parse_owner_intent_meta(&formatted).unwrap().unwrap();
+        assert_eq!(parsed.id, id);
+        assert_eq!(parsed.tai_ns, tai);
+        assert_eq!(parsed.text, text);
+
+        // Empty literal text round-trips cleanly.
+        let empty_fmt = format!(
+            "id: {:x}\ntai_ns: {tai}\ncreated_at: 2026-12-25T11:00:00Z\n\n\n",
+            id
+        );
+        let empty_parsed = parse_owner_intent_meta(&empty_fmt).unwrap().unwrap();
+        assert_eq!(empty_parsed.text, "");
+
+        // Malformed inputs fail loudly.
+        assert!(parse_owner_intent_meta("plain text without headers\n").is_err());
+        assert!(parse_owner_intent_meta("id: deadbeef\ntai_ns: 1\ncreated_at: x\n\nhi\n").is_err());
+        assert!(parse_owner_intent_meta(&format!(
+            "id: {:x}\ntai_ns: not_a_num\ncreated_at: x\n\nhi\n",
+            id
+        ))
+        .is_err());
+        assert!(parse_owner_intent_meta(&format!(
+            "id: {:x}\ntai_ns: {tai}\ncreated_at: 2026-12-25T11:00:00Z\nno_blank_sep\nhi\n",
+            id
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn owner_intent_watcher_polls_background_and_fails_safe_on_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "agy-owner-intent-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("mode.txt");
+        let fake_bin = dir.join("fake-erlkonig.sh");
+
+        let id1 = Id::new([0x11; 16]).unwrap();
+        let id2 = Id::new([0x22; 16]).unwrap();
+        let tai1: i128 = 3_900_000_000_000_000_000;
+        let tai2: i128 = tai1 + 5_000_000_000;
+        let script = format!(
+            "#!/bin/sh\nmode=$(cat '{state}')\ncase \"$mode\" in\n  none) printf 'none\\n' ;;\n  one) printf 'id: {id1:x}\\ntai_ns: {tai1}\\ncreated_at: 2026-12-25T11:00:00Z\\n\\nLook at the lamp\\n' ;;\n  err) echo 'owner restarting' >&2; exit 1 ;;\n  two) printf 'id: {id2:x}\\ntai_ns: {tai2}\\ncreated_at: 2026-12-25T11:00:05Z\\n\\nrest\\n' ;;\nesac\n",
+            state = state_file.display()
+        );
+        std::fs::write(&state_file, "none").unwrap();
+        std::fs::write(&fake_bin, script).unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let watcher = OwnerIntentWatcher::spawn(
+            fake_bin.clone(),
+            "http://127.0.0.1:41773/".into(),
+            dir.clone(),
+            "private".into(),
+            Duration::from_millis(25),
+        );
+
+        let wait_until = |pred: &dyn Fn() -> bool| {
+            for _ in 0..80 {
+                if pred() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            false
+        };
+
+        // Phase 1: none
+        assert!(wait_until(&|| watcher.snapshot().1 >= 1));
+        assert_eq!(watcher.snapshot().0, None);
+        assert_eq!(watcher.snapshot().2, 0);
+
+        // Phase 2: active intent arrives non-blockingly
+        std::fs::write(&state_file, "one").unwrap();
+        assert!(wait_until(&|| {
+            watcher
+                .snapshot()
+                .0
+                .as_ref()
+                .is_some_and(|r| r.id == id1 && r.text == "Look at the lamp")
+        }));
+        assert!(matches!(
+            classify_intent(watcher.snapshot().0.as_ref(), tai1 + 1_000_000_000, Some(10.0)),
+            ActiveIntent::Active { ref text, .. } if text == "Look at the lamp"
+        ));
+
+        // Phase 3: transient owner error retains cached record (TTL expiry fails safe) & counts error
+        std::fs::write(&state_file, "err").unwrap();
+        assert!(wait_until(&|| watcher.snapshot().2 >= 1));
+        let (cached_during_err, _, errs, last_err) = watcher.snapshot();
+        assert!(errs >= 1);
+        assert!(last_err.as_deref().is_some_and(|e| e.contains("owner restarting")));
+        assert_eq!(cached_during_err.as_ref().unwrap().id, id1);
+        assert!(matches!(
+            classify_intent(cached_during_err.as_ref(), tai1 + 20_000_000_000, Some(10.0)),
+            ActiveIntent::Hold(HoldReason::Expired { .. })
+        ));
+
+        // Phase 4: owner recovers with fresh rest intent
+        std::fs::write(&state_file, "two").unwrap();
+        assert!(wait_until(&|| {
+            watcher
+                .snapshot()
+                .0
+                .as_ref()
+                .is_some_and(|r| r.id == id2 && r.text == "rest")
+        }));
+        assert!(matches!(
+            classify_intent(watcher.snapshot().0.as_ref(), tai2 + 1_000_000_000, Some(10.0)),
+            ActiveIntent::Hold(HoldReason::RestCommand(ref w)) if w == "rest"
+        ));
+
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -25,7 +25,7 @@ use burn::tensor::TensorData;
 use burn::tensor::activation::softmax;
 use clap::Parser;
 use control::{
-    ActiveIntent, IntentWatcher, Lens, NoveltyCheck, NoveltyGate, Pose, TickPrecheck,
+    ActiveIntent, IntentSource, IntentWatcher, Lens, NoveltyCheck, NoveltyGate, OwnerIntentWatcher, Pose, TickPrecheck,
     apply_delta_clamped, classify_intent, classify_literal_intent, is_visually_settled,
     pass0_gaze_uv, pose_to_rpy, precheck_tick, ray_to_head_delta, split_attention_cue,
     tai_ns_from_unix_s,
@@ -118,19 +118,32 @@ struct Args {
     /// Explicit Soma origin (`http://host:port`). No default robot, proxies, or redirects.
     #[arg(long)]
     soma: String,
-    /// Fixed literal instruction (mutually exclusive with `--intent-pile`).
+    /// Fixed literal instruction (mutually exclusive with `--intent-pile` and `--intent-erlkonig-url`).
     #[arg(long)]
     intent: Option<String>,
-    /// Pile containing `KIND_INTENT` records written by `body intent set`.
+    /// Pile containing `KIND_INTENT` records written by `body intent set` (for small offline piles).
     #[arg(long)]
     intent_pile: Option<PathBuf>,
     /// Body collection handle (`blake3:<64hex>`) inside `--intent-pile`.
     #[arg(long, default_value = "blake3:7e4125dea3f76494d05dc3df7b99a8c060a1ed6bf46967272984059e585a6a80")]
     intent_collection: String,
-    /// Optional expiry TTL (seconds) for pile-backed `body intent` records.
+    /// Running Erlkonig owner HTTP origin (e.g. `http://127.0.0.1:41773/`) for non-blocking
+    /// `body_intent_get` polling with zero direct opens of the live `self.pile`.
+    #[arg(long)]
+    intent_erlkonig_url: Option<String>,
+    /// Erlkonig owner `--data-dir` (required with `--intent-erlkonig-url`).
+    #[arg(long)]
+    intent_erlkonig_data_dir: Option<PathBuf>,
+    /// Erlkonig workspace name for `--intent-erlkonig-url`.
+    #[arg(long, default_value = "private")]
+    intent_erlkonig_workspace: String,
+    /// Path to `erlkonig` binary used with `--intent-erlkonig-url`.
+    #[arg(long, default_value = "erlkonig")]
+    intent_erlkonig_bin: PathBuf,
+    /// Optional expiry TTL (seconds) for pile- or owner-backed `body intent` records.
     #[arg(long)]
     intent_ttl_s: Option<f64>,
-    /// Minimum interval between `stat()` checks on `--intent-pile` (milliseconds).
+    /// Minimum interval between intent polls (milliseconds).
     #[arg(long, default_value_t = 200)]
     intent_poll_ms: u64,
     /// Target loop rate in Hz.
@@ -368,10 +381,30 @@ enum GazeBackend {
 }
 
 fn run(a: &Args) -> Result<()> {
+    let intent_sources = usize::from(a.intent.is_some())
+        + usize::from(a.intent_pile.is_some())
+        + usize::from(a.intent_erlkonig_url.is_some());
     ensure!(
-        a.intent.is_some() ^ a.intent_pile.is_some(),
-        "pass exactly one of --intent or --intent-pile"
+        intent_sources == 1,
+        "pass exactly one of --intent, --intent-pile, or --intent-erlkonig-url"
     );
+    if let Some(ref owner_url) = a.intent_erlkonig_url {
+        let parsed = reqwest::Url::parse(owner_url).context("parse --intent-erlkonig-url")?;
+        ensure!(
+            ["http", "https"].contains(&parsed.scheme())
+                && parsed.host_str().is_some()
+                && parsed.path() == "/"
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+                && parsed.username().is_empty()
+                && parsed.password().is_none(),
+            "--intent-erlkonig-url must be an HTTP(S) origin"
+        );
+        ensure!(
+            a.intent_erlkonig_data_dir.is_some(),
+            "--intent-erlkonig-data-dir is required with --intent-erlkonig-url"
+        );
+    }
     for (n, v) in [
         ("hz", a.hz),
         ("kp", a.kp),
@@ -412,12 +445,23 @@ fn run(a: &Args) -> Result<()> {
     );
     let base = a.soma.trim_end_matches('/').to_string();
 
-    let mut intent_watcher = match &a.intent_pile {
-        Some(path) => Some(IntentWatcher::new(
+    let mut intent_watcher = if let Some(ref path) = a.intent_pile {
+        Some(IntentSource::Pile(IntentWatcher::new(
             path.clone(),
             parse_collection_handle(&a.intent_collection)?,
-        )),
-        None => None,
+        )))
+    } else if let Some(ref owner_url) = a.intent_erlkonig_url {
+        Some(IntentSource::Owner(OwnerIntentWatcher::spawn(
+            a.intent_erlkonig_bin.clone(),
+            owner_url.clone(),
+            a.intent_erlkonig_data_dir
+                .clone()
+                .expect("validated above"),
+            a.intent_erlkonig_workspace.clone(),
+            Duration::from_millis(a.intent_poll_ms.max(25)),
+        )))
+    } else {
+        None
     };
 
     // 1. Load persistent pure-pile models onto GPU:
@@ -777,14 +821,14 @@ fn run(a: &Args) -> Result<()> {
                 }
             }
 
-            // Poll sparse intent from pile (zero flock when file size unchanged)
+            // Poll sparse intent from pile or running Erlkonig owner
             let active_intent = if let Some(ref mut watcher) = intent_watcher {
-                if last_intent_poll.elapsed() >= poll_interval {
+                let due = last_intent_poll.elapsed() >= poll_interval;
+                if due {
                     last_intent_poll = Instant::now();
-                    let _ = watcher.poll()?;
                 }
-                let rec = watcher.cached();
-                classify_intent(rec, tai_ns_from_unix_s(now_unix_s()), a.intent_ttl_s)
+                let (rec, _polls, _errs) = watcher.poll_snapshot(due)?;
+                classify_intent(rec.as_ref(), tai_ns_from_unix_s(now_unix_s()), a.intent_ttl_s)
             } else {
                 classify_literal_intent(a.intent.as_deref().unwrap_or(""))
             };
@@ -796,7 +840,7 @@ fn run(a: &Args) -> Result<()> {
                 ActiveIntent::Hold(control::HoldReason::RestCommand(w)) => format!("Hold(Rest:{w})"),
             };
             if last_intent_key.as_ref() != Some(&intent_key) {
-                let reopens = intent_watcher.as_ref().map(|w| w.reopens).unwrap_or(0);
+                let reopens = intent_watcher.as_ref().map(|w| w.reopens_or_polls()).unwrap_or(0);
                 emit(
                     a,
                     serde_json::json!({
@@ -1370,9 +1414,10 @@ fn run(a: &Args) -> Result<()> {
             );
         }
 
-        let reopens = intent_watcher.as_ref().map(|w| w.reopens).unwrap_or(0);
+        let reopens = intent_watcher.as_ref().map(|w| w.reopens_or_polls()).unwrap_or(0);
         eprintln!(
-            "frankenmodel_reflex stopped: act={act_ticks} hold_gate={hold_gate_ticks} hold_static={hold_static_ticks} hold_intent={hold_intent_ticks} hold_torque={hold_torque_ticks} commands={commands} intent_reopens={reopens}"
+            "frankenmodel_reflex stopped: act={act_ticks} hold_gate={hold_gate_ticks} hold_static={hold_static_ticks} hold_intent={hold_intent_ticks} hold_torque={hold_torque_ticks} commands={commands} intent_polls={reopens} intent_poll_errors={}",
+            intent_watcher.as_ref().map(|w| w.poll_errors()).unwrap_or(0)
         );
         Ok(())
     })();
