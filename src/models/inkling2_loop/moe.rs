@@ -569,6 +569,133 @@ impl Bank {
         self.experts
     }
 
+    pub(super) fn top_k(&self) -> usize {
+        self.top_k
+    }
+
+    pub(super) fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    pub(super) fn inter(&self) -> usize {
+        self.inter
+    }
+
+    pub(super) fn gate_softcap(&self) -> f32 {
+        self.gate_softcap
+    }
+
+    pub(super) fn up_softcap(&self) -> f32 {
+        self.up_softcap
+    }
+
+    pub(super) fn plan_for_learn(&self, client: &Client, route: &Route, fault: &FaultCell) -> Plan {
+        self.plan(client, route, fault)
+    }
+
+    pub(super) fn project_mxfp8_pub(
+        &self,
+        client: &Client,
+        proj: &Proj,
+        a: &Handle,
+        plan: &Plan,
+    ) -> Handle {
+        self.project_mxfp8(client, proj, a, plan)
+    }
+
+    pub(super) fn gate_proj(&self) -> &Proj {
+        &self.gate
+    }
+
+    pub(super) fn up_proj(&self) -> &Proj {
+        &self.up
+    }
+
+    pub(super) fn down_proj(&self) -> &Proj {
+        &self.down
+    }
+
+    pub(super) fn gate_proj_mut(&mut self) -> &mut Proj {
+        &mut self.gate
+    }
+
+    pub(super) fn up_proj_mut(&mut self) -> &mut Proj {
+        &mut self.up
+    }
+
+    pub(super) fn down_proj_mut(&mut self) -> &mut Proj {
+        &mut self.down
+    }
+
+    /// Forward with an already-computed `route` (used by online learning anchor
+    /// and frozen-vs-learned comparison without rerunning the router).
+    pub(super) fn forward_with_route(
+        &self,
+        x: &Tensor<Bk, 2>,
+        route: &Route,
+        fault: &FaultCell,
+    ) -> Tensor<Bk, 2> {
+        self.experts_grouped(x, route, fault)
+    }
+
+    /// Clone ONLY the three packed MXFP8 `codes` GPU handles (device-to-device),
+    /// sharing frozen `scales`, `router`, and `bias` zero-copy with the parent `Bank`.
+    pub(super) fn clone_mxfp8_for_learning(&self, client: &Client) -> anyhow::Result<Bank> {
+        let clone_proj = |p: &Proj, label: &str| -> anyhow::Result<Proj> {
+            match &p.stack {
+                Stack::Mxfp8 {
+                    native,
+                    codes,
+                    scales,
+                } => Ok(Proj {
+                    n: p.n,
+                    k: p.k,
+                    stack: Stack::Mxfp8 {
+                        native: *native,
+                        codes: super::mxfp8::copy_handle(client, codes),
+                        scales: scales.clone(),
+                    },
+                }),
+                _ => anyhow::bail!("layer bank projection {label} is not Stack::Mxfp8"),
+            }
+        };
+        Ok(Bank {
+            router: Bf16W {
+                h: self.router.h.clone(),
+                n: self.router.n,
+                k: self.router.k,
+                align: self.router.align,
+            },
+            bias: self.bias.clone(),
+            #[cfg(test)]
+            bias_host: self.bias_host.clone(),
+            gate: clone_proj(&self.gate, "gate")?,
+            up: clone_proj(&self.up, "up")?,
+            down: clone_proj(&self.down, "down")?,
+            experts: self.experts,
+            top_k: self.top_k,
+            hidden: self.hidden,
+            inter: self.inter,
+            route_scale: self.route_scale,
+            gate_softcap: self.gate_softcap,
+            up_softcap: self.up_softcap,
+        })
+    }
+
+    pub(super) fn mxfp8_handles(&self) -> anyhow::Result<[(&Handle, &Handle); 3]> {
+        fn get<'a>(p: &'a Proj, label: &str) -> anyhow::Result<(&'a Handle, &'a Handle)> {
+            match &p.stack {
+                Stack::Mxfp8 { codes, scales, .. } => Ok((codes, scales)),
+                _ => anyhow::bail!("layer bank projection {label} is not Stack::Mxfp8"),
+            }
+        }
+        Ok([
+            get(&self.gate, "gate")?,
+            get(&self.up, "up")?,
+            get(&self.down, "down")?,
+        ])
+    }
+
     #[cfg(test)]
     fn client(&self) -> Client {
         client_of(&Tensor::<Bk, 1>::zeros(

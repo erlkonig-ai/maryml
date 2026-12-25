@@ -112,6 +112,15 @@ pub struct FullTaps {
     pub rest: Taps,
 }
 
+/// Lightweight Layer-23 intermediates captured during a scored/learning forward pass.
+pub(super) struct LastLayerStepCapture {
+    pub mn: Tensor<Bk, 2>,
+    pub residual: Tensor<Bk, 2>,
+    pub pre_conv_hist: Tensor<Bk, 2>,
+    pub route: super::moe::Route,
+    pub out: Tensor<Bk, 2>,
+}
+
 impl FullLayer {
     /// Bind full-attention layer `layer` from `w`. Only NVFP4 expert layers bind.
     pub fn bind(
@@ -388,6 +397,69 @@ impl FullLayer {
         let out = state.conv_step(&acc, &self.mlp_sconv, d.conv_scale(), Some(&residual), 3);
         state.advance(t);
         out
+    }
+
+    pub(super) fn moe_bank(&self) -> &Bank {
+        &self.moe
+    }
+
+    pub(super) fn mlp_sconv_weight(&self) -> &Tensor<Bk, 2> {
+        &self.mlp_sconv
+    }
+
+    pub(super) fn conv_scale(&self) -> f32 {
+        self.dims.conv_scale()
+    }
+
+    /// Like [`Self::visit_rows_fast`] for the final post-core layer, optionally
+    /// routing Layer 23's MoE through a per-session mutable `tail_bank` and
+    /// returning the lightweight intermediates needed for incoming-token online
+    /// learning and exact frozen-vs-learned comparison.
+    pub(super) fn visit_rows_fast_with_tail(
+        &self,
+        x: Tensor<Bk, 2>,
+        blocks: &mut Vec<Tensor<Bk, 2>>,
+        state: &mut State,
+        origin: usize,
+        tail_bank: Option<&Bank>,
+    ) -> (Tensor<Bk, 2>, LastLayerStepCapture) {
+        use super::visit_rows::VisitRows;
+        let d = self.dims;
+        let [t, _] = x.dims();
+        let block_residual = x.clone();
+        let inputs = match &self.attention_input {
+            Some(qs) => block_attention_triple(qs, blocks, x.clone()),
+            None => [x.clone(), x.clone(), x.clone()],
+        };
+        let normed = [0, 1, 2].map(|i| rms_norm_bf16(inputs[i].clone(), self.in_norm[i].clone(), d.eps));
+        let attn = self.attention(normed, state, origin);
+        let residual = if self.is_block_boundary() {
+            blocks.push(block_residual);
+            state.conv_step(&attn, &self.attn_sconv, d.conv_scale(), None, 2)
+        } else {
+            state.conv_step(
+                &attn,
+                &self.attn_sconv,
+                d.conv_scale(),
+                Some(&block_residual),
+                2,
+            )
+        };
+        let mlp_input = block_attention(self.mlp_input.clone(), blocks, residual.clone());
+        let mn = rms_norm_bf16(mlp_input, self.mlp_norm.clone(), d.eps);
+        let pre_conv_hist = state.conv[3].clone();
+        let bank = tail_bank.unwrap_or(&self.moe);
+        let (acc, route) = state.experts(bank, &mn);
+        let out = state.conv_step(&acc, &self.mlp_sconv, d.conv_scale(), Some(&residual), 3);
+        state.advance(t);
+        let cap = LastLayerStepCapture {
+            mn,
+            residual,
+            pre_conv_hist,
+            route,
+            out: out.clone(),
+        };
+        (out, cap)
     }
 
     /// [`Self::visit_fast`] for a single ungrouped [`State`], additionally

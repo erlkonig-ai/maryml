@@ -95,6 +95,8 @@ pub mod release;
 pub mod rows;
 pub mod schedule;
 #[cfg(feature = "inkling2-session")]
+pub mod learn;
+#[cfg(feature = "inkling2-session")]
 pub mod session;
 pub mod shared_ear;
 #[cfg(feature = "inkling-cuda")]

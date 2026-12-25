@@ -290,6 +290,16 @@ impl MiniRoot {
         (self.model.len(), self.mtp.len())
     }
 
+    /// The resolved model tensor leaves (`name -> Leaf`).
+    pub fn model_leaves(&self) -> &HashMap<String, Leaf> {
+        &self.model
+    }
+
+    /// The resolved manifest entity id under this root.
+    pub fn manifest_id(&self) -> Id {
+        self.manifest
+    }
+
     /// Every tensor name of one file, sorted.
     pub fn names(&self, file: &str) -> Result<Vec<&str>> {
         let map = self.map(file)?;
@@ -371,6 +381,53 @@ impl super::sliding::Weights for MiniRoot {
     fn tensor(&self, name: &str) -> Result<super::sliding::Stored<'_>, String> {
         let (dtype, shape, bytes) = MiniRoot::tensor(self, name)?;
         Ok(super::sliding::Stored { dtype, shape, bytes })
+    }
+
+    fn try_tensor(&self, name: &str) -> Result<Option<super::sliding::Stored<'_>>, String> {
+        if !self.model.contains_key(name) && !self.mtp.contains_key(name) {
+            return Ok(None);
+        }
+        let (dtype, shape, bytes) = MiniRoot::tensor(self, name)?;
+        Ok(Some(super::sliding::Stored { dtype, shape, bytes }))
+    }
+}
+
+/// Overlay sparse per-expert [`Leaf`] overrides (e.g. loaded from a scratch
+/// pile) on top of an existing [`super::sliding::Weights`] source without copying frozen weights.
+#[cfg(feature = "inkling-cuda")]
+pub struct OverlayWeights<'a> {
+    pub base: &'a dyn super::sliding::Weights,
+    pub overrides: &'a HashMap<String, Leaf>,
+}
+
+#[cfg(feature = "inkling-cuda")]
+impl super::sliding::Weights for OverlayWeights<'_> {
+    fn tensor(&self, name: &str) -> Result<super::sliding::Stored<'_>, String> {
+        if let Some(leaf) = self.overrides.get(name) {
+            let dtype = dtype_of(leaf.elem())
+                .ok_or_else(|| format!("{name}: unsupported override elem {:?}", leaf.elem()))?;
+            let shape = leaf.dims().iter().map(|&d| d as usize).collect();
+            return Ok(super::sliding::Stored {
+                dtype,
+                shape,
+                bytes: &leaf.payload()[..],
+            });
+        }
+        self.base.tensor(name)
+    }
+
+    fn try_tensor(&self, name: &str) -> Result<Option<super::sliding::Stored<'_>>, String> {
+        if let Some(leaf) = self.overrides.get(name) {
+            let dtype = dtype_of(leaf.elem())
+                .ok_or_else(|| format!("{name}: unsupported override elem {:?}", leaf.elem()))?;
+            let shape = leaf.dims().iter().map(|&d| d as usize).collect();
+            return Ok(Some(super::sliding::Stored {
+                dtype,
+                shape,
+                bytes: &leaf.payload()[..],
+            }));
+        }
+        self.base.try_tensor(name)
     }
 }
 

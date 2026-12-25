@@ -104,6 +104,12 @@ pub struct Stored<'a> {
 /// safetensors file used as a test input are both just this.
 pub trait Weights {
     fn tensor(&self, name: &str) -> Result<Stored<'_>, String>;
+
+    /// Optional tensor lookup (returns `Ok(None)` if absent), used for sparse
+    /// per-expert learned weight overrides on a learned [`MiniRoot`].
+    fn try_tensor(&self, _name: &str) -> Result<Option<Stored<'_>>, String> {
+        Ok(None)
+    }
 }
 
 pub(super) fn want<'a>(
@@ -1342,6 +1348,30 @@ fn bind_mxfp8_experts(
         })
     }
     let (w13, s13, w2, s2) = (logical(w13)?, logical(s13)?, logical(w2)?, logical(s2)?);
+    let mut ov13: Vec<Option<&[u8]>> = vec![None; e];
+    let mut ov2: Vec<Option<&[u8]>> = vec![None; e];
+    for expert in 0..e {
+        let name13 = format!("model.llm.layers.{layer}.mlp.experts.{expert}.w13_weight");
+        if let Some(t) = w.try_tensor(&name13)? {
+            if t.dtype != Dtype::F8E4M3 || t.shape != [rows13, h] {
+                return Err(format!(
+                    "{name13}: stored {:?} {:?}, expected F8E4M3 [{rows13}, {h}]",
+                    t.dtype, t.shape
+                ));
+            }
+            ov13[expert] = Some(logical(t)?);
+        }
+        let name2 = format!("model.llm.layers.{layer}.mlp.experts.{expert}.w2_weight");
+        if let Some(t) = w.try_tensor(&name2)? {
+            if t.dtype != Dtype::F8E4M3 || t.shape != [h, i] {
+                return Err(format!(
+                    "{name2}: stored {:?} {:?}, expected F8E4M3 [{h}, {i}]",
+                    t.dtype, t.shape
+                ));
+            }
+            ov2[expert] = Some(logical(t)?);
+        }
+    }
     if super::mxfp8::supported(client) {
         // Gate/up share one activation and all three projections share a store
         // precision. An exceptional block anywhere selects the BF16 bank.
@@ -1350,14 +1380,14 @@ fn bind_mxfp8_experts(
                 .iter()
                 .chain(s2)
                 .all(|&exp| super::mxfp8::ordinary_scale(exp));
-        let bind = |codes: &[u8], scales: &[u8], n, k, first, step| {
-            super::mxfp8::bind(client, codes, scales, e, n, k, first, step, native)
+        let bind = |codes: &[u8], scales: &[u8], ovs: &[Option<&[u8]>], n, k, first, step| {
+            super::mxfp8::bind_with_overrides(client, codes, scales, ovs, e, n, k, first, step, native)
                 .map_err(|err| format!("layer {layer}: {err}"))
         };
         return Ok([
-            bind(w13, s13, i, h, 0, 2)?,
-            bind(w13, s13, i, h, 1, 2)?,
-            bind(w2, s2, h, i, 0, 1)?,
+            bind(w13, s13, &ov13, i, h, 0, 2)?,
+            bind(w13, s13, &ov13, i, h, 1, 2)?,
+            bind(w2, s2, &ov2, h, i, 0, 1)?,
         ]);
     }
     // rows `first, first + step, ..` (count of them) of a `[rows, cols]` matrix, as BF16 bytes into `out`
@@ -1393,8 +1423,10 @@ fn bind_mxfp8_experts(
     let part = e * i * h * 2;
     let (mut gate, mut up, mut down) = (vec![0; part], vec![0; part], vec![0; part]);
     fill_experts(e, [&mut gate, &mut up, &mut down], |x, [gate, up, down]| {
-        let (v13, c13) = (&w13[x * m13..(x + 1) * m13], &s13[x * p13..(x + 1) * p13]);
-        let (v2, c2) = (&w2[x * m2..(x + 1) * m2], &s2[x * p2..(x + 1) * p2]);
+        let v13 = ov13[x].unwrap_or(&w13[x * m13..(x + 1) * m13]);
+        let c13 = &s13[x * p13..(x + 1) * p13];
+        let v2 = ov2[x].unwrap_or(&w2[x * m2..(x + 1) * m2]);
+        let c2 = &s2[x * p2..(x + 1) * p2];
         decode(v13, c13, h, 0, 2, gate)?;
         decode(v13, c13, h, 1, 2, up)?;
         decode(v2, c2, i, 0, 1, down)

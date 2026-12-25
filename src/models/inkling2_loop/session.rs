@@ -506,13 +506,13 @@ pub struct MiniModel {
 /// to BF16, the softcap in f32). The unembedding is bound once as the stored
 /// BF16, padded rows and all (`vocab_size` is a whole number of tiles); the
 /// pad rows' outputs are sliced away.
-struct DeviceHead {
-    query: Tensor<Bk, 1>,
-    gain: Tensor<Bk, 1>,
-    unembed: Bf16W,
-    eps: f64,
-    cap: f32,
-    vocab: usize,
+pub(super) struct DeviceHead {
+    pub(super) query: Tensor<Bk, 1>,
+    pub(super) gain: Tensor<Bk, 1>,
+    pub(super) unembed: Bf16W,
+    pub(super) eps: f64,
+    pub(super) cap: f32,
+    pub(super) vocab: usize,
 }
 
 impl DeviceHead {
@@ -678,7 +678,49 @@ impl MiniModel {
         self.head.is_some()
     }
 
+    /// Open `root` in `collection` of the pile at `path`, applying sparse
+    /// per-expert `Leaf` overrides (e.g. loaded from a scratch overlay pile)
+    /// when binding expert layers.
+    pub fn open_with_expert_overrides(
+        path: &Path,
+        collection: CollectionHandle,
+        root: Id,
+        overrides: &std::collections::HashMap<String, crate::leaf::Leaf>,
+    ) -> Result<MiniModel> {
+        let root = MiniRoot::open(path, collection, root).context("open the Mini model root")?;
+        Self::open_from_root_with_overrides(root, false, Some(overrides))
+    }
+
+    pub(super) fn post_last_full(&self) -> Result<&FullLayer> {
+        let last = self
+            .post
+            .last()
+            .ok_or_else(|| anyhow!("MiniModel opened with open_pass0_only has no post-core layers"))?;
+        match last {
+            Outer::Full(fl) => Ok(fl),
+            Outer::Sliding(_) => bail!("final post-core layer is sliding, expected full-attention"),
+        }
+    }
+
+    pub(super) fn head_ref(&self) -> Result<&DeviceHead> {
+        self.head
+            .as_ref()
+            .ok_or_else(|| anyhow!("MiniModel opened with open_pass0_only has no DeviceHead"))
+    }
+
+    pub(super) fn mini_root(&self) -> &MiniRoot {
+        &self.root
+    }
+
     fn open_from_root(root: MiniRoot, pass0_only: bool) -> Result<MiniModel> {
+        Self::open_from_root_with_overrides(root, pass0_only, None)
+    }
+
+    fn open_from_root_with_overrides(
+        root: MiniRoot,
+        pass0_only: bool,
+        overrides: Option<&std::collections::HashMap<String, crate::leaf::Leaf>>,
+    ) -> Result<MiniModel> {
         let cfg =
             Inkling2LoopConfig::from_json(&root.config().context("config facts")?.to_string())
                 .map_err(|e| anyhow!("config: {e}"))?;
@@ -701,16 +743,24 @@ impl MiniModel {
                 as f32;
         let embed_gain = Tensor::<Bk, 1>::from_data(TensorData::new(gain_f32, [h]), &dev);
         want(&root, Slot::Embed, Dtype::Bf16, &[t.vocab_size, h]).map_err(|e| anyhow!(e))?;
+        let overlay = overrides.map(|ov| super::pile::OverlayWeights {
+            base: &root,
+            overrides: ov,
+        });
+        let w: &dyn super::sliding::Weights = match overlay.as_ref() {
+            Some(ov) => ov,
+            None => &root,
+        };
         let outer = |range: std::ops::Range<usize>| -> Result<Vec<Outer>> {
             range
                 .map(|layer| {
-                    Outer::bind(&root, t, layer, &dev)
+                    Outer::bind(w, t, layer, &dev)
                         .map_err(|e| anyhow!("bind layer {layer}: {e}"))
                 })
                 .collect()
         };
         let pre = outer(0..l.core_start)?;
-        let core = Core::bind(&root, t, &dev).map_err(|e| anyhow!("bind the core: {e}"))?;
+        let core = Core::bind(w, t, &dev).map_err(|e| anyhow!("bind the core: {e}"))?;
         let (post, head) = if pass0_only {
             (Vec::new(), None)
         } else {
@@ -2090,6 +2140,130 @@ impl MiniSession {
     /// table row. [`Self::append_with_image_rows`] puts features there.
     pub fn append(&mut self, ids: &[u32], rows: Rows) -> Result<Logits> {
         self.run(ids, None, &[], rows, None, false)
+    }
+
+    /// Attend to `ids`, optionally routing the final layer's MoE through a
+    /// per-session mutable [`super::learn::LearnedTail`], and return both the
+    /// requested trailing logits and the lightweight Layer-23 capture needed
+    /// for incoming-token online learning, frozen comparison, and anchoring.
+    pub fn append_with_tail_capture(
+        &mut self,
+        ids: &[u32],
+        rows: Rows,
+        tail: Option<&super::learn::LearnedTail>,
+    ) -> Result<(Logits, super::learn::LastLayerCapture)> {
+        if self.poisoned {
+            bail!("this session failed mid-forward and must be reset and replayed");
+        }
+        ensure!(!ids.is_empty(), "append needs at least one token");
+        let limit = self.model.embedding_rows();
+        if let Some((i, &id)) = ids
+            .iter()
+            .enumerate()
+            .find(|(_, id)| **id as usize >= limit)
+        {
+            bail!("token {i} is id {id}, the embedding has {limit} rows");
+        }
+        let rows_n = match rows {
+            Rows::Last => 1,
+            Rows::Tail(n) => {
+                ensure!(
+                    (1..=MAX_LOGIT_ROWS).contains(&n) && n <= ids.len(),
+                    "Rows::Tail({n}): want 1..={} and at most the call's {} tokens",
+                    MAX_LOGIT_ROWS,
+                    ids.len()
+                );
+                n
+            }
+        };
+        let model = &self.model;
+        let head = model.head_ref()?;
+        let n_post = model.post.len();
+        ensure!(n_post > 0, "model has no post-core layers");
+        let tail_bank = tail.map(|t| t.bank());
+        let dev_steer = self.steer.as_ref();
+        let caches = &mut self.caches;
+        let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let n = ids.len();
+            let h = model.cfg.text_config.hidden_size;
+            let mut x = model.embed(ids);
+            let mut blocks = Vec::new();
+            let mut single = SingleCaches(caches);
+            for (i, layer) in model.pre.iter().enumerate() {
+                x = single.outer(true, i, layer, x, &mut blocks);
+            }
+            let mut passes = model
+                .core
+                .forward_with(x, &blocks, None, |id, layer, x, bs, msgs| {
+                    let mut out = single.core(id, layer, x, bs, msgs);
+                    if let Some(s) = dev_steer {
+                        if id == s.target {
+                            out = s.apply(out);
+                        }
+                    }
+                    out
+                });
+            let last = passes.pop().expect("at least one core pass");
+            let (mut x, mut blocks) = (last.hidden, last.blocks);
+            for (i, layer) in model.post[..n_post - 1].iter().enumerate() {
+                x = single.outer(false, i, layer, x, &mut blocks);
+            }
+            let last_idx = n_post - 1;
+            let last_layer = match &model.post[last_idx] {
+                Outer::Full(fl) => fl,
+                Outer::Sliding(_) => panic!("final post-core layer is not FullLayer"),
+            };
+            let (out, step_cap) = last_layer.visit_rows_fast_with_tail(
+                x,
+                &mut blocks,
+                &mut single.0.post[last_idx],
+                0,
+                tail_bank,
+            );
+            if let Some(flag) = read_fault(&single.0.fault) {
+                panic!("router logit is non-finite, logit {}", flag - 1);
+            }
+            let tail_slice = |v: Tensor<Bk, 2>| {
+                if rows_n == n {
+                    v
+                } else {
+                    v.slice([n - rows_n..n, 0..h])
+                }
+            };
+            let logits_t = head.forward(
+                blocks.iter().cloned().map(tail_slice).collect(),
+                tail_slice(out.clone()),
+            );
+            let values = logits_t.into_data().convert::<f32>().to_vec().expect("f32");
+            let logits = Logits {
+                rows: rows_n,
+                vocab: head.vocab,
+                values,
+            };
+            let capture = super::learn::LastLayerCapture {
+                mn: step_cap.mn,
+                residual: step_cap.residual,
+                pre_conv_hist: step_cap.pre_conv_hist,
+                route: step_cap.route,
+                blocks,
+                out: step_cap.out,
+            };
+            (logits, capture)
+        }));
+        match call {
+            Ok(pair) => {
+                self.position += ids.len();
+                self.open = 0;
+                Ok(pair)
+            }
+            Err(cause) => {
+                self.poisoned = true;
+                Err(anyhow!(
+                    "MiniSession::append_with_tail_capture failed: {}",
+                    panic_text(&*cause)
+                ))
+            }
+        }
     }
 
     /// [`Self::append`] with zero-extra-KV-token additive per-token embedding

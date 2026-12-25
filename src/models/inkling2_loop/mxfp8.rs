@@ -78,6 +78,24 @@ pub(super) fn bind(
     stride: usize,
     native: bool,
 ) -> Result<Proj, String> {
+    bind_with_overrides(client, codes, scales, &[], experts, n, k, first, stride, native)
+}
+
+/// Like [`bind`], substituting per-expert row-major E4M3 override slices
+/// (`[n * stride, k]`) wherever `overrides.get(expert)` is `Some`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn bind_with_overrides(
+    client: &Client,
+    codes: &[u8],
+    scales: &[u8],
+    overrides: &[Option<&[u8]>],
+    experts: usize,
+    n: usize,
+    k: usize,
+    first: usize,
+    stride: usize,
+    native: bool,
+) -> Result<Proj, String> {
     let per = n * k;
     let mut packed = vec![0; experts * per];
     let mut exponents = vec![0; experts * per / MXFP8_BLOCK];
@@ -85,13 +103,21 @@ pub(super) fn bind(
         experts,
         [&mut packed, &mut exponents],
         |expert, [packed, exponents]| {
+            let exp_override = overrides.get(expert).copied().flatten();
             for tile in 0..n / 8 {
                 for row in 0..8 {
+                    let local_row = (tile * 8 + row) * stride + first;
                     let source_row = (expert * n + tile * 8 + row) * stride + first;
                     for block in 0..k / 32 {
                         let index = source_row * k / 32 + block;
                         let exponent = scales[index];
-                        let src = &codes[index * 32..(index + 1) * 32];
+                        let src = match exp_override {
+                            Some(ov) => {
+                                let lidx = local_row * (k / 32) + block;
+                                &ov[lidx * 32..(lidx + 1) * 32]
+                            }
+                            None => &codes[index * 32..(index + 1) * 32],
+                        };
                         // Every finite E4M3 value at these scales is exactly BF16.
                         // Otherwise apply the original binder's representability test.
                         if !ordinary_scale(exponent) {
@@ -707,6 +733,71 @@ pub(super) fn scaled_gate_up_swiglu_cfg(
     out
 }
 
+
+/// Exact inverse of [`bind`] for one expert: unpacks the packed warp-fragment
+/// E4M3 codes of `expert` into row-major `[n * stride, k]` at rows `row * stride + first`.
+pub(super) fn unpack_expert(
+    packed: &[u8],
+    expert: usize,
+    n: usize,
+    k: usize,
+    first: usize,
+    stride: usize,
+    dst: &mut [u8],
+) {
+    let per = n * k;
+    let exp_packed = &packed[expert * per..(expert + 1) * per];
+    assert_eq!(dst.len(), n * stride * k);
+    for tile in 0..n / 8 {
+        for row in 0..8 {
+            let local_row = (tile * 8 + row) * stride + first;
+            for block in 0..k / 32 {
+                let group = tile * (k / 32) + block;
+                let row_dst = &mut dst[(local_row * (k / 32) + block) * 32..][..32];
+                for fragment in 0..4 {
+                    let src = (group * 4 + fragment) * 64 + row * 8;
+                    row_dst[fragment * 8..(fragment + 1) * 8]
+                        .copy_from_slice(&exp_packed[src..src + 8]);
+                }
+            }
+        }
+    }
+}
+
+#[cube(launch_unchecked, address_type = "dynamic")]
+fn copy_u32_kernel(src: &Array<u32>, dst: &mut Array<u32>, n: usize) {
+    let p = ABSOLUTE_POS as usize;
+    if p < n {
+        dst[p] = src[p];
+    }
+}
+
+/// Device-to-device copy of a 4-byte-aligned handle (zero host bounce).
+pub(super) fn copy_handle(client: &Client, src: &Handle) -> Handle {
+    let bytes = src.size() as usize;
+    assert_eq!(bytes % 4, 0, "copy_handle expects 4-byte aligned size");
+    let words = bytes / 4;
+    let dst = client.empty(bytes);
+    if words > 0 {
+        const CUBE: usize = 256;
+        let cubes = words.div_ceil(CUBE);
+        let gx = cubes.min(65535);
+        let gy = cubes.div_ceil(gx);
+        unsafe {
+            copy_u32_kernel::launch_unchecked::<cubecl::cuda::CudaRuntime>(
+                client,
+                CubeCount::Static(gx as u32, gy as u32, 1),
+                CubeDim::new_1d(CUBE as u32),
+                AddressType::from_len(words),
+                ArrayArg::from_raw_parts(src.clone(), words),
+                ArrayArg::from_raw_parts(dst.clone(), words),
+                words,
+            );
+        }
+    }
+    dst
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -926,6 +1017,48 @@ mod tests {
                 "code {code} exponent {}: {got:?} expected {want:?}",
                 scales[i / 2]
             );
+        }
+    }
+
+    #[test]
+    fn unpack_expert_inverts_pack_layout_bit_exact() {
+        let experts = 2usize;
+        let n = 16usize;
+        let k = 64usize;
+        let stride = 2usize;
+        let raw: Vec<u8> = (0..(experts * n * stride * k))
+            .map(|idx| ((idx * 37 + 13) % 126) as u8)
+            .collect();
+        // Pack gate (first=0, stride=2) and up (first=1, stride=2) using exact bind indexing.
+        let pack_cpu = |first: usize| -> Vec<u8> {
+            let per = n * k;
+            let mut packed = vec![0u8; experts * per];
+            for expert in 0..experts {
+                let ep = &mut packed[expert * per..(expert + 1) * per];
+                for tile in 0..n / 8 {
+                    for row in 0..8 {
+                        let source_row = (expert * n + tile * 8 + row) * stride + first;
+                        for block in 0..k / 32 {
+                            let src = &raw[(source_row * (k / 32) + block) * 32..][..32];
+                            let group = tile * (k / 32) + block;
+                            for (fragment, bytes) in src.chunks_exact(8).enumerate() {
+                                let dst = (group * 4 + fragment) * 64 + row * 8;
+                                ep[dst..dst + 8].copy_from_slice(bytes);
+                            }
+                        }
+                    }
+                }
+            }
+            packed
+        };
+        let packed_g = pack_cpu(0);
+        let packed_u = pack_cpu(1);
+        for expert in 0..experts {
+            let mut rebuilt = vec![0u8; n * stride * k];
+            unpack_expert(&packed_g, expert, n, k, 0, stride, &mut rebuilt);
+            unpack_expert(&packed_u, expert, n, k, 1, stride, &mut rebuilt);
+            let want = &raw[expert * n * stride * k..(expert + 1) * n * stride * k];
+            assert_eq!(rebuilt.as_slice(), want, "expert {expert} mismatch");
         }
     }
 }
