@@ -395,7 +395,7 @@ pub fn put_leaf_as(
 /// that the encoding has nothing to say about — an entity with both an f32 and
 /// an f16 leaf is malformed however well each of them decodes. Asking is
 /// sixteen point probes; only the one that answers is fetched.
-pub fn resolve(tribles: &TribleSet, blobs: &impl BlobStoreGet, weight: Id) -> Result<Option<Leaf>> {
+pub fn resolve<F: triblespace::prelude::TriblePattern>(tribles: &F, blobs: &impl BlobStoreGet, weight: Id) -> Result<Option<Leaf>> {
     let mut hits = 0usize;
     let mut found: Option<Leaf> = None;
 
@@ -598,8 +598,8 @@ pub fn index_typed_refs(
 ///
 /// Carries the same one-payload rule and the shape check the encoding would
 /// have made. This is the ONLY place mary compares a shape against a payload.
-fn resolve_legacy(
-    tribles: &TribleSet,
+fn resolve_legacy<F: triblespace::prelude::TriblePattern>(
+    tribles: &F,
     blobs: &impl BlobStoreGet,
     weight: Id,
 ) -> Result<Option<Leaf>> {

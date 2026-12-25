@@ -59,7 +59,7 @@ use crate::models::inkling::seam::{Bk, client_of, handle_of, handle_of_any, tens
 use crate::models::inkling::version::attrs as ver_attrs;
 use crate::models::inkling2_loop::head::RESIDUAL_EPS;
 use crate::models::inkling2_loop::moe::{Bank, FaultCell, Plan, Route, fault_cell, read_fault};
-use crate::models::inkling2_loop::mxfp8::{self, unpack_expert};
+use crate::models::inkling2_loop::mxfp8::{self, pack_expert_into, unpack_expert};
 use crate::models::inkling2_loop::pile::MiniRoot;
 use crate::models::inkling2_loop::session::{DeviceHead, MiniModel};
 use crate::models::inkling2_loop::sliding::{conv_step_add, rms_norm_bf16};
@@ -1506,6 +1506,98 @@ impl LearnedTail {
         }
         Ok(changed)
     }
+
+    /// Upload persisted per-expert row-major E4M3 overrides directly into this
+    /// session's mutable Layer-23 [`Bank`] GPU handles (`< 50 ms`, zero re-open
+    /// of the shared base [`MiniModel`]). Returns the count of applied leaves.
+    pub fn load_expert_overrides(&mut self, overrides: &[LearnedMxfp8Expert]) -> Result<usize> {
+        if overrides.is_empty() {
+            return Ok(0);
+        }
+        let last = self.model.post_last_full()?;
+        let client = client_of(last.mlp_sconv_weight());
+        let experts = self.bank.experts();
+        let h = self.bank.hidden();
+        let inter = self.bank.inter();
+        let per13 = 2 * inter * h;
+        let per2 = h * inter;
+
+        let mut need_w13 = false;
+        let mut need_w2 = false;
+        for exp in overrides {
+            ensure!(
+                exp.layer == self.layer,
+                "learned expert override layer {} != tail layer {}",
+                exp.layer,
+                self.layer
+            );
+            ensure!(
+                exp.expert < experts,
+                "learned expert override index {} out of range 0..{experts}",
+                exp.expert
+            );
+            if let Some(b) = &exp.w13_codes {
+                ensure!(
+                    b.len() == per13,
+                    "expert {} w13_codes len {} != {per13}",
+                    exp.expert,
+                    b.len()
+                );
+                need_w13 = true;
+            }
+            if let Some(b) = &exp.w2_codes {
+                ensure!(
+                    b.len() == per2,
+                    "expert {} w2_codes len {} != {per2}",
+                    exp.expert,
+                    b.len()
+                );
+                need_w2 = true;
+            }
+        }
+
+        let (gc, uc, dc) = {
+            let [(gc, _), (uc, _), (dc, _)] = self.bank.mxfp8_handles()?;
+            (gc.clone(), uc.clone(), dc.clone())
+        };
+        let mut applied = 0usize;
+        if need_w13 {
+            let mut g_bytes = client.read_one(gc.clone()).map_err(|e| anyhow!("read gate: {e:?}"))?;
+            let mut u_bytes = client.read_one(uc.clone()).map_err(|e| anyhow!("read up: {e:?}"))?;
+            for exp in overrides {
+                if let Some(w13) = &exp.w13_codes {
+                    pack_expert_into(w13, exp.expert, inter, h, 0, 2, &mut g_bytes);
+                    pack_expert_into(w13, exp.expert, inter, h, 1, 2, &mut u_bytes);
+                    applied += 1;
+                }
+            }
+            let new_g = client.create_from_slice(&g_bytes);
+            let new_u = client.create_from_slice(&u_bytes);
+            match &mut self.bank.gate_proj_mut().stack {
+                super::moe::Stack::Mxfp8 { codes, .. } => *codes = new_g,
+                _ => bail!("expected gate Stack::Mxfp8"),
+            }
+            match &mut self.bank.up_proj_mut().stack {
+                super::moe::Stack::Mxfp8 { codes, .. } => *codes = new_u,
+                _ => bail!("expected up Stack::Mxfp8"),
+            }
+        }
+        if need_w2 {
+            let mut d_bytes = client.read_one(dc.clone()).map_err(|e| anyhow!("read down: {e:?}"))?;
+            for exp in overrides {
+                if let Some(w2) = &exp.w2_codes {
+                    pack_expert_into(w2, exp.expert, h, inter, 0, 1, &mut d_bytes);
+                    applied += 1;
+                }
+            }
+            let new_d = client.create_from_slice(&d_bytes);
+            match &mut self.bank.down_proj_mut().stack {
+                super::moe::Stack::Mxfp8 { codes, .. } => *codes = new_d,
+                _ => bail!("expected down Stack::Mxfp8"),
+            }
+        }
+        Ok(applied)
+    }
 }
 
 // ── Per-Expert Pile Export & Reload (Standard `Leaf` + `MiniRoot` DAG) ──────
@@ -1766,6 +1858,179 @@ pub fn load_expert_overrides_from_pile(
         map.insert(name.to_string(), leaf);
     }
     Ok(map)
+}
+
+/// Parse a per-expert leaf tensor path `model.llm.layers.<L>.mlp.experts.<E>.{w13,w2}_weight`.
+fn parse_expert_override_path(name: &str) -> Option<(usize, usize, bool)> {
+    let rest = name.strip_prefix("model.llm.layers.")?;
+    let (layer_s, rest) = rest.split_once(".mlp.experts.")?;
+    let layer: usize = layer_s.parse().ok()?;
+    let (exp_s, suffix) = rest.split_once('.')?;
+    let expert: usize = exp_s.parse().ok()?;
+    match suffix {
+        "w13_weight" => Some((layer, expert, true)),
+        "w2_weight" => Some((layer, expert, false)),
+        _ => None,
+    }
+}
+
+/// Build a self-contained [`Fragment`] holding ONLY the changed per-expert `Elem::E4m3`
+/// [`Leaf`] members attached to a new `MiniRoot` child (`attrs::parent: base_root`,
+/// `ver_attrs::*`), suitable for committing directly into any TribleSpace collection via
+/// `Storage::with_authored` (no sidecar files, no copying the 18 GiB base root).
+pub fn build_resident_override_fragment(
+    blobs: &mut impl BlobStorePut,
+    base_root: Id,
+    changed: &[LearnedMxfp8Expert],
+    hidden: usize,
+    inter: usize,
+    meta: &MiniVersionMeta,
+) -> Result<(Id, Fragment, usize)> {
+    let mut frag = Fragment::empty();
+    let mut members: Vec<Id> = Vec::new();
+    let mut count = 0usize;
+    for exp in changed {
+        if let Some(bytes) = &exp.w13_codes {
+            let name = format!(
+                "model.llm.layers.{}.mlp.experts.{}.w13_weight",
+                exp.layer, exp.expert
+            );
+            let leaf_frag = put_leaf(
+                blobs,
+                Elem::E4m3,
+                &[(2 * inter) as u64, hidden as u64],
+                anybytes::Bytes::from(bytes.clone()),
+                &name,
+            )?;
+            let weight_id = leaf_frag.root().context("w13 leaf root")?;
+            frag += leaf_frag;
+            let path_h = blobs.put::<blobencodings::UTF8String, _>(name)?;
+            let member = entity! { _ @ attrs::safetensor_path: path_h, attrs::weight: weight_id };
+            members.push(member.root().context("w13 member root")?);
+            frag += member;
+            count += 1;
+        }
+        if let Some(bytes) = &exp.w2_codes {
+            let name = format!(
+                "model.llm.layers.{}.mlp.experts.{}.w2_weight",
+                exp.layer, exp.expert
+            );
+            let leaf_frag = put_leaf(
+                blobs,
+                Elem::E4m3,
+                &[hidden as u64, inter as u64],
+                anybytes::Bytes::from(bytes.clone()),
+                &name,
+            )?;
+            let weight_id = leaf_frag.root().context("w2 leaf root")?;
+            frag += leaf_frag;
+            let path_h = blobs.put::<blobencodings::UTF8String, _>(name)?;
+            let member = entity! { _ @ attrs::safetensor_path: path_h, attrs::weight: weight_id };
+            members.push(member.root().context("w2 member root")?);
+            frag += member;
+            count += 1;
+        }
+    }
+    let name_h = blobs.put::<blobencodings::UTF8String, _>(meta.name.clone())?;
+    let span_h = blobs.put::<blobencodings::UTF8String, _>(meta.learned_span.clone())?;
+    let expl_h = blobs.put::<blobencodings::UTF8String, _>(meta.explanation.clone())?;
+    let rev_h = blobs.put::<blobencodings::UTF8String, _>(meta.code_revision.clone())?;
+    let root_ent = entity! { _ @
+        metadata::name: name_h,
+        attrs::parent: base_root,
+        attrs::member*: members.iter().copied(),
+        ver_attrs::learn_lr: meta.lr,
+        ver_attrs::learn_anchor?: meta.anchor,
+        ver_attrs::learn_seed: meta.seed as u128,
+        ver_attrs::learn_steps: meta.steps as u128,
+        ver_attrs::learned_span: span_h,
+        ver_attrs::explanation: expl_h,
+        ver_attrs::code_revision: rev_h,
+    };
+    let ov_root = root_ent.root().context("resident override root id")?;
+    frag += root_ent;
+    Ok((ov_root, frag, count))
+}
+
+/// Query a TribleSpace graph for the newest persisted resident override root under
+/// `attrs::parent == base_root` matching `persona` (`ver_attrs::learned_span` starts
+/// with `persona:<persona>;` or equals `persona:<persona>`), ordering by highest
+/// `ver_attrs::learn_steps` (tie-break by root `Id`), and return
+/// `Some((override_root_id, total_steps, experts))`.
+pub fn load_latest_resident_expert_overrides<F: TriblePattern>(
+    facts: &F,
+    store: &impl BlobStoreGet,
+    base_root: Id,
+    persona: &str,
+) -> Result<Option<(Id, u64, Vec<LearnedMxfp8Expert>)>> {
+    let prefix = format!("persona:{persona};");
+    let exact = format!("persona:{persona}");
+    let mut best: Option<(u64, Id)> = None;
+    for (ov_root, steps, span_h) in find!(
+        (
+            ov_root: Id,
+            steps: u128,
+            span_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>
+        ),
+        pattern!(facts, [{
+            ?ov_root @
+            attrs::parent: base_root,
+            ver_attrs::learn_steps: ?steps,
+            ver_attrs::learned_span: ?span_h,
+        }])
+    ) {
+        let Ok(span) = store.get::<anybytes::View<str>, _>(span_h) else {
+            continue;
+        };
+        if &*span != exact && !span.starts_with(&prefix) {
+            continue;
+        }
+        let steps_u64 = u64::try_from(steps).unwrap_or(u64::MAX);
+        if best.is_none_or(|(b_steps, b_id)| (steps_u64, ov_root) > (b_steps, b_id)) {
+            best = Some((steps_u64, ov_root));
+        }
+    }
+    let Some((steps, ov_root)) = best else {
+        return Ok(None);
+    };
+
+    let mut by_key: std::collections::BTreeMap<(usize, usize), (Option<Vec<u8>>, Option<Vec<u8>>)> =
+        std::collections::BTreeMap::new();
+    for (path_h, weight_id) in find!(
+        (
+            path_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+            weight_id: Id
+        ),
+        pattern!(facts, [
+            { ov_root @ attrs::member: _?member },
+            { _?member @ attrs::safetensor_path: ?path_h, attrs::weight: ?weight_id }
+        ])
+    ) {
+        let name: anybytes::View<str> = store
+            .get(path_h)
+            .map_err(|e| anyhow!("read override member path: {e:?}"))?;
+        let Some((layer, expert, is_w13)) = parse_expert_override_path(&name) else {
+            continue;
+        };
+        let leaf = crate::leaf::resolve(facts, store, weight_id)?
+            .ok_or_else(|| anyhow!("missing leaf payload for {}", &*name))?;
+        let entry = by_key.entry((layer, expert)).or_default();
+        if is_w13 {
+            entry.0 = Some(leaf.payload().to_vec());
+        } else {
+            entry.1 = Some(leaf.payload().to_vec());
+        }
+    }
+    let experts = by_key
+        .into_iter()
+        .map(|((layer, expert), (w13_codes, w2_codes))| LearnedMxfp8Expert {
+            layer,
+            expert,
+            w13_codes,
+            w2_codes,
+        })
+        .collect();
+    Ok(Some((ov_root, steps, experts)))
 }
 
 // ── Internal Head Forward/Backward & Kernel Launchers ───────────────────────
@@ -3148,4 +3413,87 @@ mod tests {
         eprintln!("[STAGE 8] bank vs clone_mxfp8_for_learning max_diff = {max_diff_clon:.6e}");
         assert!(max_diff_clon == 0.0, "clone_mxfp8_for_learning differed: {max_diff_clon}");
     }
+
+    #[test]
+    fn pack_expert_into_inverts_unpack_and_resident_override_dag_selects_highest_step() {
+        let dev = burn::backend::cuda::CudaDevice::default();
+        let h = 64usize;
+        let inter = 32usize;
+        let experts = 2usize;
+        let mk_vec = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n).map(|i| ((((i * 37 + seed * 17) % 101) as f32) - 50.0) * 0.015).collect()
+        };
+        let query = Tensor::<Bk, 1>::from_data(TensorData::new(mk_vec(h, 1), [h]), &dev);
+        let client = client_of(&query);
+        let mk_codes = |len: usize, seed: usize| -> Vec<u8> {
+            (0..len).map(|i| { let m = ((i * 23 + seed * 13) % 45 + 12) as u8; if (i + seed) % 3 == 0 { m | 0x80 } else { m } }).collect()
+        };
+        let w13_a = mk_codes(experts * 2 * inter * h, 1);
+        let w13_b = mk_codes(experts * 2 * inter * h, 9);
+        let s13 = vec![127u8; experts * 2 * inter * (h / 32)];
+        let native = super::super::mxfp8::native_supported(&client);
+        let g_a = super::super::mxfp8::bind(&client, &w13_a, &s13, experts, inter, h, 0, 2, native).unwrap();
+        let g_b = super::super::mxfp8::bind(&client, &w13_b, &s13, experts, inter, h, 0, 2, native).unwrap();
+        let super::super::moe::Stack::Mxfp8 { codes: g_a_h, .. } = &g_a.stack else { unreachable!() };
+        let super::super::moe::Stack::Mxfp8 { codes: g_b_h, .. } = &g_b.stack else { unreachable!() };
+        let mut packed_a = client.read_one(g_a_h.clone()).unwrap();
+        let packed_b = client.read_one(g_b_h.clone()).unwrap();
+        let per13 = 2 * inter * h;
+        pack_expert_into(&w13_b[per13..2 * per13], 1, inter, h, 0, 2, &mut packed_a);
+        let per_g = packed_a.len() / experts;
+        assert_eq!(&packed_a[per_g..2 * per_g], &packed_b[per_g..2 * per_g]);
+        assert_ne!(&packed_a[0..per_g], &packed_b[0..per_g]);
+
+        let mut store = triblespace::prelude::MemoryBlobStore::new();
+        let base_root = genid().id;
+        let exp1 = vec![LearnedMxfp8Expert {
+            layer: 23,
+            expert: 1,
+            w13_codes: Some(w13_a[per13..2 * per13].to_vec()),
+            w2_codes: None,
+        }];
+        let exp2 = vec![LearnedMxfp8Expert {
+            layer: 23,
+            expert: 1,
+            w13_codes: Some(w13_b[per13..2 * per13].to_vec()),
+            w2_codes: None,
+        }];
+        let meta1 = MiniVersionMeta {
+            name: "pazaz-s1".into(), lr: 0.05, anchor: Some(1.0), seed: 0, steps: 3,
+            learned_span: "persona:resident-alpha;archive_tail:AAA".into(),
+            explanation: "step 3".into(), code_revision: "test".into(),
+        };
+        let meta2 = MiniVersionMeta {
+            name: "pazaz-s2".into(), lr: 0.05, anchor: Some(1.0), seed: 0, steps: 7,
+            learned_span: "persona:resident-alpha;archive_tail:BBB".into(),
+            explanation: "step 7".into(), code_revision: "test".into(),
+        };
+        let meta_other = MiniVersionMeta {
+            name: "makap-s9".into(), lr: 0.05, anchor: Some(1.0), seed: 0, steps: 99,
+            learned_span: "persona:resident-beta;archive_tail:CCC".into(),
+            explanation: "other persona".into(), code_revision: "test".into(),
+        };
+        let (_r1, f1, _) = build_resident_override_fragment(&mut store, base_root, &exp1, h, inter, &meta1).unwrap();
+        let (r2, f2, _) = build_resident_override_fragment(&mut store, base_root, &exp2, h, inter, &meta2).unwrap();
+        let (_r3, f3, _) = build_resident_override_fragment(&mut store, base_root, &exp1, h, inter, &meta_other).unwrap();
+        let mut facts = TribleSet::new();
+        facts += f1;
+        facts += f2;
+        facts += f3;
+        let reader = triblespace::core::repo::SnapshotSource::snapshot(&mut store).unwrap();
+        let (got_root, got_steps, got_exps) =
+            load_latest_resident_expert_overrides(&facts, &reader, base_root, "resident-alpha")
+                .unwrap()
+                .expect("expected pazaz override");
+        assert_eq!(got_root, r2);
+        assert_eq!(got_steps, 7);
+        assert_eq!(got_exps.len(), 1);
+        assert_eq!(got_exps[0].w13_codes.as_deref(), Some(&w13_b[per13..2 * per13]));
+        assert!(
+            load_latest_resident_expert_overrides(&facts, &reader, base_root, "resident-unknown")
+                .unwrap()
+                .is_none()
+        );
+    }
+
 }

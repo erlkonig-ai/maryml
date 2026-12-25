@@ -1988,6 +1988,20 @@ impl MiniSession {
         tail.export_changed_experts()
     }
 
+    /// Upload persisted per-expert Layer-23 MXFP8 overrides into this session's
+    /// mutable [`super::learn::LearnedTail`] (enabling learning if needed, without
+    /// touching the shared frozen [`MiniModel`]).
+    pub fn load_learned_experts(
+        &mut self,
+        overrides: &[super::learn::LearnedMxfp8Expert],
+    ) -> Result<usize> {
+        self.enable_learning()?;
+        self.learned_tail
+            .as_mut()
+            .expect("checked learned_tail")
+            .load_expert_overrides(overrides)
+    }
+
     /// Minimum number of leading full global KV segments shared by pointer
     /// identity (`Arc::ptr_eq`) between `self` and `other` across all global
     /// attention visits.

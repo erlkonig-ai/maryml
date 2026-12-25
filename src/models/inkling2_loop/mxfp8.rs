@@ -764,6 +764,36 @@ pub(super) fn unpack_expert(
     }
 }
 
+/// Exact mirror of [`unpack_expert`]: packs row-major `[n * stride, k]` E4M3 codes
+/// at rows `row * stride + first` directly into `expert`'s slice of `packed`.
+pub(super) fn pack_expert_into(
+    src_row_major: &[u8],
+    expert: usize,
+    n: usize,
+    k: usize,
+    first: usize,
+    stride: usize,
+    packed: &mut [u8],
+) {
+    let per = n * k;
+    let exp_packed = &mut packed[expert * per..(expert + 1) * per];
+    assert_eq!(src_row_major.len(), n * stride * k);
+    for tile in 0..n / 8 {
+        for row in 0..8 {
+            let local_row = (tile * 8 + row) * stride + first;
+            for block in 0..k / 32 {
+                let group = tile * (k / 32) + block;
+                let row_src = &src_row_major[(local_row * (k / 32) + block) * 32..][..32];
+                for fragment in 0..4 {
+                    let dst = (group * 4 + fragment) * 64 + row * 8;
+                    exp_packed[dst..dst + 8]
+                        .copy_from_slice(&row_src[fragment * 8..(fragment + 1) * 8]);
+                }
+            }
+        }
+    }
+}
+
 #[cube(launch_unchecked, address_type = "dynamic")]
 fn copy_u32_kernel(src: &Array<u32>, dst: &mut Array<u32>, n: usize) {
     let p = ABSOLUTE_POS as usize;
