@@ -25,7 +25,7 @@
 
 use std::collections::VecDeque;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 
 /// Default relative frame-RMS threshold (`frame_rms >= 0.35 * clip_rms`) used to
 /// exclude leading/trailing silence padding when fitting or scoring a voiceprint.
@@ -1185,6 +1185,137 @@ pub fn augment_living_room_enrollment(
     Ok((pos_out, bg_out))
 }
 
+/// Default lower quantile of held-out positive calibration scores used by
+/// [`calibrate_voiceprint_threshold`] (`p10(calib_pos)` from the positive-anchored
+/// `Frozen_Mid` operating point).
+pub const DEFAULT_CALIB_POS_QUANTILE: f32 = 0.10;
+
+/// Summary of held-out positive vs negative voiceprint threshold calibration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VoiceprintCalibration {
+    /// Positive-anchored midpoint threshold: `0.5 * (neg_max + pos_quantile_score)`.
+    pub min_score: f32,
+    /// Quantile requested on held-out positive clip scores (default `0.10`).
+    pub pos_quantile: f32,
+    pub pos_count: usize,
+    pub neg_count: usize,
+    pub pos_min: f32,
+    pub pos_quantile_score: f32,
+    pub pos_median: f32,
+    pub neg_p95: f32,
+    pub neg_max: f32,
+    /// `pos_quantile_score - neg_max` (positive means clean separation).
+    pub margin: f32,
+    /// `true` iff `pos_quantile_score > neg_max`.
+    pub separated: bool,
+}
+
+impl VoiceprintCalibration {
+    /// Fail loudly if held-out positives and negatives overlap at the requested quantile.
+    pub fn validate_separated(&self) -> Result<()> {
+        ensure!(
+            self.min_score.is_finite() && self.margin.is_finite(),
+            "non-finite voiceprint calibration scores"
+        );
+        ensure!(
+            self.separated,
+            "voiceprint calibration clips are not separated at q={:.2}: pos_q={:.4} <= neg_max={:.4} (pos_min={:.4}, pos_median={:.4}, neg_p95={:.4})",
+            self.pos_quantile,
+            self.pos_quantile_score,
+            self.neg_max,
+            self.pos_min,
+            self.pos_median,
+            self.neg_p95,
+        );
+        Ok(())
+    }
+}
+
+fn sorted_quantile(sorted: &[f32], q: f32) -> f32 {
+    debug_assert!(!sorted.is_empty());
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = (q.clamp(0.0, 1.0) as f64) * ((sorted.len() - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = (pos - lo as f64) as f32;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+/// Calibrate a positive-anchored open-set acceptance threshold (`Frozen_Mid`:
+/// `0.5 * (max(calib_neg) + quantile(calib_pos, pos_quantile))`) on disjoint
+/// held-out positive and negative calibration clips.
+pub fn calibrate_voiceprint_threshold(
+    voiceprint: &SpeakerVoiceprint,
+    positive_clips: &[(&[f32], usize, Option<&[bool]>)],
+    negative_clips: &[(&[f32], usize, Option<&[bool]>)],
+    pos_quantile: f32,
+) -> Result<VoiceprintCalibration> {
+    ensure!(
+        !positive_clips.is_empty(),
+        "voiceprint calibration requires at least one held-out positive clip"
+    );
+    ensure!(
+        !negative_clips.is_empty(),
+        "voiceprint calibration requires at least one held-out negative clip"
+    );
+    ensure!(
+        pos_quantile.is_finite() && (0.0..=1.0).contains(&pos_quantile),
+        "pos_quantile must be finite and in [0.0, 1.0], got {pos_quantile}"
+    );
+
+    let mut pos_scores = Vec::with_capacity(positive_clips.len());
+    for (idx, &(frames, count, active)) in positive_clips.iter().enumerate() {
+        let s = voiceprint
+            .score(frames, count, active)
+            .map_err(|e| anyhow!("score positive calibration clip {idx}: {e}"))?;
+        ensure!(
+            s.top15_cos.is_finite(),
+            "non-finite score on positive calibration clip {idx}"
+        );
+        pos_scores.push(s.top15_cos);
+    }
+
+    let mut neg_scores = Vec::with_capacity(negative_clips.len());
+    for (idx, &(frames, count, active)) in negative_clips.iter().enumerate() {
+        let s = voiceprint
+            .score(frames, count, active)
+            .map_err(|e| anyhow!("score negative calibration clip {idx}: {e}"))?;
+        ensure!(
+            s.top15_cos.is_finite(),
+            "non-finite score on negative calibration clip {idx}"
+        );
+        neg_scores.push(s.top15_cos);
+    }
+
+    pos_scores.sort_by(|a, b| a.total_cmp(b));
+    neg_scores.sort_by(|a, b| a.total_cmp(b));
+
+    let pos_min = pos_scores[0];
+    let pos_quantile_score = sorted_quantile(&pos_scores, pos_quantile);
+    let pos_median = sorted_quantile(&pos_scores, 0.50);
+    let neg_p95 = sorted_quantile(&neg_scores, 0.95);
+    let neg_max = *neg_scores.last().unwrap();
+    let margin = pos_quantile_score - neg_max;
+    let min_score = 0.5 * (neg_max + pos_quantile_score);
+    let separated = pos_quantile_score > neg_max;
+
+    Ok(VoiceprintCalibration {
+        min_score,
+        pos_quantile,
+        pos_count: pos_scores.len(),
+        neg_count: neg_scores.len(),
+        pos_min,
+        pos_quantile_score,
+        pos_median,
+        neg_p95,
+        neg_max,
+        margin,
+        separated,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1528,5 +1659,38 @@ mod tests {
             assert_eq!(ovl.len(), 1600, "non-speech leaked into 2-voice speech overlap pair!");
         }
         assert!(p_aug.iter().chain(&b_aug).all(|c| !c.is_empty() && c.iter().all(|v| v.is_finite() && v.abs() <= 0.98)));
+    }
+
+    #[test]
+    fn calibrate_voiceprint_threshold_separates_clean_clips_and_flags_overlap() {
+        let dim = 4;
+        let mut pos_train = Vec::new();
+        let mut neg_train = Vec::new();
+        for k in 0..8 {
+            let jitter = (k as f32 - 3.5) * 0.03;
+            pos_train.push(vec![1.0 + jitter, 0.2, 0.0, 0.0, 1.0, 0.2 - jitter, 0.0, 0.0]);
+            neg_train.push(vec![-0.8 + jitter, 0.4, 0.6, 0.0, -0.7, 0.3, 0.5 - jitter, 0.0]);
+        }
+        let pos_refs: Vec<(&[f32], usize, Option<&[bool]>)> =
+            pos_train.iter().map(|v| (v.as_slice(), 2, None)).collect();
+        let neg_refs: Vec<(&[f32], usize, Option<&[bool]>)> =
+            neg_train.iter().map(|v| (v.as_slice(), 2, None)).collect();
+        let vp = fit_discriminative_voiceprint(&pos_refs, &neg_refs, dim, 0.10, 64).unwrap();
+
+        let cal = calibrate_voiceprint_threshold(&vp, &pos_refs, &neg_refs, DEFAULT_CALIB_POS_QUANTILE).unwrap();
+        assert!(cal.separated, "expected separation: {cal:?}");
+        cal.validate_separated().unwrap();
+        assert!(cal.min_score > cal.neg_max && cal.min_score < cal.pos_quantile_score);
+        assert_eq!((cal.pos_count, cal.neg_count), (8, 8));
+
+        // Overlapping calibration sets must flag separated == false and fail validate_separated().
+        let overlap = calibrate_voiceprint_threshold(&vp, &neg_refs, &pos_refs, 0.10).unwrap();
+        assert!(!overlap.separated);
+        assert!(overlap.validate_separated().is_err());
+
+        // Empty sets and bad quantiles fail loudly.
+        assert!(calibrate_voiceprint_threshold(&vp, &[], &neg_refs, 0.10).is_err());
+        assert!(calibrate_voiceprint_threshold(&vp, &pos_refs, &[], 0.10).is_err());
+        assert!(calibrate_voiceprint_threshold(&vp, &pos_refs, &neg_refs, 1.5).is_err());
     }
 }

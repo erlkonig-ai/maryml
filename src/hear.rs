@@ -157,6 +157,44 @@ impl Ears {
         )
     }
 
+    /// Extract active-speech mid-depth `Vox_L16` encoder frames (`[count, 1280]`
+    /// at `80 ms` per frame) from `16 kHz` mono PCM using the exact same
+    /// 31-step live encoder silence prefix as [`Self::listen_with_prosody`],
+    /// skipping the projector and LM decoder completely (zero sampled tokens).
+    pub fn encode_prosody_frames(&self, pcm_16k: &[f32]) -> ProsodyFrames {
+        if pcm_16k.is_empty() {
+            return ProsodyFrames {
+                frames: Vec::new(),
+                count: 0,
+                dim: 0,
+            };
+        }
+        let chunk_budget = (MAX_TOKENS - N_LEFT_PAD_TOKENS - 2) * SAMPLES_PER_TOK;
+        let mut frames = Vec::new();
+        let mut total_count = 0usize;
+        let mut dim = 0usize;
+        for chunk in pcm_16k.chunks(chunk_budget) {
+            let expected = chunk.len().div_ceil(SAMPLES_PER_TOK);
+            let mut stream =
+                StreamingTranscriber::from_encoder_prefix(&self.stt, 480, &self.prefix);
+            let (chunk_frames, chunk_count, chunk_dim) =
+                stream.encode_prosody_only(chunk, expected);
+            if chunk_count > 0 && chunk_dim > 0 {
+                if dim == 0 {
+                    dim = chunk_dim;
+                }
+                debug_assert_eq!(dim, chunk_dim);
+                frames.extend_from_slice(&chunk_frames);
+                total_count += chunk_count;
+            }
+        }
+        ProsodyFrames {
+            frames,
+            count: total_count,
+            dim,
+        }
+    }
+
     /// Like [`Self::listen`], also capturing active-speech mid-depth `Vox_L16` encoder
     /// frames (`[count, 1280]` at 80 ms per frame) from the same encoder pass,
     /// returned by [`Listening::finish_with_prosody`].

@@ -463,6 +463,80 @@ impl<'a, B: Backend, O: SttPipeline<B>> StreamingTranscriber<'a, B, O> {
         (data, count, dim)
     }
 
+    /// Encoder-only `Vox_L16` extraction (`Goal c609e223`): runs the causal
+    /// audio encoder with [`PROSODY_TAP_LAYER`] over `new_samples` using the
+    /// exact same left-padding prefix and `stem_step` windows as live
+    /// streaming, with zero projector calls and zero LM decoder steps.
+    ///
+    /// Returns `(frames, count, dim)` trimmed to `max_frames` active speech
+    /// frames (`k >= N_LEFT_PAD_TOKENS`).
+    pub(crate) fn encode_prosody_only(
+        &mut self,
+        new_samples: &[f32],
+        max_frames: usize,
+    ) -> (Vec<f32>, usize, usize) {
+        if new_samples.is_empty() || max_frames == 0 {
+            return (Vec::new(), 0, 0);
+        }
+        let align = (SAMPLES_PER_TOK - new_samples.len() % SAMPLES_PER_TOK) % SAMPLES_PER_TOK;
+        self.samples.extend_from_slice(new_samples);
+        self.samples
+            .resize(self.samples.len() + align + N_FFT / 2, 0.0);
+
+        let target_tokens = N_LEFT_PAD_TOKENS + max_frames;
+        let mut collected: Vec<Tensor<B, 2>> = Vec::with_capacity(max_frames);
+        // Use the exact two encoder block sizes (18 tokens and 1 token) that
+        // `Ears::load` warmup already compiles and autotunes on GPU.
+        const ENCODE_BLOCK_TOKENS: usize = 18;
+
+        while self.tokens_encoded < target_tokens {
+            let k0 = self.tokens_encoded;
+            let n = if target_tokens - k0 >= ENCODE_BLOCK_TOKENS {
+                ENCODE_BLOCK_TOKENS
+            } else {
+                1
+            };
+            let last_needed = (8 * (k0 + n - 1) + 7) * HOP + N_FFT / 2;
+            debug_assert!(
+                self.samples.len() >= last_needed,
+                "encode_prosody_only padding too short: {} < {last_needed}",
+                self.samples.len()
+            );
+            let stems: Vec<_> = (0..n).map(|i| self.stem_step(k0 + i)).collect();
+            let (_hidden, tap) = self.stt.encode_with_tap(
+                Tensor::cat(stems, 1),
+                &mut self.enc_caches,
+                PROSODY_TAP_LAYER,
+            );
+            #[cfg(test)]
+            {
+                self.encoder_calls += 1;
+            }
+            for i in 0..n {
+                let k = k0 + i;
+                if k >= N_LEFT_PAD_TOKENS && collected.len() < max_frames {
+                    let tap_slice = tap.clone().narrow(1, i * DOWNSAMPLE, DOWNSAMPLE);
+                    let dim = tap_slice.dims()[2];
+                    collected.push(tap_slice.mean_dim(1).reshape([1, dim]));
+                }
+            }
+            self.tokens_encoded += n;
+        }
+
+        if collected.is_empty() {
+            return (Vec::new(), 0, 0);
+        }
+        let dim = collected[0].dims()[1];
+        let count = collected.len();
+        let cat = Tensor::cat(collected, 0);
+        let data: Vec<f32> = cat
+            .into_data()
+            .convert::<f32>()
+            .to_vec()
+            .expect("encode_prosody_only readback");
+        (data, count, dim)
+    }
+
     /// Finish-only specialization: same finite padding, frontend windows and
     /// projector groups, but one causal encoder block for the known18-step tail.
     /// All other requests retain push's exact original schedule.
@@ -1149,5 +1223,52 @@ mod prefix_tests {
             active_tokens,
             "short trailing chunk must yield exact {active_tokens} active frames (got {c1}+{c2}+{c3})"
         );
+    }
+
+    #[test]
+    fn encode_prosody_only_runs_zero_projector_or_decoder_calls() {
+        let model = Probe::default();
+        let mut seed_stream = StreamingTranscriber::new(&model, 480);
+        let prefix = seed_stream.prepare_encoder_prefix();
+        let proj_before = model.projector_inputs.borrow().len();
+        let dec_before = model.decode_shapes.borrow().len();
+
+        let pcm: Vec<f32> = (0..SAMPLES_PER_TOK * 5 + 320)
+            .map(|i| 0.25 * ((i as f32) * 0.03).sin())
+            .collect();
+        let expected_frames = pcm.len().div_ceil(SAMPLES_PER_TOK);
+
+        let mut enc_only = StreamingTranscriber::from_encoder_prefix(&model, 480, &prefix);
+        let (frames, count, dim) = enc_only.encode_prosody_only(&pcm, expected_frames);
+
+        assert_eq!(count, expected_frames);
+        assert_eq!(dim, 1);
+        assert_eq!(frames.len(), expected_frames);
+        assert_eq!(
+            model.projector_inputs.borrow().len(),
+            proj_before,
+            "encode_prosody_only must not invoke projector"
+        );
+        assert_eq!(
+            model.decode_shapes.borrow().len(),
+            dec_before,
+            "encode_prosody_only must not invoke decoder"
+        );
+
+        // Compare against live streaming prosody capture on the exact same audio.
+        let mut live = StreamingTranscriber::from_encoder_prefix(&model, 480, &prefix);
+        live.enable_prosody_capture();
+        live.push(&pcm);
+        let align = (SAMPLES_PER_TOK - pcm.len() % SAMPLES_PER_TOK) % SAMPLES_PER_TOK;
+        let tail = align + (delay_tokens(480) + 1 + OFFLINE_BUFFER_TOKENS) * SAMPLES_PER_TOK + N_FFT / 2;
+        live.push(&vec![0.0; tail]);
+        let (live_frames, live_count, live_dim) = live.take_prosody_frames(expected_frames);
+        assert_eq!((live_count, live_dim), (count, dim));
+        for (i, (&a, &b)) in frames.iter().zip(&live_frames).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "frame {i} diverged: encode_only={a} vs live={b}"
+            );
+        }
     }
 }
