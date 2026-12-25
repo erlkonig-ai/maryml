@@ -588,6 +588,12 @@ fn emit_parts_text(parts: &[Part], out: &mut String) {
 }
 
 /// Token-level Tekken v15 codec backed by Nano's `Tiktoken` instance.
+enum NanoRenderOutcome {
+    Prompt(RenderedPrompt),
+    PromptExceeds { len: usize, limit: usize },
+    ImageExceeds { count: usize, limit: usize },
+}
+
 pub struct ChatCodec {
     tokenizer: Arc<Tiktoken>,
     ids: [u32; 19],
@@ -622,6 +628,10 @@ impl ChatCodec {
         self
     }
 
+    pub fn prompt_budget(&self) -> Option<usize> {
+        self.prompt_budget
+    }
+
     pub fn tokenizer(&self) -> &Tiktoken {
         &self.tokenizer
     }
@@ -643,20 +653,52 @@ impl ChatCodec {
     }
 
     pub fn render_within(&self, history: &History, budget: Option<usize>) -> Result<RenderedPrompt> {
+        match self.render_within_outcome(history, budget)? {
+            NanoRenderOutcome::Prompt(prompt) => Ok(prompt),
+            NanoRenderOutcome::PromptExceeds { len, limit } => {
+                bail!("Nano rendered prompt ({len} tokens) exceeds budget ({limit})")
+            }
+            NanoRenderOutcome::ImageExceeds { count, limit } => {
+                bail!("Nano image expansion ({count} tokens) exceeds prompt budget ({limit})")
+            }
+        }
+    }
+
+    /// Render the prompt if it fits within `budget` tokens, returning `Ok(None)`
+    /// on budget overflow while propagating real structural or serialization errors.
+    pub fn try_render_within(
+        &self,
+        history: &History,
+        budget: usize,
+    ) -> Result<Option<RenderedPrompt>> {
+        match self.render_within_outcome(history, Some(budget))? {
+            NanoRenderOutcome::Prompt(prompt) => Ok(Some(prompt)),
+            NanoRenderOutcome::PromptExceeds { .. } | NanoRenderOutcome::ImageExceeds { .. } => {
+                Ok(None)
+            }
+        }
+    }
+
+    fn render_within_outcome(
+        &self,
+        history: &History,
+        budget: Option<usize>,
+    ) -> Result<NanoRenderOutcome> {
         let mut ids = Vec::new();
         let mut images = Vec::new();
-        let check = |ids: &[u32]| -> Result<()> {
-            if let Some(limit) = budget {
-                ensure!(
-                    ids.len() <= limit,
-                    "Nano rendered prompt ({} tokens) exceeds budget ({limit})",
-                    ids.len()
-                );
-            }
-            Ok(())
+        let exceeded = |ids: &[u32]| -> Option<NanoRenderOutcome> {
+            budget
+                .filter(|&limit| ids.len() > limit)
+                .map(|limit| NanoRenderOutcome::PromptExceeds {
+                    len: ids.len(),
+                    limit,
+                })
         };
 
         ids.push(self.marker_id(Marker::Bos));
+        if let Some(over) = exceeded(&ids) {
+            return Ok(over);
+        }
         let preamble_at = preamble_index(&history.messages);
         let mut preamble_emitted = false;
 
@@ -664,7 +706,9 @@ impl ChatCodec {
             if idx == preamble_at && !preamble_emitted {
                 self.emit_preamble(history, &mut ids)?;
                 preamble_emitted = true;
-                check(&ids)?;
+                if let Some(over) = exceeded(&ids) {
+                    return Ok(over);
+                }
             }
             match msg {
                 Message::System(text) => {
@@ -675,7 +719,9 @@ impl ChatCodec {
                 Message::User(parts) => {
                     ensure!(!parts.is_empty(), "Nano user message cannot have zero parts");
                     ids.push(self.marker_id(Marker::BeginInst));
-                    self.emit_parts(parts, &mut ids, &mut images, budget)?;
+                    if let Some(over) = self.emit_parts(parts, &mut ids, &mut images, budget) {
+                        return Ok(over);
+                    }
                     ids.push(self.marker_id(Marker::EndInst));
                 }
                 Message::Assistant {
@@ -705,17 +751,23 @@ impl ChatCodec {
                         "Nano tool result message cannot have zero parts"
                     );
                     ids.push(self.marker_id(Marker::BeginToolResults));
-                    self.emit_parts(parts, &mut ids, &mut images, budget)?;
+                    if let Some(over) = self.emit_parts(parts, &mut ids, &mut images, budget) {
+                        return Ok(over);
+                    }
                     ids.push(self.marker_id(Marker::EndToolResults));
                 }
             }
-            check(&ids)?;
+            if let Some(over) = exceeded(&ids) {
+                return Ok(over);
+            }
         }
         if !preamble_emitted {
             self.emit_preamble(history, &mut ids)?;
-            check(&ids)?;
+            if let Some(over) = exceeded(&ids) {
+                return Ok(over);
+            }
         }
-        Ok(RenderedPrompt { ids, images })
+        Ok(NanoRenderOutcome::Prompt(RenderedPrompt { ids, images }))
     }
 
     fn emit_preamble(&self, history: &History, ids: &mut Vec<u32>) -> Result<()> {
@@ -741,7 +793,7 @@ impl ChatCodec {
         ids: &mut Vec<u32>,
         images: &mut Vec<ImageSpan>,
         budget: Option<usize>,
-    ) -> Result<()> {
+    ) -> Option<NanoRenderOutcome> {
         let img = self.marker_id(Marker::Img);
         let img_break = self.marker_id(Marker::ImgBreak);
         let img_end = self.marker_id(Marker::ImgEnd);
@@ -750,11 +802,10 @@ impl ChatCodec {
                 Part::Text(text) => ids.extend(self.tokenizer.encode_ordinary(text)),
                 Part::Image(grid) => {
                     let count = grid.token_count();
-                    if let Some(limit) = budget {
-                        ensure!(
-                            ids.len().saturating_add(count) <= limit,
-                            "Nano image expansion ({count} tokens) exceeds prompt budget ({limit})"
-                        );
+                    if let Some(limit) = budget
+                        && ids.len().saturating_add(count) > limit
+                    {
+                        return Some(NanoRenderOutcome::ImageExceeds { count, limit });
                     }
                     let start = ids.len();
                     for r in 0..grid.rows {
@@ -771,7 +822,7 @@ impl ChatCodec {
                 }
             }
         }
-        Ok(())
+        None
     }
 
     fn is_prompt_only_control(&self, id: u32) -> bool {
@@ -1323,5 +1374,58 @@ mod tests {
         call_before_end.push(codec.marker_id(Marker::EndThink));
         call_before_end.push(codec.eos_id());
         assert!(codec.parse_completion(&call_before_end, &tools).is_err());
+    }
+
+    #[test]
+    fn try_render_within_returns_none_over_budget_and_propagates_real_errors() {
+        let codec = ChatCodec::new(test_tokenizer()).unwrap();
+        let history = History {
+            tools: Tools::default(),
+            reasoning_effort: ReasoningEffort::None,
+            messages: vec![
+                Message::System("sys".into()),
+                Message::user_text("hello world"),
+            ],
+        };
+        let full = codec.render(&history).unwrap();
+        let len = full.ids.len();
+
+        assert_eq!(
+            codec.try_render_within(&history, len).unwrap().unwrap().ids,
+            full.ids
+        );
+        assert!(codec.try_render_within(&history, len - 1).unwrap().is_none());
+        assert!(codec.render_within(&history, Some(len - 1)).is_err());
+
+        // Image expansion overflow returns Ok(None) without allocating.
+        let img_history = History {
+            tools: Tools::default(),
+            reasoning_effort: ReasoningEffort::None,
+            messages: vec![Message::User(vec![Part::Image(
+                ImageGrid::new(2, 3).unwrap(),
+            )])],
+        };
+        let img_full = codec.render(&img_history).unwrap();
+        assert!(codec.try_render_within(&img_history, 4).unwrap().is_none());
+        assert!(
+            codec
+                .try_render_within(&img_history, img_full.ids.len() - 1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            codec
+                .try_render_within(&img_history, img_full.ids.len())
+                .unwrap()
+                .is_some()
+        );
+
+        // Real structural error (empty user parts) still returns Err.
+        let bad = History {
+            tools: Tools::default(),
+            reasoning_effort: ReasoningEffort::None,
+            messages: vec![Message::User(Vec::new())],
+        };
+        assert!(codec.try_render_within(&bad, 4096).is_err());
     }
 }

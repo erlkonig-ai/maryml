@@ -407,4 +407,45 @@ fn a_reply_holding_an_image_marker_is_a_protocol_error() {
         assert!(parsed.protocol_error.is_some(), "{marker:?}");
     }
 }
+
+#[test]
+fn try_render_within_returns_none_over_budget_and_propagates_real_errors() {
+    let codec = tiny_codec(Tools::default());
+    let history = History {
+        system: "sys".into(),
+        rendered_opening: None,
+        messages: vec![Message::User("hello world".into())],
+    };
+    let full = codec.render(&history).unwrap();
+    let len = full.token_ids.len();
+
+    assert_eq!(
+        codec.try_render_within(&history, len).unwrap().unwrap().token_ids,
+        full.token_ids
+    );
+    assert!(codec.try_render_within(&history, len - 1).unwrap().is_none());
+    assert!(codec.render_within(&history, len - 1).is_err());
+
+    // Image placeholder budget overflow also returns Ok(None) cleanly.
+    let img_history = History {
+        system: "sys".into(),
+        rendered_opening: None,
+        messages: vec![Message::UserParts(vec![Part::Image(ImagePart::new(
+            [7u8; 32],
+            (2, 4),
+        ).unwrap())])],
+    };
+    let img_full = codec.render(&img_history).unwrap();
+    assert!(codec.try_render_within(&img_history, 7).unwrap().is_none());
+    assert!(codec.try_render_within(&img_history, img_full.token_ids.len() - 1).unwrap().is_none());
+    assert!(codec.try_render_within(&img_history, img_full.token_ids.len()).unwrap().is_some());
+
+    // Real structural error (empty parts) still returns Err, never Ok(None).
+    let bad = History {
+        system: "sys".into(),
+        rendered_opening: None,
+        messages: vec![Message::UserParts(Vec::new())],
+    };
+    assert!(codec.try_render_within(&bad, 4096).is_err());
+}
 }

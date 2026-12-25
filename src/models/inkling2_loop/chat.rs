@@ -771,6 +771,13 @@ pub struct RendererDefinition {
     pub codec: String,
 }
 
+#[cfg(feature = "tokenizer")]
+enum MiniRenderOutcome {
+    Prompt(RenderedPrompt),
+    ImagesExceed { count: usize, image_tokens: usize },
+    PromptExceeds,
+}
+
 /// The rendered prompt's tokens, and the parser for replies, over one root's
 /// tokenizer.
 #[cfg(feature = "tokenizer")]
@@ -897,20 +904,42 @@ impl ChatCodec {
     /// images' placeholder count is checked against the budget before any of
     /// it is allocated, and again, with the text, as it grows.
     pub fn render_within(&self, history: &History, budget: usize) -> Result<RenderedPrompt> {
+        match self.render_within_outcome(history, budget)? {
+            MiniRenderOutcome::Prompt(prompt) => Ok(prompt),
+            MiniRenderOutcome::ImagesExceed { count, image_tokens } => bail!(
+                "the prompt's {count} image(s) need {image_tokens} tokens, more than its budget of {budget}"
+            ),
+            MiniRenderOutcome::PromptExceeds => {
+                bail!("the prompt needs more than its budget of {budget} tokens")
+            }
+        }
+    }
+
+    /// Render the prompt if it fits within `budget` tokens, returning `Ok(None)`
+    /// on budget overflow while propagating real formatting or encoding errors.
+    pub fn try_render_within(
+        &self,
+        history: &History,
+        budget: usize,
+    ) -> Result<Option<RenderedPrompt>> {
+        match self.render_within_outcome(history, budget)? {
+            MiniRenderOutcome::Prompt(prompt) => Ok(Some(prompt)),
+            MiniRenderOutcome::ImagesExceed { .. } | MiniRenderOutcome::PromptExceeds => Ok(None),
+        }
+    }
+
+    fn render_within_outcome(&self, history: &History, budget: usize) -> Result<MiniRenderOutcome> {
         let (parts, images, prosody_markers) = render_with_images(history, &self.tools, self.effort)?;
         let image_tokens = images
             .iter()
             .try_fold(0usize, |sum, image| sum.checked_add(image.tokens()))
             .context("the images' token count overflows")?;
-        ensure!(
-            image_tokens <= budget,
-            "the prompt's {} image(s) need {image_tokens} tokens, more than its budget of {budget}",
-            images.len()
-        );
-        let within = |ids: &Vec<u32>, more: usize| -> Result<()> {
+        if image_tokens > budget {
+            return Ok(MiniRenderOutcome::ImagesExceed { count: images.len(), image_tokens });
+        }
+        let fits = |ids: &Vec<u32>, more: usize| -> Result<bool> {
             let total = ids.len().checked_add(more).context("the prompt's length overflows")?;
-            ensure!(total <= budget, "the prompt needs more than its budget of {budget} tokens");
-            Ok(())
+            Ok(total <= budget)
         };
         let mut token_ids = Vec::new();
         let mut spans = Vec::with_capacity(images.len());
@@ -926,12 +955,16 @@ impl ChatCodec {
                         let (_, origin) = prosody_iter.next().unwrap();
                         if !pending.is_empty() {
                             let flushed = self.encode_content(&pending)?;
-                            within(&token_ids, flushed.len())?;
+                            if !fits(&token_ids, flushed.len())? {
+                                return Ok(MiniRenderOutcome::PromptExceeds);
+                            }
                             token_ids.extend(flushed);
                             pending.clear();
                         }
                         let encoded = self.encode_content(text)?;
-                        within(&token_ids, encoded.len())?;
+                        if !fits(&token_ids, encoded.len())? {
+                            return Ok(MiniRenderOutcome::PromptExceeds);
+                        }
                         let start = token_ids.len();
                         let len = encoded.len();
                         token_ids.extend(encoded);
@@ -944,13 +977,17 @@ impl ChatCodec {
                 }
                 Segment::Control(marker) => {
                     let text = self.encode_content(&pending)?;
-                    within(&token_ids, text.len())?;
+                    if !fits(&token_ids, text.len())? {
+                        return Ok(MiniRenderOutcome::PromptExceeds);
+                    }
                     token_ids.extend(text);
                     pending.clear();
                     if *marker == Marker::ImagePlaceholder {
                         let image = images.next().context("an image placeholder without its image")?;
                         let len = image.tokens();
-                        within(&token_ids, len)?;
+                        if !fits(&token_ids, len)? {
+                            return Ok(MiniRenderOutcome::PromptExceeds);
+                        }
                         token_ids
                             .try_reserve(len)
                             .with_context(|| format!("cannot allocate an image's {len} tokens"))?;
@@ -958,7 +995,9 @@ impl ChatCodec {
                         token_ids.resize(token_ids.len() + len, marker.id());
                         row += len;
                     } else {
-                        within(&token_ids, 1)?;
+                        if !fits(&token_ids, 1)? {
+                            return Ok(MiniRenderOutcome::PromptExceeds);
+                        }
                         token_ids.push(marker.id());
                     }
                 }
@@ -967,14 +1006,16 @@ impl ChatCodec {
         ensure!(images.next().is_none(), "an image without its placeholder");
         ensure!(prosody_iter.next().is_none(), "a prosody origin without its segment");
         let text = self.encode_content(&pending)?;
-        within(&token_ids, text.len())?;
+        if !fits(&token_ids, text.len())? {
+            return Ok(MiniRenderOutcome::PromptExceeds);
+        }
         token_ids.extend(text);
-        Ok(RenderedPrompt {
+        Ok(MiniRenderOutcome::Prompt(RenderedPrompt {
             text: segments_text(&parts),
             token_ids,
             images: spans,
             prosody: prosody_spans,
-        })
+        }))
     }
 
     /// The exact bytes of non-control ids, by inverting the byte-level
