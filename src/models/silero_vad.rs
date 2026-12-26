@@ -2,7 +2,7 @@
 //!
 //! The 16 kHz streaming path is fixed by the pinned upstream ONNX graph:
 //! 64 samples of carried context plus a 512-sample chunk, reflect-padded by
-//! 64 samples on both sides, a learned 256-point STFT basis, four Conv1d+ReLU
+//! 64 samples on the right, a learned 256-point STFT basis, four Conv1d+ReLU
 //! blocks, one 128-wide LSTM cell, and a 1x1 projection with sigmoid. Runtime
 //! inference has no ONNX dependency.
 
@@ -314,7 +314,7 @@ impl<B: Backend> SileroVad<B> {
         state
             .context
             .copy_from_slice(&chunk_16k[CHUNK_SAMPLES - CONTEXT_SAMPLES..]);
-        let framed = reflect_pad_host(&framed, CONTEXT_SAMPLES);
+        let framed = reflect_pad_right_host(&framed, CONTEXT_SAMPLES);
         let device = self.stft.device();
         let input =
             Tensor::<B, 1>::from_floats(framed.as_slice(), &device).reshape([1, 1, framed.len()]);
@@ -355,10 +355,9 @@ impl<B: Backend> SileroVad<B> {
     }
 }
 
-fn reflect_pad_host(samples: &[f32], pad: usize) -> Vec<f32> {
+fn reflect_pad_right_host(samples: &[f32], pad: usize) -> Vec<f32> {
     debug_assert!(samples.len() > pad);
-    let mut out = Vec::with_capacity(samples.len() + 2 * pad);
-    out.extend((1..=pad).rev().map(|i| samples[i]));
+    let mut out = Vec::with_capacity(samples.len() + pad);
     out.extend_from_slice(samples);
     out.extend((0..pad).map(|i| samples[samples.len() - 2 - i]));
     out
