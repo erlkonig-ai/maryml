@@ -3,6 +3,7 @@
 //! generation). Each is a graph of `mary::format` modules built with `mary::nn`.
 
 pub mod f5;
+pub mod campplus;
 
 pub mod qwen3_5;
 pub mod nemotron_h;
