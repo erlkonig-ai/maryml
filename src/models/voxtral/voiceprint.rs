@@ -1385,6 +1385,14 @@ pub struct DiarizerConfig {
     pub hop_frames: usize,
     /// Minimum contiguous frames for a speaker turn in [`OnlineRoomDiarizer::segment_stream`] (default `4` = `320 ms`).
     pub min_turn_frames: usize,
+    /// Maximum voice-gated spatial bearing affinity bonus (applied once a room
+    /// centering baseline exists when both the incoming utterance and a guest
+    /// cluster have coherent direction-of-arrival bearings; `0.0` disables
+    /// spatial fusion, default `0.12`). Opposite-direction penalty is bounded
+    /// to `0.5 * bearing_weight` so a person changing chairs still matches by voice.
+    pub bearing_weight: f32,
+    /// Angular width (radians) of the Gaussian seat-bearing kernel (default `0.45` rad ~ `25.8 deg`).
+    pub bearing_sigma_rad: f32,
 }
 
 impl Default for DiarizerConfig {
@@ -1399,6 +1407,8 @@ impl Default for DiarizerConfig {
             window_frames: 12,
             hop_frames: 4,
             min_turn_frames: 4,
+            bearing_weight: 0.12,
+            bearing_sigma_rad: 0.45,
         }
     }
 }
@@ -1426,14 +1436,25 @@ pub struct DiarizedTurn {
 }
 
 /// Read-only summary of one active anonymous guest cluster.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GuestClusterStats {
     pub guest_id: u32,
     pub utterances: usize,
     pub active_frames: usize,
     pub reservoir_frames: usize,
     pub promotable: bool,
+    /// Exponentially tracked circular-mean bearing (radians) when direction-of-arrival
+    /// observations have been supplied for this guest.
+    pub mean_bearing_rad: Option<f32>,
+    /// Circular resultant length `R in [0, 1]` of this guest's recent bearings
+    /// (`>= 0.5` indicates a coherent seat; lower values mean the person is moving).
+    pub bearing_coherence: f32,
+    /// Total valid direction-of-arrival observations attached to this guest.
+    pub bearing_count: usize,
 }
+
+const BEARING_EMA_DECAY: f64 = 0.75;
+const MIN_BEARING_COHERENCE: f32 = 0.5;
 
 #[derive(Clone, Debug)]
 struct GuestCluster {
@@ -1450,6 +1471,12 @@ struct GuestCluster {
     /// Bounded reservoir of active `dim`-wide frames for zero-enrollment `VP03` promotion.
     reservoir: Vec<f32>,
     reservoir_frames: usize,
+    /// Exponentially decayed circular bearing sums so a speaker who moves chairs
+    /// smoothly drops stale seat coherence and adopts the new chair.
+    bearing_cos_ema: f64,
+    bearing_sin_ema: f64,
+    bearing_weight_ema: f64,
+    bearing_count: usize,
 }
 
 fn fisher_weight_vec(vec: &[f32], within_std: &[f32]) -> Vec<f32> {
@@ -1479,7 +1506,35 @@ impl GuestCluster {
             within_var_sum: vec![0.0; dim],
             reservoir: Vec::new(),
             reservoir_frames: 0,
+            bearing_cos_ema: 0.0,
+            bearing_sin_ema: 0.0,
+            bearing_weight_ema: 0.0,
+            bearing_count: 0,
         }
+    }
+
+    fn observe_bearing(&mut self, angle_rad: f32) {
+        if !angle_rad.is_finite() {
+            return;
+        }
+        let a = f64::from(angle_rad);
+        self.bearing_cos_ema = self.bearing_cos_ema * BEARING_EMA_DECAY + a.cos();
+        self.bearing_sin_ema = self.bearing_sin_ema * BEARING_EMA_DECAY + a.sin();
+        self.bearing_weight_ema = self.bearing_weight_ema * BEARING_EMA_DECAY + 1.0;
+        self.bearing_count += 1;
+    }
+
+    fn bearing_estimate(&self) -> Option<(f32, f32)> {
+        if self.bearing_count == 0 || self.bearing_weight_ema <= 1e-9 {
+            return None;
+        }
+        let r_len = self.bearing_cos_ema.hypot(self.bearing_sin_ema);
+        let coherence = (r_len / self.bearing_weight_ema).clamp(0.0, 1.0) as f32;
+        if r_len <= 1e-9 {
+            return None;
+        }
+        let mean_rad = self.bearing_sin_ema.atan2(self.bearing_cos_ema) as f32;
+        Some((mean_rad, coherence))
     }
 
     fn observe_frames(
@@ -1564,6 +1619,14 @@ impl OnlineRoomDiarizer {
             "diarizer thresholds must be finite"
         );
         ensure!(cfg.window_frames > 0 && cfg.hop_frames > 0, "window/hop must be > 0");
+        ensure!(
+            cfg.bearing_weight.is_finite() && cfg.bearing_weight >= 0.0,
+            "bearing_weight must be finite and >= 0"
+        );
+        ensure!(
+            cfg.bearing_sigma_rad.is_finite() && cfg.bearing_sigma_rad > 0.0,
+            "bearing_sigma_rad must be finite and > 0"
+        );
         Ok(Self {
             dim,
             cfg,
@@ -1597,12 +1660,21 @@ impl OnlineRoomDiarizer {
     pub fn guest_stats(&self) -> Vec<GuestClusterStats> {
         self.guests
             .iter()
-            .map(|g| GuestClusterStats {
-                guest_id: g.id,
-                utterances: g.utterances,
-                active_frames: g.active_frames,
-                reservoir_frames: g.reservoir_frames,
-                promotable: g.reservoir_frames >= self.cfg.min_promote_frames,
+            .map(|g| {
+                let (mean_bearing_rad, bearing_coherence) = match g.bearing_estimate() {
+                    Some((mean, coh)) => (Some(mean), coh),
+                    None => (None, 0.0),
+                };
+                GuestClusterStats {
+                    guest_id: g.id,
+                    utterances: g.utterances,
+                    active_frames: g.active_frames,
+                    reservoir_frames: g.reservoir_frames,
+                    promotable: g.reservoir_frames >= self.cfg.min_promote_frames,
+                    mean_bearing_rad,
+                    bearing_coherence,
+                    bearing_count: g.bearing_count,
+                }
             })
             .collect()
     }
@@ -1681,6 +1753,29 @@ impl OnlineRoomDiarizer {
         }
     }
 
+    fn bearing_adjustment(&self, incoming_bearing_rad: Option<f32>, guest: &GuestCluster) -> f32 {
+        if self.cfg.bearing_weight <= 0.0 {
+            return 0.0;
+        }
+        let (Some(b), Some((gb, coherence))) = (incoming_bearing_rad, guest.bearing_estimate())
+        else {
+            return 0.0;
+        };
+        if !b.is_finite() || coherence < MIN_BEARING_COHERENCE {
+            return 0.0;
+        }
+        let dtheta = (b - gb).sin().atan2((b - gb).cos()).abs();
+        let z = dtheta / self.cfg.bearing_sigma_rad;
+        let k = (-0.5 * z * z).exp();
+        let affinity = 2.0 * k - 1.0;
+        let scale = if affinity >= 0.0 {
+            self.cfg.bearing_weight
+        } else {
+            0.5 * self.cfg.bearing_weight
+        };
+        scale * coherence * affinity
+    }
+
     /// Attribute one active speech segment: known-first via `bank`, else match
     /// or open an anonymous `Guest(id)` cluster and update its running prototype.
     pub fn assign_clip(
@@ -1689,6 +1784,24 @@ impl OnlineRoomDiarizer {
         count: usize,
         active: Option<&[bool]>,
         bank: Option<&SpeakerBank>,
+    ) -> Result<DiarizedAssignment> {
+        self.assign_clip_with_bearing(frames, count, active, bank, None)
+    }
+
+    /// Like [`Self::assign_clip`], additionally fusing an optional acoustic
+    /// direction-of-arrival bearing (radians, e.g. XVF3800 `[0, PI]` or full
+    /// azimuth) once a room centering reference exists.
+    ///
+    /// Spatial affinity is bounded (`[-0.5 * w, +w]`), gated by seat coherence
+    /// (`R >= 0.5`), and never overrides a clear voice mismatch (a different
+    /// speaker at the exact same angle still opens a new guest cluster).
+    pub fn assign_clip_with_bearing(
+        &mut self,
+        frames: &[f32],
+        count: usize,
+        active: Option<&[bool]>,
+        bank: Option<&SpeakerBank>,
+        bearing_rad: Option<f32>,
     ) -> Result<DiarizedAssignment> {
         validate_frames(frames, count, self.dim, active)?;
         let use_mask = active.filter(|m| m.iter().any(|&a| a));
@@ -1699,6 +1812,7 @@ impl OnlineRoomDiarizer {
         let clip_ms = pool_mean_std(frames, count, self.dim, use_mask);
         let clip_mean = &clip_ms[..self.dim];
         let clip_std = &clip_ms[self.dim..];
+        let valid_bearing = bearing_rad.filter(|b| b.is_finite());
 
         if let Some(b) = bank
             && !b.is_empty()
@@ -1725,13 +1839,19 @@ impl OnlineRoomDiarizer {
         let mut best_idx: Option<usize> = None;
         let mut best_sim = f32::NEG_INFINITY;
         for (idx, g) in self.guests.iter().enumerate() {
-            let sim = self.similarity_to_guest(
+            let voice_sim = self.similarity_to_guest(
                 clip_mean,
                 clip_std,
                 g,
                 center.as_deref(),
                 global_std.as_deref(),
             );
+            let spatial = if center.is_some() {
+                self.bearing_adjustment(valid_bearing, g)
+            } else {
+                0.0
+            };
+            let sim = voice_sim + spatial;
             if sim.is_finite() && sim > best_sim {
                 best_sim = sim;
                 best_idx = Some(idx);
@@ -1751,6 +1871,9 @@ impl OnlineRoomDiarizer {
                 clip_std,
                 self.cfg.max_reservoir_frames_per_guest,
             );
+            if let Some(b) = valid_bearing {
+                g.observe_bearing(b);
+            }
             return Ok(DiarizedAssignment {
                 speaker: RoomSpeaker::Guest(g.id),
                 score: best_sim,
@@ -1770,6 +1893,9 @@ impl OnlineRoomDiarizer {
                 clip_std,
                 self.cfg.max_reservoir_frames_per_guest,
             );
+            if let Some(b) = valid_bearing {
+                g.observe_bearing(b);
+            }
             self.guests.push(g);
             return Ok(DiarizedAssignment {
                 speaker: RoomSpeaker::Guest(id),
@@ -1789,6 +1915,9 @@ impl OnlineRoomDiarizer {
             clip_std,
             self.cfg.max_reservoir_frames_per_guest,
         );
+        if let Some(b) = valid_bearing {
+            g.observe_bearing(b);
+        }
         Ok(DiarizedAssignment {
             speaker: RoomSpeaker::Guest(g.id),
             score: best_sim.max(0.0),
@@ -2555,5 +2684,118 @@ mod tests {
             bank.attribute(&c1_test, 16, None, AttributionConfig::default()).unwrap(),
             AttributionDecision::Unknown { .. }
         ));
+    }
+
+    #[test]
+    fn bearing_fusion_rescues_same_seat_rejects_different_voice_and_tracks_seat_change() {
+        let dim = 16usize;
+        let make_clip = |voice: &[f32], seed: usize| -> Vec<f32> {
+            let mut out = Vec::with_capacity(16 * dim);
+            for t in 0..16 {
+                for d in 0..dim {
+                    let jitter = (((t * 17 + d * 31 + seed * 13) % 19) as f32 - 9.0) * 0.015;
+                    out.push(voice[d] + jitter);
+                }
+            }
+            out
+        };
+
+        let mut v_a = vec![0.0f32; dim];
+        let mut v_b = vec![0.0f32; dim];
+        let mut v_c = vec![0.0f32; dim];
+        for d in 0..4 {
+            v_a[d] = 1.0;
+            v_b[4 + d] = 1.0;
+            v_c[8 + d] = 1.0;
+        }
+        // Reverberant borderline A utterance: weak A component + orthogonal reverb so
+        // centered voice cosine alone lands around ~0.10 (below 0.18, above 0.06).
+        let mut v_a_reverb = vec![0.0f32; dim];
+        for d in 0..4 {
+            v_a_reverb[d] = 0.22;
+            v_a_reverb[12 + d] = 1.15;
+        }
+
+        let a_clean = make_clip(&v_a, 1);
+        let b_clean = make_clip(&v_b, 2);
+        let a_reverb = make_clip(&v_a_reverb, 3);
+        let c_clean = make_clip(&v_c, 4);
+
+        // Baseline without bearing: borderline reverberant A fragments into a 3rd guest.
+        let mut diar_no_doa = OnlineRoomDiarizer::new(dim, DiarizerConfig::default()).unwrap();
+        assert_eq!(
+            diar_no_doa.assign_clip(&a_clean, 16, None, None).unwrap().speaker,
+            RoomSpeaker::Guest(1)
+        );
+        assert_eq!(
+            diar_no_doa.assign_clip(&b_clean, 16, None, None).unwrap().speaker,
+            RoomSpeaker::Guest(2)
+        );
+        let frag = diar_no_doa.assign_clip(&a_reverb, 16, None, None).unwrap();
+        assert_eq!(
+            frag.speaker,
+            RoomSpeaker::Guest(3),
+            "without bearing, weak reverberant A should fall below 0.18 (got {frag:?})"
+        );
+
+        // With seat bearing:
+        // 1) Same chair (0.40 rad) rescues reverberant A into Guest(1).
+        let mut diar = OnlineRoomDiarizer::new(dim, DiarizerConfig::default()).unwrap();
+        assert_eq!(
+            diar.assign_clip_with_bearing(&a_clean, 16, None, None, Some(0.40))
+                .unwrap()
+                .speaker,
+            RoomSpeaker::Guest(1)
+        );
+        assert_eq!(
+            diar.assign_clip_with_bearing(&b_clean, 16, None, None, Some(2.60))
+                .unwrap()
+                .speaker,
+            RoomSpeaker::Guest(2)
+        );
+        let rescued = diar
+            .assign_clip_with_bearing(&a_reverb, 16, None, None, Some(0.42))
+            .unwrap();
+        assert_eq!(
+            rescued.speaker,
+            RoomSpeaker::Guest(1),
+            "coherent same-chair bearing must rescue reverberant A into Guest(1): {rescued:?}"
+        );
+
+        // 2) Different voice C sitting at the EXACT SAME bearing (0.40 rad, e.g. front/back mirror)
+        //    must STILL be rejected by voice plausibility and open Guest(3).
+        let diff_same_seat = diar
+            .assign_clip_with_bearing(&c_clean, 16, None, None, Some(0.40))
+            .unwrap();
+        assert_eq!(
+            diff_same_seat.speaker,
+            RoomSpeaker::Guest(3),
+            "different voice at identical bearing must never merge into Guest(1): {diff_same_seat:?}"
+        );
+
+        // 3) Speaker A walks across the room (0.40 -> 2.10 rad): strong voice match still
+        //    assigns to Guest(1) and smoothly updates Guest(1)'s tracked bearing.
+        for step in 0..5 {
+            let a_moved = make_clip(&v_a, 20 + step);
+            let moved = diar
+                .assign_clip_with_bearing(&a_moved, 16, None, None, Some(2.10))
+                .unwrap();
+            assert_eq!(
+                moved.speaker,
+                RoomSpeaker::Guest(1),
+                "moving chairs with clear voice must preserve Guest(1) on step {step}: {moved:?}"
+            );
+        }
+        let g1 = diar
+            .guest_stats()
+            .into_iter()
+            .find(|g| g.guest_id == 1)
+            .expect("Guest 1 stats");
+        assert!(g1.bearing_count >= 7);
+        let mean_b = g1.mean_bearing_rad.expect("Guest 1 bearing");
+        assert!(
+            mean_b > 1.5,
+            "Guest 1 EMA bearing should track toward new chair 2.10 rad, got {mean_b}"
+        );
     }
 }
