@@ -21,6 +21,10 @@ impl Embedding {
         Ok(Self(v))
     }
 
+    pub fn as_array(&self) -> &[f32; 192] {
+        &self.0
+    }
+
     pub fn prototype(clips: &[Self]) -> Result<Self> {
         let mut sum = [0.; 192];
         for clip in clips {
@@ -179,6 +183,14 @@ impl SpeakerEmbedDiarizer {
         let cal = calibrate_threshold(&scores(held), &scores(background))?;
         self.enroll(name, prototype, cal.min_score)?;
         Ok(cal)
+    }
+
+    pub fn guest_center(&self, id: u32) -> Option<&Embedding> {
+        self.guests.get(&id).map(|g| &g.center)
+    }
+
+    pub fn retire_guest(&mut self, id: u32) -> bool {
+        self.guests.remove(&id).is_some()
     }
 
     /// Apply a previously calibrated cutoff. Failed enrollment keeps the guest.

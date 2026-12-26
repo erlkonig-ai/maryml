@@ -11,8 +11,9 @@ mod pile;
 #[cfg(feature = "import")]
 pub use pile::import_checkpoint;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use burn::prelude::*;
+pub use burn::tensor::backend::Backend;
 use burn::tensor::{
     activation::{relu, sigmoid},
     module::{conv1d, conv2d},
@@ -332,6 +333,19 @@ impl<B: Backend> CampPlus<B> {
         let e = self.final_norm.apply(y.transpose()).reshape([192]);
         Ok(e.clone() / e.powf_scalar(2.).sum().sqrt().clamp_min(1e-12))
     }
+
+    /// Encode normalized 16 kHz mono PCM on the model's device into a unit-norm [`diarize::Embedding`].
+    pub fn encode_pcm(&self, pcm: &[f32]) -> Result<diarize::Embedding> {
+        ensure!(pcm.len() >= 720, "CAM++ needs at least 720 samples");
+        let device = self.dense.device();
+        let tensor = Tensor::<B, 1>::from_floats(pcm, &device);
+        let out = self.encode(tensor)?;
+        let data = out.into_data();
+        let slice = data
+            .as_slice::<f32>()
+            .map_err(|e| anyhow!("read CAM++ embedding as f32: {e:?}"))?;
+        diarize::Embedding::new(slice)
+    }
 }
 
 struct Weights<'a, B: Backend, F> {
@@ -438,6 +452,20 @@ mod tests {
         assert_eq!(e, model.encode(pcm)?.into_data().as_slice::<f32>()?);
         assert!(e.iter().all(|v| v.is_finite()));
         assert!((e.iter().map(|x| x * x).sum::<f32>() - 1.).abs() < 1e-4);
+        let emb = model.encode_pcm(&x)?;
+        assert_eq!(emb.as_array().len(), 192);
+        for (a, b) in e.iter().zip(emb.as_array().iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        let mut diar = diarize::SpeakerEmbedDiarizer::new(0.63)?;
+        let assigned = diar.assign(&emb, None)?;
+        let diarize::Speaker::Guest(gid) = assigned.speaker else {
+            anyhow::bail!("expected guest assignment");
+        };
+        assert!(diar.guest_center(gid).is_some());
+        assert!(diar.retire_guest(gid));
+        assert!(diar.guest_center(gid).is_none());
+        assert!(!diar.retire_guest(gid));
         Ok(())
     }
 }
