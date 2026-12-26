@@ -5,6 +5,9 @@
 pub mod f5;
 pub mod campplus;
 
+#[cfg(feature = "silero-vad")]
+pub mod silero_vad;
+
 pub mod qwen3_5;
 pub mod nemotron_h;
 
