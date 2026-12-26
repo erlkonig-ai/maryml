@@ -22,6 +22,7 @@ fn main() -> anyhow::Result<()> {
     );
     let bytes = std::fs::read(&args.onnx)?;
     let signer = SigningKey::from_bytes(&[0x53; 32]);
+    std::fs::File::create(&args.pile)?;
     let mut pile = Pile::open(&args.pile)?;
     let result = (|| {
         let fragment = mary::models::silero_vad::import::ingest_onnx(&bytes, &mut pile)?;
