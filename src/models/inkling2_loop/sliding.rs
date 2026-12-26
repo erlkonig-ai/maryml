@@ -211,7 +211,7 @@ impl Dims {
 /// all six projections `[wq; gate_attn; wr; sink; wk; wv]` pack into one GEMM.
 /// Core sliding layers gate Q, K and V separately on passes > 0, so they pack
 /// `[wq; gate_attn; wr; sink]` into one GEMM and keep `wk` / `wv` separate.
-enum SlidingProj {
+pub(super) enum SlidingProj {
     PackedAll(Bf16W),
     SplitKv { qgrs: Bf16W, wk: Bf16W, wv: Bf16W },
 }
@@ -250,19 +250,19 @@ pub(super) fn pack_bf16(
 pub struct SlidingLayer {
     pub layer: usize,
     pub dims: Dims,
-    attention_input: Option<Tensor<Bk, 1>>,
-    mlp_input: Tensor<Bk, 1>,
-    attn_norm: Tensor<Bk, 1>,
-    mlp_norm: Tensor<Bk, 1>,
-    proj: SlidingProj,
-    wo: Bf16W,
-    q_scale: Tensor<Bk, 3>,
-    rel_scale: Tensor<Bk, 3>,
-    rel_proj: RelProj,
-    k_sconv: Tensor<Bk, 2>,
-    v_sconv: Tensor<Bk, 2>,
-    attn_sconv: Tensor<Bk, 2>,
-    mlp_sconv: Tensor<Bk, 2>,
+    pub(super) attention_input: Option<Tensor<Bk, 1>>,
+    pub(super) mlp_input: Tensor<Bk, 1>,
+    pub(super) attn_norm: Tensor<Bk, 1>,
+    pub(super) mlp_norm: Tensor<Bk, 1>,
+    pub(super) proj: SlidingProj,
+    pub(super) wo: Bf16W,
+    pub(super) q_scale: Tensor<Bk, 3>,
+    pub(super) rel_scale: Tensor<Bk, 3>,
+    pub(super) rel_proj: RelProj,
+    pub(super) k_sconv: Tensor<Bk, 2>,
+    pub(super) v_sconv: Tensor<Bk, 2>,
+    pub(super) attn_sconv: Tensor<Bk, 2>,
+    pub(super) mlp_sconv: Tensor<Bk, 2>,
     /// The router and the routed experts.
     pub(super) moe: Bank,
     /// Core layers only: the Q, K, V and MLP message gates, in
@@ -628,12 +628,27 @@ impl SlidingLayer {
         self.visit_rows(x, blocks, state, messages)
     }
 
+    pub(super) fn moe_bank(&self) -> &Bank {
+        &self.moe
+    }
+
     pub(super) fn visit_rows_fast(
         &self,
         x: Tensor<Bk, 2>,
         blocks: &mut Vec<Tensor<Bk, 2>>,
         state: &mut impl super::visit_rows::VisitRows,
         messages: Option<&Tensor<Bk, 3>>,
+    ) -> Tensor<Bk, 2> {
+        self.visit_rows_fast_with_bank(x, blocks, state, messages, None)
+    }
+
+    pub(super) fn visit_rows_fast_with_bank(
+        &self,
+        x: Tensor<Bk, 2>,
+        blocks: &mut Vec<Tensor<Bk, 2>>,
+        state: &mut impl super::visit_rows::VisitRows,
+        messages: Option<&Tensor<Bk, 3>>,
+        override_bank: Option<&Bank>,
     ) -> Tensor<Bk, 2> {
         let d = self.dims;
         let [t, _] = x.dims();
@@ -681,7 +696,7 @@ impl SlidingLayer {
             }
             None => rms_norm_bf16(mlp_input, self.mlp_norm.clone(), d.eps),
         };
-        let (acc, _) = state.experts(&self.moe, &mn);
+        let (acc, _) = state.experts(override_bank.unwrap_or(&self.moe), &mn);
         let out = state.conv_step(&acc, &self.mlp_sconv, d.conv_scale(), Some(&residual), 3);
         state.advance(t);
         out

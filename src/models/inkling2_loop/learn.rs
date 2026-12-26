@@ -67,7 +67,7 @@ use crate::models::inkling2_loop::sliding::{conv_step_add, rms_norm_bf16};
 type Client = ComputeClient<cubecl::cuda::CudaRuntime>;
 
 /// Maximum scored rows materialized into `[rows, vocab]` logits per head chunk (~33 MiB).
-const HEAD_CHUNK_ROWS: usize = 64;
+pub(super) const HEAD_CHUNK_ROWS: usize = 64;
 
 // ── Exact OCP FP8 E4M3FN arithmetic & unbiased stochastic rounding ──────────
 
@@ -246,7 +246,7 @@ fn gpu_e4m3_round(q: f32, seed: u32, elem_id: u32, #[comptime] stochastic: bool)
 /// One 256-thread cube owns one row `r = CUBE_POS_X`.
 /// Writes per-row NLL to `nll_out[r]` and `g_raw[r, v]` in place into `logits`.
 #[cube(launch_unchecked, address_type = "dynamic")]
-fn softmax_ce_softcap_bwd_kernel(
+pub(super) fn softmax_ce_softcap_bwd_kernel(
     logits: &mut Array<f32>,
     targets: &Array<u32>,
     nll_out: &mut Array<f32>,
@@ -333,7 +333,7 @@ fn softmax_ce_softcap_bwd_kernel(
 /// `logits_now` is overwritten in place with `g_raw[r, v] = (p_now - p_ref) * scale * (1 - (l_now/cap)^2)`.
 /// `kl_out[r]` receives `sum_v p_ref[v] * (log p_ref[v] - log p_now[v])`.
 #[cube(launch_unchecked, address_type = "dynamic")]
-fn softmax_kl_softcap_bwd_kernel(
+pub(super) fn softmax_kl_softcap_bwd_kernel(
     logits_now: &mut Array<f32>,
     logits_ref: &Array<f32>,
     kl_out: &mut Array<f32>,
@@ -759,7 +759,7 @@ fn mxfp8_expert_update_kernel(
 /// computes exact unquantized `dL/dW[e, o, i]` for a single `(expert, o, i)` coordinate
 /// using the exact same `g_out` and `x_bf16` inputs as `mxfp8_expert_update_kernel`.
 #[cube(launch_unchecked, address_type = "dynamic")]
-fn slice_weight_grad_kernel(
+pub(super) fn slice_weight_grad_kernel(
     g_out: &Array<f32>,
     x_bf16: &Array<bf16>,
     row_src: &Array<u32>,
@@ -2148,7 +2148,7 @@ fn eval_head_logits_subset(
     Ok(all_logits)
 }
 
-fn score_head_only(
+pub(super) fn score_head_only(
     head: &DeviceHead,
     blocks: &[Tensor<Bk, 2>],
     out: &Tensor<Bk, 2>,
@@ -2322,7 +2322,7 @@ fn head_kl_and_grad_out(
     Ok((kls, g_out))
 }
 
-fn launch_g_raw_matmul_unembed(
+pub(super) fn launch_g_raw_matmul_unembed(
     client: &Client,
     dev: &burn::backend::cuda::CudaDevice,
     g_raw: &Handle,
@@ -2351,7 +2351,7 @@ fn launch_g_raw_matmul_unembed(
     tensor_of(client.clone(), dev.clone(), out, rows, h)
 }
 
-fn launch_conv_step_bwd(
+pub(super) fn launch_conv_step_bwd(
     client: &Client,
     g_out: &Tensor<Bk, 2>,
     w: &Tensor<Bk, 2>,
@@ -2382,7 +2382,7 @@ fn launch_conv_step_bwd(
     out
 }
 
-fn launch_gather_weighted_grad(
+pub(super) fn launch_gather_weighted_grad(
     client: &Client,
     g_acc: &Handle,
     row_src: &Handle,
@@ -2441,7 +2441,7 @@ fn softcapped_swiglu_forward_bf16_kernel(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_softcapped_swiglu_bf16(
+pub(super) fn launch_softcapped_swiglu_bf16(
     client: &Client,
     g: &Handle,
     u: &Handle,
@@ -2473,7 +2473,7 @@ fn launch_softcapped_swiglu_bf16(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_mxfp8_expert_gin(
+pub(super) fn launch_mxfp8_expert_gin(
     client: &Client,
     g_y: &Handle,
     codes: &Handle,
@@ -2505,7 +2505,7 @@ fn launch_mxfp8_expert_gin(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_softcapped_swiglu_bwd(
+pub(super) fn launch_softcapped_swiglu_bwd(
     client: &Client,
     g: &Handle,
     u: &Handle,
@@ -2541,7 +2541,7 @@ fn launch_softcapped_swiglu_bwd(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_mxfp8_expert_update(
+pub(super) fn launch_mxfp8_expert_update(
     client: &Client,
     codes: &Handle,
     scales: &Handle,
@@ -2586,7 +2586,7 @@ fn launch_mxfp8_expert_update(
 
 /// Extract contiguous `(expert_id, row_start, row_end)` spans for every active expert
 /// from `plan.tile_slot` so every expert is updated by a strictly disjoint set of warps.
-fn extract_active_expert_spans(
+pub(super) fn extract_active_expert_spans(
     client: &Client,
     plan: &Plan,
 ) -> Result<(Vec<u32>, Vec<u32>, Vec<u32>)> {

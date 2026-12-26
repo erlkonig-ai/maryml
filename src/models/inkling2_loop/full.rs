@@ -73,32 +73,32 @@ use crate::models::inkling2_loop::sliding::{
 pub struct FullLayer {
     pub layer: usize,
     pub dims: Dims,
-    log_alpha: f32,
-    log_floor: f32,
+    pub(super) log_alpha: f32,
+    pub(super) log_floor: f32,
     /// `[3, hidden]`: the Q, K and V streams' block-attention queries.
-    attention_input: Option<[Tensor<Bk, 1>; 3]>,
-    mlp_input: Tensor<Bk, 1>,
+    pub(super) attention_input: Option<[Tensor<Bk, 1>; 3]>,
+    pub(super) mlp_input: Tensor<Bk, 1>,
     /// Q, K, V input norms.
-    in_norm: [Tensor<Bk, 1>; 3],
-    mlp_norm: Tensor<Bk, 1>,
+    pub(super) in_norm: [Tensor<Bk, 1>; 3],
+    pub(super) mlp_norm: Tensor<Bk, 1>,
     /// Packed `[wq; gate_attn; wr; sink]` over `qn`.
-    qgrs: Bf16W,
+    pub(super) qgrs: Bf16W,
     /// Packed `[wk; k_proj]` over `kn` (`[kv_dim + kv_heads * kernel, hidden]`).
-    wk_proj: Bf16W,
+    pub(super) wk_proj: Bf16W,
     /// Packed `[wv; v_proj]` over `vn` (`[kv_dim + kv_heads * kernel, hidden]`).
-    wv_proj: Bf16W,
-    wo: Bf16W,
-    q_scale: Tensor<Bk, 3>,
-    rel_scale: Tensor<Bk, 3>,
-    rel_proj: RelProj,
+    pub(super) wv_proj: Bf16W,
+    pub(super) wo: Bf16W,
+    pub(super) q_scale: Tensor<Bk, 3>,
+    pub(super) rel_scale: Tensor<Bk, 3>,
+    pub(super) rel_proj: RelProj,
     /// K and V dynamic conv static taps `[k, kv_dim]`, row `lag` weighting the
     /// input `lag` back.
-    k_static: Tensor<Bk, 2>,
-    v_static: Tensor<Bk, 2>,
-    attn_sconv: Tensor<Bk, 2>,
-    mlp_sconv: Tensor<Bk, 2>,
+    pub(super) k_static: Tensor<Bk, 2>,
+    pub(super) v_static: Tensor<Bk, 2>,
+    pub(super) attn_sconv: Tensor<Bk, 2>,
+    pub(super) mlp_sconv: Tensor<Bk, 2>,
     /// The router and the routed experts.
-    moe: Bank,
+    pub(super) moe: Bank,
     /// Core layers only: the Q, K, V and MLP message gates, in
     /// [`super::messages::message_slot`] order.
     gates: Option<[DeviceGate; 4]>,

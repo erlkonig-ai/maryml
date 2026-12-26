@@ -589,6 +589,14 @@ impl Bank {
         self.up_softcap
     }
 
+    pub(super) fn router_w(&self) -> &Bf16W {
+        &self.router
+    }
+
+    pub(super) fn route_scale(&self) -> f32 {
+        self.route_scale
+    }
+
     pub(super) fn plan_for_learn(&self, client: &Client, route: &Route, fault: &FaultCell) -> Plan {
         self.plan(client, route, fault)
     }

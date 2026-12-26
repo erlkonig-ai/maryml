@@ -1019,9 +1019,9 @@ pub struct AttnShape {
 /// A layer's relative projection `[d_rel, rel_extent]`: transposed, as the
 /// weight of a BF16 GEMM, zeros filling a shape that does not tile.
 pub struct RelProj {
-    w: Bf16W,
-    d_rel: usize,
-    rel_extent: usize,
+    pub(super) w: Bf16W,
+    pub(super) d_rel: usize,
+    pub(super) rel_extent: usize,
 }
 
 impl RelProj {
