@@ -170,7 +170,7 @@ yunet-probe = ["yunet", "dep:clap", "dep:reqwest", "dep:soma-client", "burn/cuda
 # importer reads the one pinned ONNX protobuf once; no ONNX runtime enters the
 # inference dependency graph.
 silero-vad = []
-silero-vad-import = ["silero-vad", "import", "dep:prost", "dep:sha2"]
+silero-vad-import = ["silero-vad", "dep:clap", "dep:prost", "dep:sha2"]
 # Live closed-loop Inkling 2 Mini -> SmolVLA Frankenmodel reflex driven by Soma camera/state
 # and sparse TribleSpace `body intent` records (zero new crates; reuses existing deps).
 frankenmodel-reflex = ["inkling2-session", "smolvla", "dep:clap", "dep:reqwest", "dep:soma-client"]
