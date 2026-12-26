@@ -257,6 +257,7 @@ pub mod pipeline;
 mod swiglu_cuda;
 pub mod register;
 pub mod tokenizer;
+pub mod overlap;
 pub mod voiceprint;
 
 #[cfg(test)]
