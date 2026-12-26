@@ -1359,12 +1359,15 @@ pub enum RoomSpeaker {
 /// Configuration for [`OnlineRoomDiarizer`].
 #[derive(Clone, Debug)]
 pub struct DiarizerConfig {
-    /// Cosine threshold for matching a clip against an existing anonymous guest
-    /// cluster when a centering reference mean (`reference_mean` or `>= 2` room
-    /// clusters) is available (default `0.25`, calibrated on live Voxtral `Vox_L16`: `diff_med = -0.005`, `diff_max = 0.231`, `same_med = 0.306`).
+    /// Within-utterance Fisher-std-weighted cosine threshold for matching a clip
+    /// against an existing anonymous guest cluster once a room centering
+    /// reference (`reference_mean`, bank background mean, or `>= 2` room guests)
+    /// exists (default `0.18`, validated across real-human MLS German + AMI
+    /// `ES2004a`/`IS1009a` headset and far-field table-mic benchmarks).
     pub centered_threshold: f32,
-    /// Cosine threshold on uncentered `[mean, std]` embeddings before a room
-    /// centering reference exists (default `0.90`).
+    /// Zero-center within-utterance Fisher-std-weighted cosine threshold before
+    /// a room centering reference exists (default `0.80`; flat plateau across
+    /// `0.78..0.82` on clean and `-48 dBFS` far-field real human speech).
     pub uncentered_threshold: f32,
     /// Maximum distinct anonymous guest clusters retained per room session (default `16`).
     pub max_guests: usize,
@@ -1387,8 +1390,8 @@ pub struct DiarizerConfig {
 impl Default for DiarizerConfig {
     fn default() -> Self {
         Self {
-            centered_threshold: 0.25,
-            uncentered_threshold: 0.90,
+            centered_threshold: 0.18,
+            uncentered_threshold: 0.80,
             max_guests: 16,
             max_reservoir_frames_per_guest: 600,
             min_promote_frames: 25,
@@ -1442,9 +1445,26 @@ struct GuestCluster {
     frame_sum: Vec<f64>,
     /// Running sum of squared active frames (`len == dim`) for exact std updates.
     frame_sq_sum: Vec<f64>,
+    /// Running sum of per-utterance within-clip frame variances (`len == dim`).
+    within_var_sum: Vec<f64>,
     /// Bounded reservoir of active `dim`-wide frames for zero-enrollment `VP03` promotion.
     reservoir: Vec<f32>,
     reservoir_frames: usize,
+}
+
+fn fisher_weight_vec(vec: &[f32], within_std: &[f32]) -> Vec<f32> {
+    let mut sorted = within_std.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let med = sorted
+        .get(sorted.len() / 2)
+        .copied()
+        .unwrap_or(1.0)
+        .max(1e-4);
+    let reg = 0.5 * med;
+    vec.iter()
+        .zip(within_std.iter())
+        .map(|(&v, &s)| v / (s + reg))
+        .collect()
 }
 
 impl GuestCluster {
@@ -1456,6 +1476,7 @@ impl GuestCluster {
             active_frames: 0,
             frame_sum: vec![0.0; dim],
             frame_sq_sum: vec![0.0; dim],
+            within_var_sum: vec![0.0; dim],
             reservoir: Vec::new(),
             reservoir_frames: 0,
         }
@@ -1466,6 +1487,7 @@ impl GuestCluster {
         frames: &[f32],
         count: usize,
         use_mask: Option<&[bool]>,
+        clip_std: &[f32],
         max_reservoir_frames: usize,
     ) -> usize {
         let mut added = 0usize;
@@ -1488,6 +1510,10 @@ impl GuestCluster {
         }
         if added > 0 {
             self.utterances += 1;
+            for d in 0..self.dim {
+                let s = f64::from(clip_std[d]);
+                self.within_var_sum[d] += s * s;
+            }
         }
         added
     }
@@ -1497,16 +1523,12 @@ impl GuestCluster {
         self.frame_sum.iter().map(|&s| (s * inv) as f32).collect()
     }
 
-    fn mean_std_vec(&self) -> Vec<f32> {
-        let inv = 1.0 / (self.active_frames.max(1) as f64);
-        let mut out = vec![0.0f32; self.dim * 2];
-        for d in 0..self.dim {
-            let mu = self.frame_sum[d] * inv;
-            let var = (self.frame_sq_sum[d] * inv - mu * mu).max(0.0);
-            out[d] = mu as f32;
-            out[self.dim + d] = var.sqrt() as f32;
-        }
-        out
+    fn within_std_vec(&self) -> Vec<f32> {
+        let inv = 1.0 / (self.utterances.max(1) as f64);
+        self.within_var_sum
+            .iter()
+            .map(|&v| (v * inv).max(0.0).sqrt() as f32)
+            .collect()
     }
 }
 
@@ -1526,6 +1548,11 @@ pub struct OnlineRoomDiarizer {
     reference_mean: Option<Vec<f32>>,
     guests: Vec<GuestCluster>,
     next_guest_id: u32,
+    /// Running clip-level sum of utterance means (`len == dim`).
+    global_mean_sum: Vec<f64>,
+    /// Running clip-level sum of within-utterance frame variances (`len == dim`).
+    global_within_var_sum: Vec<f64>,
+    global_clips: usize,
 }
 
 impl OnlineRoomDiarizer {
@@ -1543,6 +1570,9 @@ impl OnlineRoomDiarizer {
             reference_mean: None,
             guests: Vec::new(),
             next_guest_id: 1,
+            global_mean_sum: vec![0.0; dim],
+            global_within_var_sum: vec![0.0; dim],
+            global_clips: 0,
         })
     }
 
@@ -1595,34 +1625,59 @@ impl OnlineRoomDiarizer {
         {
             return Some(bg);
         }
-        if self.guests.len() >= 2 {
-            let mut mean = vec![0.0f64; self.dim];
-            for g in &self.guests {
-                let gm = g.mean_vec();
-                for d in 0..self.dim {
-                    mean[d] += f64::from(gm[d]);
-                }
-            }
-            let inv = 1.0 / (self.guests.len() as f64);
-            return Some(mean.into_iter().map(|v| (v * inv) as f32).collect());
+        if self.guests.len() >= 2 && self.global_clips > 0 {
+            let inv = 1.0 / (self.global_clips as f64);
+            return Some(
+                self.global_mean_sum
+                    .iter()
+                    .map(|&v| (v * inv) as f32)
+                    .collect(),
+            );
         }
         None
     }
 
+    fn effective_within_std(&self, clip_std: &[f32]) -> Vec<f32> {
+        if self.global_clips > 0 {
+            let inv = 1.0 / (self.global_clips as f64);
+            self.global_within_var_sum
+                .iter()
+                .map(|&v| (v * inv).max(0.0).sqrt() as f32)
+                .collect()
+        } else {
+            clip_std.to_vec()
+        }
+    }
+
+    fn observe_global_stats(&mut self, clip_mean: &[f32], clip_std: &[f32]) {
+        for d in 0..self.dim {
+            self.global_mean_sum[d] += f64::from(clip_mean[d]);
+            let s = f64::from(clip_std[d]);
+            self.global_within_var_sum[d] += s * s;
+        }
+        self.global_clips += 1;
+    }
+
     fn similarity_to_guest(
         &self,
-        clip_ms: &[f32],
+        clip_mean: &[f32],
+        clip_std: &[f32],
         guest: &GuestCluster,
         center: Option<&[f32]>,
+        global_std: Option<&[f32]>,
     ) -> f32 {
+        let gm = guest.mean_vec();
         if let Some(c) = center {
-            let gm = guest.mean_vec();
-            let a: Vec<f32> = (0..self.dim).map(|d| clip_ms[d] - c[d]).collect();
-            let b: Vec<f32> = (0..self.dim).map(|d| gm[d] - c[d]).collect();
+            let ws = global_std.unwrap_or(clip_std);
+            let a_raw: Vec<f32> = (0..self.dim).map(|d| clip_mean[d] - c[d]).collect();
+            let b_raw: Vec<f32> = (0..self.dim).map(|d| gm[d] - c[d]).collect();
+            let a = fisher_weight_vec(&a_raw, ws);
+            let b = fisher_weight_vec(&b_raw, ws);
             cosine(&a, &b)
         } else {
-            let gms = guest.mean_std_vec();
-            cosine(clip_ms, &gms)
+            let a = fisher_weight_vec(clip_mean, clip_std);
+            let b = fisher_weight_vec(&gm, &guest.within_std_vec());
+            cosine(&a, &b)
         }
     }
 
@@ -1641,12 +1696,16 @@ impl OnlineRoomDiarizer {
             Some(m) => m.iter().filter(|&&a| a).count(),
             None => count,
         };
+        let clip_ms = pool_mean_std(frames, count, self.dim, use_mask);
+        let clip_mean = &clip_ms[..self.dim];
+        let clip_std = &clip_ms[self.dim..];
 
         if let Some(b) = bank
             && !b.is_empty()
             && let AttributionDecision::Identified { speaker, score, .. } =
                 b.attribute(frames, count, active, self.cfg.attribution)?
         {
+            self.observe_global_stats(clip_mean, clip_std);
             return Ok(DiarizedAssignment {
                 speaker: RoomSpeaker::Known(speaker),
                 score,
@@ -1655,8 +1714,8 @@ impl OnlineRoomDiarizer {
             });
         }
 
-        let clip_ms = pool_mean_std(frames, count, self.dim, use_mask);
         let center = self.effective_center(bank);
+        let global_std = center.as_ref().map(|_| self.effective_within_std(clip_std));
         let threshold = if center.is_some() {
             self.cfg.centered_threshold
         } else {
@@ -1666,12 +1725,20 @@ impl OnlineRoomDiarizer {
         let mut best_idx: Option<usize> = None;
         let mut best_sim = f32::NEG_INFINITY;
         for (idx, g) in self.guests.iter().enumerate() {
-            let sim = self.similarity_to_guest(&clip_ms, g, center.as_deref());
+            let sim = self.similarity_to_guest(
+                clip_mean,
+                clip_std,
+                g,
+                center.as_deref(),
+                global_std.as_deref(),
+            );
             if sim.is_finite() && sim > best_sim {
                 best_sim = sim;
                 best_idx = Some(idx);
             }
         }
+
+        self.observe_global_stats(clip_mean, clip_std);
 
         if let Some(idx) = best_idx
             && best_sim >= threshold
@@ -1681,6 +1748,7 @@ impl OnlineRoomDiarizer {
                 frames,
                 count,
                 use_mask,
+                clip_std,
                 self.cfg.max_reservoir_frames_per_guest,
             );
             return Ok(DiarizedAssignment {
@@ -1699,6 +1767,7 @@ impl OnlineRoomDiarizer {
                 frames,
                 count,
                 use_mask,
+                clip_std,
                 self.cfg.max_reservoir_frames_per_guest,
             );
             self.guests.push(g);
@@ -1717,6 +1786,7 @@ impl OnlineRoomDiarizer {
             frames,
             count,
             use_mask,
+            clip_std,
             self.cfg.max_reservoir_frames_per_guest,
         );
         Ok(DiarizedAssignment {
@@ -1858,6 +1928,80 @@ impl OnlineRoomDiarizer {
             acc.observe(&guest.reservoir, guest.reservoir_frames, None)?;
             acc.finish()
         }
+    }
+
+    /// Promote an anonymous guest cluster into a `VP03` [`SpeakerVoiceprint`]
+    /// together with an out-of-sample calibrated threshold ([`VoiceprintCalibration`]).
+    ///
+    /// Splits the guest's reservoir and sibling/extra background frames into two
+    /// chronological halves: fits a temporary model on half 1 vs background half 1,
+    /// calibrates `min_score` on held-out half 2 vs background half 2 via
+    /// [`calibrate_voiceprint_threshold`], then refits the returned production
+    /// voiceprint on all accumulated frames.
+    pub fn promote_guest_to_voiceprint_calibrated(
+        &self,
+        guest_id: u32,
+        extra_bg_clips: &[(&[f32], usize, Option<&[bool]>)],
+        pos_quantile: f32,
+    ) -> Result<(SpeakerVoiceprint, VoiceprintCalibration)> {
+        let guest = self
+            .guests
+            .iter()
+            .find(|g| g.id == guest_id)
+            .ok_or_else(|| anyhow!("unknown guest cluster id {guest_id}"))?;
+        ensure!(
+            guest.reservoir_frames >= self.cfg.min_promote_frames && guest.reservoir_frames >= 4,
+            "guest {guest_id} has only {} active reservoir frames (need >= {})",
+            guest.reservoir_frames,
+            self.cfg.min_promote_frames.max(4)
+        );
+
+        let mut bg_all: Vec<(&[f32], usize, Option<&[bool]>)> = Vec::new();
+        for other in &self.guests {
+            if other.id != guest_id && other.reservoir_frames > 0 {
+                bg_all.push((other.reservoir.as_slice(), other.reservoir_frames, None));
+            }
+        }
+        bg_all.extend_from_slice(extra_bg_clips);
+        ensure!(
+            !bg_all.is_empty(),
+            "calibrated guest promotion requires at least one sibling guest or background clip"
+        );
+
+        let pos_h1 = guest.reservoir_frames / 2;
+        let pos_h2 = guest.reservoir_frames - pos_h1;
+        let pos_tr_slice = &guest.reservoir[..pos_h1 * self.dim];
+        let pos_cal_slice = &guest.reservoir[pos_h1 * self.dim..];
+
+        let mut bg_tr: Vec<(&[f32], usize, Option<&[bool]>)> = Vec::new();
+        let mut bg_cal: Vec<(&[f32], usize, Option<&[bool]>)> = Vec::new();
+        for &(frames, count, mask) in &bg_all {
+            if count >= 4 {
+                let b1 = count / 2;
+                let b2 = count - b1;
+                bg_tr.push((&frames[..b1 * self.dim], b1, mask.map(|m| &m[..b1])));
+                bg_cal.push((&frames[b1 * self.dim..], b2, mask.map(|m| &m[b1..])));
+            } else {
+                bg_tr.push((frames, count, mask));
+                bg_cal.push((frames, count, mask));
+            }
+        }
+
+        let vp_oof = fit_discriminative_voiceprint(
+            &[(pos_tr_slice, pos_h1, None)],
+            &bg_tr,
+            self.dim,
+            DEFAULT_LDA_SHRINK_FRAC,
+            DEFAULT_LDA_CG_ITERS,
+        )?;
+        let cal = calibrate_voiceprint_threshold(
+            &vp_oof,
+            &[(pos_cal_slice, pos_h2, None)],
+            &bg_cal,
+            pos_quantile,
+        )?;
+        let vp_full = self.promote_guest_to_voiceprint(guest_id, extra_bg_clips)?;
+        Ok((vp_full, cal))
     }
 }
 
@@ -2345,5 +2489,71 @@ mod tests {
 
         // Promoting an unknown guest id fails loudly.
         assert!(diar.promote_guest_to_voiceprint(999, &[]).is_err());
+    }
+
+    #[test]
+    fn fisher_cold_start_separates_speakers_under_shared_noise_and_calibrates_promotion() {
+        let dim = 16usize;
+        let make_clip = |spk: usize, seed: usize, n_frames: usize| -> Vec<f32> {
+            let mut out = Vec::with_capacity(n_frames * dim);
+            for t in 0..n_frames {
+                for d in 0..dim {
+                    let shared_noise_dc = 3.0;
+                    if d < 8 {
+                        let phon = if (t + d + seed) % 2 == 0 { 2.5 } else { -2.5 };
+                        out.push(shared_noise_dc + phon);
+                    } else {
+                        let timbre = if (d - 8) % 2 == spk % 2 { 1.2 } else { -1.2 };
+                        let tiny = 0.05 * (((t * 7 + d * 3 + seed) % 5) as f32 - 2.0);
+                        out.push(shared_noise_dc + timbre + tiny);
+                    }
+                }
+            }
+            out
+        };
+
+        let mut cfg = DiarizerConfig::default();
+        cfg.min_promote_frames = 20;
+        let mut diar = OnlineRoomDiarizer::new(dim, cfg).unwrap();
+
+        let c0a = make_clip(0, 1, 16);
+        let a0 = diar.assign_clip(&c0a, 16, None, None).unwrap();
+        assert_eq!(a0.speaker, RoomSpeaker::Guest(1));
+
+        let c1a = make_clip(1, 2, 16);
+        let a1 = diar.assign_clip(&c1a, 16, None, None).unwrap();
+        assert_eq!(
+            a1.speaker,
+            RoomSpeaker::Guest(2),
+            "cold-start must separate distinct speakers under shared offset"
+        );
+
+        let c0b = make_clip(0, 3, 16);
+        let c1b = make_clip(1, 4, 16);
+        assert_eq!(
+            diar.assign_clip(&c0b, 16, None, None).unwrap().speaker,
+            RoomSpeaker::Guest(1)
+        );
+        assert_eq!(
+            diar.assign_clip(&c1b, 16, None, None).unwrap().speaker,
+            RoomSpeaker::Guest(2)
+        );
+
+        let (vp, cal) = diar
+            .promote_guest_to_voiceprint_calibrated(1, &[], DEFAULT_CALIB_POS_QUANTILE)
+            .unwrap();
+        assert!(cal.min_score.is_finite() && cal.margin > 0.0, "cal={cal:?}");
+        let mut bank = SpeakerBank::new(dim).unwrap();
+        bank.push("Spk0", vp, cal.min_score).unwrap();
+        let c0_test = make_clip(0, 99, 16);
+        let c1_test = make_clip(1, 100, 16);
+        assert!(matches!(
+            bank.attribute(&c0_test, 16, None, AttributionConfig::default()).unwrap(),
+            AttributionDecision::Identified { ref speaker, .. } if speaker == "Spk0"
+        ));
+        assert!(matches!(
+            bank.attribute(&c1_test, 16, None, AttributionConfig::default()).unwrap(),
+            AttributionDecision::Unknown { .. }
+        ));
     }
 }
