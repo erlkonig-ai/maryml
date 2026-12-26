@@ -6,6 +6,11 @@
 //! Use the f32 backend. No padding between utterances: segment pooling
 //! and utterance normalization both depend on the exact number of frames.
 
+pub mod diarize;
+mod pile;
+#[cfg(feature = "import")]
+pub use pile::import_checkpoint;
+
 use anyhow::{Result, ensure};
 use burn::prelude::*;
 use burn::tensor::{
