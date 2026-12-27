@@ -216,6 +216,27 @@ impl SpeakerEmbedDiarizer {
             .max_by(|a, b| a.1.total_cmp(&b.1))
     }
 
+    /// Match an utterance against enrolled speakers or existing anonymous guests
+    /// without mutating any prototype or creating a new guest cluster.
+    pub fn match_existing(
+        &self,
+        clip: &Embedding,
+        bearing_rad: Option<f32>,
+    ) -> Option<(Speaker, f32)> {
+        if let Some((name, score)) = self.identify(clip) {
+            return Some((Speaker::Known(name.into()), score));
+        }
+        self.guests
+            .iter()
+            .map(|(&id, g)| {
+                let voice = clip.cosine(&g.center);
+                (id, voice, voice + g.adjustment(bearing_rad))
+            })
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .filter(|b| b.2 >= self.threshold)
+            .map(|(id, voice, _)| (Speaker::Guest(id), voice))
+    }
+
     pub fn assign(&mut self, clip: &Embedding, bearing_rad: Option<f32>) -> Result<Assignment> {
         if let Some((name, score)) = self.identify(clip) {
             return Ok(Assignment {
@@ -313,5 +334,35 @@ mod tests {
             Speaker::Known("A".into())
         );
         Ok(())
+    }
+
+    #[test]
+    fn match_existing_never_creates_or_mutates_guests() {
+        let mut d = SpeakerEmbedDiarizer::new(0.63).unwrap();
+        let mut raw_a = [0.0f32; 192]; raw_a[0] = 1.0;
+        let mut raw_b = [0.0f32; 192]; raw_b[1] = 1.0;
+        let a = Embedding::new(&raw_a).unwrap();
+        let b = Embedding::new(&raw_b).unwrap();
+        assert!(d.match_existing(&a, None).is_none());
+        assert!(d.guest_center(1).is_none());
+
+        let first = d.assign(&a, None).unwrap();
+        assert_eq!(first.speaker, Speaker::Guest(1));
+        assert!(first.created_guest);
+        let center_before = d.guest_center(1).unwrap().clone();
+
+        // Similar vector matches Guest(1) without changing its center.
+        let mut near = [0.0f32; 192];
+        near[0] = 0.9;
+        near[1] = 0.4358899;
+        let near_emb = Embedding::new(&near).unwrap();
+        let matched = d.match_existing(&near_emb, None).unwrap();
+        assert_eq!(matched.0, Speaker::Guest(1));
+        assert!(matched.1 > 0.89);
+        assert_eq!(d.guest_center(1).unwrap().as_array(), center_before.as_array());
+
+        // Orthogonal vector returns None and does NOT create Guest(2).
+        assert!(d.match_existing(&b, None).is_none());
+        assert!(d.guest_center(2).is_none());
     }
 }
