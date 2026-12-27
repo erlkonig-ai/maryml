@@ -165,6 +165,187 @@ pub fn ray_to_head_delta(ray: [f64; 3]) -> Result<(f32, f32)> {
     Ok((dpitch, dyaw))
 }
 
+/// Configuration for depth-compensated binocular gaze aiming in `frankenmodel_reflex`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StereoAimConfig {
+    /// Maximum allowed sensor timestamp separation `|left_ns - right_ns|` (ms).
+    pub max_skew_ms: f64,
+    /// Maximum allowed head-motion angular disparity during `skew_ms` (radians).
+    pub max_motion_error_rad: f64,
+    /// Epipolar ZNCC patch-matching parameters (`soma_client::stereo`).
+    pub match_cfg: soma_client::stereo::StereoMatchConfig,
+}
+
+impl Default for StereoAimConfig {
+    fn default() -> Self {
+        Self {
+            max_skew_ms: 5.0,
+            max_motion_error_rad: 0.01,
+            match_cfg: soma_client::stereo::StereoMatchConfig::default(),
+        }
+    }
+}
+
+/// Explicit reason [`aim_binocular_pixel`] fell back to monocular left-eye aiming.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StereoFallbackReason {
+    /// Frame pair timestamp separation or angular motion exceeded budget.
+    PairSkewExceeded {
+        skew_ms: f64,
+        motion_error_rad: f64,
+    },
+    /// Curved-epipolar ZNCC patch matching or triangulation rejected the target.
+    MatchRejected(String),
+    /// Target lay inside the binocular eye-offset deadzone around the head rotation axis.
+    AimSolverRejected(String),
+}
+
+/// Outcome of aiming at a continuous left-eye target pixel `left_xy` with a
+/// calibrated binocular [`soma_client::stereo::StereoRig`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum StereoAimOutcome {
+    /// Depth-compensated parallax-free aiming succeeded.
+    Binocular {
+        matched: soma_client::stereo::StereoMatch,
+        solution: soma_client::stereo::AimSolution,
+        timing: soma_client::stereo::StereoPairTiming,
+        dpitch_rad: f32,
+        dyaw_rad: f32,
+    },
+    /// Stereo check or match was rejected; caller receives exact monocular left-eye delta.
+    FallbackMonocular {
+        reason: StereoFallbackReason,
+        dpitch_rad: f32,
+        dyaw_rad: f32,
+    },
+}
+
+impl StereoAimOutcome {
+    /// `(dpitch_rad, dyaw_rad)` ready for [`apply_delta_clamped`].
+    pub fn delta_pitch_yaw(&self) -> (f32, f32) {
+        match *self {
+            Self::Binocular {
+                dpitch_rad,
+                dyaw_rad,
+                ..
+            }
+            | Self::FallbackMonocular {
+                dpitch_rad,
+                dyaw_rad,
+                ..
+            } => (dpitch_rad, dyaw_rad),
+        }
+    }
+}
+
+fn wrap_angle_diff(target: f64, current: f64) -> f64 {
+    let mut d = target - current;
+    while d > std::f64::consts::PI {
+        d -= 2.0 * std::f64::consts::PI;
+    }
+    while d < -std::f64::consts::PI {
+        d += 2.0 * std::f64::consts::PI;
+    }
+    d
+}
+
+/// Aim a binocular head at continuous left-eye pixel `left_xy` (matching
+/// [`Lens::head_ray`]: pixel `(0, 0)` has centre `(0.5, 0.5)`), using
+/// [`soma_client::stereo`] for timestamp-skew gating, curved-epipolar ZNCC
+/// triangulation, and depth-compensated parallax-free aiming.
+///
+/// Whenever synchronization skew exceeds budget or the target lacks unique
+/// binocular texture, falls back cleanly and explicitly to monocular left-eye
+/// calibrated ray aiming without failing the reflex step.
+#[allow(clippy::too_many_arguments)]
+pub fn aim_binocular_pixel(
+    rig: &soma_client::stereo::StereoRig,
+    left: &soma_client::gaze::Gray<'_>,
+    right: &soma_client::gaze::Gray<'_>,
+    left_xy: [f64; 2],
+    left_ts_ns: u64,
+    right_ts_ns: u64,
+    head_angular_speed_rad_s: f64,
+    current_pose: &Pose,
+    cfg: &StereoAimConfig,
+) -> Result<StereoAimOutcome> {
+    ensure!(
+        cfg.max_motion_error_rad.is_finite() && cfg.max_motion_error_rad >= 0.0,
+        "max_motion_error_rad must be finite and nonnegative"
+    );
+    let left_size = [left.width as u32, left.height as u32];
+    let mono_ray = Lens::Calibrated(rig.left.clone())
+        .head_ray(left_xy, left_size)?
+        .ok_or_else(|| anyhow::anyhow!("left pixel {left_xy:?} could not be unprojected"))?;
+    let (mono_dpitch, mono_dyaw) = ray_to_head_delta(mono_ray)?;
+
+    let timing = soma_client::stereo::check_pair_skew_ns(
+        left_ts_ns,
+        right_ts_ns,
+        cfg.max_skew_ms,
+        head_angular_speed_rad_s,
+    )?;
+    if !timing.within_budget || timing.motion_error_rad > cfg.max_motion_error_rad {
+        return Ok(StereoAimOutcome::FallbackMonocular {
+            reason: StereoFallbackReason::PairSkewExceeded {
+                skew_ms: timing.skew_ms,
+                motion_error_rad: timing.motion_error_rad,
+            },
+            dpitch_rad: mono_dpitch,
+            dyaw_rad: mono_dyaw,
+        });
+    }
+
+    let left_px = [left_xy[0] - 0.5, left_xy[1] - 0.5];
+    let matched = match soma_client::stereo::match_stereo_patch(
+        rig,
+        left,
+        right,
+        left_px,
+        &cfg.match_cfg,
+    ) {
+        Ok(m) => m,
+        Err(err) => {
+            return Ok(StereoAimOutcome::FallbackMonocular {
+                reason: StereoFallbackReason::MatchRejected(format!("{err:#}")),
+                dpitch_rad: mono_dpitch,
+                dyaw_rad: mono_dyaw,
+            });
+        }
+    };
+
+    let solution = match soma_client::stereo::aim_head_at_point_in_head(
+        rig,
+        matched.point.point_in_head,
+        current_pose,
+    ) {
+        Ok(sol) => sol,
+        Err(err) => {
+            return Ok(StereoAimOutcome::FallbackMonocular {
+                reason: StereoFallbackReason::AimSolverRejected(format!("{err:#}")),
+                dpitch_rad: mono_dpitch,
+                dyaw_rad: mono_dyaw,
+            });
+        }
+    };
+
+    let [_roll, cur_pitch, cur_yaw] = pose_to_rpy(current_pose);
+    ensure!(
+        cur_pitch.is_finite() && cur_yaw.is_finite(),
+        "nonfinite current head pose pitch={cur_pitch} yaw={cur_yaw}"
+    );
+    let dyaw_rad = wrap_angle_diff(solution.angles[0], cur_yaw) as f32;
+    let dpitch_rad = wrap_angle_diff(solution.angles[1], cur_pitch) as f32;
+
+    Ok(StereoAimOutcome::Binocular {
+        matched,
+        solution,
+        timing,
+        dpitch_rad,
+        dyaw_rad,
+    })
+}
+
 /// Average Pass-0 global attention visits (`[L05_p0, L11_p0, L17_p0]`) over a `gh x gw`
 /// patch grid and return `(u_norm, v_norm, mass_sum, max_patch)`.
 ///
@@ -1519,5 +1700,245 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn test_stereo_rig_160x120() -> soma_client::stereo::StereoRig {
+        let cal = soma_client::camera_model::CameraCalibration {
+            width: 160,
+            height: 120,
+            fx: 140.0,
+            fy: 140.0,
+            cx: 80.0,
+            cy: 60.0,
+            distortion: vec![-0.08, 0.02, 0.0, 0.0],
+            source: "synthetic-test".to_owned(),
+        };
+        soma_client::stereo::StereoRig::symmetric(
+            cal.clone(),
+            cal,
+            soma_client::stereo::REACHY_STEREO_BASELINE_M,
+            soma_client::stereo::REACHY_EYE_FORWARD_M,
+            soma_client::stereo::REACHY_EYE_UP_M,
+        )
+        .unwrap()
+    }
+
+    fn render_textured_plane(
+        rig: &soma_client::stereo::StereoRig,
+        plane_x: f64,
+        is_left: bool,
+    ) -> Vec<u8> {
+        let (w, h) = (rig.left.width as usize, rig.left.height as usize);
+        let mut img = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let ray_opt = if is_left {
+                    rig.left_ray_in_head([x as f64, y as f64])
+                } else {
+                    rig.right_ray_in_head([x as f64, y as f64])
+                };
+                if let Some((o, d)) = ray_opt {
+                    if d[0] > 1e-6 {
+                        let t = (plane_x - o[0]) / d[0];
+                        if t > 0.0 {
+                            let py = o[1] + t * d[1];
+                            let pz = o[2] + t * d[2];
+                            // Non-periodic multi-frequency 2D texture so every patch is unique.
+                            let v = 128.0
+                                + 42.0 * (py * 43.0 + 0.7 * (pz * 19.0).sin()).sin()
+                                + 36.0 * (pz * 53.0 - 0.5 * (py * 29.0).cos()).cos()
+                                + 28.0 * ((py * 89.0 + pz * 71.0) + py * pz * 120.0).sin();
+                            img[y * w + x] = v.clamp(0.0, 255.0).round() as u8;
+                        }
+                    }
+                }
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn binocular_aim_eliminates_close_table_parallax_vs_monocular_lens() {
+        let rig = test_stereo_rig_160x120();
+        let depth_m = 0.55;
+        let left_pixels = render_textured_plane(&rig, depth_m, true);
+        let right_pixels = render_textured_plane(&rig, depth_m, false);
+        let left = soma_client::gaze::Gray {
+            width: 160,
+            height: 120,
+            pixels: &left_pixels,
+        };
+        let right = soma_client::gaze::Gray {
+            width: 160,
+            height: 120,
+            pixels: &right_pixels,
+        };
+
+        let target_in_head = [depth_m, 0.09, -0.05];
+        let left_px = rig.project_left(target_in_head).unwrap();
+        let left_xy = [left_px[0] + 0.5, left_px[1] + 0.5];
+        let current_pose = orient(soma_client::gaze::IDENTITY, [0.12, -0.04]);
+
+        let outcome = aim_binocular_pixel(
+            &rig,
+            &left,
+            &right,
+            left_xy,
+            1_000_000_000,
+            1_001_500_000,
+            0.2,
+            &current_pose,
+            &StereoAimConfig::default(),
+        )
+        .unwrap();
+
+        let (dpitch, dyaw, target_world) = match outcome {
+            StereoAimOutcome::Binocular {
+                matched,
+                solution,
+                dpitch_rad,
+                dyaw_rad,
+                ..
+            } => {
+                assert!(
+                    (matched.point.depth_m - depth_m).abs() < 0.01,
+                    "triangulated depth {:.4} m drifted from {depth_m}",
+                    matched.point.depth_m
+                );
+                assert!(solution.residual_rad < 1e-9);
+                (dpitch_rad, dyaw_rad, solution.target_in_world)
+            }
+            other => panic!("expected Binocular outcome, got {other:?}"),
+        };
+
+        // Feed binocular delta through production apply_delta_clamped (kp=1.0).
+        let (_angles, aimed_pose) =
+            apply_delta_clamped(current_pose, dpitch, dyaw, 1.0, 1.5, 1.5, 0.8, 0.8).unwrap();
+
+        // Compare angular miss of binocular eye midpoint axis vs monocular Lens::Calibrated.
+        let mono_ray = Lens::Calibrated(rig.left.clone())
+            .head_ray(left_xy, [160, 120])
+            .unwrap()
+            .unwrap();
+        let (mono_dp, mono_dy) = ray_to_head_delta(mono_ray).unwrap();
+        let (_m_angles, mono_pose) =
+            apply_delta_clamped(current_pose, mono_dp, mono_dy, 1.0, 1.5, 1.5, 0.8, 0.8).unwrap();
+
+        let eye_mid = rig.eye_midpoint_in_head();
+        let miss_rad = |pose: &Pose| -> f64 {
+            let eye_w = [
+                pose[0][0] * eye_mid[0] + pose[0][1] * eye_mid[1] + pose[0][2] * eye_mid[2] + pose[0][3],
+                pose[1][0] * eye_mid[0] + pose[1][1] * eye_mid[1] + pose[1][2] * eye_mid[2] + pose[1][3],
+                pose[2][0] * eye_mid[0] + pose[2][1] * eye_mid[1] + pose[2][2] * eye_mid[2] + pose[2][3],
+            ];
+            let axis_w = [pose[0][0], pose[1][0], pose[2][0]];
+            let to_t = [
+                target_world[0] - eye_w[0],
+                target_world[1] - eye_w[1],
+                target_world[2] - eye_w[2],
+            ];
+            let norm = (to_t[0] * to_t[0] + to_t[1] * to_t[1] + to_t[2] * to_t[2]).sqrt();
+            let u = [to_t[0] / norm, to_t[1] / norm, to_t[2] / norm];
+            let dot = (axis_w[0] * u[0] + axis_w[1] * u[1] + axis_w[2] * u[2]).clamp(-1.0, 1.0);
+            dot.acos()
+        };
+
+        let bino_miss = miss_rad(&aimed_pose);
+        let mono_miss = miss_rad(&mono_pose);
+        assert!(
+            mono_miss > 0.04,
+            "expected close-table monocular parallax miss > 0.04 rad, got {mono_miss:.4}"
+        );
+        assert!(
+            bino_miss < 0.005,
+            "expected binocular first-move miss < 0.005 rad, got {bino_miss:.4}"
+        );
+    }
+
+    #[test]
+    fn binocular_aim_falls_back_monocular_on_pair_skew_or_motion() {
+        let rig = test_stereo_rig_160x120();
+        let px = vec![128u8; 160 * 120];
+        let img = soma_client::gaze::Gray {
+            width: 160,
+            height: 120,
+            pixels: &px,
+        };
+        let cfg = StereoAimConfig::default();
+
+        // 12 ms skew > 5 ms budget -> explicit PairSkewExceeded fallback.
+        let out = aim_binocular_pixel(
+            &rig,
+            &img,
+            &img,
+            [95.0, 50.0],
+            1_000_000_000,
+            1_012_000_000,
+            0.0,
+            &soma_client::gaze::IDENTITY,
+            &cfg,
+        )
+        .unwrap();
+        assert!(matches!(
+            out,
+            StereoAimOutcome::FallbackMonocular {
+                reason: StereoFallbackReason::PairSkewExceeded { .. },
+                ..
+            }
+        ));
+
+        // 4 ms skew <= 5 ms, but 5 rad/s rotation -> 0.02 rad motion error > 0.01 rad.
+        let out_motion = aim_binocular_pixel(
+            &rig,
+            &img,
+            &img,
+            [95.0, 50.0],
+            1_000_000_000,
+            1_004_000_000,
+            5.0,
+            &soma_client::gaze::IDENTITY,
+            &cfg,
+        )
+        .unwrap();
+        assert!(matches!(
+            out_motion,
+            StereoAimOutcome::FallbackMonocular {
+                reason: StereoFallbackReason::PairSkewExceeded { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn binocular_aim_falls_back_monocular_on_textureless_wall() {
+        let rig = test_stereo_rig_160x120();
+        let px = vec![128u8; 160 * 120];
+        let img = soma_client::gaze::Gray {
+            width: 160,
+            height: 120,
+            pixels: &px,
+        };
+        let out = aim_binocular_pixel(
+            &rig,
+            &img,
+            &img,
+            [95.0, 50.0],
+            1_000_000_000,
+            1_000_500_000,
+            0.0,
+            &soma_client::gaze::IDENTITY,
+            &StereoAimConfig::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            out,
+            StereoAimOutcome::FallbackMonocular {
+                reason: StereoFallbackReason::MatchRejected(_),
+                ..
+            }
+        ));
+        let (dp, dy) = out.delta_pitch_yaw();
+        assert!(dp.is_finite() && dy.is_finite());
+        assert!(dy < 0.0, "pixel to the right of center must produce negative yaw");
     }
 }
