@@ -108,9 +108,12 @@ impl<M: std::ops::Deref<Target = DeviceModel>> Session<M> {
         let ids = vec![10; cols];
         let score_cap = self.capacity;
         for row in 0..rows {
-            Self::forward_chunk(&mut [(self, &ids)], false, score_cap, Some((&features, row * cols)))?;
+            Self::forward_chunk(
+                &mut [(self, &ids)], false, score_cap, Some((&features, row * cols)),
+                &mut |_, _, _| {},
+            )?;
             let marker = if row + 1 == rows { 13 } else { 12 };
-            Self::forward_chunk(&mut [(self, &[marker])], false, score_cap, None)?;
+            Self::forward_chunk(&mut [(self, &[marker])], false, score_cap, None, &mut |_, _, _| {})?;
         }
         self.model.logits(self.last.as_ref().unwrap())
     }

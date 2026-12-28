@@ -1121,6 +1121,12 @@ impl DeviceModel {
     }
 }
 
+/// Post-FFN slot 39, contiguous `[3, 3072]` BF16, owned by this request.
+pub struct CapturedRow {
+    pub position: usize,
+    pub data: Handle,
+}
+
 struct PendingSpeculative {
     emb: Handle,
     target_h: Handle,
@@ -1435,6 +1441,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         verify: bool,
         score_cap: usize,
         image: Option<(&Handle, usize)>,
+        after_ffn: &mut impl FnMut(usize, &[Span], &Handle),
     ) -> Result<Handle> {
         let mut rows = 0;
         let spans: Vec<_> = group
@@ -1531,6 +1538,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                     m.project_rows(&format!("{p}.ffn.ffn.w2"), &h, rows, false)
                 };
                 m.write(&x, &format!("{p}.ffn_connection.writer"), &y, rows);
+                after_ffn(i, &spans, &x);
             }
         }
 
@@ -1576,6 +1584,62 @@ impl DeviceModel {
         group: &mut [(&mut Session<M>, &[u32])],
         verify: bool,
     ) -> Result<Vec<Vec<Vec<f32>>>> {
+        Self::forward_observed(group, verify, &mut |_, _, _| {})
+    }
+
+    /// One synthetic text request in fresh state. Position is an absolute
+    /// attended token, not a prediction index. Return the ordinary final
+    /// next-token logits plus independent device storage for the selected row.
+    /// Keep the model/device alive while consuming the row. No session hook.
+    pub fn capture_synthetic(
+        &self,
+        ids: &[u32],
+        position: usize,
+    ) -> Result<(Vec<f32>, CapturedRow)> {
+        pilot::check_position(ids.len(), position)?;
+        let mut session = self.session(ids.len())?;
+        let mut captured = None;
+        // Singleton throughout, including after a flush. No active-group
+        // ordinal can change to denote a different request.
+        let mut logits = Self::forward_observed(
+            &mut [(&mut session, ids)],
+            false,
+            &mut |slot, spans, x| {
+                if slot != pilot::SLOT {
+                    return;
+                }
+                let [span] = spans else {
+                    unreachable!("singleton synthetic input")
+                };
+                if let Some(row) = pilot::packed_row(span.offset, span.pos, span.len, position) {
+                    // x is written in place by the next layer. A view or
+                    // singleton gather would alias it. Enqueue a real copy
+                    // on the same stream before any later writer.
+                    let data = self.g.persistent(pilot::ROW_BYTES);
+                    self.g.run(
+                        "copy_row",
+                        pilot::WIDTH.div_ceil(256),
+                        1,
+                        256,
+                        &[x, &data],
+                        &[pilot::WIDTH, row],
+                    );
+                    captured = Some(CapturedRow { position, data });
+                }
+            },
+        )?;
+        Ok((
+            logits.remove(0).remove(0),
+            captured.context("missing slot 39 row")?,
+        ))
+    }
+
+    // Static dispatch lets normal forwards erase the empty observer.
+    fn forward_observed<M: Deref<Target = DeviceModel>>(
+        group: &mut [(&mut Session<M>, &[u32])],
+        verify: bool,
+        after_ffn: &mut impl FnMut(usize, &[Span], &Handle),
+    ) -> Result<Vec<Vec<Vec<f32>>>> {
         let m = &*group.first().context("empty group")?.0.model;
         for (s, ids) in group.iter() {
             ensure!(std::ptr::eq(m, &*s.model), "mixed device models");
@@ -1616,7 +1680,9 @@ impl DeviceModel {
                     .filter(|(_, ids)| ids.len() > off)
                     .map(|(s, ids)| (&mut **s, &ids[off..ids.len().min(off + chunk)]))
                     .collect();
-                hidden = Some(Session::forward_chunk(&mut active, verify, score_cap, None)?);
+                hidden = Some(Session::forward_chunk(
+                    &mut active, verify, score_cap, None, after_ffn,
+                )?);
                 off += chunk;
                 if group.iter().any(|(_, ids)| ids.len() > off) {
                     group[0]
