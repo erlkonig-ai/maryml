@@ -449,20 +449,17 @@ impl JointBindingHead {
                 }
             }
 
-            // L2 penalty on weights only (never on biases).
-            for d in 0..fdim {
-                grad[d] += cfg.weight_decay * theta[d];
-                grad[fdim + 1 + d] += cfg.weight_decay * theta[fdim + 1 + d];
-            }
-
+            // Decoupled AdamW weight decay on weights only (never on biases fdim / 2*fdim+1).
             let bc1 = 1.0 - beta1.powi(step as i32);
             let bc2 = 1.0 - beta2.powi(step as i32);
             for p in 0..n_params {
+                let is_bias = p == fdim || p == 2 * fdim + 1;
                 m1[p] = beta1 * m1[p] + (1.0 - beta1) * grad[p];
                 m2[p] = beta2 * m2[p] + (1.0 - beta2) * grad[p] * grad[p];
                 let mh = m1[p] / bc1;
                 let vh = m2[p] / bc2;
-                theta[p] -= cfg.lr * mh / (vh.sqrt() + eps);
+                let decay = if is_bias { 0.0 } else { cfg.weight_decay * theta[p] };
+                theta[p] -= cfg.lr * (mh / (vh.sqrt() + eps) + decay);
             }
         }
 
@@ -1201,6 +1198,51 @@ mod tests {
         assert_eq!(r_abs.2[0].to_bits(), r_pos.2[0].to_bits(), "tau must be bit-identical");
         assert_eq!(r_abs.3, r_pos.3, "test predictions must be bit-identical");
         assert_eq!(r_abs.4, r_pos.4, "accepted decisions must be bit-identical");
+        // Verify decoupled AdamW does not crush weight magnitude under moderate wd=0.25
+        // when signal is linearly separable (regression check for Stage E coupled-L2 underfit).
+        let sep_examples: Vec<BindingExample> = (0..20u64)
+            .map(|g| {
+                let pos = g % 2 == 0;
+                BindingExample {
+                    source_group: g,
+                    candidates: vec![BindingCandidate {
+                        neural: Vec::new(),
+                        graph: vec![if pos { 1.0 } else { -1.0 }],
+                    }],
+                    target: pos.then_some(0),
+                }
+            })
+            .collect();
+        let h_wd = JointBindingHead::fit(
+            0,
+            1,
+            &sep_examples,
+            BindingTrainConfig {
+                lr: 0.05,
+                weight_decay: 0.25,
+                epochs: 150,
+                seed: 1,
+            },
+        )
+        .unwrap();
+        let p_pos = h_wd
+            .predict(&[BindingCandidate {
+                neural: Vec::new(),
+                graph: vec![1.0],
+            }])
+            .unwrap()
+            .best_prob;
+        let p_neg = h_wd
+            .predict(&[BindingCandidate {
+                neural: Vec::new(),
+                graph: vec![-1.0],
+            }])
+            .unwrap()
+            .best_prob;
+        assert!(
+            p_pos > 0.90 && p_neg < 0.10,
+            "decoupled AdamW wd=0.25 must separate cleanly, got p_pos={p_pos}, p_neg={p_neg}"
+        );
         // Overlapping source_group between cal and test must fail loudly.
         assert!(split_conformal_fold(
             0, 1, &ex_abs, &train_idx, &cal_idx, &[10, 11], &[0.10], cfg,
