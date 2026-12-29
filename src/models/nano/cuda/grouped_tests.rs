@@ -1376,6 +1376,334 @@ fn shared_prefix_cow_kv_split_sparse_and_batched_index_exact() -> Result<()> {
 
 #[test]
 #[ignore = "GB10"]
+fn on_demand_growing_private_kv_1m_window_and_pool_cleanup_exact() -> Result<()> {
+    let m = Arc::new(fixture());
+    m.memory_cleanup();
+    let (base_in_use, base_reserved) = m.memory_usage_bytes()?;
+
+    let cap = CONTEXT; // full 1,048,576-token logical window!
+    let init_kv = 8 * INITIAL_PRIVATE_KV_ROWS * 660 + INITIAL_PRIVATE_KV_ROWS * 1156;
+    let make_tokens = |seed: u64, n: usize| -> Vec<u32> {
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((x >> 32) as usize % 64) as u32
+            })
+            .collect()
+    };
+
+    // 1. Open 1M-window session -> 100.56 MiB private KV (not 6.29 GiB).
+    let mut s = m.owned_session(cap)?;
+    assert_eq!(s.private_kv_bytes(), init_kv);
+    let (open_in_use, _) = m.memory_usage_bytes()?;
+    assert!(
+        open_in_use.saturating_sub(base_in_use) < 256 * 1024 * 1024,
+        "1M-window open must allocate <256 MiB on device, got {} MiB",
+        open_in_use.saturating_sub(base_in_use) / (1024 * 1024)
+    );
+
+    // 2. Astra 0cbd06da Case A: Speculative batch straddling 16,384 private rows where ONLY
+    //    the first token commits (commit_speculative(1)), rewind & diverge, while a grouped
+    //    peer `s_peer` keeps going without growing!
+    let toks_16k = make_tokens(101, INITIAL_PRIVATE_KV_ROWS);
+    let ckpt_pos = INITIAL_PRIVATE_KV_ROWS - 16;
+    for chunk in toks_16k[..ckpt_pos].chunks(1024) {
+        s.append(chunk)?;
+    }
+    let ckpt_before_straddle = s.capture_rewind()?;
+    s.append(&toks_16k[ckpt_pos..INITIAL_PRIVATE_KV_ROWS - 1])?;
+    assert_eq!(s.position(), INITIAL_PRIVATE_KV_ROWS - 1);
+    assert_eq!(s.private_kv_bytes(), init_kv);
+
+    let mut s_peer = m.owned_session(cap)?;
+    let peer_init = make_tokens(404, 12);
+    s_peer.append(&peer_init)?;
+    assert_eq!(s_peer.private_kv_bytes(), init_kv);
+
+    let straddle_batch = [toks_16k[INITIAL_PRIVATE_KV_ROWS - 1], 11, 12, 13];
+    let peer_batch = [21u32, 22];
+    // Pre-allocate `r_straddle` at pos=0 so it behaves identically to an eager slab (zero growth/copies)
+    // and feed identical chunk boundaries + grouped batch width so bit-exact 0-ULP parity holds.
+    let mut r_straddle = m.owned_session(cap)?;
+    r_straddle.ensure_private_sparse_rows(INITIAL_PRIVATE_KV_ROWS * 2);
+    r_straddle.ensure_private_draft_rows(INITIAL_PRIVATE_KV_ROWS * 2);
+    for chunk in toks_16k[..ckpt_pos].chunks(1024) {
+        r_straddle.append(chunk)?;
+    }
+    r_straddle.append(&toks_16k[ckpt_pos..INITIAL_PRIVATE_KV_ROWS - 1])?;
+    let mut r_peer = m.owned_session(cap)?;
+    r_peer.append(&peer_init)?;
+
+    // Pisib 0ed0ec9a: group-wide argument check must run BEFORE first grow (invalid last member
+    // must NOT reallocate the first member!).
+    let mut s_invalid = m.owned_session(cap)?;
+    assert!(
+        DeviceModel::forward_grouped(
+            &mut [(&mut s, &straddle_batch), (&mut s_invalid, &[])],
+            true,
+        )
+        .is_err()
+    );
+    assert_eq!(
+        s.private_kv_bytes(),
+        init_kv,
+        "invalid last member in forward_grouped must not grow first member"
+    );
+    drop(s_invalid);
+
+    let (before_grow_in_use, before_grow_reserved) = m.memory_usage_bytes()?;
+    let got_spec = DeviceModel::forward_grouped(
+        &mut [(&mut s, &straddle_batch), (&mut s_peer, &peer_batch)],
+        true,
+    )?;
+    // Capture peak right after growth (before explicit outer cleanup, while per-layer cleanup ran inside grow)
+    let (after_grow_in_use, after_grow_reserved) = m.memory_usage_bytes()?;
+    let exp_spec = DeviceModel::forward_grouped(
+        &mut [(&mut r_straddle, &straddle_batch), (&mut r_peer, &peer_batch)],
+        true,
+    )?;
+    assert_eq!(got_spec[0], exp_spec[0], "straddle speculative verify target mismatch");
+    assert_eq!(got_spec[1], exp_spec[1], "grouped non-growing peer verify mismatch");
+
+    // `s` grew Sparse to 32,768 (Draft still 16,384!), while `s_peer` stayed at 16,384!
+    let sparse_only_grown_kv =
+        8 * (INITIAL_PRIVATE_KV_ROWS * 2) * 660 + INITIAL_PRIVATE_KV_ROWS * 1156;
+    assert_eq!(s.private_kv_bytes(), sparse_only_grown_kv);
+    assert_eq!(s_peer.private_kv_bytes(), init_kv, "grouped peer must NOT grow");
+
+    // Commit ONLY 1 token on `s` (pos -> 16,384, draft row 16,382 written -> Draft still 16,384!)
+    // and 2 tokens on `s_peer`.
+    DeviceModel::commit_grouped(&mut [(&mut s, 1), (&mut s_peer, 2)])?;
+    r_straddle.commit_speculative(1)?;
+    r_peer.commit_speculative(2)?;
+    assert_eq!(s.position(), INITIAL_PRIVATE_KV_ROWS);
+    assert_eq!(s.private_kv_bytes(), sparse_only_grown_kv);
+    assert_eq!(s_peer.private_kv_bytes(), init_kv);
+
+    // Exact draft boundary at pos == 16,384 (writes draft rows 16,383..16,385 -> grows Draft only!)
+    assert_eq!(s.draft_propose(7, 3)?, r_straddle.draft_propose(7, 3)?);
+    assert_eq!(s.draft_logits([7, 8, 9])?, r_straddle.draft_logits([7, 8, 9])?);
+    let grown_kv = 8 * (INITIAL_PRIVATE_KV_ROWS * 2) * 660 + (INITIAL_PRIVATE_KV_ROWS * 2) * 1156;
+    assert_eq!(s.private_kv_bytes(), grown_kv);
+    drop(r_straddle);
+
+    // Rewind `s` back before the straddle and diverge, while `s_peer` keeps advancing un-grown!
+    s.restore_rewind(&ckpt_before_straddle)?;
+    let div_toks = make_tokens(505, 24);
+    let peer_next = [31u32, 32, 33];
+    let mut r_div = m.owned_session(cap)?;
+    r_div.ensure_private_sparse_rows(INITIAL_PRIVATE_KV_ROWS * 2);
+    r_div.ensure_private_draft_rows(INITIAL_PRIVATE_KV_ROWS * 2);
+    for chunk in toks_16k[..ckpt_pos].chunks(1024) {
+        r_div.append(chunk)?;
+    }
+    let got_div = DeviceModel::forward_grouped(
+        &mut [(&mut s, &div_toks), (&mut s_peer, &peer_next)],
+        false,
+    )?;
+    let exp_div = DeviceModel::forward_grouped(
+        &mut [(&mut r_div, &div_toks), (&mut r_peer, &peer_next)],
+        false,
+    )?;
+    assert_eq!(got_div[0][0], exp_div[0][0], "post-rewind diverged target mismatch");
+    assert_eq!(got_div[1][0], exp_div[1][0], "non-growing peer post-commit mismatch");
+    assert_eq!(s.draft_logits([1, 2, 3])?, r_div.draft_logits([1, 2, 3])?);
+    assert_eq!(s_peer.draft_logits([4, 5, 6])?, r_peer.draft_logits([4, 5, 6])?);
+    assert_eq!(s_peer.private_kv_bytes(), init_kv, "peer stayed un-grown throughout");
+    drop(r_div);
+    drop(r_peer);
+    drop(s_peer);
+    m.memory_cleanup();
+
+    // 3. Seal `s` at pos = 16,392 -> private tail shrinks back to 16,384 (100.56 MiB)!
+    //    Fork 2 more 1M-window sessions -> 3 full 1M-window sessions coexist in < 600 MiB!
+    let pref = s.seal_prefix()?;
+    assert_eq!(pref.position(), ckpt_pos + div_toks.len());
+    assert_eq!(s.private_kv_bytes(), init_kv);
+    let s2 = m.owned_session_from_prefix(cap, &pref)?;
+    let s3 = m.owned_session_from_prefix(cap, &pref)?;
+    assert_eq!(s2.private_kv_bytes(), init_kv);
+    assert_eq!(s3.private_kv_bytes(), init_kv);
+    m.memory_cleanup();
+    let (three_in_use, three_reserved) = m.memory_usage_bytes()?;
+    let delta_in_use = three_in_use.saturating_sub(base_in_use);
+    let delta_reserved = three_reserved.saturating_sub(base_reserved);
+    // Theoretical per-layer old+new overlap at 16K->32K is 1 Sparse layer = 16K*660 + 32K*660 = 30.9 MiB.
+    eprintln!(
+        "on-demand 1M KV: grow_delta in_use={:.1}->{:.1} MiB reserved={:.1}->{:.1} MiB | 3x 1M-window shared above weights: in_use={:.1} MiB reserved={:.1} MiB (vs 19,716 MiB unshared eager)",
+        before_grow_in_use.saturating_sub(base_in_use) as f64 / (1024.0 * 1024.0),
+        after_grow_in_use.saturating_sub(base_in_use) as f64 / (1024.0 * 1024.0),
+        before_grow_reserved.saturating_sub(base_reserved) as f64 / (1024.0 * 1024.0),
+        after_grow_reserved.saturating_sub(base_reserved) as f64 / (1024.0 * 1024.0),
+        delta_in_use as f64 / (1024.0 * 1024.0),
+        delta_reserved as f64 / (1024.0 * 1024.0),
+    );
+    assert!(
+        delta_in_use < 600 * 1024 * 1024,
+        "3x 1M-window shared sessions must use <600 MiB above weights, got {} MiB",
+        delta_in_use / (1024 * 1024)
+    );
+    drop(s2);
+    drop(s3);
+
+    // 4. Astra 0cbd06da Case B: Non-power-of-two remaining suffix after sealing
+    //    (cap - p = 16,385 -> Sparse max = 16,385, Draft max = cap - (p - 1) = 16,386)!
+    let p_npt = 2051usize;
+    let cap_npt = p_npt + INITIAL_PRIVATE_KV_ROWS + 1; // cap - p = 16,385!
+    let mut s_npt = m.owned_session(cap_npt)?;
+    let npt_base = make_tokens(606, p_npt);
+    let npt_tail = make_tokens(707, INITIAL_PRIVATE_KV_ROWS + 1);
+    s_npt.append(&npt_base)?;
+    let pref_npt = s_npt.seal_prefix()?;
+    assert_eq!(s_npt.private_kv_bytes(), init_kv);
+    let mut s_npt_b = m.owned_session_from_prefix(cap_npt, &pref_npt)?;
+    assert_eq!(s_npt_b.private_kv_bytes(), init_kv);
+    let got_npt = s_npt_b.append(&npt_tail)?;
+    // Must clamp strictly to (16,385 Sparse, 16,386 Draft) — NOT 32,768!
+    let exp_npt_kv =
+        8 * (INITIAL_PRIVATE_KV_ROWS + 1) * 660 + (INITIAL_PRIVATE_KV_ROWS + 2) * 1156;
+    assert_eq!(
+        s_npt_b.private_kv_bytes(),
+        exp_npt_kv,
+        "non-power-of-two remaining suffix must clamp to (cap-p, cap-p+1)"
+    );
+    let mut r_npt = m.owned_session(cap_npt)?;
+    r_npt.ensure_private_sparse_rows(cap_npt);
+    r_npt.ensure_private_draft_rows(cap_npt);
+    r_npt.append(&npt_base)?;
+    assert_eq!(got_npt, r_npt.append(&npt_tail)?, "non-power-of-two suffix target mismatch");
+    drop(s_npt);
+    drop(s_npt_b);
+    drop(r_npt);
+    drop(pref_npt);
+
+    // 5. Astra 0cbd06da Case C: Single append jumping over TWO growth thresholds
+    //    (16,384 -> 65,536 in ONE hop in `forward_observed`) + reset shrink-back!
+    assert_eq!(next_priv_rows(INITIAL_PRIVATE_KV_ROWS, 33_000, cap), 65_536);
+    let mut s_jump = m.owned_session(cap)?;
+    let jump_toks = make_tokens(808, INITIAL_PRIVATE_KV_ROWS * 2 + 16); // 32,784 > 32,768!
+    let got_jump = s_jump.append(&jump_toks)?;
+    let jump_kv = 8 * (INITIAL_PRIVATE_KV_ROWS * 4) * 660 + (INITIAL_PRIVATE_KV_ROWS * 4) * 1156;
+    assert_eq!(
+        s_jump.private_kv_bytes(),
+        jump_kv,
+        "single append jumping over 16K & 32K thresholds must grow directly to 64K"
+    );
+    let mut r_jump = m.owned_session(cap)?;
+    r_jump.ensure_private_sparse_rows(INITIAL_PRIVATE_KV_ROWS * 4);
+    r_jump.ensure_private_draft_rows(INITIAL_PRIVATE_KV_ROWS * 4);
+    let exp_jump = r_jump.append(&jump_toks)?;
+    assert_eq!(got_jump, exp_jump, "double-threshold single-append target mismatch");
+    assert_eq!(s_jump.draft_logits([3, 4, 5])?, r_jump.draft_logits([3, 4, 5])?);
+
+    // Reset shrinks 64K -> 16K and releases pool pages.
+    s_jump.reset()?;
+    assert_eq!(s_jump.position(), 0);
+    assert_eq!(s_jump.private_kv_bytes(), init_kv);
+    drop(s_jump);
+    drop(r_jump);
+
+    // 6. Pisib 0ed0ec9a: p=1 sealed (`draft_prefix_len == 0`) vs unsealed p=0, BOTH with
+    //    16,382 private target tokens, then draft 3 before verify!
+    //    - At p=1 (`pos=16,383`): draft writes private rows [16,382, 16,383, 16,384] -> MUST grow Draft!
+    //    - At p=0 (`pos=16,382`): draft writes private rows [16,381, 16,382, 16,383] -> STILL FITS!
+    //    Also verify invalid-last-member in draft_grouped does NOT grow the first member.
+    {
+        let t_p1_base = make_tokens(909, 1);
+        let t_priv = make_tokens(910, INITIAL_PRIVATE_KV_ROWS - 2); // 16,382 tokens
+
+        let mut s_p1 = m.owned_session(cap)?;
+        s_p1.append(&t_p1_base)?;
+        let pref_1 = s_p1.seal_prefix()?;
+        assert_eq!(pref_1.position(), 1);
+        assert_eq!(pref_1.draft_position(), 0);
+        for chunk in t_priv.chunks(1024) {
+            s_p1.append(chunk)?;
+        }
+        assert_eq!(s_p1.position(), INITIAL_PRIVATE_KV_ROWS - 1);
+        assert_eq!(s_p1.private_kv_bytes(), init_kv);
+
+        // Invalid last member in draft_grouped must NOT grow s_p1!
+        let mut s_bad_draft = m.owned_session(cap)?;
+        assert!(
+            DeviceModel::draft_grouped(&mut [(&mut s_p1, 5, 3), (&mut s_bad_draft, 5, 1)]).is_err()
+        );
+        assert_eq!(
+            s_p1.private_kv_bytes(),
+            init_kv,
+            "invalid last member in draft_grouped must not grow first member"
+        );
+        drop(s_bad_draft);
+
+        let mut r_p1 = m.owned_session(cap)?;
+        r_p1.ensure_private_sparse_rows(INITIAL_PRIVATE_KV_ROWS * 2);
+        r_p1.ensure_private_draft_rows(INITIAL_PRIVATE_KV_ROWS * 2);
+        r_p1.append(&t_p1_base)?;
+        for chunk in t_priv.chunks(1024) {
+            r_p1.append(chunk)?;
+        }
+        let d_p1 = s_p1.draft_propose(5, 3)?;
+        assert_eq!(d_p1, r_p1.draft_propose(5, 3)?, "p=1 draft_propose at 16,382 priv mismatch");
+        let exp_draft_only_grown =
+            8 * INITIAL_PRIVATE_KV_ROWS * 660 + (INITIAL_PRIVATE_KV_ROWS * 2) * 1156;
+        assert_eq!(
+            s_p1.private_kv_bytes(),
+            exp_draft_only_grown,
+            "p=1 at 16,382 private tokens must grow Draft to 32,768 while Sparse stays 16,384"
+        );
+
+        let mut s_p0 = m.owned_session(cap)?;
+        let mut r_p0 = m.owned_session(cap)?;
+        r_p0.ensure_private_sparse_rows(INITIAL_PRIVATE_KV_ROWS * 2);
+        r_p0.ensure_private_draft_rows(INITIAL_PRIVATE_KV_ROWS * 2);
+        for chunk in t_priv.chunks(1024) {
+            s_p0.append(chunk)?;
+            r_p0.append(chunk)?;
+        }
+        assert_eq!(s_p0.position(), INITIAL_PRIVATE_KV_ROWS - 2);
+        let d_p0 = s_p0.draft_propose(5, 3)?;
+        assert_eq!(d_p0, r_p0.draft_propose(5, 3)?, "p=0 draft_propose at 16,382 priv mismatch");
+        assert_eq!(
+            s_p0.private_kv_bytes(),
+            init_kv,
+            "p=0 at 16,382 private tokens must STILL FIT without growing Draft"
+        );
+
+        // Pisib ee83b0d6: exercise vision.rs:111-116 direct forward_chunk path straddling 16,384
+        // (1 synthetic merged image row at pos=16,383 fills 16,384; IMG_END crosses 16,384 -> 16,385).
+        s_p0.append(&[42])?; // pos -> 16,383
+        assert_eq!(s_p0.position(), INITIAL_PRIVATE_KV_ROWS - 1);
+        assert_eq!(s_p0.private_kv_bytes(), init_kv);
+        let fake_features = m.g.upload(&vec![0u8; 6144]); // 1 merged 2x2 patch (3072 BF16)
+        Session::forward_chunk(
+            &mut [(&mut s_p0, &[10])],
+            false,
+            cap,
+            Some((&fake_features, 0)),
+            &mut |_, _, _| {},
+        )?;
+        assert_eq!(s_p0.position(), INITIAL_PRIVATE_KV_ROWS);
+        assert_eq!(s_p0.private_kv_bytes(), init_kv, "image row filling 16,384 fits without grow");
+        Session::forward_chunk(
+            &mut [(&mut s_p0, &[13])],
+            false,
+            cap,
+            None,
+            &mut |_, _, _| {},
+        )?;
+        assert_eq!(s_p0.position(), INITIAL_PRIVATE_KV_ROWS + 1);
+        assert_eq!(
+            s_p0.private_kv_bytes(),
+            sparse_only_grown_kv,
+            "IMG_END crossing 16,384 -> 16,385 via direct forward_chunk must grow Sparse cleanly"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "GB10"]
 fn bench_shared_prefix_sparse_442k_gb10() {
     use std::time::Instant;
     let g = Gpu(CudaRuntime::client(&CudaDevice::default()));

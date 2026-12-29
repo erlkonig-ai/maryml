@@ -42,6 +42,24 @@ const PREFILL_SMALL_BATCH: usize = 128;
 /// the request ranges from 4 MiB for one row to 256 MiB for 64 rows.
 const SPARSE_SCORE_SUBBATCH: usize = 64;
 
+/// Initial private Split-IK KV slab height (`16,384` rows = `100.56 MiB` across
+/// 8 Sparse + 1 Draft layer). Newly opened, adopted, or sealed `1M`-window
+/// sessions start here instead of eagerly reserving `3.6-6.3 GiB` of empty tail
+/// rows, and grow geometrically layer-by-layer up to `capacity - prefix_len`.
+const INITIAL_PRIVATE_KV_ROWS: usize = 16_384;
+
+fn initial_priv_rows(max_rows: usize) -> usize {
+    max_rows.min(INITIAL_PRIVATE_KV_ROWS).max(1)
+}
+
+fn next_priv_rows(current: usize, needed: usize, max_rows: usize) -> usize {
+    let mut cap = current.max(1);
+    while cap < needed {
+        cap = cap.saturating_mul(2);
+    }
+    cap.min(max_rows).max(needed).max(1)
+}
+
 enum Activation {
     Identity,
     Shared,
@@ -1407,21 +1425,38 @@ impl DeviceModel {
             })
             .collect()
     }
+    /// Release any idle buffers held by CubeCL's exclusive memory pool back to CUDA
+    /// on this model's stream.
+    pub fn memory_cleanup(&self) {
+        self.g.0.memory_cleanup();
+    }
+
+    /// Current CubeCL pool `(bytes_in_use, bytes_reserved)` on this model's device.
+    pub fn memory_usage_bytes(&self) -> Result<(u64, u64)> {
+        let u = self
+            .g
+            .0
+            .memory_usage()
+            .map_err(|e| anyhow::anyhow!("memory_usage: {e:?}"))?;
+        Ok((u.bytes_in_use, u.bytes_reserved))
+    }
+
     pub fn session(&self, capacity: usize) -> Result<Session<&Self>> {
         ensure!(
             (1..=CONTEXT).contains(&capacity),
             "invalid sequence capacity"
         );
+        let priv_rows = initial_priv_rows(capacity);
         Ok(Session {
-            state: self.alloc_state(capacity),
-            draft_cache: self.alloc_sparse_cache(capacity, true),
+            state: self.alloc_state(priv_rows),
+            draft_cache: self.alloc_sparse_cache(priv_rows, true),
             model: self,
             pos: 0,
             last: None,
             capacity,
             prefix: None,
-            priv_sparse_rows: capacity,
-            priv_draft_rows: capacity,
+            priv_sparse_rows: priv_rows,
+            priv_draft_rows: priv_rows,
             spec_ckpts: None,
             pending: None,
         })
@@ -1446,9 +1481,9 @@ impl DeviceModel {
             "shared prefix length {} exceeds session capacity {capacity}",
             prefix.0.pos
         );
-        let priv_sparse_rows = (capacity - prefix.0.pos).max(1);
+        let priv_sparse_rows = initial_priv_rows(capacity - prefix.0.pos);
         let draft_prefix_len = prefix.0.pos.saturating_sub(1);
-        let priv_draft_rows = (capacity - draft_prefix_len).max(1);
+        let priv_draft_rows = initial_priv_rows(capacity - draft_prefix_len);
         Ok(Session {
             state: self.alloc_state_from_rewind(priv_sparse_rows, &prefix.0.rewind),
             draft_cache: self.alloc_sparse_cache(priv_draft_rows, true),
@@ -1469,16 +1504,17 @@ impl DeviceModel {
             (1..=CONTEXT).contains(&capacity),
             "invalid sequence capacity"
         );
+        let priv_rows = initial_priv_rows(capacity);
         Ok(Session {
-            state: self.alloc_state(capacity),
-            draft_cache: self.alloc_sparse_cache(capacity, true),
+            state: self.alloc_state(priv_rows),
+            draft_cache: self.alloc_sparse_cache(priv_rows, true),
             model: Arc::clone(self),
             pos: 0,
             last: None,
             capacity,
             prefix: None,
-            priv_sparse_rows: capacity,
-            priv_draft_rows: capacity,
+            priv_sparse_rows: priv_rows,
+            priv_draft_rows: priv_rows,
             spec_ckpts: None,
             pending: None,
         })
@@ -1503,9 +1539,9 @@ impl DeviceModel {
             "shared prefix length {} exceeds session capacity {capacity}",
             prefix.0.pos
         );
-        let priv_sparse_rows = (capacity - prefix.0.pos).max(1);
+        let priv_sparse_rows = initial_priv_rows(capacity - prefix.0.pos);
         let draft_prefix_len = prefix.0.pos.saturating_sub(1);
-        let priv_draft_rows = (capacity - draft_prefix_len).max(1);
+        let priv_draft_rows = initial_priv_rows(capacity - draft_prefix_len);
         Ok(Session {
             state: self.alloc_state_from_rewind(priv_sparse_rows, &prefix.0.rewind),
             draft_cache: self.alloc_sparse_cache(priv_draft_rows, true),
@@ -1674,6 +1710,63 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         32 * GDP_STATE_BYTES.iter().sum::<usize>()
     }
 
+    /// Grow the 8 private target Sparse Split-IK slabs layer-by-layer when incoming
+    /// writes exceed `self.priv_sparse_rows`, preserving `[0..pos - prefix_len)` bit-exact
+    /// and releasing each replaced slab back to CUDA before allocating the next layer.
+    fn ensure_private_sparse_rows(&mut self, needed: usize) {
+        if needed <= self.priv_sparse_rows {
+            return;
+        }
+        let m = &*self.model;
+        let pref_len = self.shared_prefix_position();
+        let max_rows = (self.capacity - pref_len).max(1);
+        let new_rows = next_priv_rows(self.priv_sparse_rows, needed, max_rows);
+        let copy_rows = self.pos.saturating_sub(pref_len);
+        let row_bytes = [128usize, 4, 528];
+        for (layer_idx, (_, kind, _)) in slots().enumerate() {
+            if kind == Mixer::Sparse {
+                let dst = m.alloc_sparse_cache(new_rows, false);
+                if copy_rows > 0 {
+                    for (k, &rb) in row_bytes.iter().enumerate() {
+                        m.g.copy_bytes_range(
+                            &self.state[layer_idx][k],
+                            0,
+                            &dst[k],
+                            0,
+                            copy_rows * rb,
+                        );
+                    }
+                }
+                self.state[layer_idx] = dst.to_vec();
+                m.g.0.memory_cleanup();
+            }
+        }
+        self.priv_sparse_rows = new_rows;
+    }
+
+    /// Grow the private Draft Split-IK slab when incoming writes exceed `self.priv_draft_rows`,
+    /// preserving `[0..pos.saturating_sub(1) - draft_prefix_len)` bit-exact.
+    fn ensure_private_draft_rows(&mut self, needed: usize) {
+        if needed <= self.priv_draft_rows {
+            return;
+        }
+        let m = &*self.model;
+        let draft_pref = self.draft_prefix_len();
+        let max_rows = (self.capacity - draft_pref).max(1);
+        let new_rows = next_priv_rows(self.priv_draft_rows, needed, max_rows);
+        let copy_rows = self.pos.saturating_sub(1).saturating_sub(draft_pref);
+        let row_bytes = [128usize, 4, 1024];
+        let dst = m.alloc_sparse_cache(new_rows, true);
+        if copy_rows > 0 {
+            for (k, &rb) in row_bytes.iter().enumerate() {
+                m.g.copy_bytes_range(&self.draft_cache[k], 0, &dst[k], 0, copy_rows * rb);
+            }
+        }
+        self.draft_cache = dst;
+        m.g.0.memory_cleanup();
+        self.priv_draft_rows = new_rows;
+    }
+
     /// Freeze `[0..self.pos)` into an immutable [`SharedPrefix`] on device (`8` Sparse
     /// caches `[0..pos)` + `1` Draft cache `[0..pos - 1)` + host-RAM Product+last
     /// checkpoint) and re-bind `self` onto that shared prefix with a trimmed private
@@ -1701,8 +1794,8 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         let rewind = self.capture_rewind()?;
         let m = &*self.model;
         let draft_rows = self.pos.saturating_sub(1);
-        let priv_sparse_rows = (self.capacity - self.pos).max(1);
-        let priv_draft_rows = (self.capacity - draft_rows).max(1);
+        let priv_sparse_rows = initial_priv_rows(self.capacity - self.pos);
+        let priv_draft_rows = initial_priv_rows(self.capacity - draft_rows);
         // Take ownership of `self.prefix` up front: when `self` is the sole holder of the
         // previous prefix (e.g. after LRU eviction before a nested reseal), unwrap it so
         // each old prefix slab drops inside the same layer loop before the next layer allocates.
@@ -1734,6 +1827,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                     inner.sparse[layer_idx] = None;
                 }
                 self.state[layer_idx].clear();
+                m.g.0.memory_cleanup();
                 self.state[layer_idx] = m.alloc_sparse_cache(priv_sparse_rows, false).to_vec();
                 sparse.push(Some(frozen));
             } else {
@@ -1760,7 +1854,9 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             inner.draft = None;
         }
         drop(old_prefix);
+        m.g.0.memory_cleanup();
         self.draft_cache = m.alloc_sparse_cache(priv_draft_rows, true);
+        m.g.0.memory_cleanup();
         let shared = SharedPrefix(Arc::new(SharedPrefixInner {
             model_id: Arc::clone(&m.instance_id),
             pos: self.pos,
@@ -1798,8 +1894,10 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             prefix.0.pos,
             self.capacity
         );
-        let priv_sparse_rows = (self.capacity - prefix.0.pos).max(1);
-        let priv_draft_rows = (self.capacity - prefix.draft_position()).max(1);
+        let priv_sparse_rows = initial_priv_rows(self.capacity - prefix.0.pos);
+        let priv_draft_rows = initial_priv_rows(self.capacity - prefix.draft_position());
+        let resize_sparse = self.priv_sparse_rows != priv_sparse_rows;
+        let resize_draft = self.priv_draft_rows != priv_draft_rows;
         let mut gdp_idx = 0usize;
         for ((_, kind, _), state) in slots().zip(&mut self.state) {
             match kind {
@@ -1809,13 +1907,20 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                         gdp_idx += 1;
                     }
                 }
-                Mixer::Sparse => {
+                Mixer::Sparse if resize_sparse => {
+                    state.clear();
+                    m.g.0.memory_cleanup();
                     *state = m.alloc_sparse_cache(priv_sparse_rows, false).to_vec();
                 }
-                Mixer::Dense => {}
+                _ => {}
             }
         }
-        self.draft_cache = m.alloc_sparse_cache(priv_draft_rows, true);
+        if resize_draft {
+            self.draft_cache = m.alloc_sparse_cache(priv_draft_rows, true);
+        }
+        if resize_sparse || resize_draft {
+            m.g.0.memory_cleanup();
+        }
         self.priv_sparse_rows = priv_sparse_rows;
         self.priv_draft_rows = priv_draft_rows;
         self.last = Some(m.g.upload(&prefix.0.rewind.last));
@@ -1925,12 +2030,16 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         self.pos = ckpt.pos;
         Ok(())
     }
-    /// Reset position, hidden state, and all 32 GDP conv+state buffers on device
-    /// without reallocating the sparse KV caches.
+    /// Reset position, hidden state, and all 32 GDP conv+state buffers on device,
+    /// releasing any attached shared prefix and shrinking overgrown private KV slabs
+    /// back to `initial_priv_rows(self.capacity)` (reusing intact initial-sized slabs).
     pub fn reset(&mut self) -> Result<()> {
         let m = &*self.model;
         let g = &m.g;
-        let restore_unshared = self.prefix.take().is_some();
+        let had_prefix = self.prefix.take().is_some();
+        let target_rows = initial_priv_rows(self.capacity);
+        let resize_sparse = self.priv_sparse_rows != target_rows;
+        let resize_draft = self.priv_draft_rows != target_rows;
         for ((_, kind, _), state) in slots().zip(&mut self.state) {
             match kind {
                 Mixer::Product => {
@@ -1939,16 +2048,21 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                         g.run("zero_u32", words.div_ceil(256), 1, 256, &[buf], &[words]);
                     }
                 }
-                Mixer::Sparse if restore_unshared => {
-                    *state = m.alloc_sparse_cache(self.capacity, false).to_vec();
+                Mixer::Sparse if resize_sparse => {
+                    state.clear();
+                    g.0.memory_cleanup();
+                    *state = m.alloc_sparse_cache(target_rows, false).to_vec();
                 }
                 _ => {}
             }
         }
-        if restore_unshared {
-            self.draft_cache = m.alloc_sparse_cache(self.capacity, true);
-            self.priv_sparse_rows = self.capacity;
-            self.priv_draft_rows = self.capacity;
+        if resize_draft {
+            self.draft_cache = m.alloc_sparse_cache(target_rows, true);
+        }
+        self.priv_sparse_rows = target_rows;
+        self.priv_draft_rows = target_rows;
+        if had_prefix || resize_sparse || resize_draft {
+            g.0.memory_cleanup();
         }
         self.pos = 0;
         self.last = None;
@@ -2007,12 +2121,19 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
     }
 
     fn accept(group: &mut [(&mut Self, usize)]) {
-        let m = &*group[0].0.model;
         let rows: usize = group
             .iter()
             .map(|(s, n)| n - usize::from(s.last.is_none()))
             .sum();
         if rows > 0 {
+            for (s, n) in group.iter_mut() {
+                let len = *n - usize::from(s.last.is_none());
+                if len > 0 {
+                    let draft_end = s.pos.saturating_sub(1) + len;
+                    s.ensure_private_draft_rows(draft_end.saturating_sub(s.draft_prefix_len()));
+                }
+            }
+            let m = &*group[0].0.model;
             let input = m.g.buf(rows * 12288);
             let mut offset = 0;
             let mut parts = Vec::with_capacity(group.len());
@@ -2111,6 +2232,9 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         let spans: Vec<_> = group
             .iter_mut()
             .map(|(s, ids)| {
+                s.ensure_private_sparse_rows(
+                    (s.pos + ids.len()).saturating_sub(s.shared_prefix_position()),
+                );
                 if verify {
                     s.ensure_spec_ckpts();
                 }
@@ -2304,10 +2428,24 @@ impl DeviceModel {
         verify: bool,
         after_ffn: &mut impl FnMut(usize, &[Span], &Handle),
     ) -> Result<Vec<Vec<Vec<f32>>>> {
-        let m = &*group.first().context("empty group")?.0.model;
-        for (s, ids) in group.iter() {
-            ensure!(std::ptr::eq(m, &*s.model), "mixed device models");
-            s.check_input(ids, verify)?;
+        {
+            let m = &*group.first().context("empty group")?.0.model;
+            for (s, ids) in group.iter() {
+                ensure!(std::ptr::eq(m, &*s.model), "mixed device models");
+                s.check_input(ids, verify)?;
+            }
+        }
+        // Pre-grow each session once to its full incoming batch length so a large
+        // single append jumping across multiple growth thresholds grows in one hop.
+        for (s, ids) in group.iter_mut() {
+            let needed_sparse = (s.pos + ids.len()).saturating_sub(s.shared_prefix_position());
+            s.ensure_private_sparse_rows(needed_sparse);
+            if !verify {
+                let needed_draft = (s.pos + ids.len())
+                    .saturating_sub(1)
+                    .saturating_sub(s.draft_prefix_len());
+                s.ensure_private_draft_rows(needed_draft);
+            }
         }
         let mut results = Vec::with_capacity(group.len());
         // Keep the existing multi-session working-set bound. Never split a verification.
@@ -2391,11 +2529,20 @@ impl DeviceModel {
     pub fn draft_grouped<M: Deref<Target = DeviceModel>>(
         group: &mut [(&mut Session<M>, u32, usize)],
     ) -> Result<Vec<Vec<u32>>> {
-        let m = &*group.first().context("empty group")?.0.model;
-        for (s, id, n) in group.iter() {
-            ensure!(std::ptr::eq(m, &*s.model), "mixed device models");
-            s.check_draft(*id, *n)?;
+        {
+            let m = &*group.first().context("empty group")?.0.model;
+            for (s, id, n) in group.iter() {
+                ensure!(std::ptr::eq(m, &*s.model), "mixed device models");
+                s.check_draft(*id, *n)?;
+            }
         }
+        for (s, _, n) in group.iter_mut() {
+            if *n > 0 {
+                let needed = (s.pos - 1 + *n).saturating_sub(s.draft_prefix_len());
+                s.ensure_private_draft_rows(needed);
+            }
+        }
+        let m = &*group[0].0.model;
         let mut results = Vec::new();
         for group in group.chunks(PREFILL_SMALL_BATCH) {
             let score_cap = group.iter().map(|(s, _, _)| s.capacity).max().unwrap();
@@ -2684,8 +2831,9 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             self.capacity - self.pos >= 3 && ids.iter().all(|&x| x < VOCAB as u32),
             "invalid draft positions"
         );
-        let m = &*self.model;
         let mut h = self.last.clone().context("missing target row")?;
+        self.ensure_private_draft_rows((self.pos + 2).saturating_sub(self.draft_prefix_len()));
+        let m = &*self.model;
         let mut out = Vec::new();
         for (i, id) in ids.into_iter().enumerate() {
             let span = Span {
