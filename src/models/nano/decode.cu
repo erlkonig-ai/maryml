@@ -6,6 +6,8 @@ struct One { unsigned n; };
 struct Pair { unsigned n, m; };
 struct Triple { unsigned a, b, c; };
 struct Quad { unsigned a, b, c, d; };
+struct Quint { unsigned a, b, c, d, e; };
+struct Hex { unsigned a, b, c, d, e, f; };
 struct Linear { unsigned k, n, mode; };
 #define KERNEL extern "C" __global__
 #define INFO(T) const __grid_constant__ T p
@@ -453,6 +455,12 @@ KERNEL void copy_u32(const unsigned *src,unsigned *dst,INFO(Pair)){
     unsigned i=IDX;
     if(i<p.n)dst[i]=src[p.m*p.n+i];
 }
+KERNEL void copy_u32_range(const unsigned *src,unsigned *dst,INFO(Triple)){
+    size_t step=(size_t)gridDim.x*blockDim.x;
+    for(size_t i=(size_t)IDX;i<(size_t)p.a;i+=step){
+        dst[(size_t)p.c+i]=src[(size_t)p.b+i];
+    }
+}
 // Block-parallel argmax over p.n floats (earliest index wins ties, NaNs ignored).
 KERNEL void argmax_row(const float *logits,unsigned *out_id,INFO(One)){
     unsigned lane=threadIdx.x;
@@ -642,6 +650,9 @@ struct Group {byte code[128];float s;};
 __device__ byte *row_kv(byte *kv,unsigned i,unsigned draft){
     return kv+(size_t)i*(draft?1024u:528u);
 }
+__device__ byte *row_kv_split(byte *prefix_kv,byte *priv_kv,unsigned prefix_len,unsigned i,unsigned draft){
+    return (i<prefix_len)?row_kv(prefix_kv,i,draft):row_kv(priv_kv,i-prefix_len,draft);
+}
 KERNEL void cache_row(const bf *k,const bf *v,const bf *idx,
                       byte *ik_code,float *ik_scale,byte *kv,INFO(Pair)){
     unsigned g=blockIdx.x, r_off=blockIdx.y, i=threadIdx.x;
@@ -710,10 +721,10 @@ KERNEL void pack_index_q(const bf *q,const bf *w,unsigned *q_code,float *qw,INFO
 // hoists up to 64 queries (16 warps x 4 queries x 4 heads = 256 M-rows) into registers
 // once per block and loads 8 contiguous 128-byte index keys via 64 coalesced uint4 reads
 // (identical layout for target and draft, zero draft branch).
-// Quad: a = start_pos + off, b = stride, c = s, d = off.
+// Hex: a = causal_base, b = score_stride, c = s, d = q_off, e = key_offset, f = n_keys.
 KERNEL void index_scores_tc(const unsigned *q_code,const float *qw,
                             const uint4 *ik_code,const float *ik_scale,
-                            float *scores,INFO(Quad)){
+                            float *scores,INFO(Hex)){
     unsigned block_base=blockIdx.x*64u;
     unsigned s=p.c;
     unsigned tid=threadIdx.x, w=tid/32u, lane=tid%32u;
@@ -737,10 +748,10 @@ KERNEL void index_scores_tc(const unsigned *q_code,const float *qw,
     bf z=0;
     for(unsigned step=0;step<8;step++){
         unsigned pos_base=block_base+step*8u;
-        if(pos_base>=p.b)break;
+        if(pos_base>=p.f)break;
         for(unsigned idx=tid;idx<64u;idx+=blockDim.x){
             unsigned k=idx>>3, w4=idx&7u;
-            unsigned pos=min(pos_base+k,p.b-1u);
+            unsigned pos=min(pos_base+k,p.f-1u);
             uint4 v=ik_code[(size_t)pos*8u+w4];
             sk_code[k][w4*4u+0u]=v.x;
             sk_code[k][w4*4u+1u]=v.y;
@@ -748,7 +759,7 @@ KERNEL void index_scores_tc(const unsigned *q_code,const float *qw,
             sk_code[k][w4*4u+3u]=v.w;
         }
         if(tid<8u){
-            unsigned pos=min(pos_base+tid,p.b-1u);
+            unsigned pos=min(pos_base+tid,p.f-1u);
             sk_s[tid]=ik_scale[pos];
         }
         __syncthreads();
@@ -774,16 +785,17 @@ KERNEL void index_scores_tc(const unsigned *q_code,const float *qw,
             unsigned r_lo=w*4+(group>>2);
             unsigned r_hi=r_lo+2;
             unsigned pos0=pos_base+2*j, pos1=pos0+1;
+            unsigned g0=p.e+pos0, g1=p.e+pos1;
             float s0=sk_s[2*j], s1=sk_s[2*j+1];
             if(r_lo<s){
                 unsigned n_lo=p.a+r_lo+1;
-                if(pos0<n_lo)scores[r_lo*p.b+pos0]=c0*s0;
-                if(pos1<n_lo)scores[r_lo*p.b+pos1]=c1*s1;
+                if(pos0<p.f&&g0<n_lo)scores[(size_t)r_lo*p.b+g0]=c0*s0;
+                if(pos1<p.f&&g1<n_lo)scores[(size_t)r_lo*p.b+g1]=c1*s1;
             }
             if(r_hi<s){
                 unsigned n_hi=p.a+r_hi+1;
-                if(pos0<n_hi)scores[r_hi*p.b+pos0]=c2*s0;
-                if(pos1<n_hi)scores[r_hi*p.b+pos1]=c3*s1;
+                if(pos0<p.f&&g0<n_hi)scores[(size_t)r_hi*p.b+g0]=c2*s0;
+                if(pos1<p.f&&g1<n_hi)scores[(size_t)r_hi*p.b+g1]=c3*s1;
             }
         }
         __syncthreads();
@@ -1176,8 +1188,8 @@ KERNEL void choose_collect_par(const float *scores,unsigned *work,unsigned *ids,
 }
 
 // Batched sparse MQA attention over Split-IK kv buffer: blockIdx.x = head [0..16), blockIdx.y = query row r.
-// p.a = start_pos + off, p.b = draft, p.c = use_ids, p.d = off.
-KERNEL void attend(const bf *q,byte *kv,const unsigned *ids,bf *out,INFO(Quad)){
+// p.a = start_pos + off, p.b = draft, p.c = use_ids, p.d = off, p.e = prefix_len.
+KERNEL void attend(const bf *q,byte *prefix_kv,byte *kv,const unsigned *ids,bf *out,INFO(Quint)){
     unsigned i=threadIdx.x, w=i/32, l=i%32, h=blockIdx.x, r=blockIdx.y;
     unsigned n_r=min(p.a+r+1,2048u);
     const bf *qr=q+((p.d+r)*16+h)*256;
@@ -1193,7 +1205,7 @@ KERNEL void attend(const bf *q,byte *kv,const unsigned *ids,bf *out,INFO(Quad)){
     __shared__ float wbuf[8];
     for(unsigned j=w;j<n_r;j+=8){
         unsigned key_id=p.c?id_row[j]:j;
-        byte *row_ptr=row_kv(kv,key_id,p.b);
+        byte *row_ptr=row_kv_split(prefix_kv,kv,p.e,key_id,p.b);
         float dot=0;
         if(p.b){
             const bf *kb=(const bf*)row_ptr;
@@ -1253,13 +1265,13 @@ KERNEL void attend(const bf *q,byte *kv,const unsigned *ids,bf *out,INFO(Quad)){
     if(p.b){
         for(unsigned j=0;j<n_r;j++){
             unsigned key_id=p.c?id_row[j]:j;
-            const bf *vb=(const bf*)row_kv(kv,key_id,1);
+            const bf *vb=(const bf*)row_kv_split(prefix_kv,kv,p.e,key_id,1);
             v+=scores[j]*f(vb[256+i]);
         }
     }else{
         for(unsigned j=0;j<n_r;j++){
             unsigned key_id=p.c?id_row[j]:j;
-            Group *vg=((Group*)row_kv(kv,key_id,0))+vgrp;
+            Group *vg=((Group*)row_kv_split(prefix_kv,kv,p.e,key_id,0))+vgrp;
             v+=scores[j]*(unpack(vg->code[voff])*vg->s);
         }
     }
@@ -1270,8 +1282,8 @@ KERNEL void attend(const bf *q,byte *kv,const unsigned *ids,bf *out,INFO(Quad)){
 // over Split-IK kv buffer: blockIdx.x in [0..2) covers 8 heads, blockIdx.y = query row r.
 // Loads each selected key's K and V once into 8 KiB shared memory (tiles of 4 keys)
 // for all 8 heads, cutting kv global reads 8x vs per-head attend.
-// Quad: a = start_pos + off, b = draft, c = use_ids, d = off.
-KERNEL void attend_mqa8(const bf *q,byte *kv,const unsigned *ids,bf *out,INFO(Quad)){
+// Quint: a = start_pos + off, b = draft, c = use_ids, d = off, e = prefix_len.
+KERNEL void attend_mqa8(const bf *q,byte *prefix_kv,byte *kv,const unsigned *ids,bf *out,INFO(Quint)){
     __shared__ float sk[4][256];
     __shared__ float sv[4][256];
     unsigned i=threadIdx.x, w=i>>5, l=i&31u;
@@ -1295,7 +1307,7 @@ KERNEL void attend_mqa8(const bf *q,byte *kv,const unsigned *ids,bf *out,INFO(Qu
         unsigned cnt=min(4u,n_r-base);
         if(tk_load<cnt){
             unsigned key_id=p.c?id_row[base+tk_load]:(base+tk_load);
-            byte *row_ptr=row_kv(kv,key_id,p.b);
+            byte *row_ptr=row_kv_split(prefix_kv,kv,p.e,key_id,p.b);
             if(p.b){
                 const bf *kb=(const bf*)row_ptr;
                 const bf *vb=kb+256u;

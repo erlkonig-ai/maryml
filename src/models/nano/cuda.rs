@@ -173,6 +173,29 @@ impl Gpu {
         self.run("plus_rows", n / 256, 1, 256, &[x, y, &out], &[]);
         out
     }
+    fn copy_bytes_range(
+        &self,
+        src: &Handle,
+        src_byte_off: usize,
+        dst: &Handle,
+        dst_byte_off: usize,
+        bytes: usize,
+    ) {
+        if bytes == 0 {
+            return;
+        }
+        assert!(bytes % 4 == 0 && src_byte_off % 4 == 0 && dst_byte_off % 4 == 0);
+        let words = bytes / 4;
+        let blocks = words.div_ceil(256).min(65_535);
+        self.run(
+            "copy_u32_range",
+            blocks,
+            1,
+            256,
+            &[src, dst],
+            &[words, src_byte_off / 4, dst_byte_off / 4],
+        );
+    }
     fn choose_par(
         &self,
         scores: &Handle,
@@ -417,6 +440,34 @@ impl Span {
         h.clone()
             .offset_start((self.offset * bytes) as u64)
             .offset_end(h.size_in_used() - end)
+    }
+}
+
+/// View of a single Sparse (or Draft) Split-IK cache split into an optional
+/// immutable shared prefix `[0..prefix_len)` and a mutable private suffix
+/// `[prefix_len..capacity)`.
+#[derive(Clone, Copy)]
+struct SparseCacheRef<'a> {
+    prefix: Option<&'a [Handle; 3]>,
+    prefix_len: usize,
+    priv_cache: &'a [Handle],
+}
+
+impl<'a> SparseCacheRef<'a> {
+    fn unshared(priv_cache: &'a [Handle]) -> Self {
+        Self {
+            prefix: None,
+            prefix_len: 0,
+            priv_cache,
+        }
+    }
+
+    fn prefix_kv(&self) -> &'a Handle {
+        self.prefix.map_or(&self.priv_cache[2], |p| &p[2])
+    }
+
+    fn prefix_ptr(&self) -> Option<usize> {
+        self.prefix.map(|p| std::ptr::from_ref(p) as usize)
     }
 }
 
@@ -907,7 +958,13 @@ impl DeviceModel {
         let y = g.norm(&y, w("o_norm.weight"), None, 64, 24, rows);
         self.project_rows(&format!("{p}.wo"), &y, rows, false)
     }
-    fn sparse_cache_only(&self, p: &str, x: &Handle, parts: &[(Span, &[Handle])], rows: usize) {
+    fn sparse_cache_only(
+        &self,
+        p: &str,
+        x: &Handle,
+        parts: &[(Span, SparseCacheRef<'_>)],
+        rows: usize,
+    ) {
         let packed = self.g.pack(x, rows * 3072, None);
         self.sparse_cache_only_with_packed(p, x, &packed, parts, rows);
     }
@@ -916,7 +973,7 @@ impl DeviceModel {
         p: &str,
         x: &Handle,
         packed: &(Handle, Handle),
-        parts: &[(Span, &[Handle])],
+        parts: &[(Span, SparseCacheRef<'_>)],
         rows: usize,
     ) {
         let g = &self.g;
@@ -932,6 +989,13 @@ impl DeviceModel {
         let k = self.project_packed_mxfp8(&format!("{p}.wk"), &packed.0, &packed.1, rows);
         let v = self.project_packed_mxfp8(&format!("{p}.wv"), &packed.0, &packed.1, rows);
         for &(span, cache) in parts {
+            assert!(
+                span.pos >= cache.prefix_len,
+                "cannot overwrite immutable shared prefix row {} < {}",
+                span.pos,
+                cache.prefix_len
+            );
+            let local_pos = span.pos - cache.prefix_len;
             g.run(
                 "cache_row",
                 5,
@@ -941,11 +1005,11 @@ impl DeviceModel {
                     &span.view(&k, 512),
                     &span.view(&v, 512),
                     &span.view(&ik, 256),
-                    &cache[0],
-                    &cache[1],
-                    &cache[2],
+                    &cache.priv_cache[0],
+                    &cache.priv_cache[1],
+                    &cache.priv_cache[2],
                 ],
-                &[span.pos, draft],
+                &[local_pos, draft],
             );
         }
     }
@@ -953,7 +1017,7 @@ impl DeviceModel {
         &self,
         p: &str,
         x: &Handle,
-        parts: &[(Span, &[Handle])],
+        parts: &[(Span, SparseCacheRef<'_>)],
         score_cap: usize,
         rows: usize,
     ) -> Handle {
@@ -963,6 +1027,58 @@ impl DeviceModel {
         self.sparse_cache_only_with_packed(p, x, &packed, parts, rows);
         let wq = self.project_packed_mxfp8(&format!("{p}.wq"), &packed.0, &packed.1, rows);
         let y = g.buf(rows * 8192);
+
+        // Identify multi-resident batches sharing an immutable prefix (`Arc::ptr_eq`,
+        // `len <= SPARSE_SCORE_SUBBATCH`, `pos + len > 2048`) so `index_scores_tc`
+        // reads the shared `ik_code + ik_scale` once from DRAM across the whole group.
+        let mut batched_groups: Vec<Vec<usize>> = Vec::new();
+        let mut in_batch = vec![false; parts.len()];
+        let mut by_prefix: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (idx, &(span, cache)) in parts.iter().enumerate() {
+            if span.pos + span.len > 2048
+                && span.len <= SPARSE_SCORE_SUBBATCH
+                && cache.prefix_len > 0
+            {
+                if let Some(ptr) = cache.prefix_ptr() {
+                    if let Some((_, list)) = by_prefix.iter_mut().find(|(k, _)| *k == ptr) {
+                        list.push(idx);
+                    } else {
+                        by_prefix.push((ptr, vec![idx]));
+                    }
+                }
+            }
+        }
+        for (_, list) in by_prefix {
+            if list.len() < 2 {
+                continue;
+            }
+            let mut cur = Vec::new();
+            let mut cur_rows = 0usize;
+            for idx in list {
+                let len = parts[idx].0.len;
+                if !cur.is_empty() && cur_rows + len > SPARSE_SCORE_SUBBATCH {
+                    if cur.len() >= 2 {
+                        for &i in &cur {
+                            in_batch[i] = true;
+                        }
+                        batched_groups.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                    cur_rows = 0;
+                }
+                cur.push(idx);
+                cur_rows += len;
+            }
+            if cur.len() >= 2 {
+                for &i in &cur {
+                    in_batch[i] = true;
+                }
+                batched_groups.push(cur);
+            }
+        }
+
+        let score_cap_aligned = score_cap.next_multiple_of(4);
         let index = parts.iter().any(|(s, _)| s.pos + s.len > 2048).then(|| {
             let iq = self.project_rows(
                 &format!("{p}.indexer.wq_b"),
@@ -988,22 +1104,153 @@ impl DeviceModel {
                 &[&iq, &wp, &q_code, &qw],
                 &[rows * 4],
             );
-            let max_s = parts
+            let max_single = parts
                 .iter()
                 .map(|(s, _)| s.len)
                 .max()
                 .unwrap_or(0)
-                .min(SPARSE_SCORE_SUBBATCH)
-                .max(1);
-            let scores = g.buf(max_s * score_cap * 4);
+                .min(SPARSE_SCORE_SUBBATCH);
+            let max_group = batched_groups
+                .iter()
+                .map(|grp| grp.iter().map(|&i| parts[i].0.len).sum::<usize>())
+                .max()
+                .unwrap_or(0);
+            let max_s = max_single.max(max_group).min(SPARSE_SCORE_SUBBATCH).max(1);
+            let scores = g.buf(max_s * score_cap_aligned * 4);
             (q_code, qw, scores)
         });
-        for &(span, cache) in parts {
+
+        // 1. Batched shared-prefix groups: ONE DRAM pass over shared `ik_code/ik_scale`
+        //    per group, then per-resident private suffix scoring, choose, and split attend.
+        for grp in &batched_groups {
+            let (q_code, qw, scores) = index.as_ref().unwrap();
+            let prefix = parts[grp[0]].1.prefix.unwrap();
+            let prefix_len = parts[grp[0]].1.prefix_len;
+            let batch_rows: usize = grp.iter().map(|&i| parts[i].0.len).sum();
+            let batch_stride = grp
+                .iter()
+                .map(|&i| parts[i].0.pos + parts[i].0.len)
+                .max()
+                .unwrap()
+                .next_multiple_of(4);
+            let scores_bytes = batch_rows * batch_stride * 4;
+            let batch_scores = scores
+                .clone()
+                .offset_end(scores.size_in_used() - scores_bytes as u64);
+
+            // Fast zero-copy check when all group spans are contiguous in `q_code/qw`.
+            let first_off = parts[grp[0]].0.offset;
+            let mut expected_off = first_off;
+            let mut contiguous = true;
+            for &i in grp {
+                if parts[i].0.offset != expected_off {
+                    contiguous = false;
+                    break;
+                }
+                expected_off += parts[i].0.len;
+            }
+            let (grp_qc, grp_qw) = if contiguous {
+                let sp = Span {
+                    offset: first_off,
+                    len: batch_rows,
+                    pos: 0,
+                };
+                (sp.view(q_code, 512), sp.view(qw, 16))
+            } else {
+                let gqc = g.buf(batch_rows * 512);
+                let gqw = g.buf(batch_rows * 16);
+                let mut r_dst = 0usize;
+                for &i in grp {
+                    let sp = parts[i].0;
+                    g.copy_bytes_range(q_code, sp.offset * 512, &gqc, r_dst * 512, sp.len * 512);
+                    g.copy_bytes_range(qw, sp.offset * 16, &gqw, r_dst * 16, sp.len * 16);
+                    r_dst += sp.len;
+                }
+                (gqc, gqw)
+            };
+
+            let warps = batch_rows.div_ceil(4);
+            g.run(
+                "index_scores_tc",
+                prefix_len.div_ceil(64),
+                1,
+                (warps * 32) as u32,
+                &[&grp_qc, &grp_qw, &prefix[0], &prefix[1], &batch_scores],
+                &[prefix_len, batch_stride, batch_rows, 0, 0, prefix_len],
+            );
+
+            let mut r_base = 0usize;
+            for &i in grp {
+                let (span, cache) = parts[i];
+                let s = span.len;
+                let row_pitch = batch_stride * 4;
+                let row_scores = batch_scores
+                    .clone()
+                    .offset_start((r_base * row_pitch) as u64)
+                    .offset_end(
+                        batch_scores.size_in_used() - ((r_base + s) * row_pitch) as u64,
+                    );
+                let qc_i = span.view(q_code, 512);
+                let qw_i = span.view(qw, 16);
+                let priv_len = span.pos + s - prefix_len;
+                let warps_i = s.div_ceil(4);
+                g.run(
+                    "index_scores_tc",
+                    priv_len.div_ceil(64),
+                    1,
+                    (warps_i * 32) as u32,
+                    &[
+                        &qc_i,
+                        &qw_i,
+                        &cache.priv_cache[0],
+                        &cache.priv_cache[1],
+                        &row_scores,
+                    ],
+                    &[span.pos, batch_stride, s, 0, prefix_len, priv_len],
+                );
+                let ids = g.buf(s * 2048 * 4);
+                g.choose(&row_scores, &ids, span.pos, batch_stride, s);
+                let wq_i = span.view(&wq, 8192);
+                let y_i = span.view(&y, 8192);
+                if s >= 8 {
+                    g.run(
+                        "attend_mqa8",
+                        2,
+                        s,
+                        256,
+                        &[&wq_i, cache.prefix_kv(), &cache.priv_cache[2], &ids, &y_i],
+                        &[span.pos, draft, 1, 0, prefix_len],
+                    );
+                } else {
+                    g.run(
+                        "attend",
+                        16,
+                        s,
+                        256,
+                        &[&wq_i, cache.prefix_kv(), &cache.priv_cache[2], &ids, &y_i],
+                        &[span.pos, draft, 1, 0, prefix_len],
+                    );
+                }
+                r_base += s;
+            }
+        }
+
+        // 2. Remaining sessions (short context <= 2048, unshared, solo shared, or long prefill).
+        for (idx, &(span, cache)) in parts.iter().enumerate() {
+            if in_batch[idx] {
+                continue;
+            }
             let start_pos = span.pos;
             let rows = span.len;
             let wq = span.view(&wq, 8192);
             let y = span.view(&y, 8192);
-            let (ik_code, ik_scale, kv) = (&cache[0], &cache[1], &cache[2]);
+            let (ik_code, ik_scale, kv) = (
+                &cache.priv_cache[0],
+                &cache.priv_cache[1],
+                &cache.priv_cache[2],
+            );
+            let prefix_kv = cache.prefix_kv();
+            let prefix_len = cache.prefix_len;
             if start_pos + rows <= 2048 {
                 if rows >= 8 {
                     g.run(
@@ -1011,8 +1258,8 @@ impl DeviceModel {
                         2,
                         rows,
                         256,
-                        &[&wq, kv, kv, &y],
-                        &[start_pos, draft, 0, 0],
+                        &[&wq, prefix_kv, kv, kv, &y],
+                        &[start_pos, draft, 0, 0, prefix_len],
                     );
                 } else {
                     g.run(
@@ -1020,8 +1267,8 @@ impl DeviceModel {
                         16,
                         rows,
                         256,
-                        &[&wq, kv, kv, &y],
-                        &[start_pos, draft, 0, 0],
+                        &[&wq, prefix_kv, kv, kv, &y],
+                        &[start_pos, draft, 0, 0, prefix_len],
                     );
                 }
                 continue;
@@ -1035,14 +1282,36 @@ impl DeviceModel {
                 let stride = start_pos + off + s;
                 let ids = g.buf(s * 2048 * 4);
                 let warps = s.div_ceil(4);
-                g.run(
-                    "index_scores_tc",
-                    stride.div_ceil(64),
-                    1,
-                    (warps * 32) as u32,
-                    &[&q_code, &qw, ik_code, ik_scale, scores],
-                    &[start_pos + off, stride, s, off],
-                );
+                if let Some(pref) = cache.prefix {
+                    if prefix_len > 0 {
+                        g.run(
+                            "index_scores_tc",
+                            prefix_len.div_ceil(64),
+                            1,
+                            (warps * 32) as u32,
+                            &[&q_code, &qw, &pref[0], &pref[1], scores],
+                            &[prefix_len, stride, s, off, 0, prefix_len],
+                        );
+                    }
+                    let priv_len = stride - prefix_len;
+                    g.run(
+                        "index_scores_tc",
+                        priv_len.div_ceil(64),
+                        1,
+                        (warps * 32) as u32,
+                        &[&q_code, &qw, ik_code, ik_scale, scores],
+                        &[start_pos + off, stride, s, off, prefix_len, priv_len],
+                    );
+                } else {
+                    g.run(
+                        "index_scores_tc",
+                        stride.div_ceil(64),
+                        1,
+                        (warps * 32) as u32,
+                        &[&q_code, &qw, ik_code, ik_scale, scores],
+                        &[start_pos + off, stride, s, off, 0, stride],
+                    );
+                }
                 g.choose(scores, &ids, start_pos + off, stride, s);
                 if s >= 8 {
                     g.run(
@@ -1050,8 +1319,8 @@ impl DeviceModel {
                         2,
                         s,
                         256,
-                        &[&wq, kv, &ids, &y],
-                        &[start_pos + off, draft, 1, off],
+                        &[&wq, prefix_kv, kv, &ids, &y],
+                        &[start_pos + off, draft, 1, off, prefix_len],
                     );
                 } else {
                     g.run(
@@ -1059,8 +1328,8 @@ impl DeviceModel {
                         16,
                         s,
                         256,
-                        &[&wq, kv, &ids, &y],
-                        &[start_pos + off, draft, 1, off],
+                        &[&wq, prefix_kv, kv, &ids, &y],
+                        &[start_pos + off, draft, 1, off, prefix_len],
                     );
                 }
                 off += s;
@@ -1068,20 +1337,70 @@ impl DeviceModel {
         }
         self.project_rows(&format!("{p}.wo"), &y, rows, false)
     }
-    fn alloc_sparse_cache(&self, capacity: usize, draft: bool) -> [Handle; 3] {
+    fn alloc_sparse_cache(&self, rows: usize, draft: bool) -> [Handle; 3] {
+        let rows = rows.max(1);
         [
-            self.g.persistent(capacity * 128),
-            self.g.persistent(capacity * 4),
-            self.g.persistent(capacity * if draft { 1024 } else { 528 }),
+            self.g.persistent(rows * 128),
+            self.g.persistent(rows * 4),
+            self.g.persistent(rows * if draft { 1024 } else { 528 }),
         ]
     }
-    fn alloc_state(&self, capacity: usize) -> Vec<Vec<Handle>> {
+    fn copy_sparse_prefix(
+        &self,
+        cache: SparseCacheRef<'_>,
+        total_rows: usize,
+        draft: bool,
+    ) -> [Handle; 3] {
+        let kv_row = if draft { 1024 } else { 528 };
+        let dst = self.alloc_sparse_cache(total_rows, draft);
+        let row_bytes = [128usize, 4, kv_row];
+        let pref_rows = cache.prefix_len.min(total_rows);
+        if let Some(pref) = cache.prefix {
+            if pref_rows > 0 {
+                for (k, &rb) in row_bytes.iter().enumerate() {
+                    self.g
+                        .copy_bytes_range(&pref[k], 0, &dst[k], 0, pref_rows * rb);
+                }
+            }
+        }
+        let priv_rows = total_rows.saturating_sub(pref_rows);
+        if priv_rows > 0 {
+            for (k, &rb) in row_bytes.iter().enumerate() {
+                self.g.copy_bytes_range(
+                    &cache.priv_cache[k],
+                    0,
+                    &dst[k],
+                    pref_rows * rb,
+                    priv_rows * rb,
+                );
+            }
+        }
+        dst
+    }
+    fn alloc_state(&self, sparse_rows: usize) -> Vec<Vec<Handle>> {
         slots()
             .map(|(_, kind, _)| match kind {
                 Mixer::Product => GDP_STATE_BYTES
                     .map(|size| self.g.upload(&vec![0; size]))
                     .to_vec(),
-                Mixer::Sparse => self.alloc_sparse_cache(capacity, false).to_vec(),
+                Mixer::Sparse => self.alloc_sparse_cache(sparse_rows, false).to_vec(),
+                Mixer::Dense => vec![],
+            })
+            .collect()
+    }
+    fn alloc_state_from_rewind(&self, sparse_rows: usize, ckpt: &RewindCheckpoint) -> Vec<Vec<Handle>> {
+        let mut gdp_idx = 0usize;
+        slots()
+            .map(|(_, kind, _)| match kind {
+                Mixer::Product => {
+                    let mut v = Vec::with_capacity(GDP_STATE_BYTES.len());
+                    for _ in &GDP_STATE_BYTES {
+                        v.push(self.g.upload(&ckpt.gdp[gdp_idx]));
+                        gdp_idx += 1;
+                    }
+                    v
+                }
+                Mixer::Sparse => self.alloc_sparse_cache(sparse_rows, false).to_vec(),
                 Mixer::Dense => vec![],
             })
             .collect()
@@ -1098,6 +1417,46 @@ impl DeviceModel {
             pos: 0,
             last: None,
             capacity,
+            prefix: None,
+            priv_sparse_rows: capacity,
+            priv_draft_rows: capacity,
+            spec_ckpts: None,
+            pending: None,
+        })
+    }
+    /// Create a session directly adopting an immutable [`SharedPrefix`] without
+    /// allocating a full-capacity temporary sparse KV cache.
+    pub fn session_from_prefix(
+        &self,
+        capacity: usize,
+        prefix: &SharedPrefix,
+    ) -> Result<Session<&Self>> {
+        ensure!(
+            (1..=CONTEXT).contains(&capacity),
+            "invalid sequence capacity"
+        );
+        ensure!(
+            std::ptr::from_ref(self) as usize == prefix.0.model_ptr,
+            "shared prefix belongs to a different Nano DeviceModel"
+        );
+        ensure!(
+            prefix.0.pos <= capacity,
+            "shared prefix length {} exceeds session capacity {capacity}",
+            prefix.0.pos
+        );
+        let priv_sparse_rows = (capacity - prefix.0.pos).max(1);
+        let draft_prefix_len = prefix.0.pos.saturating_sub(1);
+        let priv_draft_rows = (capacity - draft_prefix_len).max(1);
+        Ok(Session {
+            state: self.alloc_state_from_rewind(priv_sparse_rows, &prefix.0.rewind),
+            draft_cache: self.alloc_sparse_cache(priv_draft_rows, true),
+            model: self,
+            pos: prefix.0.pos,
+            last: Some(self.g.upload(&prefix.0.rewind.last)),
+            capacity,
+            prefix: Some(prefix.clone()),
+            priv_sparse_rows,
+            priv_draft_rows,
             spec_ckpts: None,
             pending: None,
         })
@@ -1115,9 +1474,102 @@ impl DeviceModel {
             pos: 0,
             last: None,
             capacity,
+            prefix: None,
+            priv_sparse_rows: capacity,
+            priv_draft_rows: capacity,
             spec_ckpts: None,
             pending: None,
         })
+    }
+    /// Create a `'static + Send` session directly adopting an immutable
+    /// [`SharedPrefix`] without allocating a full-capacity temporary sparse cache.
+    pub fn owned_session_from_prefix(
+        self: &Arc<Self>,
+        capacity: usize,
+        prefix: &SharedPrefix,
+    ) -> Result<Session<Arc<Self>>> {
+        ensure!(
+            (1..=CONTEXT).contains(&capacity),
+            "invalid sequence capacity"
+        );
+        ensure!(
+            std::ptr::from_ref(&**self) as usize == prefix.0.model_ptr,
+            "shared prefix belongs to a different Nano DeviceModel"
+        );
+        ensure!(
+            prefix.0.pos <= capacity,
+            "shared prefix length {} exceeds session capacity {capacity}",
+            prefix.0.pos
+        );
+        let priv_sparse_rows = (capacity - prefix.0.pos).max(1);
+        let draft_prefix_len = prefix.0.pos.saturating_sub(1);
+        let priv_draft_rows = (capacity - draft_prefix_len).max(1);
+        Ok(Session {
+            state: self.alloc_state_from_rewind(priv_sparse_rows, &prefix.0.rewind),
+            draft_cache: self.alloc_sparse_cache(priv_draft_rows, true),
+            model: Arc::clone(self),
+            pos: prefix.0.pos,
+            last: Some(self.g.upload(&prefix.0.rewind.last)),
+            capacity,
+            prefix: Some(prefix.clone()),
+            priv_sparse_rows,
+            priv_draft_rows,
+            spec_ckpts: None,
+            pending: None,
+        })
+    }
+}
+
+struct SharedPrefixInner {
+    model_ptr: usize,
+    pos: usize,
+    /// Per-layer immutable Split-IK caches indexed by slot order (`Some` for the 8 Sparse layers).
+    sparse: Vec<Option<[Handle; 3]>>,
+    /// Immutable Draft Split-IK cache `[0..pos - 1)` (`None` when `pos == 1`).
+    draft: Option<[Handle; 3]>,
+    /// Host-RAM snapshot of the 32 Product (GDP) states + `last` hidden row (`27.1 MiB`).
+    rewind: RewindCheckpoint,
+}
+
+/// Immutable, `Arc`-shared prefix snapshot of a Nano session at position `pos >= 1`:
+/// owns exact-sized device Split-IK KV slabs (`8` Sparse target layers `[0..pos)` plus
+/// `1` Draft layer `[0..pos - 1)`) independently of the seeder session, alongside a
+/// host-RAM [`RewindCheckpoint`] (`27.1 MiB`) used to initialize each adopter's private
+/// per-session Product (GDP) state.
+#[derive(Clone)]
+pub struct SharedPrefix(Arc<SharedPrefixInner>);
+
+impl SharedPrefix {
+    /// Frozen target token count `[0..pos)` (`>= 1`).
+    pub fn position(&self) -> usize {
+        self.0.pos
+    }
+
+    /// Frozen draft token count `[0..pos - 1)`.
+    pub fn draft_position(&self) -> usize {
+        self.0.pos.saturating_sub(1)
+    }
+
+    /// Exact device VRAM bytes held by this shared prefix (8 Sparse + 1 Draft Split-IK slabs).
+    pub fn device_bytes(&self) -> usize {
+        let sparse_bytes = 8 * self.0.pos * (128 + 4 + 528);
+        let draft_rows = self.draft_position();
+        let draft_bytes = if draft_rows > 0 {
+            draft_rows * (128 + 4 + 1024)
+        } else {
+            0
+        };
+        sparse_bytes + draft_bytes
+    }
+
+    /// Exact host-RAM bytes held by the embedded Product+last checkpoint (`28,416,000` B).
+    pub fn host_bytes(&self) -> usize {
+        self.0.rewind.byte_len()
+    }
+
+    /// Whether two handles reference the exact same underlying device prefix.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -1165,6 +1617,9 @@ pub struct Session<M: Deref<Target = DeviceModel>> {
     last: Option<Handle>,
     draft_cache: [Handle; 3],
     capacity: usize,
+    prefix: Option<SharedPrefix>,
+    priv_sparse_rows: usize,
+    priv_draft_rows: usize,
     /// Lazily allocated 4-slot GDP checkpoints per Product layer (`108.375 MiB` total).
     spec_ckpts: Option<Vec<Option<[Handle; 4]>>>,
     pending: Option<PendingSpeculative>,
@@ -1172,6 +1627,150 @@ pub struct Session<M: Deref<Target = DeviceModel>> {
 impl<M: Deref<Target = DeviceModel>> Session<M> {
     pub fn position(&self) -> usize {
         self.pos
+    }
+
+    /// Target token length currently backed by an immutable [`SharedPrefix`] (`0` if unshared).
+    pub fn shared_prefix_position(&self) -> usize {
+        self.prefix.as_ref().map_or(0, SharedPrefix::position)
+    }
+
+    fn draft_prefix_len(&self) -> usize {
+        self.prefix.as_ref().map_or(0, SharedPrefix::draft_position)
+    }
+
+    fn sparse_cache_ref(&self, layer_idx: usize) -> SparseCacheRef<'_> {
+        match self.prefix.as_ref() {
+            Some(pref) => SparseCacheRef {
+                prefix: pref.0.sparse[layer_idx].as_ref(),
+                prefix_len: pref.0.pos,
+                priv_cache: self.state[layer_idx].as_slice(),
+            },
+            None => SparseCacheRef::unshared(self.state[layer_idx].as_slice()),
+        }
+    }
+
+    fn draft_cache_ref(&self) -> SparseCacheRef<'_> {
+        match self.prefix.as_ref() {
+            Some(pref) => SparseCacheRef {
+                prefix: pref.0.draft.as_ref(),
+                prefix_len: pref.draft_position(),
+                priv_cache: self.draft_cache.as_slice(),
+            },
+            None => SparseCacheRef::unshared(self.draft_cache.as_slice()),
+        }
+    }
+
+    /// Exact device VRAM bytes allocated for this session's private Sparse+Draft suffix slabs.
+    pub fn private_kv_bytes(&self) -> usize {
+        8 * self.priv_sparse_rows * (128 + 4 + 528) + self.priv_draft_rows * (128 + 4 + 1024)
+    }
+
+    /// Exact device VRAM bytes allocated for this session's private 32 Product (GDP) buffers.
+    pub fn product_state_bytes(&self) -> usize {
+        32 * GDP_STATE_BYTES.iter().sum::<usize>()
+    }
+
+    /// Freeze `[0..self.pos)` into an immutable [`SharedPrefix`] on device (`8` Sparse
+    /// caches `[0..pos)` + `1` Draft cache `[0..pos - 1)` + host-RAM Product+last
+    /// checkpoint) and re-bind `self` onto that shared prefix with a trimmed private
+    /// suffix `(capacity - pos).max(1)`, preserving net VRAM for the seeder while
+    /// enabling O(1) cross-resident adoption and batched shared-prefix sparse indexing.
+    pub fn seal_prefix(&mut self) -> Result<SharedPrefix> {
+        ensure!(
+            self.pending.is_none(),
+            "cannot seal shared prefix with uncommitted speculative batch"
+        );
+        ensure!(
+            self.pos > 0,
+            "cannot seal shared prefix at position 0"
+        );
+        if let Some(existing) = &self.prefix {
+            if existing.0.pos == self.pos {
+                return Ok(existing.clone());
+            }
+        }
+        let rewind = self.capture_rewind()?;
+        let m = &*self.model;
+        let sparse = slots()
+            .enumerate()
+            .map(|(layer_idx, (_, kind, _))| {
+                (kind == Mixer::Sparse).then(|| {
+                    m.copy_sparse_prefix(self.sparse_cache_ref(layer_idx), self.pos, false)
+                })
+            })
+            .collect();
+        let draft_rows = self.pos.saturating_sub(1);
+        let draft = (draft_rows > 0)
+            .then(|| m.copy_sparse_prefix(self.draft_cache_ref(), draft_rows, true));
+        let shared = SharedPrefix(Arc::new(SharedPrefixInner {
+            model_ptr: std::ptr::from_ref(m) as usize,
+            pos: self.pos,
+            sparse,
+            draft,
+            rewind,
+        }));
+        let priv_sparse_rows = (self.capacity - self.pos).max(1);
+        let priv_draft_rows = (self.capacity - draft_rows).max(1);
+        for ((_, kind, _), state) in slots().zip(&mut self.state) {
+            if kind == Mixer::Sparse {
+                *state = m.alloc_sparse_cache(priv_sparse_rows, false).to_vec();
+            }
+        }
+        self.draft_cache = m.alloc_sparse_cache(priv_draft_rows, true);
+        self.priv_sparse_rows = priv_sparse_rows;
+        self.priv_draft_rows = priv_draft_rows;
+        self.prefix = Some(shared.clone());
+        Ok(shared)
+    }
+
+    /// Adopt an immutable [`SharedPrefix`] into an empty (`pos == 0`) session, replacing
+    /// its full-capacity Sparse+Draft buffers with trimmed private suffix slabs and
+    /// loading the prefix's Product (GDP) + `last` state onto device.
+    pub fn adopt_prefix(&mut self, prefix: &SharedPrefix) -> Result<()> {
+        ensure!(
+            self.pending.is_none(),
+            "cannot adopt shared prefix with uncommitted speculative batch"
+        );
+        ensure!(
+            self.pos == 0,
+            "cannot adopt shared prefix into non-empty session at position {}",
+            self.pos
+        );
+        let m = &*self.model;
+        ensure!(
+            std::ptr::from_ref(m) as usize == prefix.0.model_ptr,
+            "shared prefix belongs to a different Nano DeviceModel"
+        );
+        ensure!(
+            prefix.0.pos <= self.capacity,
+            "shared prefix length {} exceeds session capacity {}",
+            prefix.0.pos,
+            self.capacity
+        );
+        let priv_sparse_rows = (self.capacity - prefix.0.pos).max(1);
+        let priv_draft_rows = (self.capacity - prefix.draft_position()).max(1);
+        let mut gdp_idx = 0usize;
+        for ((_, kind, _), state) in slots().zip(&mut self.state) {
+            match kind {
+                Mixer::Product => {
+                    for buf in state.iter_mut() {
+                        *buf = m.g.upload(&prefix.0.rewind.gdp[gdp_idx]);
+                        gdp_idx += 1;
+                    }
+                }
+                Mixer::Sparse => {
+                    *state = m.alloc_sparse_cache(priv_sparse_rows, false).to_vec();
+                }
+                Mixer::Dense => {}
+            }
+        }
+        self.draft_cache = m.alloc_sparse_cache(priv_draft_rows, true);
+        self.priv_sparse_rows = priv_sparse_rows;
+        self.priv_draft_rows = priv_draft_rows;
+        self.last = Some(m.g.upload(&prefix.0.rewind.last));
+        self.pos = prefix.0.pos;
+        self.prefix = Some(prefix.clone());
+        Ok(())
     }
     /// Snapshot all 32 Product (GDP) recurrent states and `Session.last` into host RAM
     /// so a later prefix mismatch can rewind to `self.pos` without wiping intact Sparse
@@ -1230,9 +1829,10 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             self.pending.is_none(),
             "cannot restore rewind checkpoint with uncommitted speculative batch"
         );
+        let min_pos = self.shared_prefix_position().max(1);
         ensure!(
-            ckpt.pos > 0 && ckpt.pos <= self.pos,
-            "rewind checkpoint position {} out of valid range 1..={}",
+            ckpt.pos >= min_pos && ckpt.pos <= self.pos,
+            "rewind checkpoint position {} out of valid range {min_pos}..={}",
             ckpt.pos,
             self.pos
         );
@@ -1277,14 +1877,27 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
     /// Reset position, hidden state, and all 32 GDP conv+state buffers on device
     /// without reallocating the sparse KV caches.
     pub fn reset(&mut self) -> Result<()> {
-        let g = &self.model.g;
-        for ((_, kind, _), state) in slots().zip(&self.state) {
-            if kind == Mixer::Product {
-                for (buf, &bytes) in state.iter().zip(&GDP_STATE_BYTES) {
-                    let words = bytes / 4;
-                    g.run("zero_u32", words.div_ceil(256), 1, 256, &[buf], &[words]);
+        let m = &*self.model;
+        let g = &m.g;
+        let restore_unshared = self.prefix.take().is_some();
+        for ((_, kind, _), state) in slots().zip(&mut self.state) {
+            match kind {
+                Mixer::Product => {
+                    for (buf, &bytes) in state.iter().zip(&GDP_STATE_BYTES) {
+                        let words = bytes / 4;
+                        g.run("zero_u32", words.div_ceil(256), 1, 256, &[buf], &[words]);
+                    }
                 }
+                Mixer::Sparse if restore_unshared => {
+                    *state = m.alloc_sparse_cache(self.capacity, false).to_vec();
+                }
+                _ => {}
             }
+        }
+        if restore_unshared {
+            self.draft_cache = m.alloc_sparse_cache(self.capacity, true);
+            self.priv_sparse_rows = self.capacity;
+            self.priv_draft_rows = self.capacity;
         }
         self.pos = 0;
         self.last = None;
@@ -1371,7 +1984,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                     *n,
                     len,
                 );
-                parts.push((span, s.draft_cache.as_slice()));
+                parts.push((span, s.draft_cache_ref()));
                 offset += len;
             }
             m.draft_cache_fill(&input, &parts, rows);
@@ -1523,7 +2136,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                     let parts: Vec<_> = group
                         .iter()
                         .zip(&spans)
-                        .map(|((s, _), &span)| (span, s.state[layer_idx].as_slice()))
+                        .map(|((s, _), &span)| (span, s.sparse_cache_ref(layer_idx)))
                         .collect();
                     m.sparse(&a, &h, &parts, score_cap, rows)
                 };
@@ -1769,7 +2382,7 @@ impl DeviceModel {
                                     len: 1,
                                     pos: s.pos - 1 + step,
                                 },
-                                s.draft_cache.as_slice(),
+                                s.draft_cache_ref(),
                             )
                         })
                         .collect();
@@ -1827,7 +2440,7 @@ impl DeviceModel {
                                 len: 1,
                                 pos: s.pos - 1 + step,
                             },
-                            s.draft_cache.as_slice(),
+                            s.draft_cache_ref(),
                         )
                     })
                     .collect();
@@ -1926,7 +2539,7 @@ impl DeviceModel {
         );
     }
 
-    fn draft_cache_fill(&self, input: &Handle, parts: &[(Span, &[Handle])], draft_rows: usize) {
+    fn draft_cache_fill(&self, input: &Handle, parts: &[(Span, SparseCacheRef<'_>)], draft_rows: usize) {
         let g = &self.g;
         let x = self.project_rows("mtp_linear", input, draft_rows, false);
         let attn_in = g.norm(
@@ -1945,7 +2558,7 @@ impl DeviceModel {
         &self,
         ids: &[u32],
         previous: &Handle,
-        parts: &[(Span, &[Handle])],
+        parts: &[(Span, SparseCacheRef<'_>)],
         score_cap: usize,
     ) -> Handle {
         let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
@@ -1958,7 +2571,7 @@ impl DeviceModel {
         ids_buf: &Handle,
         rows: usize,
         previous: &Handle,
-        parts: &[(Span, &[Handle])],
+        parts: &[(Span, SparseCacheRef<'_>)],
         score_cap: usize,
     ) -> Handle {
         let g = &self.g;
@@ -2029,7 +2642,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                 len: 1,
                 pos: self.pos - 1 + i,
             };
-            h = m.draft_step(&[id], &h, &[(span, self.draft_cache.as_slice())], self.capacity);
+            h = m.draft_step(&[id], &h, &[(span, self.draft_cache_ref())], self.capacity);
             out.push(m.logits(&h)?);
         }
         Ok(out)
@@ -3195,8 +3808,8 @@ fn both_cache_formats_at_sparse_boundary() {
             16,
             1,
             256,
-            &[&input, &kv, &ids, &y],
-            &[0, draft, 1, 0],
+            &[&input, &kv, &kv, &ids, &y],
+            &[0, draft, 1, 0, 0],
         );
         assert_eq!(&g.0.read_one(y).unwrap()[..], ones.as_slice());
         g.run(
@@ -3217,7 +3830,7 @@ fn both_cache_formats_at_sparse_boundary() {
             1,
             32,
             &[&q_code, &qw, &ik_code, &ik_scale, &scores],
-            &[0, 1, 1, 0],
+            &[0, 1, 1, 0, 0, 1],
         );
         assert_eq!(&g.0.read_one(scores).unwrap()[..], 512f32.to_le_bytes());
     }
@@ -3478,7 +4091,7 @@ fn index_scores_tc_and_choose_par_edge_cases() {
                 1,
                 (warps * 32) as u32,
                 &[&q_code, &qw, &ik_code, &ik_scale, &scores],
-                &[start_pos, stride, s, 0],
+                &[start_pos, stride, s, 0, 0, stride],
             );
             let sc_b = g.0.read_one(scores).unwrap();
             for r in 0..s {
@@ -3557,7 +4170,7 @@ fn index_scores_tc_and_choose_par_edge_cases() {
             1,
             32,
             &[&q_code, &qw, &ik_code, &ik_scale, &scores],
-            &[start_pos + off, stride, s, off],
+            &[start_pos + off, stride, s, off, 0, stride],
         );
         let sc_b = g.0.read_one(scores).unwrap();
         for pos in 0..stride {
@@ -3660,7 +4273,7 @@ fn long_context_sparse_profile() {
         let qw = g.buf(s * 16);
         let scores = g.buf(s * stride * 4);
         g.run("pack_index_q", (s * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[s * 4]);
-        g.run("index_scores_tc", stride.div_ceil(64), 1, 128, &[&q_code, &qw, &ik_code, &ik_scale, &scores], &[stride - s, stride, s, 0]);
+        g.run("index_scores_tc", stride.div_ceil(64), 1, 128, &[&q_code, &qw, &ik_code, &ik_scale, &scores], &[stride - s, stride, s, 0, 0, stride]);
         let qc_b = g.0.read_one(q_code).unwrap();
         let qw_b = g.0.read_one(qw).unwrap();
         let sc_b = g.0.read_one(scores).unwrap();
@@ -3709,13 +4322,13 @@ fn long_context_sparse_profile() {
             let ids_p = g.buf(s * 2048 * 4);
             let warps = s.div_ceil(4);
             g.run("pack_index_q", (s * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[s * 4]);
-            g.run("index_scores_tc", stride.div_ceil(64), 1, (warps * 32) as u32, &[&q_code, &qw, &ik_code, &ik_scale, &scores], &[start_pos, stride, s, 0]);
+            g.run("index_scores_tc", stride.div_ceil(64), 1, (warps * 32) as u32, &[&q_code, &qw, &ik_code, &ik_scale, &scores], &[start_pos, stride, s, 0, 0, stride]);
             g.run("choose", 1, s, 256, &[&scores, &ids_1], &[start_pos, stride]);
             g.choose(&scores, &ids_p, start_pos, stride, s);
             if s >= 8 {
-                g.run("attend_mqa8", 2, s, 256, &[&wq, &kv, &ids_p, &y], &[start_pos, 0, 1, 0]);
+                g.run("attend_mqa8", 2, s, 256, &[&wq, &kv, &kv, &ids_p, &y], &[start_pos, 0, 1, 0, 0]);
             } else {
-                g.run("attend", 16, s, 256, &[&wq, &kv, &ids_p, &y], &[start_pos, 0, 1, 0]);
+                g.run("attend", 16, s, 256, &[&wq, &kv, &kv, &ids_p, &y], &[start_pos, 0, 1, 0, 0]);
             }
             sync(&sync_buf);
 
@@ -3772,7 +4385,7 @@ fn long_context_sparse_profile() {
             let t0 = Instant::now();
             for _ in 0..iters {
                 g.run("pack_index_q", (s * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[s * 4]);
-                g.run("index_scores_tc", stride.div_ceil(64), 1, (warps * 32) as u32, &[&q_code, &qw, &ik_code, &ik_scale, &scores], &[start_pos, stride, s, 0]);
+                g.run("index_scores_tc", stride.div_ceil(64), 1, (warps * 32) as u32, &[&q_code, &qw, &ik_code, &ik_scale, &scores], &[start_pos, stride, s, 0, 0, stride]);
             }
             sync(&sync_buf);
             let idx_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
@@ -3794,9 +4407,9 @@ fn long_context_sparse_profile() {
             let t3 = Instant::now();
             for _ in 0..iters {
                 if s >= 8 {
-                    g.run("attend_mqa8", 2, s, 256, &[&wq, &kv, &ids_p, &y], &[start_pos, 0, 1, 0]);
+                    g.run("attend_mqa8", 2, s, 256, &[&wq, &kv, &kv, &ids_p, &y], &[start_pos, 0, 1, 0, 0]);
                 } else {
-                    g.run("attend", 16, s, 256, &[&wq, &kv, &ids_p, &y], &[start_pos, 0, 1, 0]);
+                    g.run("attend", 16, s, 256, &[&wq, &kv, &kv, &ids_p, &y], &[start_pos, 0, 1, 0, 0]);
                 }
             }
             sync(&sync_buf);
@@ -3810,3 +4423,4 @@ fn long_context_sparse_profile() {
         }
     }
 }
+

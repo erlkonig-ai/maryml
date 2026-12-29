@@ -618,7 +618,7 @@ fn attend_mqa8_and_mixed_grouped_prefill_match_reference() -> Result<()> {
             1,
             (s.div_ceil(4) * 32) as u32,
             &[&q_code, &qw, &ik_code, &ik_scale, &scores],
-            &[start_pos, stride, s, 0],
+            &[start_pos, stride, s, 0, 0, stride],
         );
         g.run("choose", 1, s, 256, &[&scores, &ids], &[start_pos, stride]);
         // Distinct per-head, per-row, per-coord BF16 queries so swapping any head fails immediately.
@@ -636,8 +636,8 @@ fn attend_mqa8_and_mixed_grouped_prefill_match_reference() -> Result<()> {
         let wq = g.upload(&wq_bytes);
         let y_ref = g.buf(s * 8192);
         let y_mqa = g.buf(s * 8192);
-        g.run("attend", 16, s, 256, &[&wq, &kv, &ids, &y_ref], &[start_pos, draft, 1, 0]);
-        g.run("attend_mqa8", 2, s, 256, &[&wq, &kv, &ids, &y_mqa], &[start_pos, draft, 1, 0]);
+        g.run("attend", 16, s, 256, &[&wq, &kv, &kv, &ids, &y_ref], &[start_pos, draft, 1, 0, 0]);
+        g.run("attend_mqa8", 2, s, 256, &[&wq, &kv, &kv, &ids, &y_mqa], &[start_pos, draft, 1, 0, 0]);
         let r_ref = g.0.read_one(y_ref).unwrap();
         let r_mqa = g.0.read_one(y_mqa).unwrap();
         // Verify distinct heads actually produced distinct reference outputs.
@@ -807,7 +807,7 @@ fn fused_bf16_proj_matches_f32_plus_cast() -> Result<()> {
         let mut h1 = s1.last.clone().unwrap();
         let mut id1 = 7u32;
         for step in 0..3 {
-            let parts = [(Span { offset: 0, len: 1, pos: s1.pos - 1 + step }, s1.draft_cache.as_slice())];
+            let parts = [(Span { offset: 0, len: 1, pos: s1.pos - 1 + step }, s1.draft_cache_ref())];
             h1 = m.draft_step(&[id1], &h1, &parts, s1.capacity);
             id1 = m.argmax_rows(&h1, 1)?[0];
             ref1.push(id1);
@@ -819,7 +819,7 @@ fn fused_bf16_proj_matches_f32_plus_cast() -> Result<()> {
         let mut h2 = s2.last.clone().unwrap();
         let mut id2 = 9u32;
         for step in 0..3 {
-            let parts = [(Span { offset: 0, len: 1, pos: s2.pos - 1 + step }, s2.draft_cache.as_slice())];
+            let parts = [(Span { offset: 0, len: 1, pos: s2.pos - 1 + step }, s2.draft_cache_ref())];
             h2 = m.draft_step(&[id2], &h2, &parts, s2.capacity);
             id2 = m.argmax_rows(&h2, 1)?[0];
             ref2.push(id2);
@@ -991,4 +991,571 @@ fn full_session_sparse_and_speculative_matches_serial_one_by_one() -> Result<()>
     assert_eq!(serial_draft_ids, accel_draft_ids, "post-2120 draft_propose diverged");
     assert_eq!(draft_diff, 0.0, "post-2120 draft_logits diverged: {draft_diff}");
     Ok(())
+}
+
+
+#[test]
+#[ignore = "GB10"]
+fn shared_prefix_cow_kv_split_sparse_and_batched_index_exact() -> Result<()> {
+    let m = Arc::new(fixture());
+    let m_other = Arc::new(fixture());
+
+    let make_tokens = |seed: u32, len: usize| -> Vec<u32> {
+        (0..len)
+            .map(|i| ((i as u32).wrapping_mul(37).wrapping_add(seed)) % 128)
+            .collect()
+    };
+
+    // 1. Boundary sweep: p = 1 (draft_prefix = 0 / None), p = 9 (short <= 2048),
+    //    p = 2048 (target boundary, draft = 2047), p = 2049 (target > 2048, draft = 2048),
+    //    and non-page-aligned p = 2051 (neither multiple of 8, 64, nor 1024).
+    for &p in &[1usize, 9, 2048, 2049, 2051] {
+        let cap = p + 32;
+        let prefix_toks = make_tokens(11, p);
+        let suf_a1 = make_tokens(73, 5);
+        let suf_a2 = make_tokens(97, 9); // exercises attend_mqa8 (s >= 8)
+        let suf_b = make_tokens(41, 11);
+        let draft_ids = [17u32, 23, 59];
+
+        // Independent unshared reference replays for A1, A2, and B.
+        let mut ref_a1 = m.owned_session(cap)?;
+        ref_a1.append(&prefix_toks)?;
+        let ref_a1_logits = ref_a1.append(&suf_a1)?;
+        let ref_a1_dlogits = ref_a1.draft_logits(draft_ids)?;
+        let ref_a1_dprop = ref_a1.draft_propose(13, 3)?;
+
+        let mut ref_a2 = m.owned_session(cap)?;
+        ref_a2.append(&prefix_toks)?;
+        let ref_a2_logits = ref_a2.append(&suf_a2)?;
+        let ref_a2_dlogits = ref_a2.draft_logits(draft_ids)?;
+
+        let mut ref_b = m.owned_session(cap)?;
+        ref_b.append(&prefix_toks)?;
+        let ref_b_logits = ref_b.append(&suf_b)?;
+        let ref_b_dlogits = ref_b.draft_logits(draft_ids)?;
+        let ref_b_dprop = ref_b.draft_propose(19, 3)?;
+        let ref_b_ver = ref_b.speculative_verify(&[19, ref_b_dprop[0], ref_b_dprop[1], ref_b_dprop[2]])?;
+        ref_b.commit_speculative(2)?;
+        let ref_b_post = ref_b.append(&[5, 7, 9])?;
+        let ref_b_post_d = ref_b.draft_logits([3, 4, 5])?;
+
+        // Seed prefix on `orig`, seal it, fork `sess_a` and `sess_b`, then DROP `orig` FIRST!
+        let mut orig = m.owned_session(cap)?;
+        orig.append(&prefix_toks)?;
+        let prefix = orig.seal_prefix()?;
+        assert_eq!(prefix.position(), p);
+        assert_eq!(prefix.draft_position(), p.saturating_sub(1));
+        assert_eq!(orig.shared_prefix_position(), p);
+
+        // Exact byte accounting check (shared token KV vs per-session Product state).
+        let exp_shared_kv = 8 * p * 660 + if p > 1 { (p - 1) * 1156 } else { 0 };
+        let exp_priv_kv = 8 * (cap - p) * 660 + (cap - (p - 1)) * 1156;
+        assert_eq!(prefix.device_bytes(), exp_shared_kv);
+        assert_eq!(orig.private_kv_bytes(), exp_priv_kv);
+        assert_eq!(orig.product_state_bytes(), 32 * GDP_STATE_BYTES.iter().sum::<usize>());
+        assert_eq!(prefix.host_bytes(), 28_416_000);
+
+        // Cross-model adoption must fail cleanly.
+        assert!(m_other.owned_session_from_prefix(cap, &prefix).is_err());
+
+        // Adopt onto A (via `adopt_prefix` on empty session) and B (directly via `owned_session_from_prefix`).
+        let mut sess_a = m.owned_session(cap)?;
+        sess_a.adopt_prefix(&prefix)?;
+        let mut sess_b = m.owned_session_from_prefix(cap, &prefix)?;
+        assert_eq!(sess_b.private_kv_bytes(), exp_priv_kv);
+
+        // Append on original seeder, then release/drop the original seeder FIRST (Astra 1a87b227).
+        let orig_logits = orig.append(&suf_a1)?;
+        assert_eq!(orig_logits, ref_a1_logits, "seeder target mismatch at p={p}");
+        drop(orig);
+
+        // Now run A (with rewind back to p and re-branch A2!) and B (target + draft + speculative verify/commit).
+        let ckpt_p = sess_a.capture_rewind()?;
+        assert_eq!(ckpt_p.position(), p);
+        let a1_logits = sess_a.append(&suf_a1)?;
+        let a1_dlogits = sess_a.draft_logits(draft_ids)?;
+        let a1_dprop = sess_a.draft_propose(13, 3)?;
+        assert_eq!(a1_logits, ref_a1_logits, "A1 target mismatch at p={p}");
+        assert_eq!(a1_dlogits, ref_a1_dlogits, "A1 draft_logits mismatch at p={p}");
+        assert_eq!(a1_dprop, ref_a1_dprop, "A1 draft_propose mismatch at p={p}");
+
+        // Rewind A back to exact boundary `p` and branch into A2 (Pisib a9ff93aa).
+        sess_a.restore_rewind(&ckpt_p)?;
+        assert_eq!(sess_a.position(), p);
+        let a2_logits = sess_a.append(&suf_a2)?;
+        let a2_dlogits = sess_a.draft_logits(draft_ids)?;
+        assert_eq!(a2_logits, ref_a2_logits, "A2 post-rewind target mismatch at p={p}");
+        assert_eq!(a2_dlogits, ref_a2_dlogits, "A2 post-rewind draft_logits mismatch at p={p}");
+
+        // Rewinding before shared prefix must be rejected when p > 1.
+        if p > 1 {
+            let mut tmp = m.owned_session(cap)?;
+            tmp.append(&prefix_toks[..p - 1])?;
+            let earlier = tmp.capture_rewind()?;
+            assert!(sess_a.restore_rewind(&earlier).is_err());
+        }
+
+        // B: full target + draft_logits + draft_propose + speculative_verify + commit_speculative(2) + follow-up.
+        let b_logits = sess_b.append(&suf_b)?;
+        let b_dlogits = sess_b.draft_logits(draft_ids)?;
+        let b_dprop = sess_b.draft_propose(19, 3)?;
+        let b_ver = sess_b.speculative_verify(&[19, b_dprop[0], b_dprop[1], b_dprop[2]])?;
+        sess_b.commit_speculative(2)?;
+        let b_post = sess_b.append(&[5, 7, 9])?;
+        let b_post_d = sess_b.draft_logits([3, 4, 5])?;
+        assert_eq!(b_logits, ref_b_logits, "B target mismatch at p={p}");
+        assert_eq!(b_dlogits, ref_b_dlogits, "B draft_logits mismatch at p={p}");
+        assert_eq!(b_dprop, ref_b_dprop, "B draft_propose mismatch at p={p}");
+        assert_eq!(b_ver, ref_b_ver, "B speculative_verify mismatch at p={p}");
+        assert_eq!(b_post, ref_b_post, "B post-commit target mismatch at p={p}");
+        assert_eq!(b_post_d, ref_b_post_d, "B post-commit draft_logits mismatch at p={p}");
+
+        // Reset restores unshared full-capacity session cleanly.
+        sess_a.reset()?;
+        assert_eq!(sess_a.position(), 0);
+        assert_eq!(sess_a.shared_prefix_position(), 0);
+        assert_eq!(sess_a.private_kv_bytes(), 8 * cap * 660 + cap * 1156);
+    }
+
+    // 2. Mixed batched multi-resident forward_grouped + draft_grouped + commit_grouped
+    //    with 3 sessions sharing non-aligned p=2051 at staggered private lengths + 1 unshared
+    //    session in the middle (tests non-contiguous shared batch gathering + batched prefix
+    //    index_scores_tc + nested seal_prefix!).
+    {
+        let p = 2051usize;
+        let cap = p + 64;
+        let pref_toks = make_tokens(19, p);
+        let unsh_toks = make_tokens(31, p + 7);
+        let mut seed = m.owned_session(cap)?;
+        seed.append(&pref_toks)?;
+        let pref = seed.seal_prefix()?;
+        drop(seed);
+
+        let mut s0 = m.owned_session_from_prefix(cap, &pref)?;
+        let mut s1 = m.owned_session_from_prefix(cap, &pref)?;
+        let mut s2 = m.owned_session_from_prefix(cap, &pref)?;
+        let mut su = m.owned_session(cap)?;
+        su.append(&unsh_toks)?;
+
+        // Stagger private lengths before batched decode.
+        let init0 = make_tokens(101, 2);
+        let init1 = make_tokens(103, 9);
+        let init2 = make_tokens(107, 17);
+        s0.append(&init0)?;
+        s1.append(&init1)?;
+        s2.append(&init2)?;
+
+        // Independent unshared references.
+        let mut r0 = m.owned_session(cap)?;
+        r0.append(&pref_toks)?;
+        r0.append(&init0)?;
+        let mut r1 = m.owned_session(cap)?;
+        r1.append(&pref_toks)?;
+        r1.append(&init1)?;
+        let mut r2 = m.owned_session(cap)?;
+        r2.append(&pref_toks)?;
+        r2.append(&init2)?;
+        let mut ru = m.owned_session(cap)?;
+        ru.append(&unsh_toks)?;
+
+        // Interleave [s0, su, s1, s2] so shared sessions are non-contiguous in `parts`!
+        let step0 = [11u32, 12, 13, 14];
+        let stepu = [21u32, 22, 23, 24];
+        let step1 = [31u32, 32, 33, 34];
+        let step2 = [41u32, 42, 43, 44];
+        let got_ver = DeviceModel::forward_grouped(
+            &mut [
+                (&mut s0, &step0[..]),
+                (&mut su, &stepu[..]),
+                (&mut s1, &step1[..]),
+                (&mut s2, &step2[..]),
+            ],
+            true,
+        )?;
+        let exp_ver = DeviceModel::forward_grouped(
+            &mut [
+                (&mut r0, &step0[..]),
+                (&mut ru, &stepu[..]),
+                (&mut r1, &step1[..]),
+                (&mut r2, &step2[..]),
+            ],
+            true,
+        )?;
+        assert_eq!(got_ver[0], exp_ver[0], "batched shared s0 verify mismatch vs unshared batch");
+        assert_eq!(got_ver[1], exp_ver[1], "batched mixed unshared su verify mismatch vs unshared batch");
+        assert_eq!(got_ver[2], exp_ver[2], "batched shared s1 verify mismatch vs unshared batch");
+        assert_eq!(got_ver[3], exp_ver[3], "batched shared s2 verify mismatch vs unshared batch");
+
+        DeviceModel::commit_grouped(&mut [
+            (&mut s0, 2),
+            (&mut su, 3),
+            (&mut s1, 4),
+            (&mut s2, 1),
+        ])?;
+        DeviceModel::commit_grouped(&mut [
+            (&mut r0, 2),
+            (&mut ru, 3),
+            (&mut r1, 4),
+            (&mut r2, 1),
+        ])?;
+
+        let got_drafts = DeviceModel::draft_grouped(&mut [
+            (&mut s0, 5, 3),
+            (&mut su, 6, 3),
+            (&mut s1, 7, 3),
+            (&mut s2, 8, 3),
+        ])?;
+        let exp_drafts = DeviceModel::draft_grouped(&mut [
+            (&mut r0, 5, 3),
+            (&mut ru, 6, 3),
+            (&mut r1, 7, 3),
+            (&mut r2, 8, 3),
+        ])?;
+        assert_eq!(got_drafts[0], exp_drafts[0], "batched shared s0 draft mismatch vs unshared batch");
+        assert_eq!(got_drafts[1], exp_drafts[1], "batched mixed su draft mismatch vs unshared batch");
+        assert_eq!(got_drafts[2], exp_drafts[2], "batched shared s1 draft mismatch vs unshared batch");
+        assert_eq!(got_drafts[3], exp_drafts[3], "batched shared s2 draft mismatch vs unshared batch");
+
+        // Nested seal_prefix atop an already-shared session (`s1` at p + 9 + 4 = 2064).
+        let nested_pref = s1.seal_prefix()?;
+        assert_eq!(nested_pref.position(), p + 13);
+        let mut s_nested = m.owned_session_from_prefix(cap, &nested_pref)?;
+        let tail = [61u32, 62, 63];
+        assert_eq!(s_nested.append(&tail)?, r1.append(&tail)?, "nested seal_prefix target mismatch");
+        assert_eq!(
+            s_nested.draft_logits([1, 2, 3])?,
+            r1.draft_logits([1, 2, 3])?,
+            "nested seal_prefix draft mismatch"
+        );
+    }
+
+    // 3. Astra 63d560b9: A retains earlier checkpoint q=2047 before sealing at p=2051;
+    //    rewinding across seal is rejected; A.reset() + rebuild at q + different suffix
+    //    must leave B's original q..p target and draft q-1 completely intact.
+    {
+        let q = 2047usize;
+        let p = 2051usize;
+        let cap = p + 32;
+        let pref_toks = make_tokens(29, p);
+        let alt_suf = make_tokens(83, 6);
+        let b_suf = make_tokens(53, 5);
+
+        let mut ref_b = m.owned_session(cap)?;
+        ref_b.append(&pref_toks[..q])?;
+        ref_b.append(&pref_toks[q..p])?;
+        let exp_b_t = ref_b.append(&b_suf)?;
+        let exp_b_d = ref_b.draft_logits([9, 10, 11])?;
+
+        let mut ref_alt = m.owned_session(cap)?;
+        ref_alt.append(&pref_toks[..q])?;
+        let exp_alt_t = ref_alt.append(&alt_suf)?;
+
+        let mut sess_a = m.owned_session(cap)?;
+        sess_a.append(&pref_toks[..q])?;
+        let ckpt_q = sess_a.capture_rewind()?;
+        sess_a.append(&pref_toks[q..p])?;
+        let pref = sess_a.seal_prefix()?;
+        let mut sess_b = m.owned_session_from_prefix(cap, &pref)?;
+
+        // Rewind across immutable seal must be rejected.
+        assert!(sess_a.restore_rewind(&ckpt_q).is_err());
+
+        // Reset + rebuild A on q + alt_suf, then verify B still matches ref_b bit-exact!
+        sess_a.reset()?;
+        sess_a.append(&pref_toks[..q])?;
+        let got_alt_t = sess_a.append(&alt_suf)?;
+        assert_eq!(got_alt_t, exp_alt_t, "A reset+rebuild mismatch");
+
+        let got_b_t = sess_b.append(&b_suf)?;
+        let got_b_d = sess_b.draft_logits([9, 10, 11])?;
+        assert_eq!(got_b_t, exp_b_t, "B target perturbed after A reset+rebuild");
+        assert_eq!(got_b_d, exp_b_d, "B draft perturbed after A reset+rebuild");
+    }
+
+    // 4. Pisib beebfb73: heterogeneous draft_grouped [(A, idA, 1), (B, idB, 3)] right at
+    //    p = 2048 so B moves from batch offset 1 -> 0 as its draft write crosses 2047 -> 2048.
+    {
+        let p = 2048usize;
+        let cap = p + 32;
+        let pref_toks = make_tokens(43, p);
+        let mut seed = m.owned_session(cap)?;
+        seed.append(&pref_toks)?;
+        let pref = seed.seal_prefix()?;
+        drop(seed);
+
+        let mut a = m.owned_session_from_prefix(cap, &pref)?;
+        let mut b = m.owned_session_from_prefix(cap, &pref)?;
+        let mut ra = m.owned_session(cap)?;
+        ra.append(&pref_toks)?;
+        let mut rb = m.owned_session(cap)?;
+        rb.append(&pref_toks)?;
+
+        let exp_a = ra.draft_propose(21, 1)?;
+        let exp_b = rb.draft_propose(34, 3)?;
+        let got = DeviceModel::draft_grouped(&mut [(&mut a, 21, 1), (&mut b, 34, 3)])?;
+        assert_eq!(got[0], exp_a, "heterogeneous draft_grouped A(count=1) at p=2048 mismatch");
+        assert_eq!(got[1], exp_b, "heterogeneous draft_grouped B(count=3) at p=2048 mismatch");
+    }
+
+    eprintln!("shared_prefix_cow_kv_split_sparse_and_batched_index_exact: ALL BIT-EXACT GREEN");
+    Ok(())
+}
+
+#[test]
+#[ignore = "GB10"]
+fn bench_shared_prefix_sparse_442k_gb10() {
+    use std::time::Instant;
+    let g = Gpu(CudaRuntime::client(&CudaDevice::default()));
+    let sync_buf = g.buf(4);
+    let sync = |b: &Handle| {
+        let _ = g.0.read_one(b.clone()).unwrap();
+    };
+    let mut state = 0x5A17_94A3_C0DE_1234u64;
+    let mut next_u32 = || -> u32 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 32) as u32
+    };
+    let bf = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+
+    // Realistic Stars 2.2M-char wake geometry (non-page-aligned prefix_len = 442,679)
+    // plus staggered private suffixes [18_433, 14_337, 9_217, 4_097], s = 4 verify rows/resident.
+    let prefix_len = 442_679usize;
+    let priv_lens = [18_433usize, 14_337, 9_217, 4_097];
+    let s = 4usize;
+    let max_n = 4usize;
+    let max_stride = (prefix_len + priv_lens[0] + s).next_multiple_of(4);
+
+    // Build high-entropy shared prefix cache [0..prefix_len)
+    let mut pref_ik_b = vec![0u8; prefix_len * 128];
+    let mut pref_is_b = vec![0u8; prefix_len * 4];
+    let mut pref_kv_b = vec![0u8; prefix_len * 528];
+    for pos in 0..prefix_len {
+        for j in 0..32 {
+            let v = next_u32().to_le_bytes();
+            let base = pos * 128 + j * 4;
+            for k in 0..4 {
+                let raw = v[k];
+                let e = (raw >> 3) & 0x0f;
+                let clamped = if e >= 12 { (raw & 0x87) | (10 << 3) } else { raw };
+                pref_ik_b[base + k] = clamped;
+            }
+        }
+        let sc = 0.25f32 + ((next_u32() & 0xff) as f32) * (1.5 / 255.0);
+        pref_is_b[pos * 4..pos * 4 + 4].copy_from_slice(&sc.to_le_bytes());
+        // Populate scale floats in target Group kv slots so attend is finite & distinct
+        for grp in 0..4 {
+            let off = pos * 528 + grp * 132 + 128;
+            pref_kv_b[off..off + 4].copy_from_slice(&0.5f32.to_le_bytes());
+        }
+    }
+    let pref_ik = g.upload(&pref_ik_b);
+    let pref_is = g.upload(&pref_is_b);
+    let pref_kv = g.upload(&pref_kv_b);
+
+    // Build per-resident private suffixes and unshared full copies for bit-exact parity + A/B timing.
+    let mut priv_caches = Vec::new();
+    let mut full_caches = Vec::new();
+    for &pl in &priv_lens {
+        let priv_rows = pl + s;
+        let mut pik = vec![0u8; priv_rows * 128];
+        let mut pis = vec![0u8; priv_rows * 4];
+        let mut pkv = vec![0u8; priv_rows * 528];
+        for r in 0..priv_rows {
+            for j in 0..32 {
+                let v = next_u32().to_le_bytes();
+                for k in 0..4 {
+                    let raw = v[k];
+                    let e = (raw >> 3) & 0x0f;
+                    pik[r * 128 + j * 4 + k] = if e >= 12 { (raw & 0x87) | (10 << 3) } else { raw };
+                }
+            }
+            let sc = 0.25f32 + ((next_u32() & 0xff) as f32) * (1.5 / 255.0);
+            pis[r * 4..r * 4 + 4].copy_from_slice(&sc.to_le_bytes());
+            for grp in 0..4 {
+                let off = r * 528 + grp * 132 + 128;
+                pkv[off..off + 4].copy_from_slice(&0.5f32.to_le_bytes());
+            }
+        }
+        let h_pik = g.upload(&pik);
+        let h_pis = g.upload(&pis);
+        let h_pkv = g.upload(&pkv);
+
+        // Full unshared contiguous copy for exact A/B comparison
+        let tot = prefix_len + priv_rows;
+        let h_fik = g.persistent(tot * 128);
+        let h_fis = g.persistent(tot * 4);
+        let h_fkv = g.persistent(tot * 528);
+        g.copy_bytes_range(&pref_ik, 0, &h_fik, 0, prefix_len * 128);
+        g.copy_bytes_range(&h_pik, 0, &h_fik, prefix_len * 128, priv_rows * 128);
+        g.copy_bytes_range(&pref_is, 0, &h_fis, 0, prefix_len * 4);
+        g.copy_bytes_range(&h_pis, 0, &h_fis, prefix_len * 4, priv_rows * 4);
+        g.copy_bytes_range(&pref_kv, 0, &h_fkv, 0, prefix_len * 528);
+        g.copy_bytes_range(&h_pkv, 0, &h_fkv, prefix_len * 528, priv_rows * 528);
+
+        priv_caches.push((h_pik, h_pis, h_pkv, priv_rows));
+        full_caches.push((h_fik, h_fis, h_fkv, tot));
+    }
+
+    // Build queries for all 4 residents x s=4 rows
+    let total_rows = max_n * s;
+    let mut iq_b = Vec::with_capacity(total_rows * 4 * 128 * 2);
+    let mut wp_b = Vec::with_capacity(total_rows * 4 * 2);
+    let mut wq_b = Vec::with_capacity(total_rows * 16 * 256 * 2);
+    for _ in 0..total_rows * 4 * 128 {
+        let v = ((next_u32() as i32) as f32) / (i32::MAX as f32);
+        iq_b.extend_from_slice(&bf(v));
+    }
+    for _ in 0..total_rows * 4 {
+        let v = 0.25 + ((next_u32() & 0xff) as f32) / 255.0;
+        wp_b.extend_from_slice(&bf(v));
+    }
+    for _ in 0..total_rows * 16 * 256 {
+        let v = ((next_u32() as i32) as f32) / (i32::MAX as f32) * 0.25;
+        wq_b.extend_from_slice(&bf(v));
+    }
+    let iq = g.upload(&iq_b);
+    let wp = g.upload(&wp_b);
+    let wq = g.upload(&wq_b);
+    let q_code = g.buf(total_rows * 512);
+    let qw = g.buf(total_rows * 16);
+    g.run("pack_index_q", (total_rows * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[total_rows * 4]);
+    sync(&sync_buf);
+
+    let scores_buf = g.buf(total_rows * max_stride * 4);
+    let y_unsh = g.buf(total_rows * 8192);
+    let y_sh = g.buf(total_rows * 8192);
+    let ids_bufs: Vec<Handle> = (0..max_n).map(|_| g.buf(s * 2048 * 4)).collect();
+
+    eprintln!("\n=== NANO SHARED-PREFIX SPARSE BENCH (prefix={prefix_len}, priv={priv_lens:?}, s={s}) ===");
+    for &n in &[1usize, 2, 4] {
+        let batch_rows = n * s;
+        let batch_stride = (prefix_len + priv_lens[0] + s).next_multiple_of(4);
+        let run_unshared = |out_y: &Handle| {
+            for r in 0..n {
+                let (ref fik, ref fis, ref fkv, tot) = full_caches[r];
+                let start_pos = tot - s;
+                let sp = Span { offset: r * s, len: s, pos: start_pos };
+                let qc = sp.view(&q_code, 512);
+                let qw_r = sp.view(&qw, 16);
+                let wq_r = sp.view(&wq, 8192);
+                let y_r = sp.view(out_y, 8192);
+                let sc_r = scores_buf.clone().offset_end(scores_buf.size_in_used() - (s * tot * 4) as u64);
+                g.run("index_scores_tc", tot.div_ceil(64), 1, 32, &[&qc, &qw_r, fik, fis, &sc_r], &[start_pos, tot, s, 0, 0, tot]);
+                g.choose(&sc_r, &ids_bufs[r], start_pos, tot, s);
+                g.run("attend", 16, s, 256, &[&wq_r, fkv, fkv, &ids_bufs[r], &y_r], &[start_pos, 0, 1, 0, 0]);
+            }
+        };
+        let run_shared = |out_y: &Handle| {
+            let b_bytes = batch_rows * batch_stride * 4;
+            let b_scores = scores_buf.clone().offset_end(scores_buf.size_in_used() - b_bytes as u64);
+            let sp_all = Span { offset: 0, len: batch_rows, pos: 0 };
+            let qc_all = sp_all.view(&q_code, 512);
+            let qw_all = sp_all.view(&qw, 16);
+            let warps = batch_rows.div_ceil(4);
+            g.run(
+                "index_scores_tc",
+                prefix_len.div_ceil(64),
+                1,
+                (warps * 32) as u32,
+                &[&qc_all, &qw_all, &pref_ik, &pref_is, &b_scores],
+                &[prefix_len, batch_stride, batch_rows, 0, 0, prefix_len],
+            );
+            let row_pitch = batch_stride * 4;
+            for r in 0..n {
+                let (ref pik, ref pis, ref pkv, priv_rows) = priv_caches[r];
+                let start_pos = prefix_len + priv_rows - s;
+                let sp = Span { offset: r * s, len: s, pos: start_pos };
+                let qc = sp.view(&q_code, 512);
+                let qw_r = sp.view(&qw, 16);
+                let wq_r = sp.view(&wq, 8192);
+                let y_r = sp.view(out_y, 8192);
+                let sc_r = b_scores
+                    .clone()
+                    .offset_start((r * s * row_pitch) as u64)
+                    .offset_end(b_scores.size_in_used() - (((r + 1) * s) * row_pitch) as u64);
+                g.run(
+                    "index_scores_tc",
+                    priv_rows.div_ceil(64),
+                    1,
+                    32,
+                    &[&qc, &qw_r, pik, pis, &sc_r],
+                    &[start_pos, batch_stride, s, 0, prefix_len, priv_rows],
+                );
+                g.choose(&sc_r, &ids_bufs[r], start_pos, batch_stride, s);
+                g.run("attend", 16, s, 256, &[&wq_r, &pref_kv, pkv, &ids_bufs[r], &y_r], &[start_pos, 0, 1, 0, prefix_len]);
+            }
+        };
+
+        // Bit-exact check first
+        run_unshared(&y_unsh);
+        run_shared(&y_sh);
+        sync(&sync_buf);
+        let bu = g.0.read_one(Span { offset: 0, len: batch_rows, pos: 0 }.view(&y_unsh, 8192)).unwrap();
+        let bs = g.0.read_one(Span { offset: 0, len: batch_rows, pos: 0 }.view(&y_sh, 8192)).unwrap();
+        assert_eq!(bu, bs, "BIT-EXACT mismatch at N={n}");
+
+        // Warmup + timed matched A/B (8 iterations each)
+        let iters = 8usize;
+        run_unshared(&y_unsh);
+        sync(&sync_buf);
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            run_unshared(&y_unsh);
+        }
+        sync(&sync_buf);
+        let unsh_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+        run_shared(&y_sh);
+        sync(&sync_buf);
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            run_shared(&y_sh);
+        }
+        sync(&sync_buf);
+        let sh_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+        // Also isolate index_scores_tc alone (8x layers impact)
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            for r in 0..n {
+                let (ref fik, ref fis, _, tot) = full_caches[r];
+                let start_pos = tot - s;
+                let sp = Span { offset: r * s, len: s, pos: start_pos };
+                let sc_r = scores_buf.clone().offset_end(scores_buf.size_in_used() - (s * tot * 4) as u64);
+                g.run("index_scores_tc", tot.div_ceil(64), 1, 32, &[&sp.view(&q_code, 512), &sp.view(&qw, 16), fik, fis, &sc_r], &[start_pos, tot, s, 0, 0, tot]);
+            }
+        }
+        sync(&sync_buf);
+        let idx_unsh_ms = t2.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+        let t3 = Instant::now();
+        for _ in 0..iters {
+            let b_bytes = batch_rows * batch_stride * 4;
+            let b_scores = scores_buf.clone().offset_end(scores_buf.size_in_used() - b_bytes as u64);
+            let sp_all = Span { offset: 0, len: batch_rows, pos: 0 };
+            let warps = batch_rows.div_ceil(4);
+            g.run("index_scores_tc", prefix_len.div_ceil(64), 1, (warps * 32) as u32, &[&sp_all.view(&q_code, 512), &sp_all.view(&qw, 16), &pref_ik, &pref_is, &b_scores], &[prefix_len, batch_stride, batch_rows, 0, 0, prefix_len]);
+            let row_pitch = batch_stride * 4;
+            for r in 0..n {
+                let (ref pik, ref pis, _, priv_rows) = priv_caches[r];
+                let start_pos = prefix_len + priv_rows - s;
+                let sp = Span { offset: r * s, len: s, pos: start_pos };
+                let sc_r = b_scores.clone().offset_start((r * s * row_pitch) as u64).offset_end(b_scores.size_in_used() - (((r + 1) * s) * row_pitch) as u64);
+                g.run("index_scores_tc", priv_rows.div_ceil(64), 1, 32, &[&sp.view(&q_code, 512), &sp.view(&qw, 16), pik, pis, &sc_r], &[start_pos, batch_stride, s, 0, prefix_len, priv_rows]);
+            }
+        }
+        sync(&sync_buf);
+        let idx_sh_ms = t3.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+        let saved_gib = ((n - 1) as f64) * ((8 * prefix_len * 660 + (prefix_len - 1) * 1156) as f64) / (1024.0 * 1024.0 * 1024.0);
+        eprintln!(
+            "  N={n} | index_tc: {idx_unsh_ms:.3} -> {idx_sh_ms:.3} ms/L ({:.2}x, x8: {:.2} -> {:.2} ms) | full_sparse: {unsh_ms:.3} -> {sh_ms:.3} ms/L ({:.2}x, x8: {:.2} -> {:.2} ms) | KV_saved={saved_gib:.2} GiB | BIT-EXACT=OK",
+            idx_unsh_ms / idx_sh_ms,
+            idx_unsh_ms * 8.0,
+            idx_sh_ms * 8.0,
+            unsh_ms / sh_ms,
+            unsh_ms * 8.0,
+            sh_ms * 8.0,
+        );
+    }
 }
