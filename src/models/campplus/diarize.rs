@@ -282,6 +282,301 @@ impl SpeakerEmbedDiarizer {
     }
 }
 
+
+/// Configuration for Layer-2 zero-silence speaker-turn splitting over
+/// sliding-window CAM++ embeddings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TurnSplitConfig {
+    /// Sliding window length in seconds.
+    pub win_s: f32,
+    /// Sliding window hop in seconds.
+    pub hop_s: f32,
+    /// Minimum duration (seconds) of any emitted sub-turn.
+    pub min_turn_s: f32,
+    /// Local collar (seconds) to the left and right of a candidate cut when
+    /// contrasting adjacent speakers (preserves A -> B -> A sensitivity).
+    pub collar_s: f32,
+    /// Propose a cut when local left-vs-right prototype cosine drops below this.
+    pub split_threshold: f32,
+    /// Merge adjacent sub-turns whose full re-encoded cosine is at least this.
+    pub merge_threshold: f32,
+    /// Snap accepted boundaries within `±snap_ms` to the lowest 40 ms RMS dip.
+    pub snap_ms: u32,
+}
+
+impl Default for TurnSplitConfig {
+    /// Dev-calibrated operating point from AMI `ES2004a + IS1009a` table-mic
+    /// continuous streams (frozen before held-out evaluation on `TS3006a`,
+    /// `EN2001a`, `TS3003a`, `EN2002a`, and VAD-segmented `MLS_DE`).
+    /// Intended downstream of a speech-activity segmenter (`SileroRoomSegmenter`).
+    fn default() -> Self {
+        Self {
+            win_s: 1.50,
+            hop_s: 0.25,
+            min_turn_s: 1.25,
+            collar_s: 2.50,
+            split_threshold: 0.55,
+            merge_threshold: 0.63,
+            snap_ms: 150,
+        }
+    }
+}
+
+impl TurnSplitConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.win_s.is_finite() && self.win_s >= 0.06,
+            "win_s must be finite and >= 0.06"
+        );
+        ensure!(
+            self.hop_s.is_finite() && self.hop_s > 0.0,
+            "hop_s must be finite and > 0"
+        );
+        ensure!(
+            self.min_turn_s.is_finite() && self.min_turn_s >= 0.25,
+            "min_turn_s must be finite and >= 0.25"
+        );
+        ensure!(
+            self.collar_s.is_finite() && self.collar_s >= self.win_s,
+            "collar_s must be finite and >= win_s"
+        );
+        ensure!(
+            self.split_threshold.is_finite() && (-1.0..=1.0).contains(&self.split_threshold),
+            "split_threshold must be in [-1, 1]"
+        );
+        ensure!(
+            self.merge_threshold.is_finite() && (-1.0..=1.0).contains(&self.merge_threshold),
+            "merge_threshold must be in [-1, 1]"
+        );
+        Ok(())
+    }
+}
+
+/// One time-bounded sub-turn span `[start_sample..end_sample)` in 16 kHz PCM
+/// paired with its full-span unit [`Embedding`].
+#[derive(Clone, Debug)]
+pub struct SplitTurn {
+    pub start_sample: usize,
+    pub end_sample: usize,
+    pub embedding: Embedding,
+}
+
+/// Propose recursive deepest-dip speaker-change times inside `[0, dur_s]`
+/// from sliding-window `(start_s, end_s, embedding)` observations.
+pub fn propose_turn_cuts(
+    windows: &[(f64, f64, Embedding)],
+    dur_s: f64,
+    cfg: TurnSplitConfig,
+) -> Result<Vec<f64>> {
+    cfg.validate()?;
+    if windows.len() < 2 || dur_s < 2.0 * cfg.min_turn_s as f64 {
+        return Ok(Vec::new());
+    }
+    let mut cuts = Vec::new();
+    recurse_cuts(windows, 0.0, dur_s, cfg, &mut cuts)?;
+    cuts.sort_by(f64::total_cmp);
+    Ok(cuts)
+}
+
+fn recurse_cuts(
+    windows: &[(f64, f64, Embedding)],
+    seg_s: f64,
+    seg_e: f64,
+    cfg: TurnSplitConfig,
+    out: &mut Vec<f64>,
+) -> Result<()> {
+    let min_t = cfg.min_turn_s as f64;
+    if seg_e - seg_s < 2.0 * min_t {
+        return Ok(());
+    }
+    let collar_slack = (cfg.collar_s as f64 - cfg.win_s as f64).max(0.0);
+    let hop = cfg.hop_s as f64;
+    let edge_tol = 0.06f64;
+    let mut best: Option<(f64, f32)> = None;
+
+    let first_t = seg_s + min_t;
+    let last_t = seg_e - min_t;
+    let steps = (((last_t - first_t) / hop).floor() as usize).saturating_add(1);
+    for step in 0..=steps {
+        let t = (first_t + step as f64 * hop).min(last_t);
+        if t < first_t - 1e-9 || t > last_t + 1e-9 {
+            continue;
+        }
+        let left_end_min = (t - collar_slack - hop * 0.51).max(seg_s);
+        let right_start_max = (t + collar_slack + hop * 0.51).min(seg_e);
+
+        let mut left_sum = [0.0f32; 192];
+        let mut left_cnt = 0usize;
+        let mut right_sum = [0.0f32; 192];
+        let mut right_cnt = 0usize;
+
+        for (ws, we, emb) in windows {
+            if *ws >= seg_s - edge_tol && *we <= t + edge_tol && *we >= left_end_min - edge_tol {
+                emb.add_to(&mut left_sum);
+                left_cnt += 1;
+            } else if *ws >= t - edge_tol
+                && *we <= seg_e + edge_tol
+                && *ws <= right_start_max + edge_tol
+            {
+                emb.add_to(&mut right_sum);
+                right_cnt += 1;
+            }
+        }
+        // Fallback when one side is shorter than `win_s`: pick the single window
+        // furthest inside that side (smallest start on left, largest end on right)
+        // to minimize straddling across `t`.
+        if left_cnt == 0 {
+            if let Some((_, _, emb)) = windows
+                .iter()
+                .filter(|(ws, we, _)| *ws >= seg_s - edge_tol && 0.5 * (*ws + *we) <= t)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+            {
+                emb.add_to(&mut left_sum);
+                left_cnt = 1;
+            }
+        }
+        if right_cnt == 0 {
+            if let Some((_, _, emb)) = windows
+                .iter()
+                .filter(|(ws, we, _)| *we <= seg_e + edge_tol && 0.5 * (*ws + *we) >= t)
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+            {
+                emb.add_to(&mut right_sum);
+                right_cnt = 1;
+            }
+        }
+        if left_cnt == 0 || right_cnt == 0 {
+            continue;
+        }
+        let Ok(u_l) = Embedding::new(&left_sum) else {
+            continue;
+        };
+        let Ok(u_r) = Embedding::new(&right_sum) else {
+            continue;
+        };
+        let score = u_l.cosine(&u_r);
+        if best.map_or(true, |(_, b)| score < b) {
+            best = Some((t, score));
+        }
+    }
+
+    if let Some((t_star, score)) = best {
+        if score < cfg.split_threshold {
+            out.push(t_star);
+            recurse_cuts(windows, seg_s, t_star, cfg, out)?;
+            recurse_cuts(windows, t_star, seg_e, cfg, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Snap cut times (in seconds) within `±snap_ms` to the lowest 40 ms RMS energy
+/// trough in `pcm_16k`, preserving `min_turn_samples` on every resulting span.
+pub fn snap_cuts_to_energy_troughs(
+    pcm_16k: &[f32],
+    cuts_s: &[f64],
+    min_turn_s: f32,
+    snap_ms: u32,
+) -> Vec<usize> {
+    let n = pcm_16k.len();
+    let min_n = ((min_turn_s * 16_000.0).round() as usize).max(720);
+    let snap_n = (snap_ms as usize * 16).min(min_n / 2);
+    let rms_win = 640usize; // 40 ms at 16 kHz
+    let rms_step = 160usize; // 10 ms grid
+
+    let mut snapped = Vec::with_capacity(cuts_s.len());
+    for (idx, &t_s) in cuts_s.iter().enumerate() {
+        let raw = ((t_s * 16_000.0).round() as usize).clamp(min_n, n.saturating_sub(min_n));
+        let prev_bound = snapped.last().copied().unwrap_or(0) + min_n;
+        let remaining_turns = cuts_s.len() - idx;
+        let next_bound = n.saturating_sub(remaining_turns * min_n);
+        if prev_bound > next_bound {
+            continue;
+        }
+        let lo = raw.saturating_sub(snap_n).max(prev_bound);
+        let hi = raw.saturating_add(snap_n).min(next_bound);
+        if snap_n == 0 || lo >= hi {
+            snapped.push(raw.clamp(prev_bound, next_bound));
+            continue;
+        }
+        let mut best_pos = raw.clamp(lo, hi);
+        let mut best_energy = f32::INFINITY;
+        let mut pos = lo;
+        while pos <= hi {
+            let w0 = pos.saturating_sub(rms_win / 2);
+            let w1 = (w0 + rms_win).min(n);
+            if w1 > w0 {
+                let e: f32 = pcm_16k[w0..w1].iter().map(|&x| x * x).sum::<f32>()
+                    / (w1 - w0) as f32;
+                if e < best_energy {
+                    best_energy = e;
+                    best_pos = pos;
+                }
+            }
+            pos = pos.saturating_add(rms_step);
+        }
+        snapped.push(best_pos);
+    }
+    snapped
+}
+
+/// Encode proposed `[start..end)` spans with `encode_span` and iteratively merge
+/// the highest-cosine adjacent pair whenever its cosine is `>= merge_threshold`.
+pub fn merge_similar_adjacent_turns<F>(
+    total_samples: usize,
+    cuts: &[usize],
+    merge_threshold: f32,
+    mut encode_span: F,
+) -> Result<Vec<SplitTurn>>
+where
+    F: FnMut(usize, usize) -> Result<Embedding>,
+{
+    let mut bounds = Vec::with_capacity(cuts.len() + 2);
+    bounds.push(0usize);
+    for &c in cuts {
+        if c > *bounds.last().unwrap() && c < total_samples {
+            bounds.push(c);
+        }
+    }
+    bounds.push(total_samples);
+
+    let mut turns = Vec::with_capacity(bounds.len() - 1);
+    for w in bounds.windows(2) {
+        let emb = encode_span(w[0], w[1])?;
+        turns.push(SplitTurn {
+            start_sample: w[0],
+            end_sample: w[1],
+            embedding: emb,
+        });
+    }
+
+    while turns.len() > 1 {
+        let mut best: Option<(usize, f32)> = None;
+        for i in 0..(turns.len() - 1) {
+            let c = turns[i].embedding.cosine(&turns[i + 1].embedding);
+            if best.map_or(true, |(_, b)| c > b) {
+                best = Some((i, c));
+            }
+        }
+        let Some((idx, score)) = best else {
+            break;
+        };
+        if score < merge_threshold {
+            break;
+        }
+        let start = turns[idx].start_sample;
+        let end = turns[idx + 1].end_sample;
+        let merged_emb = encode_span(start, end)?;
+        turns[idx] = SplitTurn {
+            start_sample: start,
+            end_sample: end,
+            embedding: merged_emb,
+        };
+        turns.remove(idx + 1);
+    }
+    Ok(turns)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,5 +659,106 @@ mod tests {
         // Orthogonal vector returns None and does NOT create Guest(2).
         assert!(d.match_existing(&b, None).is_none());
         assert!(d.guest_center(2).is_none());
+    }
+
+    #[test]
+    fn propose_turn_cuts_recovers_aba_with_adjacent_windows() {
+        // Synthetic A (0..3s) -> B (3..4.5s) -> A (4.5..7.5s) with win=1.5s, hop=0.25s, collar=1.5s
+        let mut raw_a = [0.0f32; 192]; raw_a[0] = 1.0;
+        let mut raw_b = [0.0f32; 192]; raw_b[1] = 1.0;
+        let mut wins = Vec::new();
+        let mut s = 0.0f64;
+        while s + 1.5 <= 7.5 + 1e-6 {
+            let e = s + 1.5;
+            // Weight by exact overlap with B in [3.0..4.5]
+            let ov_b = (e.min(4.5) - s.max(3.0)).max(0.0) as f32 / 1.5;
+            let ov_a = 1.0 - ov_b;
+            let mut v = [0.0f32; 192];
+            v[0] = ov_a;
+            v[1] = ov_b;
+            wins.push((s, e, Embedding::new(&v).unwrap()));
+            s += 0.25;
+        }
+        let cfg = TurnSplitConfig {
+            win_s: 1.5,
+            hop_s: 0.25,
+            min_turn_s: 1.0,
+            collar_s: 1.5,
+            split_threshold: 0.5,
+            merge_threshold: 0.63,
+            snap_ms: 0,
+        };
+        let cuts = propose_turn_cuts(&wins, 7.5, cfg).unwrap();
+        assert_eq!(cuts.len(), 2, "expected 2 cuts for A->B->A, got {cuts:?}");
+        assert!((cuts[0] - 3.0).abs() <= 0.26, "first cut {cuts:?}");
+        assert!((cuts[1] - 4.5).abs() <= 0.26, "second cut {cuts:?}");
+
+        // Pure monologue A (0..7.5s) produces zero cuts.
+        let mono: Vec<_> = wins
+            .iter()
+            .map(|(ws, we, _)| (*ws, *we, Embedding::new(&raw_a).unwrap()))
+            .collect();
+        assert!(propose_turn_cuts(&mono, 7.5, cfg).unwrap().is_empty());
+        let _ = raw_b;
+    }
+
+    #[test]
+    fn turn_split_config_rejects_invalid_params() {
+        assert!(TurnSplitConfig::default().validate().is_ok());
+        let mut bad = TurnSplitConfig::default();
+        bad.collar_s = 1.0; // < win_s
+        assert!(bad.validate().is_err());
+        let mut bad2 = TurnSplitConfig::default();
+        bad2.min_turn_s = 0.1;
+        assert!(bad2.validate().is_err());
+        let mut bad3 = TurnSplitConfig::default();
+        bad3.split_threshold = f32::NAN;
+        assert!(bad3.validate().is_err());
+    }
+
+    #[test]
+    fn snap_cuts_to_energy_troughs_picks_quiet_gap() {
+        // 4 seconds of speech at 16 kHz with a quiet 80 ms dip centered at 2.08 s
+        let mut pcm = vec![0.4f32; 64_000];
+        let dip_center = 33_280usize; // 2.08 s (+80 ms from 2.00 s)
+        for s in &mut pcm[(dip_center - 640)..(dip_center + 640)] {
+            *s = 0.001;
+        }
+        let snapped = snap_cuts_to_energy_troughs(&pcm, &[2.0], 1.25, 150);
+        assert_eq!(snapped.len(), 1);
+        assert!(
+            (snapped[0] as isize - dip_center as isize).abs() <= 320,
+            "expected snap near {dip_center}, got {}",
+            snapped[0]
+        );
+    }
+
+    #[test]
+    fn merge_similar_adjacent_turns_collapses_same_speaker_and_preserves_aba() -> Result<()> {
+        let mut raw_a = [0.0f32; 192]; raw_a[0] = 1.0;
+        let mut raw_b = [0.0f32; 192]; raw_b[1] = 1.0;
+        let a = Embedding::new(&raw_a)?;
+        let b = Embedding::new(&raw_b)?;
+
+        // Same speaker split into 3 pieces collapses back to 1 full span.
+        let mono = merge_similar_adjacent_turns(96_000, &[32_000, 64_000], 0.63, |_, _| {
+            Ok(a.clone())
+        })?;
+        assert_eq!(mono.len(), 1);
+        assert_eq!((mono[0].start_sample, mono[0].end_sample), (0, 96_000));
+
+        // A -> B -> A preserves all 3 spans because adjacent pairs are orthogonal.
+        let aba = merge_similar_adjacent_turns(96_000, &[32_000, 64_000], 0.63, |s, _| {
+            if s == 32_000 {
+                Ok(b.clone())
+            } else {
+                Ok(a.clone())
+            }
+        })?;
+        assert_eq!(aba.len(), 3);
+        assert_eq!((aba[0].start_sample, aba[0].end_sample), (0, 32_000));
+        assert_eq!((aba[1].start_sample, aba[1].end_sample), (32_000, 64_000));
+        assert_eq!((aba[2].start_sample, aba[2].end_sample), (64_000, 96_000));
+        Ok(())
     }
 }

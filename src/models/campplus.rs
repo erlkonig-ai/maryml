@@ -296,9 +296,9 @@ impl<B: Backend> CampPlus<B> {
         })
     }
 
-    /// One unpadded utterance of normalized 16 kHz mono PCM. Three complete
-    /// frames are required so the stride-two output has a sample variance.
-    pub fn encode(&self, pcm: Tensor<B, 1>) -> Result<Tensor<B, 1>> {
+    /// Run the CAM++ front-end + D-TDNN backbone once and return pre-pooling
+    /// frame features `[512, t]` at 50 Hz (`20 ms` / `320` samples per frame).
+    pub fn encode_frame_features(&self, pcm: Tensor<B, 1>) -> Result<Tensor<B, 2>> {
         ensure!(pcm.dims()[0] >= 720, "CAM++ needs at least 720 samples");
         let mut x = relu(self.first.apply(self.fbank.forward(pcm)));
         for r in &self.residuals {
@@ -326,7 +326,60 @@ impl<B: Backend> CampPlus<B> {
             }
             h = transit.apply(h);
         }
-        let h = relu(self.out_norm.apply(h.transpose())).transpose();
+        Ok(relu(self.out_norm.apply(h.transpose())).transpose())
+    }
+
+    /// Pool one or more `[start, end)` frame slices from `[512, t]` backbone
+    /// features into unit-norm embeddings using a single batched projection.
+    pub fn pool_frame_windows(
+        &self,
+        h: &Tensor<B, 2>,
+        windows: &[(usize, usize)],
+    ) -> Result<Vec<diarize::Embedding>> {
+        ensure!(
+            !windows.is_empty(),
+            "pool_frame_windows requires at least one window"
+        );
+        let [c, t] = h.dims();
+        let mut cols = Vec::with_capacity(windows.len());
+        for &(start, end) in windows {
+            ensure!(
+                start + 2 <= end && end <= t,
+                "invalid CAM++ frame window [{start}..{end}) for t={t}"
+            );
+            let slice = h.clone().slice([0..c, start..end]);
+            let len = end - start;
+            let mean = slice.clone().mean_dim(1);
+            let std =
+                ((slice - mean.clone()).powf_scalar(2.).sum_dim(1) / ((len - 1) as f32)).sqrt();
+            cols.push(Tensor::cat(vec![mean, std], 0));
+        }
+        let stats = Tensor::cat(cols, 1);
+        let y = self.dense.clone().matmul(stats);
+        let e = self.final_norm.apply(y.transpose());
+        let norms = e
+            .clone()
+            .powf_scalar(2.)
+            .sum_dim(1)
+            .sqrt()
+            .clamp_min(1e-12);
+        let normed = e / norms;
+        let data = normed.into_data();
+        let slice = data
+            .as_slice::<f32>()
+            .map_err(|err| anyhow!("read CAM++ batched embeddings as f32: {err:?}"))?;
+        let mut out = Vec::with_capacity(windows.len());
+        for row in slice.chunks_exact(192) {
+            out.push(diarize::Embedding::new(row)?);
+        }
+        Ok(out)
+    }
+
+    /// One unpadded utterance of normalized 16 kHz mono PCM. Three complete
+    /// frames are required so the stride-two output has a sample variance.
+    pub fn encode(&self, pcm: Tensor<B, 1>) -> Result<Tensor<B, 1>> {
+        let h = self.encode_frame_features(pcm)?;
+        let [_, t] = h.dims();
         let mean = h.clone().mean_dim(1);
         let std = ((h - mean.clone()).powf_scalar(2.).sum_dim(1) / ((t - 1) as f32)).sqrt();
         let y = self.dense.clone().matmul(Tensor::cat(vec![mean, std], 0));
@@ -345,6 +398,132 @@ impl<B: Backend> CampPlus<B> {
             .as_slice::<f32>()
             .map_err(|e| anyhow!("read CAM++ embedding as f32: {e:?}"))?;
         diarize::Embedding::new(slice)
+    }
+
+    /// Extract sliding-window embeddings `(start_s, end_s, embedding)` over
+    /// 16 kHz PCM in a single backbone pass via [`Self::encode_frame_features`]
+    /// + [`Self::pool_frame_windows`].
+    pub fn encode_sliding_windows_single_pass(
+        &self,
+        pcm: &[f32],
+        win_s: f32,
+        hop_s: f32,
+    ) -> Result<Vec<(f64, f64, diarize::Embedding)>> {
+        ensure!(pcm.len() >= 720, "CAM++ needs at least 720 samples");
+        ensure!(
+            win_s.is_finite() && win_s >= 0.06 && hop_s.is_finite() && hop_s > 0.0,
+            "invalid sliding window ({win_s}, {hop_s})"
+        );
+        let device = self.dense.device();
+        let tensor = Tensor::<B, 1>::from_floats(pcm, &device);
+        let h = self.encode_frame_features(tensor)?;
+        let [_, t] = h.dims();
+        let dur_s = pcm.len() as f64 / 16_000.0;
+        let win_f = ((win_s as f64 * t as f64 / dur_s).round() as usize).clamp(2, t);
+        let hop_f = ((hop_s as f64 * t as f64 / dur_s).round() as usize).max(1);
+        let mut frame_windows = Vec::new();
+        let mut start = 0usize;
+        while start + win_f <= t {
+            frame_windows.push((start, start + win_f));
+            start += hop_f;
+        }
+        if frame_windows.is_empty() {
+            frame_windows.push((0, t));
+        } else if frame_windows.last().unwrap().1 < t && t >= win_f {
+            let last_start = t - win_f;
+            if frame_windows.last().unwrap().0 < last_start {
+                frame_windows.push((last_start, t));
+            }
+        }
+        let embs = self.pool_frame_windows(&h, &frame_windows)?;
+        Ok(frame_windows
+            .into_iter()
+            .zip(embs)
+            .map(|((f0, f1), e)| {
+                (
+                    f0 as f64 * dur_s / t as f64,
+                    f1 as f64 * dur_s / t as f64,
+                    e,
+                )
+            })
+            .collect())
+    }
+
+    /// Split a VAD-segmented 16 kHz mono utterance into speaker-homogeneous
+    /// sub-turns using a single backbone pass for change-point discovery and
+    /// clean per-sub-turn [`Self::encode_pcm`] for merge-back verification.
+    ///
+    /// Utterances shorter than `2 * cfg.min_turn_s`, or without a cosine dip
+    /// below `cfg.split_threshold`, return a single full-span [`diarize::SplitTurn`]
+    /// with zero extra backbone passes. Intended strictly downstream of a
+    /// speech-activity segmenter (internal multi-hundred-millisecond silences
+    /// in unsegmented recordings can create spurious low-cosine dips).
+    pub fn split_turns(
+        &self,
+        pcm_16k: &[f32],
+        cfg: diarize::TurnSplitConfig,
+    ) -> Result<Vec<diarize::SplitTurn>> {
+        cfg.validate()?;
+        ensure!(pcm_16k.len() >= 720, "CAM++ needs at least 720 samples");
+        let dur_s = pcm_16k.len() as f64 / 16_000.0;
+        if dur_s < 2.0 * cfg.min_turn_s as f64 {
+            let embedding = self.encode_pcm(pcm_16k)?;
+            return Ok(vec![diarize::SplitTurn {
+                start_sample: 0,
+                end_sample: pcm_16k.len(),
+                embedding,
+            }]);
+        }
+        let device = self.dense.device();
+        let tensor = Tensor::<B, 1>::from_floats(pcm_16k, &device);
+        let h = self.encode_frame_features(tensor)?;
+        let [_, t] = h.dims();
+        let win_f = ((cfg.win_s as f64 * t as f64 / dur_s).round() as usize).clamp(2, t);
+        let hop_f = ((cfg.hop_s as f64 * t as f64 / dur_s).round() as usize).max(1);
+        let mut frame_windows = Vec::new();
+        let mut start = 0usize;
+        while start + win_f <= t {
+            frame_windows.push((start, start + win_f));
+            start += hop_f;
+        }
+        if frame_windows.is_empty() {
+            frame_windows.push((0, t));
+        } else if frame_windows.last().unwrap().1 < t && t >= win_f {
+            let last_start = t - win_f;
+            if frame_windows.last().unwrap().0 < last_start {
+                frame_windows.push((last_start, t));
+            }
+        }
+        let embs = self.pool_frame_windows(&h, &frame_windows)?;
+        let windows: Vec<_> = frame_windows
+            .into_iter()
+            .zip(embs)
+            .map(|((f0, f1), e)| {
+                (
+                    f0 as f64 * dur_s / t as f64,
+                    f1 as f64 * dur_s / t as f64,
+                    e,
+                )
+            })
+            .collect();
+
+        let cuts_s = diarize::propose_turn_cuts(&windows, dur_s, cfg)?;
+        if cuts_s.is_empty() {
+            let embedding = self.pool_frame_windows(&h, &[(0, t)])?.pop().unwrap();
+            return Ok(vec![diarize::SplitTurn {
+                start_sample: 0,
+                end_sample: pcm_16k.len(),
+                embedding,
+            }]);
+        }
+        let cuts_samples =
+            diarize::snap_cuts_to_energy_troughs(pcm_16k, &cuts_s, cfg.min_turn_s, cfg.snap_ms);
+        diarize::merge_similar_adjacent_turns(
+            pcm_16k.len(),
+            &cuts_samples,
+            cfg.merge_threshold,
+            |s, e| self.encode_pcm(&pcm_16k[s..e]),
+        )
     }
 }
 
@@ -466,6 +645,103 @@ mod tests {
         assert!(diar.retire_guest(gid));
         assert!(diar.guest_center(gid).is_none());
         assert!(!diar.retire_guest(gid));
+        Ok(())
+    }
+
+    #[test]
+    fn batched_frame_window_pooling_matches_single_encode() -> Result<()> {
+        let device = Default::default();
+        let mut rng = 17u32;
+        let model = CampPlus::<NdArray<f32>>::load(&device, |name, dims| {
+            let n = dims.iter().product::<usize>();
+            if dims.len() == 1 {
+                return Ok(vec![
+                    if name.ends_with("weight") || name.ends_with("running_var") {
+                        1.
+                    } else {
+                        0.
+                    };
+                    n
+                ]);
+            }
+            let scale = 2.0 / (n as f32 / dims[0] as f32).sqrt();
+            Ok((0..n)
+                .map(|_| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (rng as f32 / u32::MAX as f32 - 0.5) * scale
+                })
+                .collect())
+        })?;
+        let x: Vec<f32> = (0..16_000)
+            .map(|i| (i as f32 * 0.013).sin() + 0.3 * (i as f32 * 0.041).cos())
+            .collect();
+        let full = model.encode_pcm(&x)?;
+        let h = model.encode_frame_features(Tensor::from_floats(x.as_slice(), &device))?;
+        let [_, t] = h.dims();
+        let mid = t / 2;
+        let batched = model.pool_frame_windows(&h, &[(0, t), (0, mid), (mid, t)])?;
+        assert_eq!(batched.len(), 3);
+        let max_full_diff = full
+            .as_array()
+            .iter()
+            .zip(batched[0].as_array())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_full_diff < 1e-5, "full diff {max_full_diff}");
+
+        let left_only = model.pool_frame_windows(&h, &[(0, mid)])?;
+        let right_only = model.pool_frame_windows(&h, &[(mid, t)])?;
+        for (got, want) in [(&batched[1], &left_only[0]), (&batched[2], &right_only[0])] {
+            let diff = got
+                .as_array()
+                .iter()
+                .zip(want.as_array())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(diff < 1e-5, "slice diff {diff}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_turns_returns_single_span_on_short_pcm() -> Result<()> {
+        let device = Default::default();
+        let mut rng = 29u32;
+        let model = CampPlus::<NdArray<f32>>::load(&device, |name, dims| {
+            let n = dims.iter().product::<usize>();
+            if dims.len() == 1 {
+                return Ok(vec![
+                    if name.ends_with("weight") || name.ends_with("running_var") {
+                        1.
+                    } else {
+                        0.
+                    };
+                    n
+                ]);
+            }
+            let scale = 2.0 / (n as f32 / dims[0] as f32).sqrt();
+            Ok((0..n)
+                .map(|_| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (rng as f32 / u32::MAX as f32 - 0.5) * scale
+                })
+                .collect())
+        })?;
+        let x: Vec<f32> = (0..16_000)
+            .map(|i| (i as f32 * 0.017).sin())
+            .collect();
+        let direct = model.encode_pcm(&x)?;
+        let turns = model.split_turns(&x, diarize::TurnSplitConfig::default())?;
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].start_sample, 0);
+        assert_eq!(turns[0].end_sample, x.len());
+        let diff = direct
+            .as_array()
+            .iter()
+            .zip(turns[0].embedding.as_array())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff < 1e-6, "short split_turns diff {diff}");
         Ok(())
     }
 }
