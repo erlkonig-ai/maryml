@@ -1217,9 +1217,18 @@ fn shared_prefix_cow_kv_split_sparse_and_batched_index_exact() -> Result<()> {
         assert_eq!(got_drafts[2], exp_drafts[2], "batched shared s1 draft mismatch vs unshared batch");
         assert_eq!(got_drafts[3], exp_drafts[3], "batched shared s2 draft mismatch vs unshared batch");
 
-        // Nested seal_prefix atop an already-shared session (`s1` at p + 9 + 4 = 2064).
+        // Nested seal_prefix atop an already-shared session (`s1` at p + 9 + 4 = 2064,
+        // OldPrefix::Shared because s0/s2/pref also hold the base prefix).
         let nested_pref = s1.seal_prefix()?;
         assert_eq!(nested_pref.position(), p + 13);
+        assert_eq!(
+            SharedPrefix::device_bytes_for_position(442_679),
+            2_849_080_888
+        );
+        assert_eq!(
+            nested_pref.device_bytes(),
+            SharedPrefix::device_bytes_for_position(p + 13)
+        );
         let mut s_nested = m.owned_session_from_prefix(cap, &nested_pref)?;
         let tail = [61u32, 62, 63];
         assert_eq!(s_nested.append(&tail)?, r1.append(&tail)?, "nested seal_prefix target mismatch");
@@ -1227,6 +1236,45 @@ fn shared_prefix_cow_kv_split_sparse_and_batched_index_exact() -> Result<()> {
             s_nested.draft_logits([1, 2, 3])?,
             r1.draft_logits([1, 2, 3])?,
             "nested seal_prefix draft mismatch"
+        );
+
+        // Nested seal_prefix when the session is the SOLE owner of its previous SharedPrefix
+        // (`OldPrefix::Unique` layer-by-layer drop path: drop the returned handle before resealing).
+        let mut s_uniq = m.owned_session(cap)?;
+        let mut r_uniq = m.owned_session(cap)?;
+        let base_toks = make_tokens(97, p);
+        let step_toks = [71u32, 72, 73, 74];
+        let tail_toks = [75u32, 76, 77];
+        s_uniq.append(&base_toks)?;
+        r_uniq.append(&base_toks)?;
+        let first_pref = s_uniq.seal_prefix()?;
+        drop(first_pref); // `s_uniq` is now the unique owner (`Arc::strong_count == 1`).
+        s_uniq.append(&step_toks)?;
+        r_uniq.append(&step_toks)?;
+        let second_pref = s_uniq.seal_prefix()?;
+        assert_eq!(second_pref.position(), p + step_toks.len());
+        let mut s_uniq_adopter = m.owned_session_from_prefix(cap, &second_pref)?;
+        let exp_uniq_tail = r_uniq.append(&tail_toks)?;
+        assert_eq!(
+            s_uniq.append(&tail_toks)?,
+            exp_uniq_tail,
+            "unique nested seal_prefix seeder target mismatch"
+        );
+        assert_eq!(
+            s_uniq_adopter.append(&tail_toks)?,
+            exp_uniq_tail,
+            "unique nested seal_prefix adopter target mismatch"
+        );
+        let exp_uniq_draft = r_uniq.draft_logits([1, 2, 3])?;
+        assert_eq!(
+            s_uniq.draft_logits([1, 2, 3])?,
+            exp_uniq_draft,
+            "unique nested seal_prefix seeder draft mismatch"
+        );
+        assert_eq!(
+            s_uniq_adopter.draft_logits([1, 2, 3])?,
+            exp_uniq_draft,
+            "unique nested seal_prefix adopter draft mismatch"
         );
     }
 

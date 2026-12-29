@@ -1552,16 +1552,18 @@ impl SharedPrefix {
         self.0.pos.saturating_sub(1)
     }
 
+    /// Exact device VRAM bytes required for a shared prefix of `pos` target tokens
+    /// (`8` Sparse layers `[0..pos)` plus `1` Draft layer `[0..pos.saturating_sub(1))`).
+    pub fn device_bytes_for_position(pos: usize) -> usize {
+        let sparse_bytes = 8 * pos * (128 + 4 + 528);
+        let draft_rows = pos.saturating_sub(1);
+        let draft_bytes = draft_rows * (128 + 4 + 1024);
+        sparse_bytes + draft_bytes
+    }
+
     /// Exact device VRAM bytes held by this shared prefix (8 Sparse + 1 Draft Split-IK slabs).
     pub fn device_bytes(&self) -> usize {
-        let sparse_bytes = 8 * self.0.pos * (128 + 4 + 528);
-        let draft_rows = self.draft_position();
-        let draft_bytes = if draft_rows > 0 {
-            draft_rows * (128 + 4 + 1024)
-        } else {
-            0
-        };
-        sparse_bytes + draft_bytes
+        Self::device_bytes_for_position(self.0.pos)
     }
 
     /// Exact host-RAM bytes held by the embedded Product+last checkpoint (`28,416,000` B).
@@ -1691,17 +1693,46 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                 return Ok(existing.clone());
             }
         }
+        enum OldPrefix {
+            None,
+            Unique(SharedPrefixInner),
+            Shared(Arc<SharedPrefixInner>),
+        }
         let rewind = self.capture_rewind()?;
         let m = &*self.model;
         let draft_rows = self.pos.saturating_sub(1);
         let priv_sparse_rows = (self.capacity - self.pos).max(1);
         let priv_draft_rows = (self.capacity - draft_rows).max(1);
-        // Copy and swap one Sparse layer at a time so each old full-capacity slab
-        // drops before the next layer allocates, bounding transient peak VRAM to one layer.
+        // Take ownership of `self.prefix` up front: when `self` is the sole holder of the
+        // previous prefix (e.g. after LRU eviction before a nested reseal), unwrap it so
+        // each old prefix slab drops inside the same layer loop before the next layer allocates.
+        let mut old_prefix = match self.prefix.take() {
+            None => OldPrefix::None,
+            Some(pref) => match Arc::try_unwrap(pref.0) {
+                Ok(inner) => OldPrefix::Unique(inner),
+                Err(arc) => OldPrefix::Shared(arc),
+            },
+        };
         let mut sparse = Vec::with_capacity(self.state.len());
         for (layer_idx, (_, kind, _)) in slots().enumerate() {
             if kind == Mixer::Sparse {
-                let frozen = m.copy_sparse_prefix(self.sparse_cache_ref(layer_idx), self.pos, false);
+                let cache_ref = match &old_prefix {
+                    OldPrefix::None => SparseCacheRef::unshared(self.state[layer_idx].as_slice()),
+                    OldPrefix::Unique(inner) => SparseCacheRef {
+                        prefix: inner.sparse[layer_idx].as_ref(),
+                        prefix_len: inner.pos,
+                        priv_cache: self.state[layer_idx].as_slice(),
+                    },
+                    OldPrefix::Shared(arc) => SparseCacheRef {
+                        prefix: arc.sparse[layer_idx].as_ref(),
+                        prefix_len: arc.pos,
+                        priv_cache: self.state[layer_idx].as_slice(),
+                    },
+                };
+                let frozen = m.copy_sparse_prefix(cache_ref, self.pos, false);
+                if let OldPrefix::Unique(inner) = &mut old_prefix {
+                    inner.sparse[layer_idx] = None;
+                }
                 self.state[layer_idx].clear();
                 self.state[layer_idx] = m.alloc_sparse_cache(priv_sparse_rows, false).to_vec();
                 sparse.push(Some(frozen));
@@ -1709,8 +1740,26 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                 sparse.push(None);
             }
         }
-        let draft = (draft_rows > 0)
-            .then(|| m.copy_sparse_prefix(self.draft_cache_ref(), draft_rows, true));
+        let draft = (draft_rows > 0).then(|| {
+            let cache_ref = match &old_prefix {
+                OldPrefix::None => SparseCacheRef::unshared(self.draft_cache.as_slice()),
+                OldPrefix::Unique(inner) => SparseCacheRef {
+                    prefix: inner.draft.as_ref(),
+                    prefix_len: inner.pos.saturating_sub(1),
+                    priv_cache: self.draft_cache.as_slice(),
+                },
+                OldPrefix::Shared(arc) => SparseCacheRef {
+                    prefix: arc.draft.as_ref(),
+                    prefix_len: arc.pos.saturating_sub(1),
+                    priv_cache: self.draft_cache.as_slice(),
+                },
+            };
+            m.copy_sparse_prefix(cache_ref, draft_rows, true)
+        });
+        if let OldPrefix::Unique(inner) = &mut old_prefix {
+            inner.draft = None;
+        }
+        drop(old_prefix);
         self.draft_cache = m.alloc_sparse_cache(priv_draft_rows, true);
         let shared = SharedPrefix(Arc::new(SharedPrefixInner {
             model_id: Arc::clone(&m.instance_id),
