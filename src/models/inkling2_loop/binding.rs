@@ -1,7 +1,6 @@
-//! Reusable open-world learned-binding, recurrent-pass geometry, strict
-//! source-disjoint nested-OOF calibration, and tie-safe conformal evaluation
-//! primitives for Inkling 2 Mini + Avalanche graph patterns (`Goal 56a947a3`,
-//! Knowledge `d9f750a6`).
+//! Reusable open-world learned-binding, recurrent-pass geometry, source-disjoint
+//! split-conformal calibration, and evaluation primitives for Inkling 2 Mini +
+//! Avalanche graph patterns (`Goal 56a947a3`, Knowledge `82031cce`).
 //!
 //! Pure Rust, zero GPU/Burn dependency: pairs directly with
 //! `MiniModel::core_passes_tap` (`inkling2-session`) or any pre-extracted
@@ -16,14 +15,18 @@
 //!    scores `m` candidate bindings plus an explicit `ABSENT` class in one joint
 //!    softmax (pure neural, pure graph, or fused), with exact analytical AdamW
 //!    gradients, L2 weight decay, and `BND1` binary serialization for pile blobs.
-//! 3. **Strict source-disjoint `K >= 3`-way nested OOF** ([`nested_oof_predict`]):
-//!    prevents 2-way calibration leakage (Stage C2 `5461e901`) by construction.
+//! 3. **Source-group-disjoint out-of-fold & rotated split-conformal calibration**
+//!    ([`assign_source_group_folds`], [`nested_oof_predict`],
+//!    [`split_conformal_fold`], [`rotated_split_conformal_predict`]):
+//!    `rotated_split_conformal_predict` enforces disjoint `(train, cal, test)`
+//!    source-group folds so held-out test labels never enter either model weights
+//!    or conformal thresholds.
 //! 4. **Tie-safe (`score > tau`) finite-sample conformal calibration & open-world
 //!    evaluation** ([`conformal_threshold_tie_safe`], [`evaluate_binding_predictions`],
 //!    [`paired_mcnemar_exact`]).
 
-use anyhow::{Result, bail, ensure};
-use std::collections::BTreeMap;
+use anyhow::{Result, ensure};
+use std::collections::{BTreeMap, BTreeSet};
 
 const WIRE_MAGIC: [u8; 4] = *b"BND1";
 
@@ -598,12 +601,52 @@ impl JointBindingHead {
     }
 }
 
-/// Produce strictly source-disjoint out-of-fold predictions across `k_folds >= 3`
-/// folds (Stage C2 `5461e901`: eliminates 2-way calibration leakage by construction).
+/// Deterministically assign each example to one of `k_folds` balanced,
+/// strictly source-group-disjoint folds (`0..k_folds`).
 ///
-/// Every `source_group` is assigned deterministically to one fold; each fold's
-/// predictions come solely from a [`JointBindingHead`] trained on the remaining
-/// `k_folds - 1` folds.
+/// Unique `source_group` values are ordered by SplitMix64 hash (with raw value
+/// tie-break) before round-robin assignment so periodic group IDs never alias
+/// with `k_folds`.
+pub fn assign_source_group_folds(
+    examples: &[BindingExample],
+    k_folds: usize,
+) -> Result<Vec<usize>> {
+    ensure!(k_folds >= 2, "k_folds must be >= 2 (got {k_folds})");
+    let mut unique_groups: Vec<u64> = Vec::new();
+    let mut group_fold: BTreeMap<u64, usize> = BTreeMap::new();
+    for ex in examples {
+        if !group_fold.contains_key(&ex.source_group) {
+            group_fold.insert(ex.source_group, 0);
+            unique_groups.push(ex.source_group);
+        }
+    }
+    ensure!(
+        unique_groups.len() >= k_folds,
+        "need at least {k_folds} distinct source_groups, got {}",
+        unique_groups.len()
+    );
+    let mix64 = |mut x: u64| -> u64 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    };
+    unique_groups.sort_by_key(|&g| (mix64(g), g));
+    for (rank, g) in unique_groups.into_iter().enumerate() {
+        group_fold.insert(g, rank % k_folds);
+    }
+    Ok(examples.iter().map(|ex| group_fold[&ex.source_group]).collect())
+}
+
+/// Produce source-group-disjoint `k_folds`-way out-of-fold predictions (`k_folds >= 3`).
+///
+/// Each fold is predicted by a [`JointBindingHead`] trained on the remaining
+/// `k_folds - 1` folds. Note that this is ordinary grouped K-fold out-of-fold
+/// prediction with **no separate calibration split**: calibrating a threshold for
+/// fold `C` using out-of-fold scores from fold `B` (trained on `A + C`) leaks
+/// `C`'s labels into the threshold (Goal `56a947a3`, notes `f7ad5972` /
+/// `468e6242`). For leak-free split-conformal calibration, use
+/// [`split_conformal_fold`] or [`rotated_split_conformal_predict`].
 pub fn nested_oof_predict(
     neural_dim: usize,
     graph_dim: usize,
@@ -613,42 +656,16 @@ pub fn nested_oof_predict(
 ) -> Result<Vec<BindingPrediction>> {
     ensure!(
         k_folds >= 3,
-        "strict nested OOF requires k_folds >= 3 (got {k_folds}) to avoid 2-way calibration leakage"
+        "grouped OOF requires k_folds >= 3 (got {k_folds})"
     );
-    let mut unique_groups: Vec<u64> = Vec::new();
-    let mut seen_groups: BTreeMap<u64, usize> = BTreeMap::new();
-    for ex in examples {
-        if !seen_groups.contains_key(&ex.source_group) {
-            seen_groups.insert(ex.source_group, 0);
-            unique_groups.push(ex.source_group);
-        }
-    }
-    ensure!(
-        unique_groups.len() >= k_folds,
-        "need at least {k_folds} distinct source_groups, got {}",
-        unique_groups.len()
-    );
-    // Deterministically permute unique source groups by SplitMix64 hash before
-    // round-robin fold assignment so periodic group IDs never alias with `k_folds`
-    // while every fold stays balanced and strictly source-group-disjoint.
-    let mix64 = |mut x: u64| -> u64 {
-        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        x ^ (x >> 31)
-    };
-    unique_groups.sort_by_key(|&g| (mix64(g), g));
-    for (rank, g) in unique_groups.into_iter().enumerate() {
-        seen_groups.insert(g, rank % k_folds);
-    }
+    let example_folds = assign_source_group_folds(examples, k_folds)?;
 
     let mut preds: Vec<Option<BindingPrediction>> = vec![None; examples.len()];
     for fold in 0..k_folds {
         let mut tr = Vec::new();
         let mut va_indices = Vec::new();
         for (idx, ex) in examples.iter().enumerate() {
-            let g_fold = seen_groups[&ex.source_group];
-            if g_fold == fold {
+            if example_folds[idx] == fold {
                 va_indices.push(idx);
             } else {
                 tr.push(ex.clone());
@@ -661,6 +678,200 @@ pub fn nested_oof_predict(
         }
     }
     Ok(preds.into_iter().map(|p| p.unwrap()).collect())
+}
+
+/// Rotation order for strictly source-group-disjoint 3-fold split-conformal calibration.
+///
+/// Every `source_group` is evaluated on the held-out `test` fold **exactly once**
+/// per cycle so downstream site/component tests never double-count:
+/// - [`SplitConformalCycle::CycleA`]: `(train, cal, test) = [(0,1,2), (1,2,0), (2,0,1)]`
+/// - [`SplitConformalCycle::CycleB`]: `(train, cal, test) = [(1,0,2), (2,1,0), (0,2,1)]`
+///   (train/calibration-swapped replication over the exact same 3 folds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SplitConformalCycle {
+    CycleA,
+    CycleB,
+}
+
+impl SplitConformalCycle {
+    pub fn triples(self) -> [(usize, usize, usize); 3] {
+        match self {
+            SplitConformalCycle::CycleA => [(0, 1, 2), (1, 2, 0), (2, 0, 1)],
+            SplitConformalCycle::CycleB => [(1, 0, 2), (2, 1, 0), (0, 2, 1)],
+        }
+    }
+}
+
+/// Output for one strictly disjoint `(train, cal, test)` split-conformal fold.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SplitConformalFoldResult {
+    pub train_fold: usize,
+    pub cal_fold: usize,
+    pub test_fold: usize,
+    pub head: JointBindingHead,
+    pub cal_neg_count: usize,
+    /// Tie-safe strict `score > tau` thresholds, one per requested `alpha`.
+    pub taus: Vec<f64>,
+    /// Input indices belonging to `test_fold`.
+    pub test_indices: Vec<usize>,
+}
+
+/// Complete leak-free rotated 3-fold split-conformal output for one cycle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SplitConformalResult {
+    pub cycle: SplitConformalCycle,
+    pub alphas: Vec<f64>,
+    /// Deterministic fold assignment (`0`, `1`, or `2`) for each input example.
+    pub example_folds: Vec<usize>,
+    /// Predictions aligned 1:1 with `examples`, each produced strictly by a head
+    /// fit on `train_fold` (`!= test_fold`).
+    pub predictions: Vec<BindingPrediction>,
+    /// `accepted[alpha_idx][example_idx] == (predictions[example_idx].best_prob > tau)`
+    /// where `tau` was calibrated strictly on `cal_fold` negatives (`!= test_fold`).
+    pub accepted: Vec<Vec<bool>>,
+    /// Per-fold heads, thresholds, and test index lists (in `cycle.triples()` order).
+    pub folds: Vec<SplitConformalFoldResult>,
+}
+
+/// Fit strictly on `train_indices`, calibrate tie-safe conformal thresholds strictly
+/// on `cal_indices` negatives (`target.is_none()`), and score `test_indices` without
+/// ever reading `examples[i].target` for any `i` in `test_indices`.
+///
+/// Verifies that `train_indices`, `cal_indices`, and `test_indices` are non-empty,
+/// in-bounds, and pairwise disjoint in `source_group`.
+pub fn split_conformal_fold(
+    neural_dim: usize,
+    graph_dim: usize,
+    examples: &[BindingExample],
+    train_indices: &[usize],
+    cal_indices: &[usize],
+    test_indices: &[usize],
+    alphas: &[f64],
+    cfg: BindingTrainConfig,
+) -> Result<(JointBindingHead, usize, Vec<f64>, Vec<BindingPrediction>, Vec<Vec<bool>>)> {
+    ensure!(!train_indices.is_empty(), "train_indices must be non-empty");
+    ensure!(!cal_indices.is_empty(), "cal_indices must be non-empty");
+    ensure!(!test_indices.is_empty(), "test_indices must be non-empty");
+    ensure!(!alphas.is_empty(), "alphas must be non-empty");
+
+    let mut tr_groups: BTreeSet<u64> = BTreeSet::new();
+    let mut cal_groups: BTreeSet<u64> = BTreeSet::new();
+    let mut te_groups: BTreeSet<u64> = BTreeSet::new();
+    for &i in train_indices {
+        ensure!(i < examples.len(), "train index {i} out of bounds");
+        tr_groups.insert(examples[i].source_group);
+    }
+    for &i in cal_indices {
+        ensure!(i < examples.len(), "cal index {i} out of bounds");
+        let g = examples[i].source_group;
+        ensure!(!tr_groups.contains(&g), "source_group {g} appears in both train and cal");
+        cal_groups.insert(g);
+    }
+    for &i in test_indices {
+        ensure!(i < examples.len(), "test index {i} out of bounds");
+        let g = examples[i].source_group;
+        ensure!(!tr_groups.contains(&g), "source_group {g} appears in both train and test");
+        ensure!(!cal_groups.contains(&g), "source_group {g} appears in both cal and test");
+        te_groups.insert(g);
+    }
+
+    let tr_examples: Vec<BindingExample> = train_indices.iter().map(|&i| examples[i].clone()).collect();
+    let head = JointBindingHead::fit(neural_dim, graph_dim, &tr_examples, cfg)?;
+
+    let mut cal_neg_scores: Vec<f64> = Vec::new();
+    for &i in cal_indices {
+        if examples[i].target.is_none() {
+            let pred = head.predict(&examples[i].candidates)?;
+            cal_neg_scores.push(pred.best_prob);
+        }
+    }
+    ensure!(
+        !cal_neg_scores.is_empty(),
+        "calibration fold has 0 negative (ABSENT) examples"
+    );
+
+    let mut taus = Vec::with_capacity(alphas.len());
+    for &a in alphas {
+        taus.push(conformal_threshold_tie_safe(&cal_neg_scores, a)?);
+    }
+
+    let mut test_preds = Vec::with_capacity(test_indices.len());
+    let mut accepted = vec![Vec::with_capacity(test_indices.len()); alphas.len()];
+    for &i in test_indices {
+        // Strictly ignore `examples[i].target` on held-out test items.
+        let pred = head.predict(&examples[i].candidates)?;
+        for (a_idx, &tau) in taus.iter().enumerate() {
+            accepted[a_idx].push(pred.best_prob > tau);
+        }
+        test_preds.push(pred);
+    }
+
+    Ok((head, cal_neg_scores.len(), taus, test_preds, accepted))
+}
+
+/// Run a strictly leak-free 3-fold rotated split-conformal cycle over `examples`.
+///
+/// Unique `source_group`s are partitioned deterministically into 3 disjoint folds
+/// via [`assign_source_group_folds`]. For each `(train, cal, test)` triple in
+/// `cycle.triples()`, a [`JointBindingHead`] is fit strictly on `train`, tie-safe
+/// thresholds are computed strictly on `cal` negatives, and `test` items are
+/// scored and gated (`best_prob > tau`) without ever consulting `test` labels.
+pub fn rotated_split_conformal_predict(
+    neural_dim: usize,
+    graph_dim: usize,
+    examples: &[BindingExample],
+    alphas: &[f64],
+    cycle: SplitConformalCycle,
+    cfg: BindingTrainConfig,
+) -> Result<SplitConformalResult> {
+    ensure!(!alphas.is_empty(), "alphas must be non-empty");
+    let example_folds = assign_source_group_folds(examples, 3)?;
+
+    let mut fold_indices: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for (idx, &f) in example_folds.iter().enumerate() {
+        fold_indices[f].push(idx);
+    }
+
+    let mut predictions: Vec<Option<BindingPrediction>> = vec![None; examples.len()];
+    let mut accepted = vec![vec![false; examples.len()]; alphas.len()];
+    let mut folds = Vec::with_capacity(3);
+
+    for (train_fold, cal_fold, test_fold) in cycle.triples() {
+        let (head, cal_neg_count, taus, te_preds, te_acc) = split_conformal_fold(
+            neural_dim,
+            graph_dim,
+            examples,
+            &fold_indices[train_fold],
+            &fold_indices[cal_fold],
+            &fold_indices[test_fold],
+            alphas,
+            cfg,
+        )?;
+        for (pos, (&idx, pred)) in fold_indices[test_fold].iter().zip(te_preds).enumerate() {
+            predictions[idx] = Some(pred);
+            for a_idx in 0..alphas.len() {
+                accepted[a_idx][idx] = te_acc[a_idx][pos];
+            }
+        }
+        folds.push(SplitConformalFoldResult {
+            train_fold,
+            cal_fold,
+            test_fold,
+            head,
+            cal_neg_count,
+            taus,
+            test_indices: fold_indices[test_fold].clone(),
+        });
+    }
+
+    Ok(SplitConformalResult {
+        cycle,
+        alphas: alphas.to_vec(),
+        example_folds,
+        predictions: predictions.into_iter().map(|p| p.unwrap()).collect(),
+        accepted,
+        folds,
+    })
 }
 
 /// Tie-safe finite-sample split-conformal acceptance threshold (`score > tau`).
@@ -918,5 +1129,151 @@ mod tests {
         // 4. Exact paired McNemar sanity check.
         assert!((paired_mcnemar_exact(10, 10) - 1.0).abs() < 1e-12);
         assert!(paired_mcnemar_exact(20, 2) < 0.001);
+    }
+
+    #[test]
+    fn split_conformal_fold_resolves_three_group_leak_counterexample() {
+        // Exact 3-group counterexample from Goal 56a947a3 note 468e6242:
+        // Group A (11 test rows), Group B (9 cal negatives), Group C (10 train positives),
+        // 1 candidate with one zero graph feature, 2 Adam steps at lr=0.1, wd=0.0.
+        // Flipping all 11 Group-A test labels from ABSENT to PRESENT must leave
+        // head weights, conformal threshold tau, test predictions, and accepted decisions
+        // strictly bit-identical.
+        let make_examples = |a_target: Option<usize>| -> Vec<BindingExample> {
+            let mut ex = Vec::with_capacity(30);
+            for _ in 0..11 {
+                ex.push(BindingExample {
+                    source_group: 100, // Group A (test)
+                    candidates: vec![BindingCandidate {
+                        neural: Vec::new(),
+                        graph: vec![0.0],
+                    }],
+                    target: a_target,
+                });
+            }
+            for _ in 0..9 {
+                ex.push(BindingExample {
+                    source_group: 200, // Group B (cal negatives)
+                    candidates: vec![BindingCandidate {
+                        neural: Vec::new(),
+                        graph: vec![0.0],
+                    }],
+                    target: None,
+                });
+            }
+            for _ in 0..10 {
+                ex.push(BindingExample {
+                    source_group: 300, // Group C (train positives)
+                    candidates: vec![BindingCandidate {
+                        neural: Vec::new(),
+                        graph: vec![0.0],
+                    }],
+                    target: Some(0),
+                });
+            }
+            ex
+        };
+
+        let cfg = BindingTrainConfig {
+            lr: 0.1,
+            weight_decay: 0.0,
+            epochs: 2,
+            seed: 42,
+        };
+        let test_idx: Vec<usize> = (0..11).collect();
+        let cal_idx: Vec<usize> = (11..20).collect();
+        let train_idx: Vec<usize> = (20..30).collect();
+
+        let ex_abs = make_examples(None);
+        let ex_pos = make_examples(Some(0));
+
+        let r_abs = split_conformal_fold(
+            0, 1, &ex_abs, &train_idx, &cal_idx, &test_idx, &[0.10], cfg,
+        )
+        .unwrap();
+        let r_pos = split_conformal_fold(
+            0, 1, &ex_pos, &train_idx, &cal_idx, &test_idx, &[0.10], cfg,
+        )
+        .unwrap();
+
+        assert_eq!(r_abs.0, r_pos.0, "head weights must not depend on test labels");
+        assert_eq!(r_abs.1, 9);
+        assert_eq!(r_abs.2[0].to_bits(), r_pos.2[0].to_bits(), "tau must be bit-identical");
+        assert_eq!(r_abs.3, r_pos.3, "test predictions must be bit-identical");
+        assert_eq!(r_abs.4, r_pos.4, "accepted decisions must be bit-identical");
+        // Overlapping source_group between cal and test must fail loudly.
+        assert!(split_conformal_fold(
+            0, 1, &ex_abs, &train_idx, &cal_idx, &[10, 11], &[0.10], cfg,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rotated_split_conformal_end_to_end_test_label_flip_invariance() {
+        let mut examples = Vec::new();
+        for g in 0..30u64 {
+            let absent = g % 3 == 2;
+            let true_i = (g as usize) % 3;
+            let mut cands = Vec::new();
+            for i in 0..3 {
+                let is_pos = !absent && i == true_i;
+                let neural = if is_pos {
+                    vec![1.4, -0.8, 0.3, 0.1]
+                } else if absent {
+                    vec![-1.2, 0.9, -0.4, 0.2]
+                } else {
+                    vec![-0.6, 0.5, -0.2, 0.0]
+                };
+                let graph = if is_pos { vec![1.0, 0.8] } else { vec![0.0, 0.1] };
+                cands.push(BindingCandidate { neural, graph });
+            }
+            examples.push(BindingExample {
+                source_group: g,
+                candidates: cands,
+                target: (!absent).then_some(true_i),
+            });
+        }
+
+        let cfg = BindingTrainConfig {
+            weight_decay: 0.01,
+            ..BindingTrainConfig::default()
+        };
+        let alphas = [0.01, 0.05, 0.10];
+
+        for cycle in [SplitConformalCycle::CycleA, SplitConformalCycle::CycleB] {
+            let base = rotated_split_conformal_predict(4, 2, &examples, &alphas, cycle, cfg).unwrap();
+            assert_eq!(base.folds.len(), 3);
+            let eval = evaluate_binding_predictions(&examples, &base.predictions).unwrap();
+            assert!(eval.loc_top1 > 0.95 && eval.e2e_100 > 0.95, "unexpected eval: {eval:?}");
+
+            // Flip EVERY label in each held-out test fold and verify that fold's
+            // head, taus, test predictions, and accepted decisions are strictly bit-identical.
+            for (f_pos, fold) in base.folds.iter().enumerate() {
+                let mut flipped = examples.clone();
+                for &idx in &fold.test_indices {
+                    flipped[idx].target = match flipped[idx].target {
+                        Some(_) => None,
+                        None => Some(0),
+                    };
+                }
+                let alt = rotated_split_conformal_predict(4, 2, &flipped, &alphas, cycle, cfg).unwrap();
+                let alt_fold = &alt.folds[f_pos];
+                assert_eq!(fold.head, alt_fold.head, "cycle {cycle:?} fold {f_pos} head drifted");
+                assert_eq!(fold.cal_neg_count, alt_fold.cal_neg_count);
+                for a in 0..alphas.len() {
+                    assert_eq!(
+                        fold.taus[a].to_bits(),
+                        alt_fold.taus[a].to_bits(),
+                        "cycle {cycle:?} fold {f_pos} alpha {a} tau drifted"
+                    );
+                }
+                for &idx in &fold.test_indices {
+                    assert_eq!(base.predictions[idx], alt.predictions[idx]);
+                    for a in 0..alphas.len() {
+                        assert_eq!(base.accepted[a][idx], alt.accepted[a][idx]);
+                    }
+                }
+            }
+        }
     }
 }
