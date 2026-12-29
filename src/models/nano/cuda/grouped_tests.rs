@@ -105,6 +105,7 @@ fn fixture() -> DeviceModel {
         crate::tiktoken::Tiktoken::new((0..256).map(|i| (vec![i as u8], i)), [], ".").unwrap();
     DeviceModel {
         g,
+        instance_id: Arc::new(()),
         vectors,
         matrices,
         tokenizer: Arc::new(tokenizer),
@@ -1295,6 +1296,30 @@ fn shared_prefix_cow_kv_split_sparse_and_batched_index_exact() -> Result<()> {
         let got = DeviceModel::draft_grouped(&mut [(&mut a, 21, 1), (&mut b, 34, 3)])?;
         assert_eq!(got[0], exp_a, "heterogeneous draft_grouped A(count=1) at p=2048 mismatch");
         assert_eq!(got[1], exp_b, "heterogeneous draft_grouped B(count=3) at p=2048 mismatch");
+    }
+
+    // 5. Pisib 034fec30 / Astra 92e27e53: Arc<()> model identity survives moving the same
+    //    DeviceModel to a new address AND rejects a distinct DeviceModel placed at the exact
+    //    same stack/slot address via std::mem::replace.
+    {
+        let mut slot_model = fixture();
+        let pref = {
+            let mut s = slot_model.session(16)?;
+            s.append(&[1, 2, 3, 4])?;
+            s.seal_prefix()?
+        };
+        // Move to a new heap address (Box): must still adopt cleanly!
+        let moved_model = Box::new(slot_model);
+        let s_moved = moved_model.session_from_prefix(16, &pref)?;
+        assert_eq!(s_moved.position(), 4);
+        drop(s_moved);
+        let mut slot_model = *moved_model;
+        // Replace in-place at the exact same address with a fresh DeviceModel: must reject!
+        let _old = std::mem::replace(&mut slot_model, fixture());
+        assert!(
+            slot_model.session_from_prefix(16, &pref).is_err(),
+            "in-place replaced DeviceModel at same address must reject old SharedPrefix"
+        );
     }
 
     eprintln!("shared_prefix_cow_kv_split_sparse_and_batched_index_exact: ALL BIT-EXACT GREEN");

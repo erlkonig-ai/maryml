@@ -473,6 +473,7 @@ impl<'a> SparseCacheRef<'a> {
 
 pub struct DeviceModel {
     g: Gpu,
+    instance_id: Arc<()>,
     vectors: HashMap<String, Handle>,
     matrices: HashMap<String, Matrix>,
     pub tokenizer: Arc<crate::tiktoken::Tiktoken>,
@@ -722,6 +723,7 @@ impl Loader {
         Ok((
             DeviceModel {
                 g,
+                instance_id: Arc::new(()),
                 vectors,
                 matrices,
                 tokenizer: Arc::new(tokenizer),
@@ -1436,7 +1438,7 @@ impl DeviceModel {
             "invalid sequence capacity"
         );
         ensure!(
-            std::ptr::from_ref(self) as usize == prefix.0.model_ptr,
+            Arc::ptr_eq(&self.instance_id, &prefix.0.model_id),
             "shared prefix belongs to a different Nano DeviceModel"
         );
         ensure!(
@@ -1493,7 +1495,7 @@ impl DeviceModel {
             "invalid sequence capacity"
         );
         ensure!(
-            std::ptr::from_ref(&**self) as usize == prefix.0.model_ptr,
+            Arc::ptr_eq(&self.instance_id, &prefix.0.model_id),
             "shared prefix belongs to a different Nano DeviceModel"
         );
         ensure!(
@@ -1521,7 +1523,7 @@ impl DeviceModel {
 }
 
 struct SharedPrefixInner {
-    model_ptr: usize,
+    model_id: Arc<()>,
     pos: usize,
     /// Per-layer immutable Split-IK caches indexed by slot order (`Some` for the 8 Sparse layers).
     sparse: Vec<Option<[Handle; 3]>>,
@@ -1691,32 +1693,32 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         }
         let rewind = self.capture_rewind()?;
         let m = &*self.model;
-        let sparse = slots()
-            .enumerate()
-            .map(|(layer_idx, (_, kind, _))| {
-                (kind == Mixer::Sparse).then(|| {
-                    m.copy_sparse_prefix(self.sparse_cache_ref(layer_idx), self.pos, false)
-                })
-            })
-            .collect();
         let draft_rows = self.pos.saturating_sub(1);
+        let priv_sparse_rows = (self.capacity - self.pos).max(1);
+        let priv_draft_rows = (self.capacity - draft_rows).max(1);
+        // Copy and swap one Sparse layer at a time so each old full-capacity slab
+        // drops before the next layer allocates, bounding transient peak VRAM to one layer.
+        let mut sparse = Vec::with_capacity(self.state.len());
+        for (layer_idx, (_, kind, _)) in slots().enumerate() {
+            if kind == Mixer::Sparse {
+                let frozen = m.copy_sparse_prefix(self.sparse_cache_ref(layer_idx), self.pos, false);
+                self.state[layer_idx].clear();
+                self.state[layer_idx] = m.alloc_sparse_cache(priv_sparse_rows, false).to_vec();
+                sparse.push(Some(frozen));
+            } else {
+                sparse.push(None);
+            }
+        }
         let draft = (draft_rows > 0)
             .then(|| m.copy_sparse_prefix(self.draft_cache_ref(), draft_rows, true));
+        self.draft_cache = m.alloc_sparse_cache(priv_draft_rows, true);
         let shared = SharedPrefix(Arc::new(SharedPrefixInner {
-            model_ptr: std::ptr::from_ref(m) as usize,
+            model_id: Arc::clone(&m.instance_id),
             pos: self.pos,
             sparse,
             draft,
             rewind,
         }));
-        let priv_sparse_rows = (self.capacity - self.pos).max(1);
-        let priv_draft_rows = (self.capacity - draft_rows).max(1);
-        for ((_, kind, _), state) in slots().zip(&mut self.state) {
-            if kind == Mixer::Sparse {
-                *state = m.alloc_sparse_cache(priv_sparse_rows, false).to_vec();
-            }
-        }
-        self.draft_cache = m.alloc_sparse_cache(priv_draft_rows, true);
         self.priv_sparse_rows = priv_sparse_rows;
         self.priv_draft_rows = priv_draft_rows;
         self.prefix = Some(shared.clone());
@@ -1738,7 +1740,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         );
         let m = &*self.model;
         ensure!(
-            std::ptr::from_ref(m) as usize == prefix.0.model_ptr,
+            Arc::ptr_eq(&m.instance_id, &prefix.0.model_id),
             "shared prefix belongs to a different Nano DeviceModel"
         );
         ensure!(
