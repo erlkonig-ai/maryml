@@ -318,16 +318,16 @@ impl Matrix {
                 &[x, &self.w, &y],
                 &[self.k, self.n, rows],
             );
-        } else if rows >= 128 && self.n >= 256 && self.k % 16 == 0 {
+        } else if rows >= 128 && self.n >= 128 && self.k % 32 == 0 {
             let kernel = match out {
-                ProjOut::F32 => "dense_m256",
-                ProjOut::Bf16 => "dense_m256_bf",
-                ProjOut::Bf16Shared => "dense_m256_act_bf",
+                ProjOut::F32 => "dense_m128n128",
+                ProjOut::Bf16 => "dense_m128n128_bf",
+                ProjOut::Bf16Shared => "dense_m128n128_act_bf",
             };
             g.run(
                 kernel,
-                self.n.div_ceil(32),
-                rows.div_ceil(256),
+                self.n.div_ceil(128),
+                rows.div_ceil(128),
                 256,
                 &[x, &self.w, &y],
                 &[self.k, self.n, rows],
@@ -376,7 +376,21 @@ impl Matrix {
     ) -> Handle {
         let ws = self.s.as_ref().expect("MXFP8 matrix requires weight scales");
         let y = g.buf(rows * self.n * out.elem_bytes());
-        if rows > 16 {
+        if rows >= 128 && self.n >= 128 && self.k % 64 == 0 {
+            let kernel = match out {
+                ProjOut::F32 => "linear_mxfp8_m128n128",
+                ProjOut::Bf16 => "linear_mxfp8_m128n128_bf",
+                ProjOut::Bf16Shared => "linear_mxfp8_m128n128_act_bf",
+            };
+            g.run(
+                kernel,
+                self.n.div_ceil(128),
+                rows.div_ceil(128),
+                256,
+                &[xq, xs, &self.w, ws, &y],
+                &[self.k, self.n, rows],
+            );
+        } else if rows > 16 {
             let kernel = match out {
                 ProjOut::F32 => "linear_mxfp8_m64",
                 ProjOut::Bf16 => "linear_mxfp8_m64_bf",

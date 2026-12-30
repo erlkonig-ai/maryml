@@ -481,7 +481,7 @@ fn rewind_checkpoint_matches_clean_suffix_and_empty_boundary_draft() -> Result<(
 fn dense_m256_and_moe_m64_match_reference_and_multichunk_append() -> Result<()> {
     let m = Arc::new(fixture());
     let g = &m.g;
-    // 1. dense_m256 vs dense on non-tile-aligned rows (131, 257) and non-aligned N (273).
+    // 1. dense_m128n128 vs dense on non-tile-aligned rows (131, 257) and non-aligned N (273).
     for &(rows, n, k) in &[(131usize, 273usize, 128usize), (257, 3072, 256)] {
         let x_bytes = noise(rows * k * 2)
             .chunks_exact(2)
@@ -494,12 +494,12 @@ fn dense_m256_and_moe_m64_match_reference_and_multichunk_append() -> Result<()> 
         let x = g.upload(&x_bytes);
         let w = g.upload(&w_bytes);
         let y_ref = g.buf(rows * n * 4);
-        let y_256 = g.buf(rows * n * 4);
+        let y_128 = g.buf(rows * n * 4);
         g.run("dense", n.div_ceil(64), rows.div_ceil(16), 256, &[&x, &w, &y_ref], &[k, n, rows]);
-        g.run("dense_m256", n.div_ceil(32), rows.div_ceil(256), 256, &[&x, &w, &y_256], &[k, n, rows]);
+        g.run("dense_m128n128", n.div_ceil(128), rows.div_ceil(128), 256, &[&x, &w, &y_128], &[k, n, rows]);
         let r_ref = g.0.read_one(y_ref).unwrap();
-        let r_256 = g.0.read_one(y_256).unwrap();
-        assert_eq!(r_ref, r_256, "dense_m256 diverged for rows={rows} n={n} k={k}");
+        let r_128 = g.0.read_one(y_128).unwrap();
+        assert_eq!(r_ref, r_128, "dense_m128n128 diverged for rows={rows} n={n} k={k}");
     }
 
     // 2. linear_moe_w1_pack + linear_moe_w2 multi-tile (expert 7 gets 67 tokens -> 64 + 3 across two
@@ -2511,5 +2511,157 @@ fn bench_nano_vision_gb10() -> Result<()> {
         times.sort_by(|a, b| a.total_cmp(b));
         eprintln!("AFTER append_image {label} ({w}x{h}): median={:.2} ms (all={:.2?})", times[1], times);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "GB10"]
+fn tiled_gemm_m128n128_exact_gb10() -> Result<()> {
+    let m = fixture_with_vision();
+    let g = &m.g;
+
+    // 1. 0-ULP bit-exact parity for dense_m128n128 vs dense_m64 across {F32, Bf16, Bf16Shared},
+    //    odd/non-tile-aligned (rows, n), large-magnitude ±16/±64 shared_act saturation
+    //    (Pisib 8242eee2), rows=1023 (first empty-prefix draft MTP shape), and sentinel guard.
+    for &(rows, n, k, scale) in &[
+        (131usize, 273usize, 128usize, 0.8f32),
+        (257, 3072, 256, 0.8),
+        (129, 131, 64, 4.0),
+        (1023, 257, 128, 0.8),
+    ] {
+        let x_u16 = make_bf16_vec(1001 + rows as u32, rows * k, scale);
+        let w_u16 = make_bf16_vec(2002 + n as u32, n * k, scale);
+        let x = g.upload(&x_u16.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let w = g.upload(&w_u16.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        for (k_ref, k_new, eb) in [
+            ("dense_m64", "dense_m128n128", 4usize),
+            ("dense_m64_bf", "dense_m128n128_bf", 2),
+            ("dense_m64_act_bf", "dense_m128n128_act_bf", 2),
+        ] {
+            let sentinel_bytes = 64usize;
+            let y_ref = g.upload(&vec![0xA5u8; rows * n * eb + sentinel_bytes]);
+            let y_new = g.upload(&vec![0xA5u8; rows * n * eb + sentinel_bytes]);
+            g.run(k_ref, n.div_ceil(64), rows.div_ceil(64), 256, &[&x, &w, &y_ref], &[k, n, rows]);
+            g.run(k_new, n.div_ceil(128), rows.div_ceil(128), 256, &[&x, &w, &y_new], &[k, n, rows]);
+            let r_ref = g.0.read_one(y_ref).unwrap();
+            let r_new = g.0.read_one(y_new).unwrap();
+            assert_eq!(r_new, r_ref, "{k_new} diverged from {k_ref} at ({rows},{n},{k})");
+            assert!(r_new[rows * n * eb..].iter().all(|&b| b == 0xA5), "{k_new} overwrote sentinel");
+        }
+        eprintln!("dense_m128n128 0-ULP BIT-EXACT OK ({rows},{n},{k}) scale={scale}");
+    }
+
+    // 2. Astra cc9b48bc & Pisib 6b8e9311 adversarial nonperiodic per-row & per-32-half MXFP8
+    //    scale test across (129, 257, 128) and (1023, 257, 128) with distinct xs and ws across
+    //    row 8/64/128 and both halves of every 64-wide K tile, nonzero last 32, and large-magnitude
+    //    shared_act saturation across {F32, Bf16, Bf16Shared}.
+    for &(rows, n, k, sc_bias) in &[
+        (129usize, 257usize, 128usize, 118u8),
+        (129, 131, 64, 124), // high-magnitude saturation for 16*tanh(v/16)
+        (1023, 257, 128, 118),
+    ] {
+        let xq_raw = noise(rows * k).into_iter().map(|b| (b & 0x77) | 0x30).collect::<Vec<_>>();
+        let wq_raw = noise(n * k + 17)[17..].iter().map(|&b| (b & 0x77) | 0x30).collect::<Vec<_>>();
+        let mut xs_raw = Vec::with_capacity(rows * (k / 32));
+        for r in 0..rows {
+            for kb in 0..(k / 32) {
+                xs_raw.push(sc_bias + (((r * 13 + kb * 7 + (r / 8) * 5 + (r / 64) * 3) % 13) as u8));
+            }
+        }
+        let mut ws_raw = Vec::with_capacity(n * (k / 32));
+        for r in 0..n {
+            for kb in 0..(k / 32) {
+                ws_raw.push(sc_bias - 1 + (((r * 11 + kb * 19 + (r / 8) * 7 + (r / 64) * 5) % 15) as u8));
+            }
+        }
+        let xq = g.upload(&xq_raw);
+        let xs = g.upload(&xs_raw);
+        let wq = g.upload(&wq_raw);
+        let ws = g.upload(&ws_raw);
+        for (k_ref, k_new, eb) in [
+            ("linear_mxfp8_m64", "linear_mxfp8_m128n128", 4usize),
+            ("linear_mxfp8_m64_bf", "linear_mxfp8_m128n128_bf", 2),
+            ("linear_mxfp8_m64_act_bf", "linear_mxfp8_m128n128_act_bf", 2),
+        ] {
+            let sentinel = 64usize;
+            let y_ref = g.upload(&vec![0x3Cu8; rows * n * eb + sentinel]);
+            let y_new = g.upload(&vec![0x3Cu8; rows * n * eb + sentinel]);
+            g.run(k_ref, n.div_ceil(64), rows.div_ceil(64), 256, &[&xq, &xs, &wq, &ws, &y_ref], &[k, n, rows]);
+            g.run(k_new, n.div_ceil(128), rows.div_ceil(128), 256, &[&xq, &xs, &wq, &ws, &y_new], &[k, n, rows]);
+            let r_ref = g.0.read_one(y_ref).unwrap();
+            let r_new = g.0.read_one(y_new).unwrap();
+            assert_eq!(r_new, r_ref, "adversarial scales ({rows},{n},{k}): {k_new} diverged from {k_ref}");
+            assert!(r_new[rows * n * eb..].iter().all(|&b| b == 0x3C), "adversarial scales: sentinel overwritten");
+        }
+        eprintln!("linear_mxfp8_m128n128 adversarial nonperiodic scales ({rows},{n},{k}) bias={sc_bias}: 0-ULP BIT-EXACT OK");
+    }
+
+    // 3. Direct Matrix::dense_out (k=48, not %32) and Matrix::apply_packed_mxfp8_out (k=96, not %64)
+    //    fallback controls at rows=129, n=257 (Pisib 6b8e9311 & Astra cc9b48bc).
+    {
+        let (rows, n, k_bf) = (129usize, 257usize, 48usize);
+        let x_u16 = make_bf16_vec(5005, rows * k_bf, 0.8);
+        let w_u16 = make_bf16_vec(6006, n * k_bf, 0.8);
+        let x = g.upload(&x_u16.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let w = g.upload(&w_u16.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let mat = Matrix { w: w.clone(), s: None, n, k: k_bf };
+        let got = mat.dense_out(g, &x, rows, ProjOut::Bf16);
+        let y_ref = g.buf(rows * n * 2);
+        g.run("dense_bf", n.div_ceil(64), rows.div_ceil(16), 256, &[&x, &w, &y_ref], &[k_bf, n, rows]);
+        assert_eq!(
+            &g.0.read_one(got).unwrap()[..rows * n * 2],
+            &g.0.read_one(y_ref).unwrap()[..rows * n * 2],
+            "BF16 k=48 fallback diverged from dense_bf"
+        );
+        eprintln!("Matrix::dense_out k=48 fallback (129,257,48): 0-ULP BIT-EXACT OK");
+
+        let k_mx = 96usize;
+        let xq_raw = noise(rows * k_mx).into_iter().map(|b| (b & 0x77) | 0x30).collect::<Vec<_>>();
+        let wq_raw = noise(n * k_mx + 23)[23..].iter().map(|&b| (b & 0x77) | 0x30).collect::<Vec<_>>();
+        let xs_raw: Vec<u8> = (0..rows * (k_mx / 32)).map(|i| 118 + ((i * 7) % 11) as u8).collect();
+        let ws_raw: Vec<u8> = (0..n * (k_mx / 32)).map(|i| 117 + ((i * 11) % 13) as u8).collect();
+        let xq = g.upload(&xq_raw);
+        let xs = g.upload(&xs_raw);
+        let wq = g.upload(&wq_raw);
+        let ws = g.upload(&ws_raw);
+        let mat_mx = Matrix { w: wq.clone(), s: Some(ws.clone()), n, k: k_mx };
+        let got_mx = mat_mx.apply_packed_mxfp8_out(g, &xq, &xs, rows, ProjOut::Bf16);
+        let y_mx_ref = g.buf(rows * n * 2);
+        g.run("linear_mxfp8_bf", n.div_ceil(64), rows.div_ceil(16), 256, &[&xq, &xs, &wq, &ws, &y_mx_ref], &[k_mx, n, rows]);
+        assert_eq!(
+            &g.0.read_one(got_mx).unwrap()[..rows * n * 2],
+            &g.0.read_one(y_mx_ref).unwrap()[..rows * n * 2],
+            "MXFP8 k=96 fallback diverged from linear_mxfp8_bf"
+        );
+        eprintln!("Matrix::apply_packed_mxfp8_out k=96 fallback (129,257,96): 0-ULP BIT-EXACT OK");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "GB10"]
+fn bench_nano_prefill_1024_gb10() -> Result<()> {
+    use std::time::Instant;
+    let m = fixture_with_vision();
+    let g = &m.g;
+    let sync_buf = g.buf(4);
+    let sync = || {
+        let _ = g.0.read_one(sync_buf.clone()).unwrap();
+    };
+    let mut s = m.session(4096)?;
+    let ids: Vec<u32> = (0..1024).map(|i| ((i * 37 + 5) % 256) as u32).collect();
+    let _ = s.append(&ids)?;
+    sync();
+    let mut ts = Vec::new();
+    for _ in 0..3 {
+        s.reset()?;
+        sync();
+        let t0 = Instant::now();
+        let _ = s.append(&ids)?;
+        sync();
+        ts.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    ts.sort_by(|a, b| a.total_cmp(b));
+    eprintln!("AFTER prefill_1024 (44L): median={:.2} ms ({:.1} tok/s, all={:.2?})", ts[1], 1024e3 / ts[1], ts);
     Ok(())
 }

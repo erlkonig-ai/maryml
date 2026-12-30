@@ -177,6 +177,103 @@ KERNEL void linear_mxfp8_m64_bf(const unsigned *x,const byte *xs,const unsigned 
 KERNEL void linear_mxfp8_m64_act_bf(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
                                     bf *y,INFO(Linear)){ linear_mxfp8_m64_impl<bf,1>(x,xs,w,ws,y,p); }
 
+// Shared-memory A+B tiled 128x128x64 MXFP8 x MXFP8 projection (k % 64 == 0):
+// 8 warps (2 M-warps x 4 N-warps), each warp computes 4x4 m16n8k32 tiles (64x32).
+// Cooperative uint4 loads into conflict-free [128][20] u32 SMEM + [128][2] scales (21.0 KiB).
+template<typename Out, int Act>
+__device__ void linear_mxfp8_m128n128_impl(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                           Out *y,Linear p){
+    __shared__ unsigned sa[128][20];
+    __shared__ unsigned sb[128][20];
+    __shared__ byte ssa[128][2];
+    __shared__ byte ssb[128][2];
+    unsigned tid=threadIdx.x, wid=tid>>5, lane=tid&31u;
+    unsigned wm=wid>>2, wn=wid&3u;
+    unsigned group=lane>>2, j=lane&3u;
+    unsigned m_block=blockIdx.y*128u, n_block=blockIdx.x*128u;
+    unsigned k_u32=p.k>>2, k_sc=p.k>>5;
+    float c0[4][4]={}, c1[4][4]={}, c2[4][4]={}, c3[4][4]={};
+    for(unsigned t=0;t<p.k;t+=64u){
+        unsigned tu=t>>2, ts=t>>5;
+        #pragma unroll
+        for(unsigned step=0;step<2;step++){
+            unsigned idx=tid+step*256u;
+            unsigned r=idx>>2, c=(idx&3u)<<2;
+            unsigned gr=m_block+r, gn=n_block+r;
+            uint4 av={0,0,0,0}, bv={0,0,0,0};
+            if(gr<p.mode) av=*(const uint4*)(x+gr*k_u32+tu+c);
+            if(gn<p.n)    bv=*(const uint4*)(w+gn*k_u32+tu+c);
+            *(uint4*)(&sa[r][c])=av;
+            *(uint4*)(&sb[r][c])=bv;
+        }
+        {
+            unsigned sr=tid>>1, sk=tid&1u;
+            unsigned gr=m_block+sr, gn=n_block+sr;
+            ssa[sr][sk]=(gr<p.mode)?xs[gr*k_sc+ts+sk]:0u;
+            ssb[sr][sk]=(gn<p.n)?ws[gn*k_sc+ts+sk]:0u;
+        }
+        __syncthreads();
+        bf z=0;
+        #pragma unroll
+        for(unsigned ks=0;ks<2;ks++){
+            unsigned ku=ks*8u+j;
+            unsigned b0[4], b1[4], sb_s[4];
+            #pragma unroll
+            for(unsigned tn=0;tn<4;tn++){
+                unsigned nr=wn*32u+tn*8u+group;
+                b0[tn]=sb[nr][ku];
+                b1[tn]=sb[nr][ku+4u];
+                sb_s[tn]=ssb[nr][ks];
+            }
+            #pragma unroll
+            for(unsigned tm=0;tm<4;tm++){
+                unsigned mr0=wm*64u+tm*16u+group;
+                unsigned mr1=mr0+8u;
+                unsigned a0=sa[mr0][ku];
+                unsigned a1=sa[mr1][ku];
+                unsigned a2=sa[mr0][ku+4u];
+                unsigned a3=sa[mr1][ku+4u];
+                unsigned sa_s=ssa[mr0+(lane&1u)*8u][ks];
+                #pragma unroll
+                for(unsigned tn=0;tn<4;tn++){
+                    asm volatile(
+                        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%12,%12},{%11},{%12,%12};"
+                        :"+f"(c0[tm][tn]),"+f"(c1[tm][tn]),"+f"(c2[tm][tn]),"+f"(c3[tm][tn])
+                        :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0[tn]),"r"(b1[tn]),"r"(sa_s),"r"(sb_s[tn]),"h"(z));
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for(unsigned tn=0;tn<4;tn++){
+        unsigned col=n_block+wn*32u+tn*8u+2u*j;
+        if(col<p.n){
+            #pragma unroll
+            for(unsigned tm=0;tm<4;tm++){
+                unsigned mb=m_block+wm*64u+tm*16u;
+                if(mb+group<p.mode){
+                    unsigned o=(mb+group)*p.n+col;
+                    store_proj<Out, Act>(y,o,c0[tm][tn]);
+                    if(col+1u<p.n)store_proj<Out, Act>(y,o+1u,c1[tm][tn]);
+                }
+                if(mb+group+8u<p.mode){
+                    unsigned o=(mb+group+8u)*p.n+col;
+                    store_proj<Out, Act>(y,o,c2[tm][tn]);
+                    if(col+1u<p.n)store_proj<Out, Act>(y,o+1u,c3[tm][tn]);
+                }
+            }
+        }
+    }
+}
+KERNEL void linear_mxfp8_m128n128(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                  float *y,INFO(Linear)){ linear_mxfp8_m128n128_impl<float,0>(x,xs,w,ws,y,p); }
+KERNEL void linear_mxfp8_m128n128_bf(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                     bf *y,INFO(Linear)){ linear_mxfp8_m128n128_impl<bf,0>(x,xs,w,ws,y,p); }
+KERNEL void linear_mxfp8_m128n128_act_bf(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                         bf *y,INFO(Linear)){ linear_mxfp8_m128n128_impl<bf,1>(x,xs,w,ws,y,p); }
+
 // Single-token MXFP8 x MXFP4 MoE projection (mode=1 w1, mode=2 w2) and
 // legacy mode=0 entry kept for single-row decode without bucket overhead.
 KERNEL void linear(const unsigned *x,const byte *xs,const byte *w,const byte *ws,
@@ -1481,61 +1578,67 @@ KERNEL void dense_m64(const bf *x,const bf *w,float *out,INFO(Linear)){ dense_m6
 KERNEL void dense_m64_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_m64_impl<bf,0>(x,w,out,p); }
 KERNEL void dense_m64_act_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_m64_impl<bf,1>(x,w,out,p); }
 
-// Shared-memory B-tiled 256x32 BF16 dense projection for large prefill batches
-// (rows >= 128, n >= 256, k % 16 == 0): 8 warps (4 M-warps x 2 N-warps) load
-// each 32x16 weight tile once into 1 KiB shared memory and reuse it across 256
-// rows (4x less weight DRAM traffic than dense_m64, 2x less activation reads).
+// Shared-memory A+B tiled 128x128x32 BF16 dense projection (k % 32 == 0):
+// 8 warps (2 M-warps x 4 N-warps), each warp computes 4x4 m16n8k16 tiles (64x32).
+// Cooperative uint4 loads into conflict-free [128][40] SMEM (20.5 KiB total).
 template<typename Out, int Act>
-__device__ void dense_m256_impl(const bf *x,const bf *w,Out *out,Linear p){
-    __shared__ unsigned sw[32][8];
+__device__ void dense_m128n128_impl(const bf *x,const bf *w,Out *out,Linear p){
+    __shared__ bf sa[128][40];
+    __shared__ bf sb[128][40];
     unsigned tid=threadIdx.x, wid=tid>>5, lane=tid&31u;
-    unsigned wm=wid>>1, wn=wid&1u;
+    unsigned wm=wid>>2, wn=wid&3u;
     unsigned group=lane>>2, j=lane&3u;
-    unsigned m_base=blockIdx.y*256u+wm*64u;
-    unsigned n_block=blockIdx.x*32u;
-    unsigned load_col=tid>>3, load_u=tid&7u;
-    unsigned g_col=n_block+load_col;
-    float c0[4][2]={}, c1[4][2]={}, c2[4][2]={}, c3[4][2]={};
-    for(unsigned t=0;t<p.k;t+=16){
-        sw[load_col][load_u]=(g_col<p.n)?*(const unsigned*)(w+g_col*p.k+t+2u*load_u):0u;
-        __syncthreads();
-        unsigned w0[2], w1[2];
+    unsigned m_block=blockIdx.y*128u, n_block=blockIdx.x*128u;
+    float c0[4][4]={}, c1[4][4]={}, c2[4][4]={}, c3[4][4]={};
+    for(unsigned t=0;t<p.k;t+=32u){
         #pragma unroll
-        for(unsigned tn=0;tn<2;tn++){
-            unsigned nc=wn*16u+tn*8u+group;
-            w0[tn]=sw[nc][j];
-            w1[tn]=sw[nc][j+4u];
+        for(unsigned step=0;step<2;step++){
+            unsigned idx=tid+step*256u;
+            unsigned r=idx>>2, c=(idx&3u)<<3;
+            unsigned gr=m_block+r, gn=n_block+r;
+            uint4 av={0,0,0,0}, bv={0,0,0,0};
+            if(gr<p.mode) av=*(const uint4*)(x+gr*p.k+t+c);
+            if(gn<p.n)    bv=*(const uint4*)(w+gn*p.k+t+c);
+            *(uint4*)(&sa[r][c])=av;
+            *(uint4*)(&sb[r][c])=bv;
         }
-        unsigned i=t+2u*j;
+        __syncthreads();
         #pragma unroll
-        for(unsigned tm=0;tm<4;tm++){
-            unsigned mb=m_base+tm*16u;
-            unsigned a0=0, a1=0, a2=0, a3=0;
-            if(mb+group<p.mode){
-                a0=*(const unsigned*)(x+(mb+group)*p.k+i);
-                a2=*(const unsigned*)(x+(mb+group)*p.k+i+8u);
-            }
-            if(mb+group+8u<p.mode){
-                a1=*(const unsigned*)(x+(mb+group+8u)*p.k+i);
-                a3=*(const unsigned*)(x+(mb+group+8u)*p.k+i+8u);
+        for(unsigned ks=0;ks<2;ks++){
+            unsigned ko0=ks*16u+2u*j, ko1=ko0+8u;
+            unsigned b0[4], b1[4];
+            #pragma unroll
+            for(unsigned tn=0;tn<4;tn++){
+                unsigned nr=wn*32u+tn*8u+group;
+                b0[tn]=*(const unsigned*)(&sb[nr][ko0]);
+                b1[tn]=*(const unsigned*)(&sb[nr][ko1]);
             }
             #pragma unroll
-            for(unsigned tn=0;tn<2;tn++){
-                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                             "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                             :"+f"(c0[tm][tn]),"+f"(c1[tm][tn]),"+f"(c2[tm][tn]),"+f"(c3[tm][tn])
-                             :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(w0[tn]),"r"(w1[tn]));
+            for(unsigned tm=0;tm<4;tm++){
+                unsigned mr0=wm*64u+tm*16u+group;
+                unsigned mr1=mr0+8u;
+                unsigned a0=*(const unsigned*)(&sa[mr0][ko0]);
+                unsigned a1=*(const unsigned*)(&sa[mr1][ko0]);
+                unsigned a2=*(const unsigned*)(&sa[mr0][ko1]);
+                unsigned a3=*(const unsigned*)(&sa[mr1][ko1]);
+                #pragma unroll
+                for(unsigned tn=0;tn<4;tn++){
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                                 :"+f"(c0[tm][tn]),"+f"(c1[tm][tn]),"+f"(c2[tm][tn]),"+f"(c3[tm][tn])
+                                 :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0[tn]),"r"(b1[tn]));
+                }
             }
         }
         __syncthreads();
     }
     #pragma unroll
-    for(unsigned tn=0;tn<2;tn++){
-        unsigned col=n_block+wn*16u+tn*8u+2u*j;
+    for(unsigned tn=0;tn<4;tn++){
+        unsigned col=n_block+wn*32u+tn*8u+2u*j;
         if(col<p.n){
             #pragma unroll
             for(unsigned tm=0;tm<4;tm++){
-                unsigned mb=m_base+tm*16u;
+                unsigned mb=m_block+wm*64u+tm*16u;
                 if(mb+group<p.mode){
                     unsigned r=(mb+group)*p.n+col;
                     store_proj<Out, Act>(out,r,c0[tm][tn]);
@@ -1550,9 +1653,9 @@ __device__ void dense_m256_impl(const bf *x,const bf *w,Out *out,Linear p){
         }
     }
 }
-KERNEL void dense_m256(const bf *x,const bf *w,float *out,INFO(Linear)){ dense_m256_impl<float,0>(x,w,out,p); }
-KERNEL void dense_m256_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_m256_impl<bf,0>(x,w,out,p); }
-KERNEL void dense_m256_act_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_m256_impl<bf,1>(x,w,out,p); }
+KERNEL void dense_m128n128(const bf *x,const bf *w,float *out,INFO(Linear)){ dense_m128n128_impl<float,0>(x,w,out,p); }
+KERNEL void dense_m128n128_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_m128n128_impl<bf,0>(x,w,out,p); }
+KERNEL void dense_m128n128_act_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_m128n128_impl<bf,1>(x,w,out,p); }
 
 __device__ float bf2_dot(unsigned w_pair,unsigned x_pair){
     return f((bf)(w_pair&0xffffu))*f((bf)(x_pair&0xffffu))
