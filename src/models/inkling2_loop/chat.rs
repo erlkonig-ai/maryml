@@ -871,7 +871,7 @@ impl ChatCodec {
 
     /// Build both tokenizers from a root's tokenizer graph.
     pub fn from_graph(
-        facts: &triblespace::prelude::TribleSet,
+        facts: &impl triblespace::core::query::TriblePattern,
         blobs: &impl triblespace::prelude::BlobStoreGet,
         tokenizer_root: triblespace::prelude::Id,
         tools: Tools,

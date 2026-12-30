@@ -45,6 +45,7 @@
 //! both as `f64`.
 
 use serde_json::Value;
+use triblespace::core::query::TriblePattern;
 use triblespace::core::metadata;
 use triblespace::prelude::*;
 
@@ -224,7 +225,7 @@ pub fn save_document(
 }
 
 /// Every document in a fact set, as `(name, root node)`.
-pub fn documents(tribles: &TribleSet, blobs: &impl BlobStoreGet) -> Vec<(String, Id)> {
+pub fn documents(tribles: &impl TriblePattern, blobs: &impl BlobStoreGet) -> Vec<(String, Id)> {
     let mut out = Vec::new();
     for (n, r) in find!(
         (n: Inline<inlineencodings::Handle<blobencodings::UTF8String>>, r: Id),
@@ -244,7 +245,7 @@ pub fn documents(tribles: &TribleSet, blobs: &impl BlobStoreGet) -> Vec<(String,
 
 /// The JSON of the document with this file name.
 pub fn load_document(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     name: &str,
 ) -> Result<Value, Err> {
@@ -331,7 +332,7 @@ pub fn canonical_string(v: &Value) -> String {
 }
 
 /// Rebuild a `serde_json::Value` from a node.
-pub fn load_json(tribles: &TribleSet, blobs: &impl BlobStoreGet, node: Id) -> Result<Value, Err> {
+pub fn load_json(tribles: &impl TriblePattern, blobs: &impl BlobStoreGet, node: Id) -> Result<Value, Err> {
     let tags = crate::tokenizer::node_tags(tribles, node);
     if tags.contains(&ty::JSON_NULL) {
         return Ok(Value::Null);
@@ -394,7 +395,7 @@ pub fn load_json(tribles: &TribleSet, blobs: &impl BlobStoreGet, node: Id) -> Re
     Err(format!("node {node:?} carries no JSON value").into())
 }
 
-fn members(tribles: &TribleSet, node: Id) -> Vec<Id> {
+fn members(tribles: &impl TriblePattern, node: Id) -> Vec<Id> {
     find!((m: Id), pattern!(tribles, [{ (node) @ attrs::member: ?m }]))
         .map(|(m,)| m)
         .collect()
@@ -413,7 +414,7 @@ mod tests {
         let mut facts = Fragment::empty();
         let root = save_json(&parsed, &mut blobs, &mut facts).unwrap();
         let reader = blobs.snapshot().unwrap();
-        let loaded = load_json(&facts, &reader, root).unwrap();
+        let loaded = load_json(facts.facts(), &reader, root).unwrap();
         assert_eq!(loaded, parsed);
         assert_eq!(canonical_string(&loaded), canonical_string(&parsed));
         std::fs::write(
@@ -442,7 +443,7 @@ mod tests {
         let mut facts = Fragment::empty();
         let root = save_json(&v, &mut blobs, &mut facts).expect("save");
         let reader = blobs.snapshot().expect("snapshot");
-        let back = load_json(&facts, &reader, root).expect("load");
+        let back = load_json(facts.facts(), &reader, root).expect("load");
         serde_json::to_string(&back).expect("serialise")
     }
 
@@ -510,15 +511,15 @@ mod tests {
         .expect("save");
         let reader = blobs.snapshot().expect("snapshot");
         assert_eq!(
-            documents(&facts, &reader)
+            documents(facts.facts(), &reader)
                 .into_iter()
                 .map(|(n, _)| n)
                 .collect::<Vec<_>>(),
             vec!["config.json".to_string()]
         );
-        let v = load_document(&facts, &reader, "config.json").expect("load");
+        let v = load_document(facts.facts(), &reader, "config.json").expect("load");
         assert_eq!(v["hidden_size"], 4096);
-        let err = load_document(&facts, &reader, "nope.json").expect_err("must refuse");
+        let err = load_document(facts.facts(), &reader, "nope.json").expect_err("must refuse");
         assert!(format!("{err}").contains("config.json"), "{err}");
     }
 }

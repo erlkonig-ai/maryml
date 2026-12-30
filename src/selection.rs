@@ -9,6 +9,7 @@
 //! caller choosing one model must still disambiguate distinct matching roots.
 
 use crate::format::attrs;
+use triblespace::core::query::TriblePattern;
 use crate::leaf::Leaf;
 use crate::model_collection::ModelSnapshot;
 use anyhow::{Context, anyhow, bail};
@@ -123,7 +124,7 @@ fn exactly_one<T>(
     Ok(value)
 }
 
-fn model_roots(tribles: &TribleSet) -> BTreeSet<Id> {
+fn model_roots(tribles: &impl TriblePattern) -> BTreeSet<Id> {
     find!(
         (model: Id),
         pattern!(tribles, [
@@ -137,7 +138,7 @@ fn model_roots(tribles: &TribleSet) -> BTreeSet<Id> {
 
 /// Resolve exactly one model root according to `selector`.
 pub fn select_model_root(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     selector: ModelSelector<'_>,
 ) -> anyhow::Result<Id> {
@@ -215,7 +216,7 @@ pub fn select_model_root(
 /// The result is sorted and duplicate-free, so callers see one deterministic
 /// order regardless of query iteration.
 pub fn select_model_roots(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     selector: ModelSelector<'_>,
 ) -> anyhow::Result<Vec<Id>> {
@@ -255,7 +256,7 @@ pub fn select_model_roots(
 /// is an error, never a reason to select a different model. Undecodable label
 /// bytes still supply no typed row, as in the passive selectors above.
 pub fn matching_model_roots_acquiring(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     selector: ModelSelector<'_>,
 ) -> anyhow::Result<Vec<Id>> {
@@ -310,7 +311,7 @@ fn acquiring_label(
 /// Exactly one operational model root; unlike passive discovery, a failed
 /// label read cannot erase an otherwise ambiguous candidate.
 pub fn select_model_root_acquiring(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     selector: ModelSelector<'_>,
 ) -> anyhow::Result<Id> {
@@ -323,7 +324,7 @@ pub fn select_model_root_acquiring(
 /// Operational component selection with the same shard/single-root contract
 /// as [`select_model_roots`]. All label failures propagate before selection.
 pub fn select_model_roots_acquiring(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     selector: ModelSelector<'_>,
 ) -> anyhow::Result<Vec<Id>> {
@@ -344,7 +345,7 @@ pub fn select_model_roots_acquiring(
 /// one strict `name -> leaf` index out, whether the writer split the weights
 /// across one file or four.
 pub fn index_keymap_for_selector(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     selector: ModelSelector<'_>,
 ) -> anyhow::Result<HashMap<String, Leaf>> {
@@ -352,7 +353,7 @@ pub fn index_keymap_for_selector(
     index_keymap_for_roots(tribles, blobs, &roots)
 }
 
-fn model_members(tribles: &TribleSet, root: Id) -> anyhow::Result<BTreeSet<Id>> {
+fn model_members(tribles: &impl TriblePattern, root: Id) -> anyhow::Result<BTreeSet<Id>> {
     let members: BTreeSet<_> = find!(
         (member: Id),
         pattern!(tribles, [{ root @ attrs::member: ?member }])
@@ -376,7 +377,7 @@ fn model_members(tribles: &TribleSet, root: Id) -> anyhow::Result<BTreeSet<Id>> 
 /// attribute's id names the element and rank, and the blob header names the
 /// dims — so there is nothing here that pairs a payload with a shape and hopes.
 pub fn index_keymap_for_root(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     root: Id,
 ) -> anyhow::Result<HashMap<String, Leaf>> {
@@ -414,7 +415,7 @@ pub fn index_keymap_for_root(
 /// without reading tensor payloads yet. Uses 30 bulk `pattern!` joins for all
 /// tensor handles and resolves the tiny UTF-8 tensor names in parallel.
 pub fn index_typed_handles_for_root(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &(impl BlobStoreGet + Sync),
     root: Id,
 ) -> anyhow::Result<HashMap<String, crate::leaf::TypedLeafRef>> {
@@ -517,7 +518,7 @@ pub fn index_typed_handles_for_root(
 /// like FLUX has three components of which one is itself sharded, so its loader
 /// holds three indexes and builds one of them from two roots.
 pub fn index_keymap_for_roots(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     roots: &[Id],
 ) -> anyhow::Result<HashMap<String, Leaf>> {
@@ -553,7 +554,7 @@ impl<R: BlobStoreGet> SelectedModelIndex<R> {
     /// inventing an aggregate identity, and tensor names must be disjoint over
     /// the whole set.
     pub fn from_roots(
-        facts: &TribleSet,
+        facts: &impl TriblePattern,
         reader: R,
         roots: impl IntoIterator<Item = Id>,
     ) -> anyhow::Result<Self> {
@@ -579,7 +580,7 @@ impl<R: BlobStoreGet> SelectedModelIndex<R> {
     /// with an authorized snapshot, validate the resulting view, and only then
     /// publish authority. Storage admission remains entirely with the caller.
     pub fn from_graph(
-        facts: &TribleSet,
+        facts: &impl TriblePattern,
         reader: R,
         selector: ModelSelector<'_>,
     ) -> anyhow::Result<Self> {
@@ -610,7 +611,7 @@ impl<R: BlobStoreGet> SelectedModelIndex<R> {
 /// Select one model and materialize its tensor keymap from an already-open
 /// graph and blob reader.
 pub fn load_keymap_from_graph(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     selector: ModelSelector<'_>,
 ) -> anyhow::Result<HashMap<String, (Vec<f32>, Vec<usize>)>> {
@@ -620,7 +621,7 @@ pub fn load_keymap_from_graph(
 
 /// Load already-selected roots without repeating label discovery after I/O.
 pub fn load_keymap_for_roots(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     roots: &[Id],
 ) -> anyhow::Result<HashMap<String, (Vec<f32>, Vec<usize>)>> {
@@ -682,7 +683,7 @@ pub fn fold_input_scales(
 /// the facts, and that is refused as ambiguous rather than chosen by
 /// iteration order.
 pub fn model_root_parts(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     root: Id,
 ) -> anyhow::Result<crate::ingest::RootParts> {
     let at_most_one = |values: BTreeSet<Id>, what: &str| -> anyhow::Result<Option<Id>> {
@@ -721,13 +722,13 @@ pub fn model_root_parts(
     })
 }
 
-fn tokenizer_roots(tribles: &TribleSet) -> BTreeSet<Id> {
+fn tokenizer_roots(tribles: &impl TriblePattern) -> BTreeSet<Id> {
     crate::tokenizer::find_tokenizers(tribles).collect()
 }
 
 /// Resolve exactly one tokenizer root according to `selector`.
 pub fn select_tokenizer_root(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     selector: TokenizerSelector<'_>,
 ) -> anyhow::Result<Id> {
@@ -762,7 +763,7 @@ pub fn select_tokenizer_root(
 
 /// Operational tokenizer selection; missing labels are not absent candidates.
 pub fn select_tokenizer_root_acquiring(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     selector: TokenizerSelector<'_>,
 ) -> anyhow::Result<Id> {
@@ -785,7 +786,7 @@ pub fn select_tokenizer_root_acquiring(
 /// Select and construct one HuggingFace tokenizer from an already-open graph.
 #[cfg(feature = "tokenizer")]
 pub fn load_tokenizer_from_graph(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     selector: TokenizerSelector<'_>,
 ) -> anyhow::Result<tokenizers::Tokenizer> {

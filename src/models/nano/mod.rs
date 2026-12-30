@@ -278,7 +278,7 @@ pub struct Nano<S = triblespace::core::repo::pile::PileSnapshot> {
 
 #[cfg(feature = "k3tok")]
 fn load_tokenizer_parts<B: triblespace::prelude::BlobStoreGet + Sync>(
-    facts: &triblespace::prelude::TribleSet,
+    facts: &impl triblespace::core::query::TriblePattern,
     store: &B,
     root: triblespace::prelude::Id,
 ) -> Result<(String, Vec<(Vec<u8>, u64)>, Vec<(String, u64)>)> {
@@ -304,7 +304,7 @@ fn load_tokenizer_parts<B: triblespace::prelude::BlobStoreGet + Sync>(
 /// indexing or loading any weight tensors.
 #[cfg(feature = "k3tok")]
 pub fn load_tokenizer_from_graph<B: triblespace::prelude::BlobStoreGet + Sync>(
-    facts: &triblespace::prelude::TribleSet,
+    facts: &impl triblespace::core::query::TriblePattern,
     store: &B,
     root: triblespace::prelude::Id,
 ) -> Result<crate::tiktoken::Tiktoken> {
@@ -321,21 +321,21 @@ pub fn load_tokenizer_from_graph<B: triblespace::prelude::BlobStoreGet + Sync>(
 
 #[cfg(feature = "k3tok")]
 impl<S: triblespace::prelude::BlobStoreGet + Clone + Sync> Nano<S> {
-    pub fn from_snapshot(
-        snapshot: &crate::model_collection::ModelSnapshot<S>,
+    pub fn from_graph(
+        facts: &impl triblespace::core::query::TriblePattern,
+        store: &S,
         root: triblespace::prelude::Id,
     ) -> Result<Self> {
-        Self::from_snapshot_timed(snapshot, root).map(|(nano, _)| nano)
+        Self::from_graph_timed(facts, store, root).map(|(nano, _)| nano)
     }
 
-    pub fn from_snapshot_timed(
-        snapshot: &crate::model_collection::ModelSnapshot<S>,
+    pub fn from_graph_timed(
+        facts: &impl triblespace::core::query::TriblePattern,
+        store: &S,
         root: triblespace::prelude::Id,
     ) -> Result<(Self, SnapshotTiming)> {
-        use crate::tokenizer::*;
         use std::time::Instant;
         let mut timing = SnapshotTiming::default();
-        let (facts, store) = (snapshot.facts(), snapshot.store());
 
         let t0 = Instant::now();
         let parts = crate::selection::model_root_parts(facts, root)?;
@@ -378,6 +378,20 @@ impl<S: triblespace::prelude::BlobStoreGet + Clone + Sync> Nano<S> {
             },
             timing,
         ))
+    }
+
+    pub fn from_snapshot(
+        snapshot: &crate::model_collection::ModelSnapshot<S>,
+        root: triblespace::prelude::Id,
+    ) -> Result<Self> {
+        Self::from_graph(snapshot.facts(), snapshot.store(), root)
+    }
+
+    pub fn from_snapshot_timed(
+        snapshot: &crate::model_collection::ModelSnapshot<S>,
+        root: triblespace::prelude::Id,
+    ) -> Result<(Self, SnapshotTiming)> {
+        Self::from_graph_timed(snapshot.facts(), snapshot.store(), root)
     }
 
     pub fn tensor_count(&self) -> usize {
@@ -605,6 +619,348 @@ mod content_digest_tests {
         assert_ne!(
             d1,
             selected_content_digest(&params_a, r"[\s\S]", &ranks_a, &special, &h_diff_rank)
+        );
+    }
+
+    #[cfg(feature = "k3tok")]
+    fn valid_test_config() -> serde_json::Value {
+        let cfg = serde_json::json!({
+            "hybrid_layer_pattern": PATTERN,
+            "dim": 3072,
+            "n_layers": 72,
+            "max_position_embeddings": CONTEXT,
+            "vocab_size": VOCAB,
+            "gdp": { "num_householder": 3 },
+            "residual": { "wide_residual": { "num_residuals": 3 } },
+            "moe": {
+                "num_experts_per_tok": 10,
+                "expert_latent_dim": 768,
+                "experts_fake_quant": "mxfp4"
+            },
+            "converted": { "PackMxfp4RoutedExperts": true },
+            "quantization": { "block_size_in": 32, "qformat_weight": "fp8_e4m3" },
+            "dsa": { "topk": 2048, "fp8_kv_cache": true },
+            "mtp": { "depth": 3, "n_layers": 1 },
+            "vision_encoder": { "num_hidden_layers": 30 }
+        });
+        check_config(&cfg).expect("valid_test_config must satisfy check_config");
+        cfg
+    }
+
+    #[cfg(feature = "k3tok")]
+    #[test]
+    fn nano_graph_readers_work_on_succinct_and_union_archives_with_unrelated_facts() {
+        use crate::format::attrs;
+        use crate::leaf::leaf;
+        use crate::tokenizer as tok;
+        use triblespace::core::blob::encodings::succinctarchive::{
+            OrderedUniverse, SuccinctArchive, UnionArchive,
+        };
+        use triblespace::core::blob::encodings::tensor::elements::{BF16, F32, U8};
+        use triblespace::core::blob::encodings::tensor::Tensor;
+        use triblespace::core::id::{ExclusiveId, ufoid};
+        use triblespace::core::metadata;
+        use triblespace::core::repo::memoryrepo::MemoryRepo;
+        use triblespace::core::repo::{BlobStorePut, SnapshotSource};
+        use triblespace::core::trible::TribleSet;
+        use triblespace::prelude::blobencodings::{RawBytes, UTF8String};
+        use triblespace::prelude::inlineencodings::Handle;
+        use triblespace::prelude::*;
+
+        let mut repo = MemoryRepo::default();
+        let mut facts = TribleSet::new();
+        let root_ex = ufoid();
+        let root = *root_ex;
+
+        let cfg = valid_test_config();
+        let mut cfg_frag = triblespace::prelude::Fragment::empty();
+        let cfg_id = crate::jsonfacts::save_json(&cfg, &mut repo, &mut cfg_frag).unwrap();
+        facts += cfg_frag;
+
+        let tok_ex = ufoid();
+        let tok_id = *tok_ex;
+        let pre_ex = ufoid();
+        let pat_h: Inline<Handle<UTF8String>> = repo.put(r"[\s\S]".to_owned()).unwrap();
+        facts += entity! { &pre_ex @ tok::attrs::pattern: pat_h };
+        facts += entity! { &tok_ex @
+            metadata::tag: tok::ty::TIKTOKEN,
+            tok::attrs::pre_tokenizer: *pre_ex,
+        };
+
+        let mut added_ids = Vec::new();
+        for (idx, marker) in crate::models::nano::chat::Marker::ALL.iter().enumerate() {
+            let h: Inline<Handle<UTF8String>> = repo.put(marker.spelling().to_owned()).unwrap();
+            let e = ufoid();
+            added_ids.push(*e);
+            facts += entity! { &e @
+                tok::attrs::piece: h,
+                tok::attrs::token_id: marker.expected_id() as u64,
+                tok::attrs::index: idx as u64,
+            };
+        }
+        facts += entity! { ExclusiveId::force_ref(&tok_id) @ tok::attrs::added*: added_ids.iter() };
+
+        let mut vocab_ids = Vec::new();
+        for i in 0..8u64 {
+            let h: Inline<Handle<RawBytes>> =
+                repo.put::<RawBytes, _>(vec![(b'a' + i as u8)]).unwrap();
+            let e = ufoid();
+            vocab_ids.push(*e);
+            facts += entity! { &e @
+                tok::attrs::piece_bytes: h,
+                tok::attrs::token_id: 1000 + i,
+            };
+        }
+        facts += entity! { ExclusiveId::force_ref(&tok_id) @ tok::attrs::vocab*: vocab_ids.iter() };
+
+        let mut member_ids = Vec::new();
+        for (name, kind) in [
+            ("tok_embeddings.weight", 0u8),
+            ("norm.weight", 1u8),
+            ("layers.0.feed_forward.w1.weight_scale", 2u8),
+        ] {
+            let name_h: Inline<Handle<UTF8String>> = repo.put(name.to_owned()).unwrap();
+            let m_ex = ufoid();
+            let w_ex = ufoid();
+            member_ids.push(*m_ex);
+            facts += entity! { &m_ex @
+                attrs::safetensor_path: name_h,
+                attrs::weight: *w_ex,
+            };
+            let raw = [0x11u8 + kind; 32];
+            match kind {
+                0 => {
+                    let h: Inline<Handle<Tensor<BF16, 2>>> = Inline::new(raw);
+                    facts += entity! { &w_ex @ leaf::<BF16, 2>(): h };
+                }
+                1 => {
+                    let h: Inline<Handle<Tensor<F32, 1>>> = Inline::new(raw);
+                    facts += entity! { &w_ex @ leaf::<F32, 1>(): h };
+                }
+                _ => {
+                    let h: Inline<Handle<Tensor<U8, 2>>> = Inline::new(raw);
+                    facts += entity! { &w_ex @ leaf::<U8, 2>(): h };
+                }
+            }
+        }
+        facts += entity! { &root_ex @
+            tok::attrs::tokenizer: tok_id,
+            attrs::config: cfg_id,
+            attrs::member*: member_ids.iter(),
+        };
+
+        let mut noise = TribleSet::new();
+        for i in 0..200u64 {
+            let e = ufoid();
+            let txt: Inline<Handle<UTF8String>> =
+                repo.put(format!("unrelated-workspace-note-{i}")).unwrap();
+            noise += entity! { &e @ attrs::safetensor_path: txt };
+        }
+
+        let store = SnapshotSource::snapshot(&mut repo).unwrap();
+        let mut combined = facts.clone();
+        combined += noise.clone();
+        let succinct: SuccinctArchive<OrderedUniverse> = (&combined).into();
+        let shard_model: SuccinctArchive<OrderedUniverse> = (&facts).into();
+        let shard_noise: SuccinctArchive<OrderedUniverse> = (&noise).into();
+        let union = UnionArchive::new(vec![shard_model, shard_noise]);
+
+        let expected_handles =
+            crate::selection::index_typed_handles_for_root(&combined, &store, root).unwrap();
+        for (label, archive_handles, parts, loaded_cfg, pat, added, ranks) in [
+            (
+                "SuccinctArchive",
+                crate::selection::index_typed_handles_for_root(&succinct, &store, root).unwrap(),
+                crate::selection::model_root_parts(&succinct, root).unwrap(),
+                crate::jsonfacts::load_json(&succinct, &store, cfg_id).unwrap(),
+                tok::load_pre_tokenizer_pattern(&succinct, &store, tok_id),
+                tok::load_added(&succinct, &store, tok_id),
+                tok::load_tiktoken_ranks_par(&succinct, &store, tok_id),
+            ),
+            (
+                "UnionArchive",
+                crate::selection::index_typed_handles_for_root(&union, &store, root).unwrap(),
+                crate::selection::model_root_parts(&union, root).unwrap(),
+                crate::jsonfacts::load_json(&union, &store, cfg_id).unwrap(),
+                tok::load_pre_tokenizer_pattern(&union, &store, tok_id),
+                tok::load_added(&union, &store, tok_id),
+                tok::load_tiktoken_ranks_par(&union, &store, tok_id),
+            ),
+        ] {
+            assert_eq!(archive_handles, expected_handles, "{label} handles");
+            assert_eq!(parts.config, Some(cfg_id), "{label} config id");
+            assert_eq!(parts.tokenizer, Some(tok_id), "{label} tokenizer id");
+            check_config(&loaded_cfg).unwrap();
+            assert_eq!(pat.as_deref(), Some(r"[\s\S]"), "{label} pattern");
+            assert_eq!(added.len(), crate::models::nano::chat::Marker::ALL.len(), "{label} added");
+            assert_eq!(ranks.len(), 8, "{label} ranks");
+        }
+    }
+
+    #[cfg(feature = "k3tok")]
+    #[test]
+    #[ignore = "heavy 262k-vocab + 60,861-tensor fixture; run with --release -- --ignored"]
+    fn nano_from_graph_and_tokenizer_read_succinct_and_union_archives_with_unrelated_facts() {
+        use crate::format::attrs;
+        use crate::leaf::leaf;
+        use crate::model_collection::ModelSnapshot;
+        use crate::models::nano::chat::Marker;
+        use triblespace::core::blob::encodings::succinctarchive::{
+            OrderedUniverse, SuccinctArchive, UnionArchive,
+        };
+        use triblespace::core::blob::encodings::tensor::elements::{BF16, F32, U8};
+        use triblespace::core::blob::encodings::tensor::Tensor;
+        use triblespace::core::collection::{
+            AdmissionPolicy, CollectionPolicy, CollectionStoreExt, Support,
+        };
+        use triblespace::core::id::{ExclusiveId, ufoid};
+        use triblespace::core::metadata;
+        use triblespace::core::repo::memoryrepo::MemoryRepo;
+        use triblespace::core::repo::{BlobStorePut, SnapshotSource};
+        use triblespace::core::trible::TribleSet;
+        use triblespace::prelude::blobencodings::{RawBytes, UTF8String};
+        use triblespace::prelude::inlineencodings::Handle;
+        use triblespace::prelude::*;
+
+        let cfg = valid_test_config();
+        let mut marker_by_id: HashMap<u64, &'static str> = HashMap::new();
+        for marker in Marker::ALL {
+            marker_by_id.insert(marker.expected_id() as u64, marker.spelling());
+        }
+
+        let mut repo = MemoryRepo::default();
+        let mut facts = TribleSet::new();
+        let root_ex = ufoid();
+        let root = *root_ex;
+
+        let mut cfg_frag = triblespace::prelude::Fragment::empty();
+        let cfg_id = crate::jsonfacts::save_json(&cfg, &mut repo, &mut cfg_frag).unwrap();
+        facts += cfg_frag;
+
+        let tok_ex = ufoid();
+        let tok_id = *tok_ex;
+        let pre_ex = ufoid();
+        let pat_h: Inline<Handle<UTF8String>> = repo.put(r"[\s\S]".to_owned()).unwrap();
+        facts += entity! { &pre_ex @ crate::tokenizer::attrs::pattern: pat_h };
+        facts += entity! { &tok_ex @
+            metadata::tag: crate::tokenizer::ty::TIKTOKEN,
+            crate::tokenizer::attrs::pre_tokenizer: *pre_ex,
+        };
+        let mut special_ids = Vec::with_capacity(1000);
+        for i in 0..1000u64 {
+            let text = marker_by_id
+                .get(&i)
+                .map(|s| (*s).to_owned())
+                .unwrap_or_else(|| format!("<|sp_{i}|>"));
+            let h: Inline<Handle<UTF8String>> = repo.put(text).unwrap();
+            let e = ufoid();
+            special_ids.push(*e);
+            facts += entity! { &e @
+                crate::tokenizer::attrs::piece: h,
+                crate::tokenizer::attrs::token_id: i,
+                crate::tokenizer::attrs::index: i,
+            };
+        }
+        facts += entity! { ExclusiveId::force_ref(&tok_id) @
+            crate::tokenizer::attrs::added*: special_ids.iter(),
+        };
+        let mut rank_ids = Vec::with_capacity(VOCAB - 1000);
+        for i in 1000..VOCAB {
+            let bytes = if i < 1256 {
+                vec![(i - 1000) as u8]
+            } else {
+                format!("t{i}").into_bytes()
+            };
+            let h: Inline<Handle<RawBytes>> = repo.put::<RawBytes, _>(bytes).unwrap();
+            let e = ufoid();
+            rank_ids.push(*e);
+            facts += entity! { &e @
+                crate::tokenizer::attrs::piece_bytes: h,
+                crate::tokenizer::attrs::token_id: i as u64,
+            };
+        }
+        facts += entity! { ExclusiveId::force_ref(&tok_id) @
+            crate::tokenizer::attrs::vocab*: rank_ids.iter(),
+        };
+
+        let dummy_raw = [0x42u8; 32];
+        let mut member_ids = Vec::with_capacity(60_861);
+        layout(|name, elem, dims| {
+            let name_h: Inline<Handle<UTF8String>> = repo.put(name.to_owned()).unwrap();
+            let m_ex = ufoid();
+            let w_ex = ufoid();
+            member_ids.push(*m_ex);
+            facts += entity! { &m_ex @
+                attrs::safetensor_path: name_h,
+                attrs::weight: *w_ex,
+            };
+            macro_rules! add_leaf {
+                ($el:ty, $rk:literal) => {{
+                    let h: Inline<Handle<Tensor<$el, $rk>>> = Inline::new(dummy_raw);
+                    facts += entity! { &w_ex @ leaf::<$el, $rk>(): h };
+                }};
+            }
+            match (elem, dims.len()) {
+                (Elem::F32, 1) => add_leaf!(F32, 1),
+                (Elem::F32, 2) => add_leaf!(F32, 2),
+                (Elem::Bf16, 1) => add_leaf!(BF16, 1),
+                (Elem::Bf16, 2) => add_leaf!(BF16, 2),
+                (Elem::Bf16, 4) => add_leaf!(BF16, 4),
+                (Elem::U8, 2) => add_leaf!(U8, 2),
+                other => anyhow::bail!("unexpected nano test leaf {other:?}"),
+            }
+            Ok(())
+        })
+        .unwrap();
+        facts += entity! { &root_ex @
+            crate::tokenizer::attrs::tokenizer: tok_id,
+            attrs::config: cfg_id,
+            attrs::member*: member_ids.iter(),
+        };
+
+        let mut noise = TribleSet::new();
+        for i in 0..500u64 {
+            let e = ufoid();
+            let txt: Inline<Handle<UTF8String>> =
+                repo.put(format!("unrelated-workspace-note-{i}")).unwrap();
+            noise += entity! { &e @ attrs::safetensor_path: txt };
+        }
+
+        let col = repo
+            .collection(
+                "nano-from-graph-fixture",
+                CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open),
+            )
+            .unwrap();
+        let support: Support = col.cover([]);
+        let store = SnapshotSource::snapshot(&mut repo).unwrap();
+        let mut combined = facts.clone();
+        combined += noise.clone();
+        let succinct: SuccinctArchive<OrderedUniverse> = (&combined).into();
+        let shard_model: SuccinctArchive<OrderedUniverse> = (&facts).into();
+        let shard_noise: SuccinctArchive<OrderedUniverse> = (&noise).into();
+        let union = UnionArchive::new(vec![shard_model, shard_noise]);
+
+        let snap = ModelSnapshot::new(combined, support, store.clone());
+        let nano_snap = Nano::from_snapshot(&snap, root).expect("from_snapshot");
+        let (nano_succ, t_succ) =
+            Nano::from_graph_timed(&succinct, &store, root).expect("from_graph SuccinctArchive");
+        let (nano_union, t_union) =
+            Nano::from_graph_timed(&union, &store, root).expect("from_graph UnionArchive");
+        assert_eq!(nano_succ.tensor_count(), 60_861);
+        assert_eq!(nano_succ.tensor_count(), nano_snap.tensor_count());
+        assert_eq!(nano_union.tensor_count(), nano_snap.tensor_count());
+        assert_eq!(nano_succ.content_digest, nano_snap.content_digest);
+        assert_eq!(nano_union.content_digest, nano_snap.content_digest);
+
+        let tok_succ =
+            load_tokenizer_from_graph(&succinct, &store, root).expect("tok SuccinctArchive");
+        let codec_union = crate::models::nano::chat::ChatCodec::from_graph(&union, &store, root)
+            .expect("codec UnionArchive");
+        assert_eq!(tok_succ.n_vocab(), VOCAB);
+        let _ = codec_union;
+        eprintln!(
+            "nano_from_graph_timed: succinct={t_succ:?} union={t_union:?}"
         );
     }
 }

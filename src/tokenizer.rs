@@ -53,6 +53,7 @@
 //! reuse idiom `models/gemma/lora.rs` uses for `model_name`.
 
 use std::collections::HashMap;
+use triblespace::core::query::TriblePattern;
 use triblespace::core::metadata;
 use triblespace::prelude::*;
 
@@ -909,7 +910,7 @@ fn read_piece(
 /// Materialize a tokenizer's vocab back into a `token → id` map by walking its
 /// `vocab` members. The dual of the vocab half of [`save_tokenizer_json`].
 pub fn load_vocab(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     tok_id: Id,
 ) -> HashMap<String, u64> {
@@ -937,7 +938,7 @@ pub fn load_vocab(
 /// Materialize a tokenizer's BPE merges back into a rank-ordered `Vec<(left,
 /// right)>`. Empty for WordPiece/WordLevel/Unigram (no merges).
 pub fn load_merges(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     tok_id: Id,
 ) -> Vec<(String, String)> {
@@ -959,7 +960,7 @@ pub fn load_merges(
 /// Materialize a tokenizer's added/special tokens back into an order-preserved
 /// `Vec<(content, id)>` (their `index` is the original `added_tokens` order).
 pub fn load_added(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     tok_id: Id,
 ) -> Vec<(String, u64)> {
@@ -980,7 +981,7 @@ pub fn load_added(
 /// rank)` pairs — the dual of the vocab half of [`save_tiktoken`]. Unordered
 /// (the rank rides in the pair); feed straight into `Tiktoken::new`.
 pub fn load_tiktoken_ranks(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     tok_id: Id,
 ) -> Vec<(Vec<u8>, u64)> {
@@ -1000,7 +1001,7 @@ pub fn load_tiktoken_ranks(
 
 /// Parallel [`load_tiktoken_ranks`] for `Sync` blob stores (e.g. `PileSnapshot`).
 pub fn load_tiktoken_ranks_par(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &(impl BlobStoreGet + Sync),
     tok_id: Id,
 ) -> Vec<(Vec<u8>, u64)> {
@@ -1042,7 +1043,7 @@ pub fn load_tiktoken_ranks_par(
 /// (`attrs::pattern`), if it has one. For a `TIKTOKEN` tokenizer this is the
 /// whole pre-tokenizer: the regex IS the algorithm.
 pub fn load_pre_tokenizer_pattern(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     tok_id: Id,
 ) -> Option<String> {
@@ -1062,7 +1063,7 @@ pub fn load_pre_tokenizer_pattern(
 /// optional annotations, so adding aliases or omitting a label cannot change
 /// whether the tokenizer is readable. Select a root explicitly when several
 /// tokenizers coexist.
-pub fn find_tokenizers(tribles: &TribleSet) -> impl Iterator<Item = Id> + '_ {
+pub fn find_tokenizers<'a>(tribles: &'a impl TriblePattern) -> impl Iterator<Item = Id> + 'a {
     find!(
         (e: Id, t: Id),
         pattern!(tribles, [{ ?e @ metadata::tag: ?t, attrs::vocab: _?entry }])
@@ -1083,19 +1084,19 @@ pub fn find_tokenizers(tribles: &TribleSet) -> impl Iterator<Item = Id> + '_ {
 ///
 /// New consolidated-graph code should use [`find_tokenizers`] together with an
 /// explicit exact-cardinality selector (see [`crate::selection`]).
-pub fn find_tokenizer(tribles: &TribleSet) -> Option<Id> {
+pub fn find_tokenizer(tribles: &impl TriblePattern) -> Option<Id> {
     find_tokenizers(tribles).next()
 }
 
 /// All `metadata::tag` discriminants on a node (type + boolean flags).
-pub fn node_tags(tribles: &TribleSet, node: Id) -> Vec<Id> {
+pub fn node_tags(tribles: &impl TriblePattern, node: Id) -> Vec<Id> {
     find!((t: Id), pattern!(tribles, [{ node @ metadata::tag: ?t }]))
         .map(|(t,)| t)
         .collect()
 }
 
 /// A `Sequence` config node's children, in their persisted `index` order.
-pub fn ordered_members(tribles: &TribleSet, node: Id) -> Vec<Id> {
+pub fn ordered_members(tribles: &impl TriblePattern, node: Id) -> Vec<Id> {
     let mut v: Vec<(u64, Id)> = find!(
         (m: Id, i: u64),
         pattern!(tribles, [{ node @ attrs::member: ?m }, { ?m @ attrs::index: ?i }])
@@ -1110,7 +1111,7 @@ pub fn ordered_members(tribles: &TribleSet, node: Id) -> Vec<Id> {
 /// construction. Each sequence child owns one index and indices are unique;
 /// otherwise order would depend on query iteration or sort stability.
 #[cfg(feature = "tokenizer")]
-fn ordered_members_strict(tribles: &TribleSet, node: Id) -> Result<Vec<Id>, Err> {
+fn ordered_members_strict(tribles: &impl TriblePattern, node: Id) -> Result<Vec<Id>, Err> {
     use std::collections::{BTreeMap, BTreeSet};
 
     let members: BTreeSet<Id> = find!(
@@ -1170,7 +1171,7 @@ fn required_one<T>(
 
 #[cfg(feature = "tokenizer")]
 fn load_vocab_strict(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     tok_id: Id,
 ) -> Result<HashMap<String, u64>, Err> {
@@ -1215,7 +1216,7 @@ fn load_vocab_strict(
 
 #[cfg(feature = "tokenizer")]
 fn load_merges_strict(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     tok_id: Id,
 ) -> Result<Vec<(String, String)>, Err> {
@@ -1262,7 +1263,7 @@ fn load_merges_strict(
 
 #[cfg(feature = "tokenizer")]
 fn load_added_strict(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     tok_id: Id,
 ) -> Result<Vec<(String, u64, Vec<Id>)>, Err> {
@@ -1345,7 +1346,7 @@ macro_rules! edge_field {
 /// encode with `add_special_tokens = false`, which never runs it).
 #[cfg(feature = "tokenizer")]
 pub fn build_tokenizer(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     tok_id: Id,
 ) -> Result<tokenizers::Tokenizer, Err> {
@@ -1360,7 +1361,7 @@ pub fn build_tokenizer(
 /// ordinary pieces instead of structure.
 #[cfg(feature = "tokenizer")]
 pub fn build_tokenizer_with_added(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     tok_id: Id,
     with_added: bool,
@@ -1487,7 +1488,7 @@ pub fn build_tokenizer_with_added(
 /// Reconstruct one post-processor node (recursing through `Sequence`).
 #[cfg(feature = "tokenizer")]
 fn build_post_processor(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     node: Id,
 ) -> Result<tokenizers::PostProcessorWrapper, Err> {
@@ -1573,7 +1574,7 @@ fn build_post_processor(
 /// rather than parsed into something else.
 #[cfg(feature = "tokenizer")]
 fn build_template(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     node: Id,
     single: bool,
@@ -1626,7 +1627,7 @@ fn build_template(
 /// Reconstruct one normalizer node (recursing through `Sequence`).
 #[cfg(feature = "tokenizer")]
 fn build_normalizer(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     node: Id,
 ) -> Result<tokenizers::NormalizerWrapper, Err> {
@@ -1670,7 +1671,7 @@ fn build_normalizer(
 /// Reconstruct one pre-tokenizer node (recursing through `Sequence`).
 #[cfg(feature = "tokenizer")]
 fn build_pre_tokenizer(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     node: Id,
 ) -> Result<tokenizers::PreTokenizerWrapper, Err> {
@@ -1717,7 +1718,7 @@ fn build_pre_tokenizer(
 /// Reconstruct the decoder node.
 #[cfg(feature = "tokenizer")]
 fn build_decoder(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     node: Id,
 ) -> Result<tokenizers::DecoderWrapper, Err> {
@@ -2512,7 +2513,7 @@ pub fn save_spm_unigram(
 /// [`crate::models::personaplex::spm::SpmTokenizer::from_pieces`] consumes,
 /// ordered by `token_id`.
 pub fn load_spm_pieces(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
     tok_id: Id,
 ) -> Vec<(Vec<u8>, f32, u64)> {
@@ -2538,6 +2539,6 @@ pub fn load_spm_pieces(
 }
 
 /// Does this tokenizer node carry the `add_prefix_space` flag?
-pub fn has_add_prefix_space(tribles: &TribleSet, tok_id: Id) -> bool {
+pub fn has_add_prefix_space(tribles: &impl TriblePattern, tok_id: Id) -> bool {
     node_tags(tribles, tok_id).contains(&flag::ADD_PREFIX_SPACE)
 }

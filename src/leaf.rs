@@ -534,7 +534,7 @@ impl TypedLeafRef {
 /// `pattern!` joins without touching the blob store. Rejects any weight entity
 /// carrying more than one typed leaf.
 pub fn index_typed_refs(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     root: Id,
 ) -> Result<std::collections::HashMap<Id, TypedLeafRef>> {
     let mut map = std::collections::HashMap::new();
@@ -674,7 +674,7 @@ fn resolve_legacy<F: triblespace::prelude::TriblePattern>(
 /// model root, so a pile holding several models (or one whose root layout
 /// differs) indexes the same way.
 fn named_weights(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
 ) -> Vec<(
     Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
     Id,
@@ -694,7 +694,7 @@ fn named_weights(
 /// Costs headers and handles, not weights: the payloads alias the pile's
 /// mapping.
 pub fn index_by_name(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
 ) -> Result<std::collections::HashMap<String, Leaf>> {
     let mut map = std::collections::HashMap::new();
@@ -716,7 +716,7 @@ pub fn index_by_name(
 /// graph's word for what exists. Typed only, deliberately — its one caller is
 /// checking that a conversion produced typed leaves.
 pub fn index_typed_all(
-    tribles: &TribleSet,
+    tribles: &impl TriblePattern,
     blobs: &impl BlobStoreGet,
 ) -> std::collections::HashMap<Id, Leaf> {
     let mut map = std::collections::HashMap::new();
