@@ -289,6 +289,122 @@ KERNEL void linear_mxfp8_m64_bf(const unsigned *x,const byte *xs,const unsigned 
 KERNEL void linear_mxfp8_m64_act_bf(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
                                     bf *y,INFO(Linear)){ linear_mxfp8_m64_impl<bf,1>(x,xs,w,ws,y,p); }
 
+// Shared-memory coalesced uint4 MXFP8 MMA projection for medium batches & multi-resident
+// grouped decode (5 <= rows <= 127, k % 128 == 0):
+// K_STEP = 128 MXFP8 (128 B = 32 u32 = 8 uint4 per row -> 8 contiguous threads/row full cache line).
+// M_TILES = 1 (16x64, 11.8 KiB SMEM) for rows 5..16; M_TILES = 4 (64x64, 18.8 KiB SMEM) for rows 17..127.
+// 0-ULP bit-exact vs linear_mxfp8 / linear_mxfp8_m64 (identical m16n8k32 PTX & K order).
+template<typename Out, int Act, int M_TILES>
+__device__ void linear_mxfp8_smem_impl(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                       Out *y,Linear p){
+    constexpr unsigned M_BLK = M_TILES * 16u;
+    __shared__ unsigned sa[M_BLK][36];
+    __shared__ unsigned sb[64][36];
+    __shared__ byte ssa[M_BLK][4];
+    __shared__ byte ssb[64][4];
+    unsigned tid=threadIdx.x, wid=tid>>5, lane=tid&31u;
+    unsigned group=lane>>2, j=lane&3u;
+    unsigned m_block=blockIdx.y*M_BLK, n_block=blockIdx.x*64u;
+    unsigned k_u32=p.k>>2, k_sc=p.k>>5;
+    float c0[M_TILES], c1[M_TILES], c2[M_TILES], c3[M_TILES];
+    #pragma unroll
+    for(unsigned tm=0;tm<M_TILES;tm++){ c0[tm]=0; c1[tm]=0; c2[tm]=0; c3[tm]=0; }
+    for(unsigned t=0;t<p.k;t+=128u){
+        unsigned tu=t>>2, ts=t>>5;
+        #pragma unroll
+        for(unsigned step=0;step<2;step++){
+            unsigned idx=tid+step*256u;
+            unsigned r=idx>>3, c=(idx&7u)<<2;
+            unsigned gn=n_block+r;
+            uint4 bv={0,0,0,0};
+            if(gn<p.n) bv=*(const uint4*)(w+gn*k_u32+tu+c);
+            *(uint4*)(&sb[r][c])=bv;
+        }
+        if(tid<64u){
+            unsigned gn=n_block+tid;
+            unsigned sv=(gn<p.n)?*(const unsigned*)(ws+gn*k_sc+ts):0u;
+            *(unsigned*)(&ssb[tid][0])=sv;
+        }
+        if constexpr (M_TILES == 1) {
+            if(tid<128u){
+                unsigned r=tid>>3, c=(tid&7u)<<2;
+                unsigned gr=min(m_block+r, p.mode-1u);
+                *(uint4*)(&sa[r][c])=*(const uint4*)(x+gr*k_u32+tu+c);
+            }
+            if(tid<16u){
+                unsigned gr=min(m_block+tid, p.mode-1u);
+                *(unsigned*)(&ssa[tid][0])=*(const unsigned*)(xs+gr*k_sc+ts);
+            }
+        } else {
+            #pragma unroll
+            for(unsigned step=0;step<2;step++){
+                unsigned idx=tid+step*256u;
+                unsigned r=idx>>3, c=(idx&7u)<<2;
+                unsigned gr=min(m_block+r, p.mode-1u);
+                *(uint4*)(&sa[r][c])=*(const uint4*)(x+gr*k_u32+tu+c);
+            }
+            if(tid<64u){
+                unsigned gr=min(m_block+tid, p.mode-1u);
+                *(unsigned*)(&ssa[tid][0])=*(const unsigned*)(xs+gr*k_sc+ts);
+            }
+        }
+        __syncthreads();
+        bf z=0;
+        unsigned nr=wid*8u+group;
+        #pragma unroll
+        for(unsigned ks=0;ks<4;ks++){
+            unsigned ku=ks*8u+j;
+            unsigned b0=sb[nr][ku], b1=sb[nr][ku+4u];
+            unsigned sb_s=ssb[nr][ks];
+            #pragma unroll
+            for(unsigned tm=0;tm<M_TILES;tm++){
+                unsigned mr0=tm*16u+group;
+                unsigned mr1=mr0+8u;
+                unsigned a0=sa[mr0][ku];
+                unsigned a1=sa[mr1][ku];
+                unsigned a2=sa[mr0][ku+4u];
+                unsigned a3=sa[mr1][ku+4u];
+                unsigned sa_s=ssa[mr0+(lane&1u)*8u][ks];
+                asm volatile(
+                    "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%12,%12},{%11},{%12,%12};"
+                    :"+f"(c0[tm]),"+f"(c1[tm]),"+f"(c2[tm]),"+f"(c3[tm])
+                    :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1),"r"(sa_s),"r"(sb_s),"h"(z));
+            }
+        }
+        __syncthreads();
+    }
+    unsigned col=n_block+wid*8u+2u*j;
+    if(col<p.n){
+        #pragma unroll
+        for(unsigned tm=0;tm<M_TILES;tm++){
+            unsigned mb=m_block+tm*16u;
+            if(mb+group<p.mode){
+                unsigned o=(mb+group)*p.n+col;
+                store_proj<Out, Act>(y,o,c0[tm]);
+                if(col+1u<p.n)store_proj<Out, Act>(y,o+1u,c1[tm]);
+            }
+            if(mb+group+8u<p.mode){
+                unsigned o=(mb+group+8u)*p.n+col;
+                store_proj<Out, Act>(y,o,c2[tm]);
+                if(col+1u<p.n)store_proj<Out, Act>(y,o+1u,c3[tm]);
+            }
+        }
+    }
+}
+KERNEL void linear_mxfp8_m16n64(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                float *y,INFO(Linear)){ linear_mxfp8_smem_impl<float,0,1>(x,xs,w,ws,y,p); }
+KERNEL void linear_mxfp8_m16n64_bf(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                   bf *y,INFO(Linear)){ linear_mxfp8_smem_impl<bf,0,1>(x,xs,w,ws,y,p); }
+KERNEL void linear_mxfp8_m16n64_act_bf(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                       bf *y,INFO(Linear)){ linear_mxfp8_smem_impl<bf,1,1>(x,xs,w,ws,y,p); }
+KERNEL void linear_mxfp8_m64n64(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                float *y,INFO(Linear)){ linear_mxfp8_smem_impl<float,0,4>(x,xs,w,ws,y,p); }
+KERNEL void linear_mxfp8_m64n64_bf(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                   bf *y,INFO(Linear)){ linear_mxfp8_smem_impl<bf,0,4>(x,xs,w,ws,y,p); }
+KERNEL void linear_mxfp8_m64n64_act_bf(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                       bf *y,INFO(Linear)){ linear_mxfp8_smem_impl<bf,1,4>(x,xs,w,ws,y,p); }
+
 // Shared-memory A+B tiled 128x128x64 MXFP8 x MXFP8 projection (k % 64 == 0):
 // 8 warps (2 M-warps x 4 N-warps), each warp computes 4x4 m16n8k32 tiles (64x32).
 // Cooperative uint4 loads into conflict-free [128][20] u32 SMEM + [128][2] scales (21.0 KiB).
@@ -2214,6 +2330,100 @@ __device__ void dense_m64_impl(const bf *x,const bf *w,Out *out,Linear p){
 KERNEL void dense_m64(const bf *x,const bf *w,float *out,INFO(Linear)){ dense_m64_impl<float,0>(x,w,out,p); }
 KERNEL void dense_m64_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_m64_impl<bf,0>(x,w,out,p); }
 KERNEL void dense_m64_act_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_m64_impl<bf,1>(x,w,out,p); }
+
+// Shared-memory coalesced uint4 BF16 MMA projection for medium batches & multi-resident
+// grouped decode (5 <= rows <= 127, k % 64 == 0):
+// K_STEP = 64 BF16 (128 B = 8 uint4 per row -> 8 contiguous threads/row full cache line).
+// Stride 72 BF16 = 144 B (16B aligned for uint4 writes, 36 u32 bank-conflict-free).
+// M_TILES = 1 (16x64, 11.25 KiB SMEM) for rows 5..16; M_TILES = 4 (64x64, 18.0 KiB SMEM) for rows 17..127.
+// 0-ULP bit-exact vs dense / dense_m64 (identical m16n8k16 PTX & K order).
+template<typename Out, int Act, int M_TILES>
+__device__ void dense_smem_impl(const bf *x,const bf *w,Out *out,Linear p){
+    constexpr unsigned M_BLK = M_TILES * 16u;
+    __shared__ bf sa[M_BLK][72];
+    __shared__ bf sb[64][72];
+    unsigned tid=threadIdx.x, wid=tid>>5, lane=tid&31u;
+    unsigned group=lane>>2, j=lane&3u;
+    unsigned m_block=blockIdx.y*M_BLK, n_block=blockIdx.x*64u;
+    float c0[M_TILES], c1[M_TILES], c2[M_TILES], c3[M_TILES];
+    #pragma unroll
+    for(unsigned tm=0;tm<M_TILES;tm++){ c0[tm]=0; c1[tm]=0; c2[tm]=0; c3[tm]=0; }
+    for(unsigned t=0;t<p.k;t+=64u){
+        #pragma unroll
+        for(unsigned step=0;step<2;step++){
+            unsigned idx=tid+step*256u;
+            unsigned r=idx>>3, c=(idx&7u)<<3;
+            unsigned gn=n_block+r;
+            uint4 bv={0,0,0,0};
+            if(gn<p.n) bv=*(const uint4*)(w+gn*p.k+t+c);
+            *(uint4*)(&sb[r][c])=bv;
+        }
+        if constexpr (M_TILES == 1) {
+            if(tid<128u){
+                unsigned r=tid>>3, c=(tid&7u)<<3;
+                unsigned gr=m_block+r;
+                uint4 av={0,0,0,0};
+                if(gr<p.mode) av=*(const uint4*)(x+gr*p.k+t+c);
+                *(uint4*)(&sa[r][c])=av;
+            }
+        } else {
+            #pragma unroll
+            for(unsigned step=0;step<2;step++){
+                unsigned idx=tid+step*256u;
+                unsigned r=idx>>3, c=(idx&7u)<<3;
+                unsigned gr=m_block+r;
+                uint4 av={0,0,0,0};
+                if(gr<p.mode) av=*(const uint4*)(x+gr*p.k+t+c);
+                *(uint4*)(&sa[r][c])=av;
+            }
+        }
+        __syncthreads();
+        unsigned nr=wid*8u+group;
+        #pragma unroll
+        for(unsigned ks=0;ks<4;ks++){
+            unsigned ko0=ks*16u+2u*j, ko1=ko0+8u;
+            unsigned b0=*(const unsigned*)(&sb[nr][ko0]);
+            unsigned b1=*(const unsigned*)(&sb[nr][ko1]);
+            #pragma unroll
+            for(unsigned tm=0;tm<M_TILES;tm++){
+                unsigned mr0=tm*16u+group;
+                unsigned mr1=mr0+8u;
+                unsigned a0=*(const unsigned*)(&sa[mr0][ko0]);
+                unsigned a1=*(const unsigned*)(&sa[mr1][ko0]);
+                unsigned a2=*(const unsigned*)(&sa[mr0][ko1]);
+                unsigned a3=*(const unsigned*)(&sa[mr1][ko1]);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                             "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                             :"+f"(c0[tm]),"+f"(c1[tm]),"+f"(c2[tm]),"+f"(c3[tm])
+                             :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
+            }
+        }
+        __syncthreads();
+    }
+    unsigned col=n_block+wid*8u+2u*j;
+    if(col<p.n){
+        #pragma unroll
+        for(unsigned tm=0;tm<M_TILES;tm++){
+            unsigned mb=m_block+tm*16u;
+            if(mb+group<p.mode){
+                unsigned r=(mb+group)*p.n+col;
+                store_proj<Out, Act>(out,r,c0[tm]);
+                if(col+1u<p.n)store_proj<Out, Act>(out,r+1u,c1[tm]);
+            }
+            if(mb+group+8u<p.mode){
+                unsigned r=(mb+group+8u)*p.n+col;
+                store_proj<Out, Act>(out,r,c2[tm]);
+                if(col+1u<p.n)store_proj<Out, Act>(out,r+1u,c3[tm]);
+            }
+        }
+    }
+}
+KERNEL void dense_m16n64(const bf *x,const bf *w,float *out,INFO(Linear)){ dense_smem_impl<float,0,1>(x,w,out,p); }
+KERNEL void dense_m16n64_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_smem_impl<bf,0,1>(x,w,out,p); }
+KERNEL void dense_m16n64_act_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_smem_impl<bf,1,1>(x,w,out,p); }
+KERNEL void dense_m64n64(const bf *x,const bf *w,float *out,INFO(Linear)){ dense_smem_impl<float,0,4>(x,w,out,p); }
+KERNEL void dense_m64n64_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_smem_impl<bf,0,4>(x,w,out,p); }
+KERNEL void dense_m64n64_act_bf(const bf *x,const bf *w,bf *out,INFO(Linear)){ dense_smem_impl<bf,1,4>(x,w,out,p); }
 
 // Shared-memory A+B tiled 128x128x32 BF16 dense projection (k % 32 == 0):
 // 8 warps (2 M-warps x 4 N-warps), each warp computes 4x4 m16n8k16 tiles (64x32).

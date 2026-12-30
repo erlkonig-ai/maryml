@@ -394,6 +394,34 @@ impl Matrix {
                 &[x, &self.w, &y],
                 &[self.k, self.n, rows],
             );
+        } else if rows > 16 && self.k % 64 == 0 {
+            let kernel = match out {
+                ProjOut::F32 => "dense_m64n64",
+                ProjOut::Bf16 => "dense_m64n64_bf",
+                ProjOut::Bf16Shared => "dense_m64n64_act_bf",
+            };
+            g.run(
+                kernel,
+                self.n.div_ceil(64),
+                rows.div_ceil(64),
+                256,
+                &[x, &self.w, &y],
+                &[self.k, self.n, rows],
+            );
+        } else if rows > 4 && self.k % 64 == 0 {
+            let kernel = match out {
+                ProjOut::F32 => "dense_m16n64",
+                ProjOut::Bf16 => "dense_m16n64_bf",
+                ProjOut::Bf16Shared => "dense_m16n64_act_bf",
+            };
+            g.run(
+                kernel,
+                self.n.div_ceil(64),
+                rows.div_ceil(16),
+                256,
+                &[x, &self.w, &y],
+                &[self.k, self.n, rows],
+            );
         } else if rows > 16 {
             let kernel = match out {
                 ProjOut::F32 => "dense_m64",
@@ -462,6 +490,34 @@ impl Matrix {
                 kernel,
                 self.n.div_ceil(128),
                 rows.div_ceil(128),
+                256,
+                &[xq, xs, &self.w, ws, &y],
+                &[self.k, self.n, rows],
+            );
+        } else if rows > 16 && self.k % 128 == 0 {
+            let kernel = match out {
+                ProjOut::F32 => "linear_mxfp8_m64n64",
+                ProjOut::Bf16 => "linear_mxfp8_m64n64_bf",
+                ProjOut::Bf16Shared => "linear_mxfp8_m64n64_act_bf",
+            };
+            g.run(
+                kernel,
+                self.n.div_ceil(64),
+                rows.div_ceil(64),
+                256,
+                &[xq, xs, &self.w, ws, &y],
+                &[self.k, self.n, rows],
+            );
+        } else if rows > 4 && self.k % 128 == 0 {
+            let kernel = match out {
+                ProjOut::F32 => "linear_mxfp8_m16n64",
+                ProjOut::Bf16 => "linear_mxfp8_m16n64_bf",
+                ProjOut::Bf16Shared => "linear_mxfp8_m16n64_act_bf",
+            };
+            g.run(
+                kernel,
+                self.n.div_ceil(64),
+                rows.div_ceil(16),
                 256,
                 &[xq, xs, &self.w, ws, &y],
                 &[self.k, self.n, rows],
@@ -3137,15 +3193,17 @@ mod tests {
             &g.0.read_one(y).unwrap()[..],
             32f32.to_le_bytes().repeat(80)
         );
-        let mut scores = vec![0u8; 2049 * 4];
-        scores[8192..].copy_from_slice(&1f32.to_le_bytes());
+        let mut scores_hi = vec![0u8; 2049 * 2];
+        let scores_lo = vec![0u8; 2049 * 2];
+        let one_hi = (1f32.to_bits() >> 16) as u16;
+        scores_hi[4096..].copy_from_slice(&one_hi.to_le_bytes());
         let ids = g.buf(8192);
         g.run(
             "choose",
             1,
             1,
             256,
-            &[&g.upload(&scores), &ids],
+            &[&g.upload(&scores_hi), &g.upload(&scores_lo), &ids],
             &[2048, 2049],
         );
         let bytes = g.0.read_one(ids).unwrap();

@@ -4032,3 +4032,124 @@ fn split_plane_sparse_crossing_and_long_prefill_gb10() -> Result<()> {
     client.memory_cleanup();
     Ok(())
 }
+
+
+#[test]
+#[ignore = "GB10"]
+fn grouped_medium_smem_exact_and_sentinel_gb10() -> Result<()> {
+    let m = fixture_with_vision();
+    let g = &m.g;
+
+    let make_bf16_buf = |seed: u32, len: usize| -> Handle {
+        let mut s = seed as u64 | 1;
+        let mut bytes = vec![0u8; len * 2];
+        for chunk in bytes.chunks_exact_mut(2) {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = (((s >> 33) as i32 % 2001) as f32) * 0.0005 - 0.5;
+            chunk.copy_from_slice(&f32_to_bf16_rn(v).to_le_bytes());
+        }
+        g.upload(&bytes)
+    };
+    let make_mxfp8 = |seed: u32, rows: usize, k: usize, subnormal_row: Option<usize>| -> (Handle, Handle) {
+        let mut s = seed as u64 | 1;
+        let mut q = vec![0u8; rows * k];
+        for b in &mut q {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let raw = (s >> 56) as u8;
+            *b = if (raw & 0x7f) == 0x7f { raw & 0xfe } else { raw };
+        }
+        let mut sc = vec![0u8; rows * (k / 32)];
+        for r in 0..rows {
+            for b in 0..(k / 32) {
+                if subnormal_row == Some(r) && b == 0 {
+                    sc[r * (k / 32) + b] = 0;
+                } else {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    sc[r * (k / 32) + b] = 115 + ((s >> 56) as u8 % 14);
+                }
+            }
+        }
+        (g.upload(&q), g.upload(&sc))
+    };
+
+    // 1. 0-ULP bit-exact parity across all Out x Act, odd n, subnormal UE8M0=0, rows 5..127
+    for &(rows, n, k) in &[
+        (5usize, 77usize, 64usize),
+        (8, 256, 256),
+        (12, 3072, 3072),
+        (16, 129, 128),
+        (17, 77, 128),
+        (32, 3072, 3072),
+        (64, 131, 256),
+        (127, 257, 128),
+    ] {
+        let m64 = rows > 16;
+        let gy = rows.div_ceil(if m64 { 64 } else { 16 });
+        let x = make_bf16_buf(101 + rows as u32, rows * k);
+        let w = make_bf16_buf(202 + n as u32, n * k);
+        for &(tag, old_k, new_k, eb) in &[
+            ("f32", if m64 { "dense_m64" } else { "dense" }, if m64 { "dense_m64n64" } else { "dense_m16n64" }, 4usize),
+            ("bf", if m64 { "dense_m64_bf" } else { "dense_bf" }, if m64 { "dense_m64n64_bf" } else { "dense_m16n64_bf" }, 2),
+            ("act_bf", if m64 { "dense_m64_act_bf" } else { "dense_act_bf" }, if m64 { "dense_m64n64_act_bf" } else { "dense_m16n64_act_bf" }, 2),
+        ] {
+            let y_old = g.buf(rows * n * eb);
+            let y_new = g.buf(rows * n * eb);
+            g.run(old_k, n.div_ceil(64), gy, 256, &[&x, &w, &y_old], &[k, n, rows]);
+            g.run(new_k, n.div_ceil(64), gy, 256, &[&x, &w, &y_new], &[k, n, rows]);
+            assert_eq!(
+                g.0.read_one(y_old).unwrap(),
+                g.0.read_one(y_new).unwrap(),
+                "dense_smem 0-ULP mismatch rows={rows} n={n} k={k} {tag}"
+            );
+        }
+        if k % 128 == 0 {
+            let (xq, xs) = make_mxfp8(303 + rows as u32, rows, k, Some(rows - 1));
+            let (wq, ws) = make_mxfp8(404 + n as u32, n, k, Some(n - 1));
+            for &(tag, old_k, new_k, eb) in &[
+                ("f32", if m64 { "linear_mxfp8_m64" } else { "linear_mxfp8" }, if m64 { "linear_mxfp8_m64n64" } else { "linear_mxfp8_m16n64" }, 4usize),
+                ("bf", if m64 { "linear_mxfp8_m64_bf" } else { "linear_mxfp8_bf" }, if m64 { "linear_mxfp8_m64n64_bf" } else { "linear_mxfp8_m16n64_bf" }, 2),
+                ("act_bf", if m64 { "linear_mxfp8_m64_act_bf" } else { "linear_mxfp8_act_bf" }, if m64 { "linear_mxfp8_m64n64_act_bf" } else { "linear_mxfp8_m16n64_act_bf" }, 2),
+            ] {
+                let y_old = g.buf(rows * n * eb);
+                let y_new = g.buf(rows * n * eb);
+                g.run(old_k, n.div_ceil(64), gy, 256, &[&xq, &xs, &wq, &ws, &y_old], &[k, n, rows]);
+                g.run(new_k, n.div_ceil(64), gy, 256, &[&xq, &xs, &wq, &ws, &y_new], &[k, n, rows]);
+                assert_eq!(
+                    g.0.read_one(y_old).unwrap(),
+                    g.0.read_one(y_new).unwrap(),
+                    "linear_mxfp8_smem 0-ULP mismatch rows={rows} n={n} k={k} {tag}"
+                );
+            }
+        }
+    }
+
+    // 2. Odd-N sentinel out-of-bounds write guard for both M_TILES=1 (rows=8) and M_TILES=4 (rows=17)
+    const SENTINEL_U32: u32 = 0xDEAD_BEEF;
+    for &(rows, n, k, dk, mk) in &[
+        (8usize, 17usize, 128usize, "dense_m16n64", "linear_mxfp8_m16n64"),
+        (17, 17, 128, "dense_m64n64", "linear_mxfp8_m64n64"),
+    ] {
+        let gy = rows.div_ceil(if rows > 16 { 64 } else { 16 });
+        let init_sentinel = |elems: usize| -> Handle {
+            let mut v = vec![0u8; (elems + 1) * 4];
+            v[elems * 4..(elems + 1) * 4].copy_from_slice(&SENTINEL_U32.to_le_bytes());
+            g.upload(&v)
+        };
+        let x = make_bf16_buf(701 + rows as u32, rows * k);
+        let w = make_bf16_buf(702 + rows as u32, n * k);
+        let yd = init_sentinel(rows * n);
+        g.run(dk, n.div_ceil(64), gy, 256, &[&x, &w, &yd], &[k, n, rows]);
+        let bd = g.0.read_one(yd).unwrap();
+        let tail_d = u32::from_le_bytes(bd[rows * n * 4..(rows * n + 1) * 4].try_into().unwrap());
+        assert_eq!(tail_d, SENTINEL_U32, "{dk} overwrote odd-N sentinel");
+
+        let (xq, xs) = make_mxfp8(703 + rows as u32, rows, k, Some(0));
+        let (wq, ws) = make_mxfp8(704 + rows as u32, n, k, Some(0));
+        let ym = init_sentinel(rows * n);
+        g.run(mk, n.div_ceil(64), gy, 256, &[&xq, &xs, &wq, &ws, &ym], &[k, n, rows]);
+        let bm = g.0.read_one(ym).unwrap();
+        let tail_m = u32::from_le_bytes(bm[rows * n * 4..(rows * n + 1) * 4].try_into().unwrap());
+        assert_eq!(tail_m, SENTINEL_U32, "{mk} overwrote odd-N sentinel");
+    }
+    Ok(())
+}
