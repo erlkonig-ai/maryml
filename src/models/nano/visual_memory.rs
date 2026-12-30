@@ -14,7 +14,7 @@ use half::bf16;
 
 pub use crate::models::inkling2_loop::visual_memory::{
     DEFAULT_MAX_TOKENS, ImpressionConfig, VisualImpression, bounded_pool_grid, bytes_per_token,
-    select_wordless_rows, spatial_pool,
+    select_hybrid_rows, select_top_k_raster, select_wordless_rows, spatial_pool,
 };
 
 /// Mistral 5 Nano projected visual token width.
@@ -89,6 +89,50 @@ pub fn decode_visual_impression_bf16(payload: &[u8], hidden: usize) -> Result<(V
     Ok((out, tokens))
 }
 
+
+/// Select and pack `[gh * gw, hidden]` projected visual features into a compact
+/// NVFP4 [`VisualImpression`] (`<= config.max_tokens`).
+///
+/// Returns `(impression, used_attended_selection)`:
+/// * When `gh * gw <= config.max_tokens`, retains all original rows verbatim and
+///   returns `used_attended_selection = false` even if `scores` is `Some`.
+/// * When `gh * gw > config.max_tokens` and `scores` is `Some(s)`, runs
+///   [`select_hybrid_rows`] (spatial gist + top-attended tokens in raster order)
+///   and returns `used_attended_selection = true`.
+/// * Otherwise falls back to [`select_wordless_rows`] (`SpatialPool`) and returns
+///   `used_attended_selection = false`.
+pub fn encode_cued_impression_rows(
+    feats: &[f32],
+    grid: (usize, usize),
+    hidden: usize,
+    scores: Option<&[f32]>,
+    config: ImpressionConfig,
+) -> Result<(VisualImpression, bool)> {
+    config.validate()?;
+    let (gh, gw) = grid;
+    let n = gh * gw;
+    ensure!(
+        n > 0 && feats.len() == n * hidden,
+        "visual feature len {} != {}*{}*{}",
+        feats.len(),
+        gh,
+        gw,
+        hidden
+    );
+    let (selected, used_attended) = if n <= config.max_tokens {
+        let (rows, _) = select_wordless_rows(feats, grid, hidden, config)?;
+        (rows, false)
+    } else if let Some(sc) = scores {
+        let (rows, _) = select_hybrid_rows(feats, grid, hidden, sc, config)?;
+        (rows, true)
+    } else {
+        let (rows, _) = select_wordless_rows(feats, grid, hidden, config)?;
+        (rows, false)
+    };
+    let imp = pack_visual_impression_nvfp4(&selected, hidden)?;
+    Ok((imp, used_attended))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +183,62 @@ mod tests {
         assert_eq!(bounded_pool_grid((2, 2), 16).unwrap(), (2, 2));
         assert_eq!(bounded_pool_grid((1, 32), 16).unwrap(), (1, 16));
         assert_eq!(bounded_pool_grid((18, 24), 16).unwrap(), (4, 4));
+    }
+
+    #[test]
+    fn encode_cued_impression_rows_tracks_actual_selection_outcome_and_narrow_grids() {
+        let cfg = ImpressionConfig::default();
+        // 1x16 (448x28) fits verbatim -> used_attended MUST be false even when scores supplied
+        let feats_16: Vec<f32> = (0..16 * NANO_VISUAL_HIDDEN)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let scores_16: Vec<f32> = (0..16).map(|i| i as f32).collect();
+        let (imp16, used16) = encode_cued_impression_rows(
+            &feats_16,
+            (1, 16),
+            NANO_VISUAL_HIDDEN,
+            Some(&scores_16),
+            cfg,
+        )
+        .unwrap();
+        assert!(!used16);
+        assert_eq!(imp16.bytes.len(), 16 * NANO_VISUAL_BYTES_PER_TOKEN);
+
+        // 1x17 (476x28) exceeds max_tokens=16 -> clamps 2x2 gist to 1x2 + 14 attended -> used_attended=true
+        let feats_17: Vec<f32> = (0..17 * NANO_VISUAL_HIDDEN)
+            .map(|i| ((i % 31) as f32 - 15.0) * 0.05)
+            .collect();
+        let scores_17: Vec<f32> = (0..17).map(|i| if i == 16 { 10.0 } else { i as f32 * 0.1 }).collect();
+        let (imp17, used17) = encode_cued_impression_rows(
+            &feats_17,
+            (1, 17),
+            NANO_VISUAL_HIDDEN,
+            Some(&scores_17),
+            cfg,
+        )
+        .unwrap();
+        assert!(used17);
+        assert_eq!(imp17.bytes.len(), 16 * NANO_VISUAL_BYTES_PER_TOKEN);
+
+        // Opposing scores on identical 8x14 image produce distinct NVFP4 impressions
+        let feats_112: Vec<f32> = (0..112 * NANO_VISUAL_HIDDEN)
+            .map(|i| {
+                let row = i / NANO_VISUAL_HIDDEN;
+                let col = i % NANO_VISUAL_HIDDEN;
+                ((row as f32 * 0.03) + ((col % 19) as f32 - 9.0) * 0.02)
+            })
+            .collect();
+        let mut sc_a = vec![0.01f32; 112];
+        let mut sc_b = vec![0.01f32; 112];
+        for i in 0..12 {
+            sc_a[i] = 1.0;
+            sc_b[111 - i] = 1.0;
+        }
+        let (imp_a, ua) = encode_cued_impression_rows(&feats_112, (8, 14), NANO_VISUAL_HIDDEN, Some(&sc_a), cfg).unwrap();
+        let (imp_b, ub) = encode_cued_impression_rows(&feats_112, (8, 14), NANO_VISUAL_HIDDEN, Some(&sc_b), cfg).unwrap();
+        let (imp_w, uw) = encode_cued_impression_rows(&feats_112, (8, 14), NANO_VISUAL_HIDDEN, None, cfg).unwrap();
+        assert!(ua && ub && !uw);
+        assert_ne!(imp_a.bytes, imp_b.bytes);
+        assert_ne!(imp_a.bytes, imp_w.bytes);
     }
 }

@@ -108,16 +108,52 @@ impl DeviceModel {
     ///
     /// Runs completely statelessly (zero resident sessions, zero KV cache,
     /// zero LLM layers needed — works on both full and `upload_vision_only` models).
-    pub fn extract_visual_impression(
+    /// Whether this loaded `DeviceModel` holds the early Sparse Attention layers
+    /// (`0..=30`) needed for cue-guided attention-picked visual impressions.
+    pub fn can_extract_cued_visual_impression(&self) -> bool {
+        matches!(
+            self.loaded_scope,
+            LoadedScope::Full
+                | LoadedScope::Prefix {
+                    max_slot: 30..,
+                    include_vision: true
+                }
+        )
+    }
+
+    /// Encode one Pixtral patch-major BF16 image through the 30-layer Vision
+    /// Encoder and compress its `[height/2, width/2, 3072]` projected tokens
+    /// into a compact NVFP4 [`crate::models::nano::visual_memory::VisualImpression`]
+    /// (`<= config.max_tokens`, default `16` tokens = `27.0 KiB`), optionally guided
+    /// by a verbal recollection `cue` through Mistral 5 Nano's `*30` specialist MQA
+    /// attention cluster (`NANO_GAZE_LOC_HEADS_S30`).
+    ///
+    /// Returns `(impression, used_attended_selection)`:
+    /// * `used_attended_selection == true` ONLY when `cue` is non-empty, the model
+    ///   holds slots `0..=30` + ViT, `gh * gw > config.max_tokens`, and hybrid
+    ///   attention-picked selection actually ran.
+    /// * Falls back cleanly to wordless `SpatialPool` (`used_attended_selection == false`)
+    ///   when `cue` is `None`/whitespace, on `VisionOnly` / `< *30` prefixes, or when
+    ///   the image already fits within `config.max_tokens` (retained verbatim).
+    ///
+    /// Strictly stateless: zero resident sessions, zero KV cache, zero sampled tokens.
+    pub fn extract_visual_impression_cued(
         &self,
         patches: &[u16],
         width: usize,
         height: usize,
+        cue: Option<&str>,
         config: crate::models::nano::visual_memory::ImpressionConfig,
-    ) -> Result<crate::models::nano::visual_memory::VisualImpression> {
+    ) -> Result<(crate::models::nano::visual_memory::VisualImpression, bool)> {
+        use crate::models::nano::cuda::attn_probe::{NANO_GAZE_LOC_HEADS_S30, mean_head_cluster};
         use crate::models::nano::visual_memory::{
-            NANO_VISUAL_HIDDEN, pack_visual_impression_nvfp4, select_wordless_rows,
+            NANO_VISUAL_HIDDEN, encode_cued_impression_rows,
         };
+        const MAX_CUE_TOKENS: usize = 256;
+        const TOK_BOS: u32 = 1;
+        const TOK_BEGIN_INST: u32 = 3;
+        const TOK_END_INST: u32 = 4;
+
         config.validate()?;
         ensure!(
             (2..=110).contains(&width)
@@ -129,25 +165,56 @@ impl DeviceModel {
         );
         let gh = height / 2;
         let gw = width / 2;
+        let n = gh * gw;
         let features = self.vision(patches, width, height)?;
-        let raw = self
-            .g
-            .0
-            .read_one(features)
-            .map_err(|e| anyhow::anyhow!("read Nano vision features: {e:?}"))?;
-        let expected_bytes = gh * gw * NANO_VISUAL_HIDDEN * 2;
-        ensure!(
-            raw.len() == expected_bytes,
-            "unexpected Nano vision feature bytes: got {}, expected {expected_bytes}",
-            raw.len()
-        );
-        let feats_f32: Vec<f32> = raw
-            .chunks_exact(2)
-            .map(|b| half::bf16::from_le_bytes([b[0], b[1]]).to_f32())
-            .collect();
-        let (selected, _count) = select_wordless_rows(&feats_f32, (gh, gw), NANO_VISUAL_HIDDEN, config)?;
+        let feats_f32 = self.download_image_features_f32(&features, n)?;
+
+        let trimmed_cue = cue.map(str::trim).filter(|s| !s.is_empty());
+        let scores = if n > config.max_tokens && self.can_extract_cued_visual_impression() {
+            if let Some(cue_text) = trimmed_cue {
+                let mut suffix_ids = self.tokenizer.encode(&format!("\n{cue_text}"), false);
+                if suffix_ids.len() > MAX_CUE_TOKENS {
+                    suffix_ids.truncate(MAX_CUE_TOKENS);
+                }
+                if !suffix_ids.is_empty() {
+                    let qr = 0..suffix_ids.len();
+                    suffix_ids.push(TOK_END_INST);
+                    let maps = self.probe_image_attention_prefix(
+                        &[TOK_BOS, TOK_BEGIN_INST],
+                        &features,
+                        gh,
+                        gw,
+                        &suffix_ids,
+                        std::slice::from_ref(&qr),
+                        30,
+                    )?;
+                    let (loc_map, _img_mass) =
+                        mean_head_cluster(&maps, NANO_GAZE_LOC_HEADS_S30, 0)?;
+                    Some(loc_map)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        drop(features);
         self.g.0.memory_cleanup();
-        pack_visual_impression_nvfp4(&selected, NANO_VISUAL_HIDDEN)
+        encode_cued_impression_rows(&feats_f32, (gh, gw), NANO_VISUAL_HIDDEN, scores.as_deref(), config)
+    }
+
+    pub fn extract_visual_impression(
+        &self,
+        patches: &[u16],
+        width: usize,
+        height: usize,
+        config: crate::models::nano::visual_memory::ImpressionConfig,
+    ) -> Result<crate::models::nano::visual_memory::VisualImpression> {
+        self.extract_visual_impression_cued(patches, width, height, None, config)
+            .map(|(imp, _)| imp)
     }
 }
 impl<M: std::ops::Deref<Target = DeviceModel>> Session<M> {
