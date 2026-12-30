@@ -110,6 +110,7 @@ fn fixture() -> DeviceModel {
         vectors,
         matrices,
         tokenizer: Arc::new(tokenizer),
+        max_loaded_slot: None,
         _cleanup: cleanup,
     }
 }

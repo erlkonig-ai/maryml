@@ -8,6 +8,8 @@ use std::collections::HashMap;
 pub mod chat;
 #[cfg(feature = "nano-cuda")]
 pub mod cuda;
+#[cfg(feature = "nano-cuda")]
+pub use cuda::immune_watcher;
 #[cfg(feature = "nano-import")]
 pub mod import;
 pub mod pilot;

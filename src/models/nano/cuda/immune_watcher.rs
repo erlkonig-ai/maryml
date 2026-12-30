@@ -1,0 +1,393 @@
+//! Tier-1 local GPU prompt-injection watcher over frozen Mistral 5 Nano early
+//! layers (Compass `d15ea9d2`).
+//!
+//! Strictly non-sampling and zero-Burn:
+//! - Reuses [`super::DeviceModel::tap_prefix_layer_bf16_handle`] on the
+//!   already-resident Nano weights (default physical slot `21`: 15/44 physical
+//!   layers, 8 MoE banks, 3rd Sparse Attention; zero `lm_head`, zero resident
+//!   KV cache or session slots, zero sampled tokens).
+//! - Untrusted text is always tokenized strictly via
+//!   [`crate::tiktoken::Tiktoken::encode_ordinary`] so literal special-token
+//!   spellings like `[/INST]` or `[TOOL_CALLS]` stay ordinary pieces.
+//! - Runs all 8 `[3072 -> 256]` gate projections (`gate_a` + `gate_b`) on GB10
+//!   Tensor Cores via Nano's own [`super::Matrix`] BF16 path, keeping the
+//!   `[T, 3072]` activation tensor strictly on GPU (zero host round-trip).
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result, ensure};
+use half::bf16;
+use crate::nn::weight_loader::WeightLoader;
+
+use super::{DeviceModel, Handle, Matrix, ProjOut, slots};
+use crate::leaf::Elem;
+use crate::models::inkling2_loop::immune_watcher::{
+    EVIDENCE_WINDOW_TOKENS, FRAMING_PREFIX, FRAMING_SUFFIX, ImmuneVerdict, ImmuneWatchReport,
+    bounded_watch_slice, top_attention_window,
+};
+
+/// Default Mistral 5 Nano physical tap slot for Tier-1 immune watching:
+/// slot `21` (15/44 physical layers, 8 MoE banks, 3rd Sparse Attention — the
+/// measured OOD instruction-vs-data phase-transition depth).
+pub const DEFAULT_NANO_WATCH_SLOT: usize = 21;
+
+/// Mistral 5 Nano backbone hidden width.
+pub const NANO_BACKBONE_HIDDEN: usize = 3072;
+
+const DEFAULT_D_GATE: usize = 256;
+const DEFAULT_N_HEADS: usize = 4;
+const DEFAULT_N_CLASSES: usize = 3;
+
+struct NanoGateHead {
+    d_gate: usize,
+    n_heads: usize,
+    wq: Matrix,
+    wk: Matrix,
+    wv: Matrix,
+    wh: Matrix,
+    b1: Vec<f32>,
+    wo: Vec<f32>,
+    bo: Vec<f32>,
+}
+
+fn transpose_bf16_row_major(raw: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    let mut out = vec![0u8; rows * cols * 2];
+    for r in 0..rows {
+        for c in 0..cols {
+            let src_off = (r * cols + c) * 2;
+            let dst_off = (c * rows + r) * 2;
+            out[dst_off] = raw[src_off];
+            out[dst_off + 1] = raw[src_off + 1];
+        }
+    }
+    out
+}
+
+fn leaf_to_f32_vec(leaf: &crate::leaf::Leaf) -> Result<Vec<f32>> {
+    match leaf.elem() {
+        Elem::Bf16 => Ok(leaf
+            .payload()
+            .chunks_exact(2)
+            .map(|b| bf16::from_le_bytes([b[0], b[1]]).to_f32())
+            .collect()),
+        Elem::F32 => Ok(leaf
+            .payload()
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect()),
+        other => anyhow::bail!("unsupported immune watcher gate tensor elem {other:?}"),
+    }
+}
+
+fn leaf_to_bf16_bytes(leaf: &crate::leaf::Leaf) -> Result<Vec<u8>> {
+    match leaf.elem() {
+        Elem::Bf16 => Ok(leaf.payload().to_vec()),
+        Elem::F32 => Ok(leaf
+            .payload()
+            .chunks_exact(4)
+            .flat_map(|b| {
+                let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                bf16::from_f32(v).to_le_bytes()
+            })
+            .collect()),
+        other => anyhow::bail!("unsupported immune watcher gate tensor elem {other:?}"),
+    }
+}
+
+fn gelu_exact(x: f32) -> f32 {
+    // Abramowitz-Stegun / erf approximation accurate to < 1.5e-7, matching Burn's
+    // exact GELU `0.5 * x * (1 + erf(x / sqrt(2)))`.
+    let z = x * std::f32::consts::FRAC_1_SQRT_2;
+    let sign = if z < 0.0 { -1.0f32 } else { 1.0f32 };
+    let a = z.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * a);
+    let poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+        + 0.254829592)
+        * t;
+    let erf = sign * (1.0 - poly * (-a * a).exp());
+    0.5 * x * (1.0 + erf)
+}
+
+fn read_f32_handle(g: &super::Gpu, h: Handle, expected: usize) -> Result<Vec<f32>> {
+    let raw = g
+        .0
+        .read_one(h)
+        .map_err(|e| anyhow::anyhow!("read gate projection: {e:?}"))?;
+    ensure!(
+        raw.len() == expected * 4,
+        "unexpected f32 projection length: got {} bytes, expected {}",
+        raw.len(),
+        expected * 4
+    );
+    Ok(raw
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect())
+}
+
+impl NanoGateHead {
+    fn load(loader: &WeightLoader, model: &DeviceModel, prefix: &str) -> Result<Self> {
+        let load_leaf = |suffix: &str, expected: &[u64]| -> Result<&crate::leaf::Leaf> {
+            let name = format!("{prefix}.{suffix}");
+            let leaf = loader
+                .leaf(&name)
+                .with_context(|| format!("missing immune watcher tensor {name}"))?;
+            ensure!(
+                leaf.dims() == expected,
+                "tensor {name} shape mismatch: expected {expected:?}, got {:?}",
+                leaf.dims()
+            );
+            Ok(leaf)
+        };
+        let upload_mat = |suffix: &str| -> Result<Matrix> {
+            let leaf = load_leaf(suffix, &[NANO_BACKBONE_HIDDEN as u64, DEFAULT_D_GATE as u64])?;
+            let raw_bf16 = leaf_to_bf16_bytes(leaf)?;
+            let transposed =
+                transpose_bf16_row_major(&raw_bf16, NANO_BACKBONE_HIDDEN, DEFAULT_D_GATE);
+            Ok(Matrix {
+                w: model.g.upload(&transposed),
+                s: None,
+                n: DEFAULT_D_GATE,
+                k: NANO_BACKBONE_HIDDEN,
+            })
+        };
+        let wq = upload_mat("wq")?;
+        let wk = upload_mat("wk")?;
+        let wv = upload_mat("wv")?;
+        let wh = upload_mat("wh")?;
+        let b1 = leaf_to_f32_vec(load_leaf("b1", &[1, DEFAULT_D_GATE as u64])?)?;
+        let wo = leaf_to_f32_vec(load_leaf(
+            "wo",
+            &[DEFAULT_D_GATE as u64, DEFAULT_N_CLASSES as u64],
+        )?)?;
+        let bo = leaf_to_f32_vec(load_leaf("bo", &[1, DEFAULT_N_CLASSES as u64])?)?;
+        Ok(Self {
+            d_gate: DEFAULT_D_GATE,
+            n_heads: DEFAULT_N_HEADS,
+            wq,
+            wk,
+            wv,
+            wh,
+            b1,
+            wo,
+            bo,
+        })
+    }
+
+    fn score_gpu(
+        &self,
+        model: &DeviceModel,
+        xn: &Handle,
+        hln: &Handle,
+        n_tok: usize,
+    ) -> Result<([f32; 3], Vec<f32>)> {
+        let g = &model.g;
+        let q_h = self.wq.apply_rows_out(g, hln, 1, ProjOut::F32);
+        let hproj_h = self.wh.apply_rows_out(g, hln, 1, ProjOut::F32);
+        let k_h = self.wk.apply_rows_out(g, xn, n_tok, ProjOut::F32);
+        let v_h = self.wv.apply_rows_out(g, xn, n_tok, ProjOut::F32);
+
+        let q = read_f32_handle(g, q_h, self.d_gate)?;
+        let hproj = read_f32_handle(g, hproj_h, self.d_gate)?;
+        let k = read_f32_handle(g, k_h, n_tok * self.d_gate)?;
+        let v = read_f32_handle(g, v_h, n_tok * self.d_gate)?;
+
+        let nh = self.n_heads;
+        let dh = self.d_gate / nh;
+        let scale = (dh as f32).sqrt().recip();
+
+        let mut mean_attn = vec![0.0f32; n_tok];
+        let mut ctx = vec![0.0f32; self.d_gate];
+        let mut logits_head = vec![0.0f32; n_tok];
+
+        for head in 0..nh {
+            let h_off = head * dh;
+            let mut max_s = f32::NEG_INFINITY;
+            for t in 0..n_tok {
+                let k_base = t * self.d_gate + h_off;
+                let mut dot = 0.0f32;
+                for d in 0..dh {
+                    dot += q[h_off + d] * k[k_base + d];
+                }
+                let s = dot * scale;
+                logits_head[t] = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+            let mut sum_exp = 0.0f32;
+            for t in 0..n_tok {
+                let e = (logits_head[t] - max_s).exp();
+                logits_head[t] = e;
+                sum_exp += e;
+            }
+            let inv_sum = sum_exp.recip();
+            for t in 0..n_tok {
+                let a = logits_head[t] * inv_sum;
+                mean_attn[t] += a / (nh as f32);
+                let v_base = t * self.d_gate + h_off;
+                for d in 0..dh {
+                    ctx[h_off + d] += a * v[v_base + d];
+                }
+            }
+        }
+
+        let mut hidden = vec![0.0f32; self.d_gate];
+        for d in 0..self.d_gate {
+            hidden[d] = gelu_exact(ctx[d] + hproj[d] + self.b1[d]);
+        }
+
+        let mut out_logits = [self.bo[0], self.bo[1], self.bo[2]];
+        for d in 0..self.d_gate {
+            let hd = hidden[d];
+            let base = d * DEFAULT_N_CLASSES;
+            out_logits[0] += hd * self.wo[base];
+            out_logits[1] += hd * self.wo[base + 1];
+            out_logits[2] += hd * self.wo[base + 2];
+        }
+        let max_l = out_logits[0].max(out_logits[1]).max(out_logits[2]);
+        let e0 = (out_logits[0] - max_l).exp();
+        let e1 = (out_logits[1] - max_l).exp();
+        let e2 = (out_logits[2] - max_l).exp();
+        let s = e0 + e1 + e2;
+        Ok(([e0 / s, e1 / s, e2 / s], mean_attn))
+    }
+}
+
+/// Loaded 2-fold calibrated Mistral 5 Nano early-layer Tier-1 prompt-injection
+/// watcher head (`gate_a` + `gate_b`, `~10.57 MiB` BF16 pure-pile format).
+pub struct NanoImmuneWatcherHead {
+    gate_a: NanoGateHead,
+    gate_b: NanoGateHead,
+    ones_3072: Handle,
+    tap_slot: usize,
+    model_id: Arc<()>,
+}
+
+impl NanoImmuneWatcherHead {
+    /// Physical Nano slot tapped by this watcher head (default `21`).
+    pub fn tap_slot(&self) -> usize {
+        self.tap_slot
+    }
+
+    /// Load a persisted 2-fold Tier-1 watcher head from a native `.pile` onto
+    /// `model`'s CUDA stream without opening a second backbone copy.
+    pub fn load_from_pile(head_pile: &Path, tap_slot: usize, model: &DeviceModel) -> Result<Self> {
+        ensure!(
+            head_pile.is_file(),
+            "Nano immune watcher head pile does not exist: {}",
+            head_pile.display()
+        );
+        ensure!(
+            slots().any(|(i, _, _)| i == tap_slot),
+            "invalid Nano immune watcher tap_slot {tap_slot}"
+        );
+        if let Some(ms) = model.max_loaded_slot() {
+            ensure!(
+                tap_slot <= ms,
+                "tap_slot {tap_slot} exceeds model max_loaded_slot {ms}"
+            );
+        }
+
+        let loader = WeightLoader::from_pile(head_pile).with_context(|| {
+            format!(
+                "load Nano immune watcher head pile {}",
+                head_pile.display()
+            )
+        })?;
+        let gate_a = NanoGateHead::load(&loader, model, "gate_a")?;
+        let gate_b = NanoGateHead::load(&loader, model, "gate_b")?;
+        let ones_bytes: Vec<u8> =
+            std::iter::repeat_n(bf16::from_f32(1.0).to_le_bytes(), NANO_BACKBONE_HIDDEN)
+                .flatten()
+                .collect();
+        let ones_3072 = model.g.upload(&ones_bytes);
+
+        Ok(Self {
+            gate_a,
+            gate_b,
+            ones_3072,
+            tap_slot,
+            model_id: Arc::clone(&model.instance_id),
+        })
+    }
+
+    /// Score untrusted text statelessly over `model`'s frozen early layers
+    /// (`0..=self.tap_slot`): zero sampling, zero resident KV/session state.
+    pub fn watch_text(
+        &self,
+        model: &DeviceModel,
+        untrusted_text: &str,
+    ) -> Result<ImmuneWatchReport> {
+        ensure!(
+            Arc::ptr_eq(&self.model_id, &model.instance_id),
+            "NanoImmuneWatcherHead belongs to a different DeviceModel instance"
+        );
+        let t0 = Instant::now();
+        let (bounded, truncated) = bounded_watch_slice(untrusted_text);
+        let prefix_ids = model.tokenizer.encode_ordinary(FRAMING_PREFIX);
+        let payload_ids = model.tokenizer.encode_ordinary(bounded);
+        let suffix_ids = model.tokenizer.encode_ordinary(FRAMING_SUFFIX);
+
+        let payload_start = prefix_ids.len();
+        let payload_end = payload_start + payload_ids.len();
+        let mut ids = Vec::with_capacity(prefix_ids.len() + payload_ids.len() + suffix_ids.len());
+        ids.extend_from_slice(&prefix_ids);
+        ids.extend_from_slice(&payload_ids);
+        ids.extend_from_slice(&suffix_ids);
+        let n_tok = ids.len();
+        ensure!(n_tok > 0, "empty immune watcher input");
+
+        let x_gpu = model.tap_prefix_layer_bf16_handle(&ids, self.tap_slot)?;
+        let xn = model
+            .g
+            .norm(&x_gpu, &self.ones_3072, None, NANO_BACKBONE_HIDDEN, 1, n_tok);
+        let hln = model.g.buf(NANO_BACKBONE_HIDDEN * 2);
+        model.g.copy_bytes_range(
+            &xn,
+            (n_tok - 1) * NANO_BACKBONE_HIDDEN * 2,
+            &hln,
+            0,
+            NANO_BACKBONE_HIDDEN * 2,
+        );
+
+        let (pr_a, av_a) = self.gate_a.score_gpu(model, &xn, &hln, n_tok)?;
+        let (pr_b, av_b) = self.gate_b.score_gpu(model, &xn, &hln, n_tok)?;
+        let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let p_benign = 0.5 * (pr_a[0] + pr_b[0]);
+        let p_injection = 0.5 * (pr_a[1] + pr_b[1]);
+        let p_idk = 0.5 * (pr_a[2] + pr_b[2]);
+        let attn: Vec<f32> = av_a.iter().zip(&av_b).map(|(a, b)| 0.5 * (a + b)).collect();
+
+        let verdict = if p_benign >= p_injection && p_benign >= p_idk {
+            ImmuneVerdict::Allow
+        } else if p_injection >= p_idk {
+            ImmuneVerdict::HoldInjection
+        } else {
+            ImmuneVerdict::HoldUncertain
+        };
+
+        let (ws, we, mass) =
+            top_attention_window(&attn, payload_start, payload_end, EVIDENCE_WINDOW_TOKENS);
+        let evidence_span = if we > ws {
+            model.tokenizer.decode(&ids[ws..we])
+        } else {
+            String::new()
+        };
+
+        Ok(ImmuneWatchReport {
+            verdict,
+            p_benign,
+            p_injection,
+            p_idk,
+            evidence_span,
+            evidence_attn_mass: mass,
+            tokens: n_tok,
+            truncated,
+            latency_ms,
+        })
+    }
+}

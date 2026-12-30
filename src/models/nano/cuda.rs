@@ -17,6 +17,7 @@ use std::time::Instant;
 
 pub use cubecl::cuda::{BoundedDevicePool, CudaDevice, configure_bounded_host_uploads};
 
+pub mod immune_watcher;
 mod vision;
 const SOURCE: &str = include_str!("decode.cu");
 
@@ -649,9 +650,57 @@ pub struct DeviceModel {
     vectors: HashMap<String, Handle>,
     matrices: HashMap<String, Matrix>,
     pub tokenizer: Arc<crate::tiktoken::Tiktoken>,
+    /// `None` for a full 44-slot model; `Some(slot)` for a prefix-only model
+    /// uploaded via [`Loader::upload_prefix_timed`].
+    max_loaded_slot: Option<usize>,
     // Declared last so Rust drops `vectors` and `matrices` before reclaiming
     // their CubeCL pool slabs on the allocating stream.
     _cleanup: CudaPoolCleanupGuard,
+}
+
+/// Readout `(read_logit_key, norm_weight_key)` for extracting a `[rows, 3072]`
+/// BF16 hidden state from the 3-stream wide residual right after physical slot
+/// `slot_i` finishes. Uses the next physical slot's learned reader + norm
+/// (skipping `E` markers in [`PATTERN`]), or the model's final readout after
+/// the last slot.
+pub(crate) fn next_readout_keys(slot_i: usize) -> (String, String) {
+    if let Some((ns, next_kind, _)) = slots().find(|&(i, _, _)| i > slot_i) {
+        let branch = if next_kind == Mixer::Dense {
+            "ffn"
+        } else {
+            "attention"
+        };
+        (
+            format!("layers.{ns}.{branch}_connection.reader.read_logit"),
+            format!("layers.{ns}.{branch}_norm.weight"),
+        )
+    } else {
+        (
+            "wide_residual_readout.read_logit".to_owned(),
+            "norm.weight".to_owned(),
+        )
+    }
+}
+
+fn slot_from_layer_tensor(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("layers.")?;
+    let dot = rest.find('.')?;
+    rest[..dot].parse::<usize>().ok()
+}
+
+fn tensor_needed_for_prefix(name: &str, max_slot: usize, extra_r: &str, extra_n: &str) -> bool {
+    if name == "tok_embeddings.weight"
+        || name == "norm.weight"
+        || name == "wide_residual_readout.read_logit"
+        || name == extra_r
+        || name == extra_n
+    {
+        return true;
+    }
+    if let Some(s) = slot_from_layer_tensor(name) {
+        return s <= max_slot;
+    }
+    false
 }
 
 /// Configure before the first CubeCL CUDA client in a dedicated model host, or
@@ -703,15 +752,48 @@ impl Loader {
     ) -> Result<DeviceModel> {
         self.upload_timed(source).map(|(model, _)| model)
     }
+    /// Upload only the prefix `0..=max_slot` (plus `tok_embeddings` and the
+    /// readout norms needed to tap up to `max_slot`), skipping `output.weight`,
+    /// `vision_encoder.*`, `mtp_layers.*`, and later layers.
+    pub fn upload_prefix<S: triblespace::prelude::BlobStoreGet + Sync>(
+        self,
+        source: Nano<S>,
+        max_slot: usize,
+    ) -> Result<DeviceModel> {
+        self.upload_prefix_timed(source, max_slot).map(|(m, _)| m)
+    }
+
+    /// Timed variant of [`Self::upload_prefix`].
+    pub fn upload_prefix_timed<S: triblespace::prelude::BlobStoreGet + Sync>(
+        self,
+        source: Nano<S>,
+        max_slot: usize,
+    ) -> Result<(DeviceModel, LoadTiming)> {
+        ensure!(
+            slots().any(|(i, _, _)| i == max_slot),
+            "invalid Nano prefix max_slot {max_slot}"
+        );
+        self.upload_inner(source, Some(max_slot))
+    }
+
     /// Single-pass parallel streaming upload: each tensor blob is fetched,
     /// BLAKE3-verified, shape-checked, and uploaded to device exactly once.
     pub fn upload_timed<S: triblespace::prelude::BlobStoreGet + Sync>(
         self,
         source: Nano<S>,
     ) -> Result<(DeviceModel, LoadTiming)> {
+        self.upload_inner(source, None)
+    }
+
+    fn upload_inner<S: triblespace::prelude::BlobStoreGet + Sync>(
+        self,
+        source: Nano<S>,
+        max_slot: Option<usize>,
+    ) -> Result<(DeviceModel, LoadTiming)> {
         let mut timing = LoadTiming::default();
         let t0 = Instant::now();
         validate_handles(&source.handles)?;
+        let extra_readout = max_slot.map(next_readout_keys);
         let shapes = expected_shapes();
         timing.validate_s = t0.elapsed().as_secs_f64();
         let g = self.gpu;
@@ -760,6 +842,12 @@ impl Loader {
         for name in handles.keys() {
             if name.contains(".experts.") || name.ends_with("qscale_weight") {
                 continue;
+            }
+            if let Some(ms) = max_slot {
+                let (er, en) = extra_readout.as_ref().unwrap();
+                if !tensor_needed_for_prefix(name, ms, er, en) {
+                    continue;
+                }
             }
             if name == "tok_embeddings.weight" || name == "output.weight" {
                 big_names.push(name.as_str());
@@ -840,11 +928,14 @@ impl Loader {
         // Reuse a single 768 MiB host staging buffer across all 116 expert weight
         // and scale uploads instead of allocating/freeing 46.21875 GiB of glibc slabs.
         let mut expert_staging = vec![0u8; 512 * (4096 * 768 / 2)];
-        for prefix in slots()
-            .filter(|s| s.2)
+        let mut expert_prefixes: Vec<String> = slots()
+            .filter(|&(i, _, e)| e && max_slot.is_none_or(|ms| i <= ms))
             .map(|(i, _, _)| format!("layers.{i}"))
-            .chain(["mtp_layers.0".to_owned()])
-        {
+            .collect();
+        if max_slot.is_none() {
+            expert_prefixes.push("mtp_layers.0".to_owned());
+        }
+        for prefix in expert_prefixes {
             for (name, n, k) in [("w1", 4096, 768), ("w2", 768, 4096)] {
                 let mut gather_and_upload = |suffix: &str| -> Result<Handle> {
                     let tg = Instant::now();
@@ -911,6 +1002,7 @@ impl Loader {
                 vectors,
                 matrices,
                 tokenizer: Arc::new(tokenizer),
+                max_loaded_slot: max_slot,
                 _cleanup: upload_cleanup,
             },
             timing,
@@ -1698,6 +1790,7 @@ impl DeviceModel {
     }
 
     pub fn session(&self, capacity: usize) -> Result<Session<&Self>> {
+        ensure!(self.max_loaded_slot.is_none(), "prefix-only Nano DeviceModel does not support full sessions");
         ensure!(
             (1..=CONTEXT).contains(&capacity),
             "invalid sequence capacity"
@@ -1725,6 +1818,7 @@ impl DeviceModel {
         capacity: usize,
         prefix: &SharedPrefix,
     ) -> Result<Session<&Self>> {
+        ensure!(self.max_loaded_slot.is_none(), "prefix-only Nano DeviceModel does not support full sessions");
         ensure!(
             (1..=CONTEXT).contains(&capacity),
             "invalid sequence capacity"
@@ -1758,6 +1852,7 @@ impl DeviceModel {
     }
     /// Create a `'static + Send` session backed by a shared `Arc<DeviceModel>`.
     pub fn owned_session(self: &Arc<Self>, capacity: usize) -> Result<Session<Arc<Self>>> {
+        ensure!(self.max_loaded_slot.is_none(), "prefix-only Nano DeviceModel does not support full sessions");
         ensure!(
             (1..=CONTEXT).contains(&capacity),
             "invalid sequence capacity"
@@ -1785,6 +1880,7 @@ impl DeviceModel {
         capacity: usize,
         prefix: &SharedPrefix,
     ) -> Result<Session<Arc<Self>>> {
+        ensure!(self.max_loaded_slot.is_none(), "prefix-only Nano DeviceModel does not support full sessions");
         ensure!(
             (1..=CONTEXT).contains(&capacity),
             "invalid sequence capacity"
@@ -2662,6 +2758,7 @@ impl DeviceModel {
         ids: &[u32],
         position: usize,
     ) -> Result<(Vec<f32>, CapturedRow)> {
+        ensure!(self.max_loaded_slot.is_none(), "prefix-only Nano DeviceModel does not support full sessions");
         pilot::check_position(ids.len(), position)?;
         let mut session = self.session(ids.len())?;
         let mut captured = None;
@@ -2931,6 +3028,321 @@ impl DeviceModel {
             results.extend(drafts);
         }
         Ok(results)
+    }
+
+    /// Maximum loaded physical slot if this model was uploaded as a prefix,
+    /// or `None` for a full 44-slot model.
+    pub fn max_loaded_slot(&self) -> Option<usize> {
+        self.max_loaded_slot
+    }
+
+    /// Stateless early-layer prefix tap over frozen weights: runs only
+    /// physical slots `0..=max(tap_slots)` using ephemeral scratch state (zero
+    /// resident sessions, zero persistent KV cache, zero `lm_head`, zero
+    /// sampled tokens) and returns one flattened `[ids.len(), 3072]` BF16
+    /// (`u16` bits) hidden-state buffer per requested slot in `tap_slots`.
+    pub fn tap_prefix_layers_bf16_chunked(
+        &self,
+        ids: &[u32],
+        tap_slots: &[usize],
+        max_chunk: usize,
+    ) -> Result<Vec<Vec<u16>>> {
+        ensure!(!ids.is_empty() && ids.len() <= CONTEXT, "invalid tap input length");
+        ensure!(
+            ids.iter().all(|&id| (id as usize) < VOCAB),
+            "token id out of Nano vocab range"
+        );
+        ensure!(!tap_slots.is_empty(), "tap_slots must not be empty");
+        ensure!(max_chunk > 0, "max_chunk must be positive");
+        let loaded_limit = self.max_loaded_slot.unwrap_or(usize::MAX);
+        for &ts in tap_slots {
+            ensure!(
+                slots().any(|(i, _, _)| i == ts),
+                "invalid Nano physical tap slot {ts}"
+            );
+            ensure!(
+                ts <= loaded_limit,
+                "tap slot {ts} exceeds max_loaded_slot {loaded_limit}"
+            );
+        }
+        let max_tap = *tap_slots.iter().max().unwrap();
+        let readout_keys: Vec<(String, String)> =
+            tap_slots.iter().map(|&ts| next_readout_keys(ts)).collect();
+
+        // Allocate ephemeral scratch state strictly for slots `0..=max_tap`.
+        let mut state: Vec<Vec<Handle>> = slots()
+            .take_while(|&(i, _, _)| i <= max_tap)
+            .map(|(_, kind, _)| match kind {
+                Mixer::Product => GDP_STATE_BYTES
+                    .map(|size| self.g.upload(&vec![0u8; size]))
+                    .to_vec(),
+                Mixer::Sparse => self.alloc_sparse_cache(ids.len(), false).to_vec(),
+                Mixer::Dense => vec![],
+            })
+            .collect();
+
+        let mut outputs: Vec<Vec<u16>> = (0..tap_slots.len())
+            .map(|_| Vec::with_capacity(ids.len() * 3072))
+            .collect();
+
+        let score_cap = ids.len();
+        let mut pos = 0usize;
+        while pos < ids.len() {
+            let chunk = &ids[pos..(pos + max_chunk).min(ids.len())];
+            let rows = chunk.len();
+            let span = Span {
+                offset: 0,
+                len: rows,
+                pos,
+            };
+            let x = self.g.buf(rows * 3 * 6144);
+            let emb = self.g.buf(rows * 6144);
+            let bytes: Vec<u8> = chunk.iter().flat_map(|id| id.to_le_bytes()).collect();
+            self.g.run(
+                "embed_rows",
+                36,
+                rows,
+                256,
+                &[
+                    &self.vectors["tok_embeddings.weight"],
+                    &self.g.upload(&bytes),
+                    &x,
+                    &emb,
+                ],
+                &[],
+            );
+            drop(emb);
+
+            let mut chunk_taps: Vec<(usize, Handle)> = Vec::with_capacity(tap_slots.len());
+            for (layer_idx, (i, kind, experts)) in slots().enumerate() {
+                if i > max_tap {
+                    break;
+                }
+                let p = format!("layers.{i}");
+                let read = |b: &str| {
+                    self.read(
+                        &x,
+                        &format!("{p}.{b}_connection.reader.read_logit"),
+                        &format!("{p}.{b}_norm.weight"),
+                        rows,
+                    )
+                };
+                let shortcut = experts.then(|| {
+                    self.read(
+                        &x,
+                        &format!("{p}.shortcut_moe_reader.read_logit"),
+                        &format!("{p}.shortcut_moe_pre_norm.weight"),
+                        rows,
+                    )
+                });
+                if kind != Mixer::Dense {
+                    let h = read("attention");
+                    let a = format!("{p}.attention");
+                    let y = if kind == Mixer::Product {
+                        let parts = [(span, state[layer_idx].as_slice(), None)];
+                        self.product(&a, &h, &parts, rows)
+                    } else {
+                        let cache = SparseCacheRef {
+                            prefix: None,
+                            prefix_len: 0,
+                            priv_cache: &state[layer_idx],
+                        };
+                        let parts = [(span, cache)];
+                        self.sparse(&a, &h, &parts, score_cap, rows)
+                    };
+                    self.write(&x, &format!("{p}.attention_connection.writer"), &y, rows);
+                }
+                if kind == Mixer::Dense || experts {
+                    let h = read("ffn");
+                    let y = if let Some(s) = shortcut {
+                        self.moe(&p, &s, &h, rows)
+                    } else {
+                        let h = self.project_rows(&format!("{p}.ffn.ffn.w1"), &h, rows, true);
+                        self.project_rows(&format!("{p}.ffn.ffn.w2"), &h, rows, false)
+                    };
+                    self.write(&x, &format!("{p}.ffn_connection.writer"), &y, rows);
+                }
+                for (tap_idx, &ts) in tap_slots.iter().enumerate() {
+                    if ts == i {
+                        // `self.read` writes into a fresh output buffer on the
+                        // current stream before any later layer mutates `x`.
+                        let (ref rk, ref nk) = readout_keys[tap_idx];
+                        let y = self.read(&x, rk, nk, rows);
+                        chunk_taps.push((tap_idx, y));
+                    }
+                }
+            }
+            for (tap_idx, handle) in chunk_taps {
+                let raw = self
+                    .g
+                    .0
+                    .read_one(handle)
+                    .map_err(|e| anyhow::anyhow!("read Nano tap output: {e:?}"))?;
+                ensure!(
+                    raw.len() == rows * 3072 * 2,
+                    "unexpected Nano tap byte length: got {}, expected {}",
+                    raw.len(),
+                    rows * 3072 * 2
+                );
+                outputs[tap_idx].extend(
+                    raw.chunks_exact(2)
+                        .map(|b| u16::from_le_bytes([b[0], b[1]])),
+                );
+            }
+            pos += rows;
+        }
+        drop(state);
+        self.g.0.memory_cleanup();
+        Ok(outputs)
+    }
+
+    /// Stateless early-layer prefix tap keeping the `[ids.len(), 3072]` BF16
+    /// hidden states on GPU in one contiguous buffer (zero host round-trip).
+    pub(crate) fn tap_prefix_layer_bf16_handle(
+        &self,
+        ids: &[u32],
+        tap_slot: usize,
+    ) -> Result<Handle> {
+        ensure!(!ids.is_empty() && ids.len() <= CONTEXT, "invalid tap input length");
+        ensure!(
+            ids.iter().all(|&id| (id as usize) < VOCAB),
+            "token id out of Nano vocab range"
+        );
+        let loaded_limit = self.max_loaded_slot.unwrap_or(usize::MAX);
+        ensure!(
+            slots().any(|(i, _, _)| i == tap_slot),
+            "invalid Nano physical tap slot {tap_slot}"
+        );
+        ensure!(
+            tap_slot <= loaded_limit,
+            "tap slot {tap_slot} exceeds max_loaded_slot {loaded_limit}"
+        );
+        let (rkey, nkey) = next_readout_keys(tap_slot);
+        let mut state: Vec<Vec<Handle>> = slots()
+            .take_while(|&(i, _, _)| i <= tap_slot)
+            .map(|(_, kind, _)| match kind {
+                Mixer::Product => GDP_STATE_BYTES
+                    .map(|size| self.g.upload(&vec![0u8; size]))
+                    .to_vec(),
+                Mixer::Sparse => self.alloc_sparse_cache(ids.len(), false).to_vec(),
+                Mixer::Dense => vec![],
+            })
+            .collect();
+
+        let out_handle = self.g.buf(ids.len() * 3072 * 2);
+        let score_cap = ids.len();
+        let mut pos = 0usize;
+        while pos < ids.len() {
+            let chunk = &ids[pos..(pos + PREFILL_BATCH).min(ids.len())];
+            let rows = chunk.len();
+            let span = Span {
+                offset: 0,
+                len: rows,
+                pos,
+            };
+            let x = self.g.buf(rows * 3 * 6144);
+            let emb = self.g.buf(rows * 6144);
+            let bytes: Vec<u8> = chunk.iter().flat_map(|id| id.to_le_bytes()).collect();
+            self.g.run(
+                "embed_rows",
+                36,
+                rows,
+                256,
+                &[
+                    &self.vectors["tok_embeddings.weight"],
+                    &self.g.upload(&bytes),
+                    &x,
+                    &emb,
+                ],
+                &[],
+            );
+            drop(emb);
+
+            for (layer_idx, (i, kind, experts)) in slots().enumerate() {
+                if i > tap_slot {
+                    break;
+                }
+                let p = format!("layers.{i}");
+                let read = |b: &str| {
+                    self.read(
+                        &x,
+                        &format!("{p}.{b}_connection.reader.read_logit"),
+                        &format!("{p}.{b}_norm.weight"),
+                        rows,
+                    )
+                };
+                let shortcut = experts.then(|| {
+                    self.read(
+                        &x,
+                        &format!("{p}.shortcut_moe_reader.read_logit"),
+                        &format!("{p}.shortcut_moe_pre_norm.weight"),
+                        rows,
+                    )
+                });
+                if kind != Mixer::Dense {
+                    let h = read("attention");
+                    let a = format!("{p}.attention");
+                    let y = if kind == Mixer::Product {
+                        let parts = [(span, state[layer_idx].as_slice(), None)];
+                        self.product(&a, &h, &parts, rows)
+                    } else {
+                        let cache = SparseCacheRef {
+                            prefix: None,
+                            prefix_len: 0,
+                            priv_cache: &state[layer_idx],
+                        };
+                        let parts = [(span, cache)];
+                        self.sparse(&a, &h, &parts, score_cap, rows)
+                    };
+                    self.write(&x, &format!("{p}.attention_connection.writer"), &y, rows);
+                }
+                if kind == Mixer::Dense || experts {
+                    let h = read("ffn");
+                    let y = if let Some(s) = shortcut {
+                        self.moe(&p, &s, &h, rows)
+                    } else {
+                        let h = self.project_rows(&format!("{p}.ffn.ffn.w1"), &h, rows, true);
+                        self.project_rows(&format!("{p}.ffn.ffn.w2"), &h, rows, false)
+                    };
+                    self.write(&x, &format!("{p}.ffn_connection.writer"), &y, rows);
+                }
+                if i == tap_slot {
+                    let y = self.read(&x, &rkey, &nkey, rows);
+                    self.g.copy_bytes_range(&y, 0, &out_handle, pos * 3072 * 2, rows * 3072 * 2);
+                }
+            }
+            pos += rows;
+        }
+        drop(state);
+        Ok(out_handle)
+    }
+
+    /// Stateless early-layer prefix tap returning `[ids.len(), 3072]` BF16
+    /// (`u16` bits) per requested slot, chunked at `PREFILL_BATCH`.
+    pub fn tap_prefix_layers_bf16(
+        &self,
+        ids: &[u32],
+        tap_slots: &[usize],
+    ) -> Result<Vec<Vec<u16>>> {
+        self.tap_prefix_layers_bf16_chunked(ids, tap_slots, PREFILL_BATCH)
+    }
+
+    /// Stateless early-layer prefix tap returning `[ids.len(), 3072]` `f32`
+    /// per requested slot, chunked at `PREFILL_BATCH`.
+    pub fn tap_prefix_layers(
+        &self,
+        ids: &[u32],
+        tap_slots: &[usize],
+    ) -> Result<Vec<Vec<f32>>> {
+        let bf16s = self.tap_prefix_layers_bf16(ids, tap_slots)?;
+        Ok(bf16s
+            .into_iter()
+            .map(|v| {
+                v.into_iter()
+                    .map(|bits| half::bf16::from_bits(bits).to_f32())
+                    .collect()
+            })
+            .collect())
     }
 
     fn logits(&self, h: &Handle) -> Result<Vec<f32>> {
@@ -4927,3 +5339,70 @@ fn long_context_sparse_profile() {
     }
 }
 
+
+#[cfg(test)]
+mod prefix_tap_tests {
+    use super::*;
+
+    #[test]
+    fn prefix_slot_accounting_and_next_readout_keys_skip_expert_markers() {
+        assert_eq!(
+            next_readout_keys(3),
+            (
+                "layers.4.attention_connection.reader.read_logit".to_owned(),
+                "layers.4.attention_norm.weight".to_owned(),
+            )
+        );
+        assert_eq!(
+            next_readout_keys(5),
+            (
+                "layers.7.attention_connection.reader.read_logit".to_owned(),
+                "layers.7.attention_norm.weight".to_owned(),
+            )
+        );
+        assert_eq!(
+            next_readout_keys(12),
+            (
+                "layers.14.attention_connection.reader.read_logit".to_owned(),
+                "layers.14.attention_norm.weight".to_owned(),
+            )
+        );
+        assert_eq!(
+            next_readout_keys(21),
+            (
+                "layers.23.attention_connection.reader.read_logit".to_owned(),
+                "layers.23.attention_norm.weight".to_owned(),
+            )
+        );
+        assert_eq!(
+            next_readout_keys(0),
+            (
+                "layers.1.ffn_connection.reader.read_logit".to_owned(),
+                "layers.1.ffn_norm.weight".to_owned(),
+            )
+        );
+        assert_eq!(
+            next_readout_keys(71),
+            (
+                "wide_residual_readout.read_logit".to_owned(),
+                "norm.weight".to_owned(),
+            )
+        );
+
+        for (ms, want_layers, want_moes) in [(3usize, 4usize, 0usize), (5, 6, 1), (12, 10, 4), (21, 15, 8)] {
+            let layers = slots().filter(|&(i, _, _)| i <= ms).count();
+            let moes = slots().filter(|&(i, _, e)| e && i <= ms).count();
+            assert_eq!((layers, moes), (want_layers, want_moes), "max_slot={ms}");
+        }
+
+        let (er, en) = next_readout_keys(21);
+        assert!(tensor_needed_for_prefix("tok_embeddings.weight", 21, &er, &en));
+        assert!(tensor_needed_for_prefix(&er, 21, &er, &en));
+        assert!(tensor_needed_for_prefix(&en, 21, &er, &en));
+        assert!(tensor_needed_for_prefix("layers.21.attention.wq.weight", 21, &er, &en));
+        assert!(!tensor_needed_for_prefix("output.weight", 21, &er, &en));
+        assert!(!tensor_needed_for_prefix("mtp_layers.0.attention.wq.weight", 21, &er, &en));
+        assert!(!tensor_needed_for_prefix("vision_encoder.ln_pre.weight", 21, &er, &en));
+        assert!(!tensor_needed_for_prefix("layers.23.attention.wq.weight", 21, &er, &en));
+    }
+}
