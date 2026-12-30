@@ -101,13 +101,6 @@ impl DeviceModel {
         Ok(linear("vision_language_adapter.w_out", &h, n / 4))
     }
 
-    /// Encode one Pixtral patch-major BF16 image through the 30-layer Vision
-    /// Encoder and compress its `[height/2, width/2, 3072]` projected tokens
-    /// into a compact wordless NVFP4 [`crate::models::nano::visual_memory::VisualImpression`]
-    /// (`<= config.max_tokens`, default `16` tokens = `27.0 KiB`).
-    ///
-    /// Runs completely statelessly (zero resident sessions, zero KV cache,
-    /// zero LLM layers needed — works on both full and `upload_vision_only` models).
     /// Whether this loaded `DeviceModel` holds the early Sparse Attention layers
     /// (`0..=30`) needed for cue-guided attention-picked visual impressions.
     pub fn can_extract_cued_visual_impression(&self) -> bool {
@@ -147,7 +140,7 @@ impl DeviceModel {
     ) -> Result<(crate::models::nano::visual_memory::VisualImpression, bool)> {
         use crate::models::nano::cuda::attn_probe::{NANO_GAZE_LOC_HEADS_S30, mean_head_cluster};
         use crate::models::nano::visual_memory::{
-            NANO_VISUAL_HIDDEN, encode_cued_impression_rows,
+            NANO_VISUAL_HIDDEN, encode_cued_impression_rows, hybrid_detail_budget,
         };
         const MAX_CUE_TOKENS: usize = 256;
         const TOK_BOS: u32 = 1;
@@ -170,7 +163,8 @@ impl DeviceModel {
         let feats_f32 = self.download_image_features_f32(&features, n)?;
 
         let trimmed_cue = cue.map(str::trim).filter(|s| !s.is_empty());
-        let scores = if n > config.max_tokens && self.can_extract_cued_visual_impression() {
+        let k_detail = hybrid_detail_budget((gh, gw), config)?;
+        let scores = if k_detail > 0 && self.can_extract_cued_visual_impression() {
             if let Some(cue_text) = trimmed_cue {
                 let mut suffix_ids = self.tokenizer.encode(&format!("\n{cue_text}"), false);
                 if suffix_ids.len() > MAX_CUE_TOKENS {
@@ -206,6 +200,13 @@ impl DeviceModel {
         encode_cued_impression_rows(&feats_f32, (gh, gw), NANO_VISUAL_HIDDEN, scores.as_deref(), config)
     }
 
+    /// Encode one Pixtral patch-major BF16 image through the 30-layer Vision
+    /// Encoder and compress its `[height/2, width/2, 3072]` projected tokens
+    /// into a compact wordless NVFP4 [`crate::models::nano::visual_memory::VisualImpression`]
+    /// (`<= config.max_tokens`, default `16` tokens = `27.0 KiB`).
+    ///
+    /// Runs completely statelessly (zero resident sessions, zero KV cache,
+    /// zero LLM layers needed — works on both full and `upload_vision_only` models).
     pub fn extract_visual_impression(
         &self,
         patches: &[u16],

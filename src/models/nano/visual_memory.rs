@@ -90,16 +90,37 @@ pub fn decode_visual_impression_bf16(payload: &[u8], hidden: usize) -> Result<(V
 }
 
 
+/// Number of cue-attended detail slots [`select_hybrid_rows`] will actually
+/// select for `grid` under `config` (`0` when `gh * gw <= config.max_tokens`
+/// or when the clamped spatial gist grid consumes the entire `max_tokens`
+/// budget, e.g. `3x3` with `max_tokens = 4, gist_grid = (2, 2)`).
+pub fn hybrid_detail_budget(grid: (usize, usize), config: ImpressionConfig) -> Result<usize> {
+    config.validate()?;
+    let (gh, gw) = grid;
+    let n = gh * gw;
+    ensure!(n > 0, "visual grid must be non-empty");
+    if n <= config.max_tokens {
+        return Ok(0);
+    }
+    let raw_gist = (config.gist_grid.0.min(gh), config.gist_grid.1.min(gw));
+    let gist = if raw_gist.0 * raw_gist.1 <= config.max_tokens {
+        raw_gist
+    } else {
+        bounded_pool_grid(grid, config.max_tokens)?
+    };
+    let k_gist = gist.0 * gist.1;
+    Ok((config.max_tokens - k_gist).min(n))
+}
+
 /// Select and pack `[gh * gw, hidden]` projected visual features into a compact
 /// NVFP4 [`VisualImpression`] (`<= config.max_tokens`).
 ///
 /// Returns `(impression, used_attended_selection)`:
-/// * When `gh * gw <= config.max_tokens`, retains all original rows verbatim and
-///   returns `used_attended_selection = false` even if `scores` is `Some`.
-/// * When `gh * gw > config.max_tokens` and `scores` is `Some(s)`, runs
+/// * When [`hybrid_detail_budget`] is positive and `scores` is `Some(s)`, runs
 ///   [`select_hybrid_rows`] (spatial gist + top-attended tokens in raster order)
 ///   and returns `used_attended_selection = true`.
-/// * Otherwise falls back to [`select_wordless_rows`] (`SpatialPool`) and returns
+/// * Otherwise falls back to [`select_wordless_rows`] (`SpatialPool`, or
+///   verbatim retention when `gh * gw <= config.max_tokens`) and returns
 ///   `used_attended_selection = false`.
 pub fn encode_cued_impression_rows(
     feats: &[f32],
@@ -119,12 +140,15 @@ pub fn encode_cued_impression_rows(
         gw,
         hidden
     );
-    let (selected, used_attended) = if n <= config.max_tokens {
-        let (rows, _) = select_wordless_rows(feats, grid, hidden, config)?;
-        (rows, false)
-    } else if let Some(sc) = scores {
-        let (rows, _) = select_hybrid_rows(feats, grid, hidden, sc, config)?;
-        (rows, true)
+    let k_detail = hybrid_detail_budget(grid, config)?;
+    let (selected, used_attended) = if k_detail > 0 {
+        if let Some(sc) = scores {
+            let (rows, _) = select_hybrid_rows(feats, grid, hidden, sc, config)?;
+            (rows, true)
+        } else {
+            let (rows, _) = select_wordless_rows(feats, grid, hidden, config)?;
+            (rows, false)
+        }
     } else {
         let (rows, _) = select_wordless_rows(feats, grid, hidden, config)?;
         (rows, false)
@@ -240,5 +264,23 @@ mod tests {
         assert!(ua && ub && !uw);
         assert_ne!(imp_a.bytes, imp_b.bytes);
         assert_ne!(imp_a.bytes, imp_w.bytes);
+
+        // Non-default configs where gist fills max_tokens (k_detail == 0):
+        // must report used_attended = false and yield identical gist-only bytes
+        // regardless of opposing attention scores.
+        for &(grid, max_tokens, gist_grid) in &[((3usize, 3usize), 4usize, (2usize, 2usize)), ((5, 5), 16, (4, 4))] {
+            let n = grid.0 * grid.1;
+            let f_edge: Vec<f32> = (0..n * NANO_VISUAL_HIDDEN)
+                .map(|i| ((i % 23) as f32 - 11.0) * 0.04)
+                .collect();
+            let s1: Vec<f32> = (0..n).map(|i| (i + 1) as f32).collect();
+            let s2: Vec<f32> = (0..n).map(|i| (n - i) as f32).collect();
+            let edge_cfg = ImpressionConfig { max_tokens, gist_grid };
+            assert_eq!(hybrid_detail_budget(grid, edge_cfg).unwrap(), 0);
+            let (i1, u1) = encode_cued_impression_rows(&f_edge, grid, NANO_VISUAL_HIDDEN, Some(&s1), edge_cfg).unwrap();
+            let (i2, u2) = encode_cued_impression_rows(&f_edge, grid, NANO_VISUAL_HIDDEN, Some(&s2), edge_cfg).unwrap();
+            assert!(!u1 && !u2, "expected used_attended=false when k_detail=0 for {grid:?}");
+            assert_eq!(i1.bytes, i2.bytes, "gist-only output must be score-invariant for {grid:?}");
+        }
     }
 }
