@@ -1434,15 +1434,22 @@ KERNEL void pack_index_q(const bf *q,const bf *w,unsigned *q_code,float *qw,INFO
 // once per block and loads 8 contiguous 128-byte index keys via 64 coalesced uint4 reads
 // (identical layout for target and draft, zero draft branch).
 // Hex: a = causal_base, b = score_stride, c = s, d = q_off, e = key_offset, f = n_keys.
-KERNEL void index_scores_tc(const unsigned *q_code,const float *qw,
-                            const uint4 *ik_code,const float *ik_scale,
-                            float *scores,INFO(Hex)){
-    unsigned block_base=blockIdx.x*64u;
+// SMEM-buffered uint4-flushed split-plane index scorer writing ordered(float)
+// split into (scores_hi, scores_lo) u16 planes (same 4 B/score total slab).
+// - index_scores_tc (prefill s > 8): 256 keys/CTA (4x64 chunks), 32-key SMEM step
+//   (4x fewer barriers & q_code reloads), 20 KiB SMEM, 128-byte uint4 cacheline flush.
+// - index_scores_tc_small (decode s <= 8): 64 keys/CTA, 8-key SMEM step, 3 KiB SMEM.
+template<unsigned MaxRows, unsigned KeyStep, unsigned ChunksPerCta>
+__device__ void index_scores_tc_impl(const unsigned *q_code,const float *qw,
+                                     const uint4 *ik_code,const float *ik_scale,
+                                     bf *scores_hi,bf *scores_lo,Hex p){
     unsigned s=p.c;
     unsigned tid=threadIdx.x, w=tid/32u, lane=tid%32u;
     unsigned group=lane/4u, j=lane%4u;
-    __shared__ unsigned sk_code[8][32];
-    __shared__ float sk_s[8];
+    __shared__ unsigned sk_code[KeyStep][32];
+    __shared__ float sk_s[KeyStep];
+    __shared__ bf out_hi[MaxRows][64];
+    __shared__ bf out_lo[MaxRows][64];
     unsigned m0=min(w*16u+group,s*4u-1u);
     unsigned m1=min(w*16u+group+8u,s*4u-1u);
     unsigned rh0=p.d*4u+m0, rh1=p.d*4u+m1;
@@ -1458,60 +1465,103 @@ KERNEL void index_scores_tc(const unsigned *q_code,const float *qw,
     float w0=qw[rh0], w1=qw[rh1];
     unsigned sa=127u, sb=127u;
     bf z=0;
-    for(unsigned step=0;step<8;step++){
-        unsigned pos_base=block_base+step*8u;
-        if(pos_base>=p.f)break;
-        for(unsigned idx=tid;idx<64u;idx+=blockDim.x){
-            unsigned k=idx>>3, w4=idx&7u;
-            unsigned pos=min(pos_base+k,p.f-1u);
-            uint4 v=ik_code[(size_t)pos*8u+w4];
-            sk_code[k][w4*4u+0u]=v.x;
-            sk_code[k][w4*4u+1u]=v.y;
-            sk_code[k][w4*4u+2u]=v.z;
-            sk_code[k][w4*4u+3u]=v.w;
-        }
-        if(tid<8u){
-            unsigned pos=min(pos_base+tid,p.f-1u);
-            sk_s[tid]=ik_scale[pos];
-        }
-        __syncthreads();
-        float c0=0,c1=0,c2=0,c3=0;
-        #pragma unroll
-        for(unsigned tw=0;tw<4;tw++){
-            unsigned base=tw*8+j;
-            unsigned b0=sk_code[group][base];
-            unsigned b1=sk_code[group][base+4];
-            asm volatile(
-                "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%12,%12},{%11},{%12,%12};"
-                :"+f"(c0),"+f"(c1),"+f"(c2),"+f"(c3)
-                :"r"(a0[tw]),"r"(a1[tw]),"r"(a2[tw]),"r"(a3[tw]),"r"(b0),"r"(b1),"r"(sa),"r"(sb),"h"(z));
-        }
-        c0=w0*fmaxf(0.f,c0); c1=w0*fmaxf(0.f,c1);
-        c2=w1*fmaxf(0.f,c2); c3=w1*fmaxf(0.f,c3);
-        c0+=__shfl_xor_sync(0xffffffff,c0,4); c1+=__shfl_xor_sync(0xffffffff,c1,4);
-        c2+=__shfl_xor_sync(0xffffffff,c2,4); c3+=__shfl_xor_sync(0xffffffff,c3,4);
-        c0+=__shfl_xor_sync(0xffffffff,c0,8); c1+=__shfl_xor_sync(0xffffffff,c1,8);
-        c2+=__shfl_xor_sync(0xffffffff,c2,8); c3+=__shfl_xor_sync(0xffffffff,c3,8);
-        if((group&3)==0){
-            unsigned r_lo=w*4+(group>>2);
-            unsigned r_hi=r_lo+2;
-            unsigned pos0=pos_base+2*j, pos1=pos0+1;
-            unsigned g0=p.e+pos0, g1=p.e+pos1;
-            float s0=sk_s[2*j], s1=sk_s[2*j+1];
-            if(r_lo<s){
-                unsigned n_lo=p.a+r_lo+1;
-                if(pos0<p.f&&g0<n_lo)scores[(size_t)r_lo*p.b+g0]=c0*s0;
-                if(pos1<p.f&&g1<n_lo)scores[(size_t)r_lo*p.b+g1]=c1*s1;
+    constexpr unsigned STEPS = 64u / KeyStep;
+    constexpr unsigned NTILES = KeyStep / 8u;
+    unsigned cta_base=blockIdx.x*(64u*ChunksPerCta);
+    for(unsigned ch=0;ch<ChunksPerCta;ch++){
+        unsigned block_base=cta_base+ch*64u;
+        if(block_base>=p.f)break;
+        for(unsigned step=0;step<STEPS;step++){
+            unsigned pos_base=block_base+step*KeyStep;
+            if(pos_base>=p.f)break;
+            for(unsigned idx=tid;idx<KeyStep*8u;idx+=blockDim.x){
+                unsigned k=idx>>3, w4=idx&7u;
+                unsigned pos=min(pos_base+k,p.f-1u);
+                uint4 v=ik_code[(size_t)pos*8u+w4];
+                sk_code[k][w4*4u+0u]=v.x;
+                sk_code[k][w4*4u+1u]=v.y;
+                sk_code[k][w4*4u+2u]=v.z;
+                sk_code[k][w4*4u+3u]=v.w;
             }
-            if(r_hi<s){
-                unsigned n_hi=p.a+r_hi+1;
-                if(pos0<p.f&&g0<n_hi)scores[(size_t)r_hi*p.b+g0]=c2*s0;
-                if(pos1<p.f&&g1<n_hi)scores[(size_t)r_hi*p.b+g1]=c3*s1;
+            if(tid<KeyStep){
+                unsigned pos=min(pos_base+tid,p.f-1u);
+                sk_s[tid]=ik_scale[pos];
+            }
+            __syncthreads();
+            #pragma unroll
+            for(unsigned nt=0;nt<NTILES;nt++){
+                unsigned krow=nt*8u+group;
+                float c0=0,c1=0,c2=0,c3=0;
+                #pragma unroll
+                for(unsigned tw=0;tw<4;tw++){
+                    unsigned base=tw*8u+j;
+                    unsigned b0=sk_code[krow][base];
+                    unsigned b1=sk_code[krow][base+4u];
+                    asm volatile(
+                        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%12,%12},{%11},{%12,%12};"
+                        :"+f"(c0),"+f"(c1),"+f"(c2),"+f"(c3)
+                        :"r"(a0[tw]),"r"(a1[tw]),"r"(a2[tw]),"r"(a3[tw]),"r"(b0),"r"(b1),"r"(sa),"r"(sb),"h"(z));
+                }
+                c0=w0*fmaxf(0.f,c0); c1=w0*fmaxf(0.f,c1);
+                c2=w1*fmaxf(0.f,c2); c3=w1*fmaxf(0.f,c3);
+                c0+=__shfl_xor_sync(0xffffffff,c0,4); c1+=__shfl_xor_sync(0xffffffff,c1,4);
+                c2+=__shfl_xor_sync(0xffffffff,c2,4); c3+=__shfl_xor_sync(0xffffffff,c3,4);
+                c0+=__shfl_xor_sync(0xffffffff,c0,8); c1+=__shfl_xor_sync(0xffffffff,c1,8);
+                c2+=__shfl_xor_sync(0xffffffff,c2,8); c3+=__shfl_xor_sync(0xffffffff,c3,8);
+                if((group&3u)==0u){
+                    unsigned r_lo=w*4u+(group>>2);
+                    unsigned r_hi=r_lo+2u;
+                    unsigned lc0=step*KeyStep+nt*8u+2u*j, lc1=lc0+1u;
+                    float s0=sk_s[nt*8u+2u*j], s1=sk_s[nt*8u+2u*j+1u];
+                    if(r_lo<s){
+                        unsigned u0=ordered(c0*s0), u1=ordered(c1*s1);
+                        out_hi[r_lo][lc0]=(bf)(u0>>16); out_hi[r_lo][lc1]=(bf)(u1>>16);
+                        out_lo[r_lo][lc0]=(bf)(u0&0xffffu); out_lo[r_lo][lc1]=(bf)(u1&0xffffu);
+                    }
+                    if(r_hi<s){
+                        unsigned u0=ordered(c2*s0), u1=ordered(c3*s1);
+                        out_hi[r_hi][lc0]=(bf)(u0>>16); out_hi[r_hi][lc1]=(bf)(u1>>16);
+                        out_lo[r_hi][lc0]=(bf)(u0&0xffffu); out_lo[r_hi][lc1]=(bf)(u1&0xffffu);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        unsigned valid_k=min(64u,p.f-block_base);
+        unsigned g_base=p.e+block_base;
+        bool aligned_u4=((g_base&7u)==0u) && ((p.b&7u)==0u);
+        if(aligned_u4 && valid_k==64u && g_base+64u<=p.a+1u){
+            for(unsigned idx=tid;idx<s*8u;idx+=blockDim.x){
+                unsigned rr=idx>>3, u4=idx&7u;
+                ((uint4*)(scores_hi+(size_t)rr*p.b+g_base))[u4]=((const uint4*)out_hi[rr])[u4];
+            }
+            for(unsigned idx=tid;idx<s*8u;idx+=blockDim.x){
+                unsigned rr=idx>>3, u4=idx&7u;
+                ((uint4*)(scores_lo+(size_t)rr*p.b+g_base))[u4]=((const uint4*)out_lo[rr])[u4];
+            }
+        } else {
+            for(unsigned idx=tid;idx<s*valid_k;idx+=blockDim.x){
+                unsigned rr=idx/valid_k, cc=idx%valid_k;
+                unsigned gg=g_base+cc;
+                if(gg<p.a+rr+1u){
+                    scores_hi[(size_t)rr*p.b+gg]=out_hi[rr][cc];
+                    scores_lo[(size_t)rr*p.b+gg]=out_lo[rr][cc];
+                }
             }
         }
-        __syncthreads();
+        if(ch+1u<ChunksPerCta)__syncthreads();
     }
+}
+KERNEL void index_scores_tc(const unsigned *q_code,const float *qw,
+                            const uint4 *ik_code,const float *ik_scale,
+                            bf *scores_hi,bf *scores_lo,INFO(Hex)){
+    index_scores_tc_impl<64u, 32u, 4u>(q_code,qw,ik_code,ik_scale,scores_hi,scores_lo,p);
+}
+KERNEL void index_scores_tc_small(const unsigned *q_code,const float *qw,
+                                  const uint4 *ik_code,const float *ik_scale,
+                                  bf *scores_hi,bf *scores_lo,INFO(Hex)){
+    index_scores_tc_impl<8u, 8u, 1u>(q_code,qw,ik_code,ik_scale,scores_hi,scores_lo,p);
 }
 __device__ void bitonic_sort_2048(unsigned *arr,unsigned lane){
     for(unsigned k=2u;k<=2048u;k<<=1){
@@ -1576,11 +1626,8 @@ __device__ void choose_finish_small(unsigned *sh,unsigned *s_gt,unsigned *s_ci,
         id_out[k]=(k<total_gt)?s_gt[k]:sh[k-total_gt];
     }
 }
-__device__ void choose_fallback_large(const float *s,unsigned *id_out,unsigned *sh,
-                                      unsigned *meta,unsigned n_r,unsigned lo4,unsigned hi4,
-                                      unsigned b1,unsigned rem,unsigned lane){
-    // Exact in-kernel fallback (bcnt > 2048 after 13-bit Pass 1): finish shift=9 (10 bits, 1024 bins)
-    // and shift=0 (9 bits, 512 bins) via uint4, then compact > key and == key in ascending index order.
+__device__ void choose_fallback_large(const bf *s_hi,const bf *s_lo,unsigned *id_out,unsigned *sh,
+                                      unsigned *meta,unsigned n_r,unsigned b1,unsigned rem,unsigned lane){
     unsigned prefix=b1<<19, mask=8191u<<19;
     const unsigned shifts[2]={9u,0u};
     const unsigned bcounts[2]={1024u,512u};
@@ -1588,29 +1635,12 @@ __device__ void choose_fallback_large(const float *s,unsigned *id_out,unsigned *
         unsigned shift=shifts[pass], bins=bcounts[pass], bmask=bins-1u;
         for(unsigned k=lane;k<bins;k+=256u)sh[k]=0u;
         __syncthreads();
-        if(lane<lo4){
-            unsigned u=ordered(s[lane]);
-            if((u&mask)==prefix)atomicAdd(&sh[(u>>shift)&bmask],1u);
-        }
-        for(unsigned base=lo4;base<hi4;base+=1024u){
-            unsigned j=base+lane*4u;
-            if(j<hi4){
-                uint4 v=*(const uint4*)(s+j);
-                unsigned us[4]={
-                    (v.x&0x80000000u)?~v.x:(v.x^0x80000000u),
-                    (v.y&0x80000000u)?~v.y:(v.y^0x80000000u),
-                    (v.z&0x80000000u)?~v.z:(v.z^0x80000000u),
-                    (v.w&0x80000000u)?~v.w:(v.w^0x80000000u),
-                };
-                #pragma unroll
-                for(unsigned k=0u;k<4u;k++){
-                    if((us[k]&mask)==prefix)atomicAdd(&sh[(us[k]>>shift)&bmask],1u);
-                }
+        for(unsigned j=lane;j<n_r;j+=256u){
+            unsigned hi=(unsigned)s_hi[j];
+            if(((hi<<16)&mask)==prefix || pass==1u){
+                unsigned u=(hi<<16)|(unsigned)s_lo[j];
+                if((u&mask)==prefix)atomicAdd(&sh[(u>>shift)&bmask],1u);
             }
-        }
-        if(hi4+lane<n_r){
-            unsigned u=ordered(s[hi4+lane]);
-            if((u&mask)==prefix)atomicAdd(&sh[(u>>shift)&bmask],1u);
         }
         __syncthreads();
         if(lane==0u){
@@ -1620,31 +1650,37 @@ __device__ void choose_fallback_large(const float *s,unsigned *id_out,unsigned *
                 if(gt+c>=rem){sel=(unsigned)b;break;}
                 gt+=c;
             }
-            meta[0]=prefix|(sel<<shift);
-            meta[2]=rem-gt;
+            meta[0]=sel; meta[2]=rem-gt;
         }
         __syncthreads();
-        prefix=meta[0];
+        prefix|=meta[0]<<shift;
+        mask|=bmask<<shift;
         rem=meta[2];
-        mask|=(bmask<<shift);
     }
     unsigned key=prefix;
     __shared__ unsigned ws[8];
     unsigned out_n=0u;
     for(unsigned base=0u;base<n_r;base+=256u){
         unsigned j=base+lane;
-        unsigned flag=(j<n_r)&&(ordered(s[j])>key);
-        if(__syncthreads_or(flag)){
-            unsigned tot=0u;
-            unsigned rk=block_scan(flag,lane,ws,tot);
-            if(flag)id_out[out_n+rk]=j;
-            out_n+=tot;
+        unsigned flag=0u;
+        if(j<n_r){
+            unsigned hi=(unsigned)s_hi[j];
+            if(hi>(key>>16))flag=1u;
+            else if(hi==(key>>16) && (unsigned)s_lo[j]>(key&0xffffu))flag=1u;
         }
+        unsigned tot=0u;
+        unsigned rk=block_scan(flag,lane,ws,tot);
+        if(flag && out_n+rk<2048u)id_out[out_n+rk]=j;
+        out_n+=tot;
     }
-    for(unsigned base=0u;base<n_r && out_n<2048u;base+=256u){
-        unsigned j=base+lane;
-        unsigned flag=(j<n_r)&&(ordered(s[j])==key);
-        if(__syncthreads_or(flag)){
+    if(out_n<2048u){
+        for(unsigned base=0u;base<n_r && out_n<2048u;base+=256u){
+            unsigned j=base+lane;
+            unsigned flag=0u;
+            if(j<n_r){
+                unsigned hi=(unsigned)s_hi[j];
+                if(hi==(key>>16) && (unsigned)s_lo[j]==(key&0xffffu))flag=1u;
+            }
             unsigned tot=0u;
             unsigned rk=block_scan(flag,lane,ws,tot);
             if(flag && out_n+rk<2048u)id_out[out_n+rk]=j;
@@ -1653,12 +1689,11 @@ __device__ void choose_fallback_large(const float *s,unsigned *id_out,unsigned *
     }
 }
 
-// Single-launch per-row top-2048 selector (prefill batches s >= 16 or short strides):
-// 1 block per query row with zero extra global buffers. Pass 1 (uint4) builds a
-// 13-bit histogram (8,192 bins = 4 mantissa bits) in 32 KiB shared memory, aliased
-// with Pass 2's (s_gt, s_cu, s_ci) arrays (24 KiB) so high-entropy 1M-context rows
-// stay in the 2-pass fast path. When bcnt > 2048, choose_fallback_large finishes exact order.
-KERNEL void choose(const float *scores,unsigned *ids,INFO(Pair)){
+// Single-launch per-row split-plane (hi16, lo16) top-2048 selector:
+// Pass 1 & Pass 2 scan only the 16-bit high plane via uint4 (8 scores/load, 2x less read
+// bandwidth) and touch s_lo only for the <=2048 cutoff-bin candidates to preserve exact
+// 32-bit ordered(float) ties and ascending index order.
+KERNEL void choose(const bf *scores_hi,const bf *scores_lo,unsigned *ids,INFO(Pair)){
     unsigned lane=threadIdx.x, r=blockIdx.y;
     unsigned n_r=p.n+r+1u;
     unsigned *id_out=ids+r*2048u;
@@ -1666,33 +1701,33 @@ KERNEL void choose(const float *scores,unsigned *ids,INFO(Pair)){
         for(unsigned j=lane;j<n_r;j+=256u)id_out[j]=j;
         return;
     }
-    const float *s=scores+r*p.m;
-    __shared__ unsigned buf[8192]; // 32 KiB: Pass 1 hist[8192], Pass 2 [s_gt|s_cu|s_ci]
-    __shared__ unsigned meta[6]; // [0]=b1/key, [1]=gt1/total_gt, [2]=rem, [3]=bcnt/eq_cnt, [4]=gt_w, [5]=c_w
-    unsigned mis=((unsigned)((unsigned long long)s>>2))&3u;
-    unsigned lead=(4u-mis)&3u;
-    unsigned lo4=min(lead,n_r);
-    unsigned hi4=lo4+((n_r-lo4)&~3u);
+    const bf *s_hi=scores_hi+(size_t)r*p.m;
+    const bf *s_lo=scores_lo+(size_t)r*p.m;
+    __shared__ unsigned buf[8192];
+    __shared__ unsigned meta[6];
+    unsigned mis=((unsigned)((unsigned long long)s_hi>>1))&7u;
+    unsigned lead=(8u-mis)&7u;
+    unsigned lo8=min(lead,n_r);
+    unsigned hi8=lo8+((n_r-lo8)&~7u);
 
-    // Pass 1: top-13-bit histogram via coalesced uint4 loads.
     for(unsigned k=lane;k<8192u;k+=256u)buf[k]=0u;
     __syncthreads();
-    if(lane<lo4)atomicAdd(&buf[ordered(s[lane])>>19],1u);
-    for(unsigned base=lo4;base<hi4;base+=1024u){
-        unsigned j=base+lane*4u;
-        if(j<hi4){
-            uint4 v=*(const uint4*)(s+j);
-            unsigned u0=(v.x&0x80000000u)?~v.x:(v.x^0x80000000u);
-            unsigned u1=(v.y&0x80000000u)?~v.y:(v.y^0x80000000u);
-            unsigned u2=(v.z&0x80000000u)?~v.z:(v.z^0x80000000u);
-            unsigned u3=(v.w&0x80000000u)?~v.w:(v.w^0x80000000u);
-            atomicAdd(&buf[u0>>19],1u);
-            atomicAdd(&buf[u1>>19],1u);
-            atomicAdd(&buf[u2>>19],1u);
-            atomicAdd(&buf[u3>>19],1u);
+    if(lane<lo8)atomicAdd(&buf[s_hi[lane]>>3],1u);
+    for(unsigned base=lo8;base<hi8;base+=2048u){
+        unsigned j=base+lane*8u;
+        if(j<hi8){
+            uint4 v=*(const uint4*)(s_hi+j);
+            atomicAdd(&buf[(v.x&0xffffu)>>3],1u);
+            atomicAdd(&buf[(v.x>>19)],1u);
+            atomicAdd(&buf[(v.y&0xffffu)>>3],1u);
+            atomicAdd(&buf[(v.y>>19)],1u);
+            atomicAdd(&buf[(v.z&0xffffu)>>3],1u);
+            atomicAdd(&buf[(v.z>>19)],1u);
+            atomicAdd(&buf[(v.w&0xffffu)>>3],1u);
+            atomicAdd(&buf[(v.w>>19)],1u);
         }
     }
-    if(hi4+lane<n_r)atomicAdd(&buf[ordered(s[hi4+lane])>>19],1u);
+    if(hi8+lane<n_r)atomicAdd(&buf[s_hi[hi8+lane]>>3],1u);
     __syncthreads();
     if(lane==0u){
         unsigned gt=0u, sel=0u, bcnt=0u;
@@ -1710,113 +1745,107 @@ KERNEL void choose(const float *scores,unsigned *ids,INFO(Pair)){
         unsigned *s_gt=buf;
         unsigned *sh=buf+2048u;
         unsigned *s_ci=buf+4096u;
-        // Fast path: collect all > b1 into s_gt and all == b1 into sh (u) + s_ci (idx).
         for(unsigned k=lane;k<2048u;k+=256u){s_gt[k]=0xffffffffu; sh[k]=0u; s_ci[k]=0xffffffffu;}
         __syncthreads();
-        if(lane<lo4){
-            unsigned u=ordered(s[lane]), bin=u>>19;
+        if(lane<lo8){
+            unsigned h=s_hi[lane], bin=h>>3;
             if(bin>b1){unsigned d=atomicAdd(&meta[4],1u); s_gt[d]=lane;}
-            else if(bin==b1){unsigned d=atomicAdd(&meta[5],1u); sh[d]=u; s_ci[d]=lane;}
+            else if(bin==b1){unsigned d=atomicAdd(&meta[5],1u); sh[d]=(h<<16)|(unsigned)s_lo[lane]; s_ci[d]=lane;}
         }
-        for(unsigned base=lo4;base<hi4;base+=1024u){
-            unsigned j=base+lane*4u;
-            if(j<hi4){
-                uint4 v=*(const uint4*)(s+j);
-                unsigned us[4]={
-                    (v.x&0x80000000u)?~v.x:(v.x^0x80000000u),
-                    (v.y&0x80000000u)?~v.y:(v.y^0x80000000u),
-                    (v.z&0x80000000u)?~v.z:(v.z^0x80000000u),
-                    (v.w&0x80000000u)?~v.w:(v.w^0x80000000u),
+        for(unsigned base=lo8;base<hi8;base+=2048u){
+            unsigned j=base+lane*8u;
+            if(j<hi8){
+                uint4 v=*(const uint4*)(s_hi+j);
+                unsigned hs[8]={
+                    v.x&0xffffu, v.x>>16,
+                    v.y&0xffffu, v.y>>16,
+                    v.z&0xffffu, v.z>>16,
+                    v.w&0xffffu, v.w>>16,
                 };
                 #pragma unroll
-                for(unsigned k=0u;k<4u;k++){
-                    unsigned bin=us[k]>>19;
+                for(unsigned k=0u;k<8u;k++){
+                    unsigned bin=hs[k]>>3;
                     if(bin>b1){unsigned d=atomicAdd(&meta[4],1u); s_gt[d]=j+k;}
-                    else if(bin==b1){unsigned d=atomicAdd(&meta[5],1u); sh[d]=us[k]; s_ci[d]=j+k;}
+                    else if(bin==b1){unsigned d=atomicAdd(&meta[5],1u); sh[d]=(hs[k]<<16)|(unsigned)s_lo[j+k]; s_ci[d]=j+k;}
                 }
             }
         }
-        if(hi4+lane<n_r){
-            unsigned j=hi4+lane, u=ordered(s[j]), bin=u>>19;
+        if(hi8+lane<n_r){
+            unsigned j=hi8+lane, h=s_hi[j], bin=h>>3;
             if(bin>b1){unsigned d=atomicAdd(&meta[4],1u); s_gt[d]=j;}
-            else if(bin==b1){unsigned d=atomicAdd(&meta[5],1u); sh[d]=u; s_ci[d]=j;}
+            else if(bin==b1){unsigned d=atomicAdd(&meta[5],1u); sh[d]=(h<<16)|(unsigned)s_lo[j]; s_ci[d]=j;}
         }
         __syncthreads();
         choose_finish_small(sh,s_gt,s_ci,id_out,meta,b1,meta[2],bcnt,lane);
         return;
     }
 
-    choose_fallback_large(s,id_out,buf,meta,n_r,lo4,hi4,b1,meta[2],lane);
+    choose_fallback_large(s_hi,s_lo,id_out,buf,meta,n_r,b1,meta[2],lane);
 }
 
-// Multi-block (48-SM) Pass 1 for small decode/verify batches (s <= 8) at long context:
-// each block accumulates a private 13-bit shared histogram (8,192 bins = 32 KiB) over
-// its 1/B slice via uint4, then adds only non-zero bins into zero-initialized
-// work[r * 14352 + 0..8192].
-KERNEL void choose_hist_par(const float *scores,unsigned *work,INFO(Pair)){
+// Multi-block (48-SM) Pass 1 over scores_hi for small decode/verify batches (s <= 8).
+KERNEL void choose_hist_par(const bf *scores_hi,unsigned *work,INFO(Pair)){
     unsigned lane=threadIdx.x, r=blockIdx.y;
     unsigned n_r=p.n+r+1u;
     if(n_r<=2048u)return;
     unsigned chunk=(n_r+gridDim.x-1u)/gridDim.x;
-    unsigned chunk_lo=min(blockIdx.x*chunk,n_r);
-    unsigned chunk_hi=min(chunk_lo+chunk,n_r);
-    unsigned len=chunk_hi-chunk_lo;
+    unsigned start=min(blockIdx.x*chunk,n_r);
+    unsigned end=min(start+chunk,n_r);
+    unsigned len=end-start;
     if(!len)return;
-    const float *sb=scores+r*p.m+chunk_lo;
-    unsigned *hist=work+r*14352u;
-    __shared__ unsigned sh[8192];
-    for(unsigned k=lane;k<8192u;k+=256u)sh[k]=0u;
+    const bf *s_hi=scores_hi+(size_t)r*p.m+start;
+    __shared__ unsigned hist[8192];
+    for(unsigned k=lane;k<8192u;k+=256u)hist[k]=0u;
     __syncthreads();
-    unsigned mis=((unsigned)((unsigned long long)sb>>2))&3u;
-    unsigned lead=(4u-mis)&3u;
-    unsigned lo4=min(lead,len);
-    unsigned hi4=lo4+((len-lo4)&~3u);
-    if(lane<lo4)atomicAdd(&sh[ordered(sb[lane])>>19],1u);
-    for(unsigned base=lo4;base<hi4;base+=1024u){
-        unsigned j=base+lane*4u;
-        if(j<hi4){
-            uint4 v=*(const uint4*)(sb+j);
-            unsigned u0=(v.x&0x80000000u)?~v.x:(v.x^0x80000000u);
-            unsigned u1=(v.y&0x80000000u)?~v.y:(v.y^0x80000000u);
-            unsigned u2=(v.z&0x80000000u)?~v.z:(v.z^0x80000000u);
-            unsigned u3=(v.w&0x80000000u)?~v.w:(v.w^0x80000000u);
-            atomicAdd(&sh[u0>>19],1u);
-            atomicAdd(&sh[u1>>19],1u);
-            atomicAdd(&sh[u2>>19],1u);
-            atomicAdd(&sh[u3>>19],1u);
+    unsigned mis=((unsigned)((unsigned long long)s_hi>>1))&7u;
+    unsigned lead=(8u-mis)&7u;
+    unsigned lo8=min(lead,len);
+    unsigned hi8=lo8+((len-lo8)&~7u);
+    if(lane<lo8)atomicAdd(&hist[s_hi[lane]>>3],1u);
+    for(unsigned base=lo8;base<hi8;base+=2048u){
+        unsigned j=base+lane*8u;
+        if(j<hi8){
+            uint4 v=*(const uint4*)(s_hi+j);
+            atomicAdd(&hist[(v.x&0xffffu)>>3],1u);
+            atomicAdd(&hist[(v.x>>19)],1u);
+            atomicAdd(&hist[(v.y&0xffffu)>>3],1u);
+            atomicAdd(&hist[(v.y>>19)],1u);
+            atomicAdd(&hist[(v.z&0xffffu)>>3],1u);
+            atomicAdd(&hist[(v.z>>19)],1u);
+            atomicAdd(&hist[(v.w&0xffffu)>>3],1u);
+            atomicAdd(&hist[(v.w>>19)],1u);
         }
     }
-    if(hi4+lane<len)atomicAdd(&sh[ordered(sb[hi4+lane])>>19],1u);
+    if(hi8+lane<len)atomicAdd(&hist[s_hi[hi8+lane]>>3],1u);
     __syncthreads();
+    unsigned *ghist=work+r*14352u;
     for(unsigned k=lane;k<8192u;k+=256u){
-        unsigned c=sh[k];
-        if(c)atomicAdd(&hist[k],c);
+        unsigned c=hist[k];
+        if(c)atomicAdd(&ghist[k],c);
     }
 }
 
-// Multi-block (48-SM) Pass 2 + last-block finish for small decode/verify batches (s <= 8):
-// all B blocks scan their slice via uint4 in parallel into work[r*14352 + 8192..14336];
-// the final block (via __threadfence + atomicAdd barrier + L2-coherent ldcg loads) runs
-// choose_finish_small bit-identically to single-block choose. If bcnt > 2048, block 0
-// runs choose_fallback_large directly.
-KERNEL void choose_collect_par(const float *scores,unsigned *work,unsigned *ids,INFO(Pair)){
+KERNEL void choose_collect_par(const bf *scores_hi,const bf *scores_lo,unsigned *work,unsigned *ids,INFO(Pair)){
     unsigned lane=threadIdx.x, r=blockIdx.y;
     unsigned n_r=p.n+r+1u;
     unsigned *id_out=ids+r*2048u;
     if(n_r<=2048u){
-        if(blockIdx.x==0u)for(unsigned j=lane;j<n_r;j+=256u)id_out[j]=j;
+        if(blockIdx.x==0u){
+            for(unsigned j=lane;j<n_r;j+=256u)id_out[j]=j;
+        }
         return;
     }
-    const float *s=scores+r*p.m;
-    unsigned *base_w=work+r*14352u;
-    const unsigned *hist=base_w;
-    unsigned *g_gt=base_w+8192u;
-    unsigned *g_cu=base_w+10240u;
-    unsigned *g_ci=base_w+12288u;
-    unsigned *g_meta=base_w+14336u;
-    __shared__ unsigned buf[8192]; // 32 KiB: hist[8192], then [s_gt|sh|s_ci]
+    unsigned *row_w=work+r*14352u;
+    unsigned *ghist=row_w;
+    unsigned *g_gt=row_w+8192u;
+    unsigned *g_cu=row_w+10240u;
+    unsigned *g_ci=row_w+12288u;
+    unsigned *g_meta=row_w+14336u;
+
+    __shared__ unsigned buf[8192];
     __shared__ unsigned meta[6];
-    for(unsigned k=lane;k<8192u;k+=256u)buf[k]=hist[k];
+
+    for(unsigned k=lane;k<8192u;k+=256u)buf[k]=ghist[k];
     __syncthreads();
     if(lane==0u){
         unsigned gt=0u, sel=0u, bcnt=0u;
@@ -1828,75 +1857,77 @@ KERNEL void choose_collect_par(const float *scores,unsigned *work,unsigned *ids,
         meta[0]=sel; meta[1]=gt; meta[2]=2048u-gt; meta[3]=bcnt; meta[4]=0u; meta[5]=0u;
     }
     __syncthreads();
-    unsigned b1=meta[0], bcnt=meta[3];
-    if(bcnt>2048u){
-        if(blockIdx.x!=0u)return;
-        unsigned mis=((unsigned)((unsigned long long)s>>2))&3u;
-        unsigned lead=(4u-mis)&3u;
-        unsigned lo4=min(lead,n_r);
-        unsigned hi4=lo4+((n_r-lo4)&~3u);
-        choose_fallback_large(s,id_out,buf,meta,n_r,lo4,hi4,b1,meta[2],lane);
-        return;
-    }
-    unsigned chunk=(n_r+gridDim.x-1u)/gridDim.x;
-    unsigned chunk_lo=min(blockIdx.x*chunk,n_r);
-    unsigned chunk_hi=min(chunk_lo+chunk,n_r);
-    unsigned len=chunk_hi-chunk_lo;
-    if(len){
-        const float *sb=s+chunk_lo;
-        unsigned mis=((unsigned)((unsigned long long)sb>>2))&3u;
-        unsigned lead=(4u-mis)&3u;
-        unsigned lo4=min(lead,len);
-        unsigned hi4=lo4+((len-lo4)&~3u);
-        if(lane<lo4){
-            unsigned u=ordered(sb[lane]), bin=u>>19;
-            if(bin>b1){unsigned d=atomicAdd(&g_meta[0],1u); g_gt[d]=chunk_lo+lane;}
-            else if(bin==b1){unsigned d=atomicAdd(&g_meta[1],1u); g_cu[d]=u; g_ci[d]=chunk_lo+lane;}
-        }
-        for(unsigned base=lo4;base<hi4;base+=1024u){
-            unsigned j=base+lane*4u;
-            if(j<hi4){
-                uint4 v=*(const uint4*)(sb+j);
-                unsigned us[4]={
-                    (v.x&0x80000000u)?~v.x:(v.x^0x80000000u),
-                    (v.y&0x80000000u)?~v.y:(v.y^0x80000000u),
-                    (v.z&0x80000000u)?~v.z:(v.z^0x80000000u),
-                    (v.w&0x80000000u)?~v.w:(v.w^0x80000000u),
-                };
-                #pragma unroll
-                for(unsigned k=0u;k<4u;k++){
-                    unsigned bin=us[k]>>19;
-                    if(bin>b1){unsigned d=atomicAdd(&g_meta[0],1u); g_gt[d]=chunk_lo+j+k;}
-                    else if(bin==b1){unsigned d=atomicAdd(&g_meta[1],1u); g_cu[d]=us[k]; g_ci[d]=chunk_lo+j+k;}
+    unsigned b1=meta[0], rem=meta[2], bcnt=meta[3];
+
+    if(bcnt<=2048u){
+        unsigned chunk=(n_r+gridDim.x-1u)/gridDim.x;
+        unsigned start=min(blockIdx.x*chunk,n_r);
+        unsigned end=min(start+chunk,n_r);
+        unsigned len=end-start;
+        if(len){
+            const bf *s_hi=scores_hi+(size_t)r*p.m+start;
+            const bf *s_lo=scores_lo+(size_t)r*p.m+start;
+            unsigned mis=((unsigned)((unsigned long long)s_hi>>1))&7u;
+            unsigned lead=(8u-mis)&7u;
+            unsigned lo8=min(lead,len);
+            unsigned hi8=lo8+((len-lo8)&~7u);
+            if(lane<lo8){
+                unsigned h=s_hi[lane], bin=h>>3;
+                if(bin>b1){unsigned d=atomicAdd(&g_meta[0],1u); g_gt[d]=start+lane;}
+                else if(bin==b1){unsigned d=atomicAdd(&g_meta[1],1u); g_cu[d]=(h<<16)|(unsigned)s_lo[lane]; g_ci[d]=start+lane;}
+            }
+            for(unsigned base=lo8;base<hi8;base+=2048u){
+                unsigned j=base+lane*8u;
+                if(j<hi8){
+                    uint4 v=*(const uint4*)(s_hi+j);
+                    unsigned hs[8]={
+                        v.x&0xffffu, v.x>>16,
+                        v.y&0xffffu, v.y>>16,
+                        v.z&0xffffu, v.z>>16,
+                        v.w&0xffffu, v.w>>16,
+                    };
+                    #pragma unroll
+                    for(unsigned k=0u;k<8u;k++){
+                        unsigned bin=hs[k]>>3;
+                        if(bin>b1){unsigned d=atomicAdd(&g_meta[0],1u); g_gt[d]=start+j+k;}
+                        else if(bin==b1){unsigned d=atomicAdd(&g_meta[1],1u); g_cu[d]=(hs[k]<<16)|(unsigned)s_lo[j+k]; g_ci[d]=start+j+k;}
+                    }
                 }
             }
+            if(hi8+lane<len){
+                unsigned j=hi8+lane, h=s_hi[j], bin=h>>3;
+                if(bin>b1){unsigned d=atomicAdd(&g_meta[0],1u); g_gt[d]=start+j;}
+                else if(bin==b1){unsigned d=atomicAdd(&g_meta[1],1u); g_cu[d]=(h<<16)|(unsigned)s_lo[j]; g_ci[d]=start+j;}
+            }
         }
-        if(hi4+lane<len){
-            unsigned j=hi4+lane, u=ordered(sb[j]), bin=u>>19;
-            if(bin>b1){unsigned d=atomicAdd(&g_meta[0],1u); g_gt[d]=chunk_lo+j;}
-            else if(bin==b1){unsigned d=atomicAdd(&g_meta[1],1u); g_cu[d]=u; g_ci[d]=chunk_lo+j;}
-        }
-    }
-    __syncthreads();
-    if(lane==0u){
+        __syncthreads();
         __threadfence();
-        meta[5]=(atomicAdd(&g_meta[2],1u)==gridDim.x-1u)?1u:0u;
+        if(lane==0u){
+            unsigned done=atomicAdd(&g_meta[2],1u)+1u;
+            meta[5]=(done==gridDim.x)?1u:0u;
+        }
+        __syncthreads();
+        if(!meta[5])return;
+
+        unsigned gt_cnt=ldcg(&g_meta[0]), c_cnt=ldcg(&g_meta[1]);
+        unsigned *s_gt=buf;
+        unsigned *sh=buf+2048u;
+        unsigned *s_ci=buf+4096u;
+        for(unsigned k=lane;k<2048u;k+=256u){
+            s_gt[k]=(k<gt_cnt)?ldcg(&g_gt[k]):0xffffffffu;
+            sh[k]=(k<c_cnt)?ldcg(&g_cu[k]):0u;
+            s_ci[k]=(k<c_cnt)?ldcg(&g_ci[k]):0xffffffffu;
+        }
+        if(lane==0u){meta[4]=gt_cnt;}
+        __syncthreads();
+        choose_finish_small(sh,s_gt,s_ci,id_out,meta,b1,rem,c_cnt,lane);
+        return;
     }
-    __syncthreads();
-    if(!meta[5])return;
-    unsigned gt_w=ldcg(&g_meta[0]);
-    unsigned c_w=ldcg(&g_meta[1]);
-    if(lane==0u)meta[4]=gt_w;
-    unsigned *s_gt=buf;
-    unsigned *sh=buf+2048u;
-    unsigned *s_ci=buf+4096u;
-    for(unsigned k=lane;k<2048u;k+=256u){
-        s_gt[k]=(k<gt_w)?ldcg(&g_gt[k]):0xffffffffu;
-        sh[k]=(k<c_w)?ldcg(&g_cu[k]):0u;
-        s_ci[k]=(k<c_w)?ldcg(&g_ci[k]):0xffffffffu;
-    }
-    __syncthreads();
-    choose_finish_small(sh,s_gt,s_ci,id_out,meta,b1,meta[2],c_w,lane);
+
+    if(blockIdx.x!=0u)return;
+    const bf *s_hi=scores_hi+(size_t)r*p.m;
+    const bf *s_lo=scores_lo+(size_t)r*p.m;
+    choose_fallback_large(s_hi,s_lo,id_out,buf,meta,n_r,b1,rem,lane);
 }
 
 // Batched sparse MQA attention over Split-IK kv buffer: blockIdx.x = head [0..16), blockIdx.y = query row r.

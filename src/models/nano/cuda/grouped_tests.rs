@@ -650,17 +650,11 @@ fn attend_mqa8_and_mixed_grouped_prefill_match_reference() -> Result<()> {
                 .flat_map(|v| v.to_le_bytes())
                 .collect::<Vec<_>>(),
         );
-        let scores = g.buf(s * stride * 4);
+        let s_stride = stride.next_multiple_of(8);
+        let (scores_hi, scores_lo) = g.split_scores(s, s_stride);
         let ids = g.buf(s * 2048 * 4);
-        g.run(
-            "index_scores_tc",
-            stride.div_ceil(64),
-            1,
-            (s.div_ceil(4) * 32) as u32,
-            &[&q_code, &qw, &ik_code, &ik_scale, &scores],
-            &[start_pos, stride, s, 0, 0, stride],
-        );
-        g.run("choose", 1, s, 256, &[&scores, &ids], &[start_pos, stride]);
+        g.index_scores(&q_code, &qw, &ik_code, &ik_scale, &scores_hi, &scores_lo, start_pos, s_stride, s, 0, 0, stride);
+        g.run("choose", 1, s, 256, &[&scores_hi, &scores_lo, &ids], &[start_pos, s_stride]);
         // Distinct per-head, per-row, per-coord BF16 queries so swapping any head fails immediately.
         let mut wq_bytes = Vec::with_capacity(s * 16 * 256 * 2);
         for r in 0..s {
@@ -1862,7 +1856,7 @@ fn bench_shared_prefix_sparse_442k_gb10() {
     g.run("pack_index_q", (total_rows * 4).div_ceil(8), 1, 256, &[&iq, &wp, &q_code, &qw], &[total_rows * 4]);
     sync(&sync_buf);
 
-    let scores_buf = g.buf(total_rows * max_stride * 4);
+    let (scores_hi_buf, scores_lo_buf) = g.split_scores(total_rows, max_stride.next_multiple_of(8));
     let y_unsh = g.buf(total_rows * 8192);
     let y_sh = g.buf(total_rows * 8192);
     let ids_bufs: Vec<Handle> = (0..max_n).map(|_| g.buf(s * 2048 * 4)).collect();
@@ -1870,38 +1864,31 @@ fn bench_shared_prefix_sparse_442k_gb10() {
     eprintln!("\n=== NANO SHARED-PREFIX SPARSE BENCH (prefix={prefix_len}, priv={priv_lens:?}, s={s}) ===");
     for &n in &[1usize, 2, 4] {
         let batch_rows = n * s;
-        let batch_stride = (prefix_len + priv_lens[0] + s).next_multiple_of(4);
+        let batch_stride = (prefix_len + priv_lens[0] + s).next_multiple_of(8);
         let run_unshared = |out_y: &Handle| {
             for r in 0..n {
                 let (ref fik, ref fis, ref fkv, tot) = full_caches[r];
                 let start_pos = tot - s;
+                let tot_s = tot.next_multiple_of(8);
                 let sp = Span { offset: r * s, len: s, pos: start_pos };
                 let qc = sp.view(&q_code, 512);
                 let qw_r = sp.view(&qw, 16);
                 let wq_r = sp.view(&wq, 8192);
                 let y_r = sp.view(out_y, 8192);
-                let sc_r = scores_buf.clone().offset_end(scores_buf.size_in_used() - (s * tot * 4) as u64);
-                g.run("index_scores_tc", tot.div_ceil(64), 1, 32, &[&qc, &qw_r, fik, fis, &sc_r], &[start_pos, tot, s, 0, 0, tot]);
-                g.choose(&sc_r, &ids_bufs[r], start_pos, tot, s);
+                let hi_r = scores_hi_buf.clone().offset_end(scores_hi_buf.size_in_used() - (s * tot_s * 2) as u64);
+                let lo_r = scores_lo_buf.clone().offset_end(scores_lo_buf.size_in_used() - (s * tot_s * 2) as u64);
+                g.index_scores(&qc, &qw_r, fik, fis, &hi_r, &lo_r, start_pos, tot_s, s, 0, 0, tot);
+                g.choose(&hi_r, &lo_r, &ids_bufs[r], start_pos, tot_s, s);
                 g.run("attend", 16, s, 256, &[&wq_r, fkv, fkv, &ids_bufs[r], &y_r], &[start_pos, 0, 1, 0, 0]);
             }
         };
         let run_shared = |out_y: &Handle| {
-            let b_bytes = batch_rows * batch_stride * 4;
-            let b_scores = scores_buf.clone().offset_end(scores_buf.size_in_used() - b_bytes as u64);
+            let b_bytes = batch_rows * batch_stride * 2;
+            let b_hi = scores_hi_buf.clone().offset_end(scores_hi_buf.size_in_used() - b_bytes as u64);
+            let b_lo = scores_lo_buf.clone().offset_end(scores_lo_buf.size_in_used() - b_bytes as u64);
             let sp_all = Span { offset: 0, len: batch_rows, pos: 0 };
-            let qc_all = sp_all.view(&q_code, 512);
-            let qw_all = sp_all.view(&qw, 16);
-            let warps = batch_rows.div_ceil(4);
-            g.run(
-                "index_scores_tc",
-                prefix_len.div_ceil(64),
-                1,
-                (warps * 32) as u32,
-                &[&qc_all, &qw_all, &pref_ik, &pref_is, &b_scores],
-                &[prefix_len, batch_stride, batch_rows, 0, 0, prefix_len],
-            );
-            let row_pitch = batch_stride * 4;
+            g.index_scores(&sp_all.view(&q_code, 512), &sp_all.view(&qw, 16), &pref_ik, &pref_is, &b_hi, &b_lo, prefix_len, batch_stride, batch_rows, 0, 0, prefix_len);
+            let row_pitch = batch_stride * 2;
             for r in 0..n {
                 let (ref pik, ref pis, ref pkv, priv_rows) = priv_caches[r];
                 let start_pos = prefix_len + priv_rows - s;
@@ -1910,24 +1897,14 @@ fn bench_shared_prefix_sparse_442k_gb10() {
                 let qw_r = sp.view(&qw, 16);
                 let wq_r = sp.view(&wq, 8192);
                 let y_r = sp.view(out_y, 8192);
-                let sc_r = b_scores
-                    .clone()
-                    .offset_start((r * s * row_pitch) as u64)
-                    .offset_end(b_scores.size_in_used() - (((r + 1) * s) * row_pitch) as u64);
-                g.run(
-                    "index_scores_tc",
-                    priv_rows.div_ceil(64),
-                    1,
-                    32,
-                    &[&qc, &qw_r, pik, pis, &sc_r],
-                    &[start_pos, batch_stride, s, 0, prefix_len, priv_rows],
-                );
-                g.choose(&sc_r, &ids_bufs[r], start_pos, batch_stride, s);
+                let hi_r = b_hi.clone().offset_start((r * s * row_pitch) as u64).offset_end(b_hi.size_in_used() - (((r + 1) * s) * row_pitch) as u64);
+                let lo_r = b_lo.clone().offset_start((r * s * row_pitch) as u64).offset_end(b_lo.size_in_used() - (((r + 1) * s) * row_pitch) as u64);
+                g.index_scores(&qc, &qw_r, pik, pis, &hi_r, &lo_r, start_pos, batch_stride, s, 0, prefix_len, priv_rows);
+                g.choose(&hi_r, &lo_r, &ids_bufs[r], start_pos, batch_stride, s);
                 g.run("attend", 16, s, 256, &[&wq_r, &pref_kv, pkv, &ids_bufs[r], &y_r], &[start_pos, 0, 1, 0, prefix_len]);
             }
         };
 
-        // Bit-exact check first
         run_unshared(&y_unsh);
         run_shared(&y_sh);
         sync(&sync_buf);
@@ -1935,35 +1912,31 @@ fn bench_shared_prefix_sparse_442k_gb10() {
         let bs = g.0.read_one(Span { offset: 0, len: batch_rows, pos: 0 }.view(&y_sh, 8192)).unwrap();
         assert_eq!(bu, bs, "BIT-EXACT mismatch at N={n}");
 
-        // Warmup + timed matched A/B (8 iterations each)
         let iters = 8usize;
         run_unshared(&y_unsh);
         sync(&sync_buf);
         let t0 = Instant::now();
-        for _ in 0..iters {
-            run_unshared(&y_unsh);
-        }
+        for _ in 0..iters { run_unshared(&y_unsh); }
         sync(&sync_buf);
         let unsh_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
 
         run_shared(&y_sh);
         sync(&sync_buf);
         let t1 = Instant::now();
-        for _ in 0..iters {
-            run_shared(&y_sh);
-        }
+        for _ in 0..iters { run_shared(&y_sh); }
         sync(&sync_buf);
         let sh_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
 
-        // Also isolate index_scores_tc alone (8x layers impact)
         let t2 = Instant::now();
         for _ in 0..iters {
             for r in 0..n {
                 let (ref fik, ref fis, _, tot) = full_caches[r];
                 let start_pos = tot - s;
+                let tot_s = tot.next_multiple_of(8);
                 let sp = Span { offset: r * s, len: s, pos: start_pos };
-                let sc_r = scores_buf.clone().offset_end(scores_buf.size_in_used() - (s * tot * 4) as u64);
-                g.run("index_scores_tc", tot.div_ceil(64), 1, 32, &[&sp.view(&q_code, 512), &sp.view(&qw, 16), fik, fis, &sc_r], &[start_pos, tot, s, 0, 0, tot]);
+                let hi_r = scores_hi_buf.clone().offset_end(scores_hi_buf.size_in_used() - (s * tot_s * 2) as u64);
+                let lo_r = scores_lo_buf.clone().offset_end(scores_lo_buf.size_in_used() - (s * tot_s * 2) as u64);
+                g.index_scores(&sp.view(&q_code, 512), &sp.view(&qw, 16), fik, fis, &hi_r, &lo_r, start_pos, tot_s, s, 0, 0, tot);
             }
         }
         sync(&sync_buf);
@@ -1971,18 +1944,19 @@ fn bench_shared_prefix_sparse_442k_gb10() {
 
         let t3 = Instant::now();
         for _ in 0..iters {
-            let b_bytes = batch_rows * batch_stride * 4;
-            let b_scores = scores_buf.clone().offset_end(scores_buf.size_in_used() - b_bytes as u64);
+            let b_bytes = batch_rows * batch_stride * 2;
+            let b_hi = scores_hi_buf.clone().offset_end(scores_hi_buf.size_in_used() - b_bytes as u64);
+            let b_lo = scores_lo_buf.clone().offset_end(scores_lo_buf.size_in_used() - b_bytes as u64);
             let sp_all = Span { offset: 0, len: batch_rows, pos: 0 };
-            let warps = batch_rows.div_ceil(4);
-            g.run("index_scores_tc", prefix_len.div_ceil(64), 1, (warps * 32) as u32, &[&sp_all.view(&q_code, 512), &sp_all.view(&qw, 16), &pref_ik, &pref_is, &b_scores], &[prefix_len, batch_stride, batch_rows, 0, 0, prefix_len]);
-            let row_pitch = batch_stride * 4;
+            g.index_scores(&sp_all.view(&q_code, 512), &sp_all.view(&qw, 16), &pref_ik, &pref_is, &b_hi, &b_lo, prefix_len, batch_stride, batch_rows, 0, 0, prefix_len);
+            let row_pitch = batch_stride * 2;
             for r in 0..n {
                 let (ref pik, ref pis, _, priv_rows) = priv_caches[r];
                 let start_pos = prefix_len + priv_rows - s;
                 let sp = Span { offset: r * s, len: s, pos: start_pos };
-                let sc_r = b_scores.clone().offset_start((r * s * row_pitch) as u64).offset_end(b_scores.size_in_used() - (((r + 1) * s) * row_pitch) as u64);
-                g.run("index_scores_tc", priv_rows.div_ceil(64), 1, 32, &[&sp.view(&q_code, 512), &sp.view(&qw, 16), pik, pis, &sc_r], &[start_pos, batch_stride, s, 0, prefix_len, priv_rows]);
+                let hi_r = b_hi.clone().offset_start((r * s * row_pitch) as u64).offset_end(b_hi.size_in_used() - (((r + 1) * s) * row_pitch) as u64);
+                let lo_r = b_lo.clone().offset_start((r * s * row_pitch) as u64).offset_end(b_lo.size_in_used() - (((r + 1) * s) * row_pitch) as u64);
+                g.index_scores(&sp.view(&q_code, 512), &sp.view(&qw, 16), pik, pis, &hi_r, &lo_r, start_pos, batch_stride, s, 0, prefix_len, priv_rows);
             }
         }
         sync(&sync_buf);
@@ -3505,8 +3479,9 @@ fn bench_nano_prefill_breakdown_gb10() -> Result<()> {
             g.buf(4608 * 3 * 2),
             g.buf(1536 * 128 * 4),
         ];
-        for h in &p_state {
-            g.run("zero_u32", 1, 1, 32, &[h], &[1]);
+        for (h, bytes) in p_state.iter().zip([3072 * 6, 9216 * 6, 4608 * 6, 1536 * 128 * 4]) {
+            let words = bytes / 4;
+            g.run("zero_u32", words.div_ceil(256), 1, 256, &[h], &[words]);
         }
         let span = Span { offset: 0, len: rows, pos: 0 };
         let parts = [(span, p_state.as_slice(), None)];
@@ -3878,6 +3853,162 @@ fn prefill_product_and_moe_smem_exact_gb10() -> Result<()> {
             assert!(cos > 0.9999999 && max_abs <= 1e-3 * max_mag.max(1.0), "moe w2 mismatch {label}: cos={cos} max_abs={max_abs} max_mag={max_mag}");
             eprintln!("MOE_SMEM_EXACT {label}: w1_ms_diff={diff_ms} w1_mq_diff={diff_mq} w2_cos={cos:.7} w2_max_abs={max_abs:.2e} OK");
         }
+    }
+    client.memory_cleanup();
+    Ok(())
+}
+
+#[test]
+#[ignore = "GB10"]
+fn split_plane_sparse_crossing_and_long_prefill_gb10() -> Result<()> {
+    use std::time::Instant;
+    let client = CudaRuntime::client(&CudaDevice::default());
+    client.memory_cleanup();
+    let g = Gpu(client.clone());
+    let sync_buf = g.buf(4);
+    let sync = || {
+        let _ = g.0.read_one(sync_buf.clone()).unwrap();
+    };
+
+    let mut rng = 0x243f6a8885a308d3u64;
+    let mut next_u32 = || -> u32 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng >> 32) as u32
+    };
+    let max_pos = 786_432usize;
+    let rows_max = 1024usize;
+    let sub = SPARSE_SCORE_SUBBATCH;
+    let cap = max_pos + rows_max;
+    let tile_rows = 4096usize;
+    let mut ik_code_tile = vec![0u8; tile_rows * 128];
+    for b in &mut ik_code_tile {
+        *b = (next_u32() & 0x7e) as u8 | (((next_u32() & 1) as u8) << 7);
+    }
+    let mut ik_scale_all = vec![0u8; cap * 4];
+    for i in 0..cap {
+        let u = next_u32();
+        let s_f = 0.02f32 + ((u & 0x00ff_ffff) as f32) * (0.20f32 / 16_777_216.0f32);
+        ik_scale_all[i * 4..i * 4 + 4].copy_from_slice(&s_f.to_le_bytes());
+    }
+    let ik_c_t = g.upload(&ik_code_tile);
+    let ik_code = g.buf(cap * 128);
+    let ik_scale = g.upload(&ik_scale_all);
+    for t in 0..cap.div_ceil(tile_rows) {
+        let r_start = t * tile_rows;
+        let r_cnt = (cap - r_start).min(tile_rows);
+        g.run("copy_u32_range", 256, 1, 256, &[&ik_c_t, &ik_code], &[r_cnt * 32, 0, r_start * 32]);
+    }
+    drop(ik_c_t);
+
+    let mut qc_bytes = vec![0u8; rows_max * 512];
+    let mut qw_bytes = vec![0u8; rows_max * 16];
+    for b in &mut qc_bytes {
+        *b = (next_u32() & 0x3e) as u8 | (((next_u32() & 1) as u8) << 7);
+    }
+    for i in 0..(rows_max * 4) {
+        let w = 0.25f32 + ((next_u32() % 100) as f32) * 1e-3;
+        qw_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let q_code = g.upload(&qc_bytes);
+    let qw = g.upload(&qw_bytes);
+    let max_stride = cap.next_multiple_of(8);
+    let (scores_hi, scores_lo) = g.split_scores(sub, max_stride);
+    let ids_a = g.buf(sub * 2048 * 4);
+    let ids_b = g.buf(sub * 2048 * 4);
+    sync();
+
+    for &(label, start_pos, prefix_len, rows) in &[
+        ("astra_2041_pref2039_r73", 2041usize, 2039usize, 73usize),
+        ("pisib_2045_pref2045_r71", 2045usize, 2045usize, 71usize),
+        ("pisib_2045_pref2045_r72", 2045usize, 2045usize, 72usize),
+        ("pisib_2045_pref2045_r73", 2045usize, 2045usize, 73usize),
+        ("pisib_131008_r72", 131_008usize, 131_000usize, 72usize),
+    ] {
+        let mut off = 0usize;
+        while off < rows {
+            let s = (rows - off).min(sub);
+            let valid_len = start_pos + off + s;
+            let stride = valid_len.next_multiple_of(8);
+            g.index_scores(&q_code, &qw, &ik_code, &ik_scale, &scores_hi, &scores_lo, start_pos + off, stride, s, off, 0, valid_len);
+            g.choose(&scores_hi, &scores_lo, &ids_a, start_pos + off, stride, s);
+            let pref_c = ik_code.clone().offset_end(ik_code.size_in_used() - (prefix_len * 128) as u64);
+            let pref_s = ik_scale.clone().offset_end(ik_scale.size_in_used() - (prefix_len * 4) as u64);
+            let priv_c = ik_code.clone().offset_start((prefix_len * 128) as u64);
+            let priv_s = ik_scale.clone().offset_start((prefix_len * 4) as u64);
+            g.index_scores(&q_code, &qw, &pref_c, &pref_s, &scores_hi, &scores_lo, prefix_len, stride, s, off, 0, prefix_len);
+            g.index_scores(&q_code, &qw, &priv_c, &priv_s, &scores_hi, &scores_lo, start_pos + off, stride, s, off, prefix_len, valid_len - prefix_len);
+            g.choose(&scores_hi, &scores_lo, &ids_b, start_pos + off, stride, s);
+            let ba = g.0.read_one(ids_a.clone()).unwrap();
+            let bb = g.0.read_one(ids_b.clone()).unwrap();
+            for r in 0..s {
+                let n_r = (start_pos + off + r + 1).min(2048);
+                let b0 = r * 2048 * 4;
+                assert_eq!(ba[b0..b0 + n_r * 4], bb[b0..b0 + n_r * 4], "split-prefix mismatch {label} off={off} r={r}");
+            }
+            off += s;
+        }
+        eprintln!("SPLIT_PREFIX_CROSSING {label}: 0-ULP bit-exact OK");
+    }
+
+    for &pos in &[131_072usize, 393_216usize, 786_432usize] {
+        let n_sub = rows_max / sub;
+        let run_pipe = || {
+            for sb in 0..n_sub {
+                let off = sb * sub;
+                let valid = pos + off + sub;
+                let stride = valid.next_multiple_of(8);
+                g.index_scores(&q_code, &qw, &ik_code, &ik_scale, &scores_hi, &scores_lo, pos + off, stride, sub, off, 0, valid);
+                g.choose(&scores_hi, &scores_lo, &ids_a, pos + off, stride, sub);
+            }
+        };
+        run_pipe();
+        sync();
+        let mut t_idx = Vec::new();
+        let mut t_ch = Vec::new();
+        let mut t_pipe = Vec::new();
+        for _ in 0..3 {
+            let (mut si, mut sc) = (0.0, 0.0);
+            for sb in 0..n_sub {
+                let off = sb * sub;
+                let valid = pos + off + sub;
+                let stride = valid.next_multiple_of(8);
+                let t0 = Instant::now();
+                g.index_scores(&q_code, &qw, &ik_code, &ik_scale, &scores_hi, &scores_lo, pos + off, stride, sub, off, 0, valid);
+                sync();
+                si += t0.elapsed().as_secs_f64() * 1e3;
+                let t1 = Instant::now();
+                g.choose(&scores_hi, &scores_lo, &ids_a, pos + off, stride, sub);
+                sync();
+                sc += t1.elapsed().as_secs_f64() * 1e3;
+            }
+            t_idx.push(si);
+            t_ch.push(sc);
+            let t2 = Instant::now();
+            run_pipe();
+            sync();
+            t_pipe.push(t2.elapsed().as_secs_f64() * 1e3);
+        }
+        t_idx.sort_by(|a, b| a.total_cmp(b));
+        t_ch.sort_by(|a, b| a.total_cmp(b));
+        t_pipe.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "FINAL_SPLIT_1024 pos={pos}: pipe={:.2}ms ({:.1}ms/8L; idx={:.1} ch={:.1})",
+            t_pipe[1], t_pipe[1] * 8.0, t_idx[1] * 8.0, t_ch[1] * 8.0
+        );
+
+        let s4 = 4usize;
+        let valid4 = pos + s4;
+        let stride4 = valid4.next_multiple_of(8);
+        let mut t4 = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            g.index_scores(&q_code, &qw, &ik_code, &ik_scale, &scores_hi, &scores_lo, pos, stride4, s4, 0, 0, valid4);
+            g.choose(&scores_hi, &scores_lo, &ids_a, pos, stride4, s4);
+            sync();
+            t4.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        t4.sort_by(|a, b| a.total_cmp(b));
+        eprintln!("FINAL_SPLIT_DEC4 pos={pos}: {:.3}ms ({:.2}ms/8L)", t4[2], t4[2] * 8.0);
     }
     client.memory_cleanup();
     Ok(())
