@@ -8,6 +8,7 @@ use cubecl::{
     cuda::CudaRuntime,
     prelude::*,
     server::Handle,
+    stream_id::StreamId,
 };
 use std::num::NonZeroUsize;
 use std::ops::Deref;
@@ -86,7 +87,34 @@ fn nano_source() -> (Arc<str>, u64) {
     (Arc::clone(src), *hash)
 }
 
+#[derive(Clone)]
 struct Gpu(ComputeClient<CudaRuntime>);
+
+/// RAII last-field / early-error guard that reclaims CubeCL pool slabs back to
+/// CUDA after all preceding `Handle` fields drop, pinning the allocating
+/// thread's `StreamId` so cross-thread drops (e.g. `Loader` thread -> `Worker`
+/// thread -> caller thread) clean the exact stream pool that holds the slabs.
+struct PoolCleanupGuard {
+    client: ComputeClient<CudaRuntime>,
+    alloc_stream: StreamId,
+}
+impl PoolCleanupGuard {
+    fn new(g: &Gpu) -> Self {
+        Self {
+            client: g.0.clone(),
+            alloc_stream: StreamId::current(),
+        }
+    }
+}
+impl Drop for PoolCleanupGuard {
+    fn drop(&mut self) {
+        let drop_stream = StreamId::current();
+        self.alloc_stream.executes(|| self.client.memory_cleanup());
+        if drop_stream != self.alloc_stream {
+            self.client.memory_cleanup();
+        }
+    }
+}
 impl Gpu {
     // All callers are private, with sizes determined by the verified layout.
     // Buffer order and scalar ABI match the same-named entry in decode.cu.
@@ -531,6 +559,9 @@ pub struct DeviceModel {
     vectors: HashMap<String, Handle>,
     matrices: HashMap<String, Matrix>,
     pub tokenizer: Arc<crate::tiktoken::Tiktoken>,
+    // Declared last so Rust drops `vectors` and `matrices` before reclaiming
+    // their CubeCL pool slabs on the allocating stream.
+    _cleanup: PoolCleanupGuard,
 }
 
 /// Configure before the first CubeCL CUDA client in a dedicated model host, or
@@ -609,6 +640,9 @@ impl Loader {
             }
             Ok(())
         };
+        // Bound before `vectors` and `matrices` so any early `Err` or panic
+        // drops uploaded GPU handles first and then reclaims their pool slabs.
+        let upload_cleanup = PoolCleanupGuard::new(&g);
         let mut vectors = HashMap::new();
         let mut matrices = HashMap::new();
         let Nano {
@@ -706,12 +740,16 @@ impl Loader {
         for batch in dense_names.chunks(dense_threads) {
             upload_batch(batch)?;
             sync_upload_fence(&g)?;
+            g.0.memory_cleanup();
         }
         timing.dense_upload_s = t_dense.elapsed().as_secs_f64();
 
         let expert_threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 12))
             .unwrap_or(4);
+        // Reuse a single 768 MiB host staging buffer across all 116 expert weight
+        // and scale uploads instead of allocating/freeing 46.21875 GiB of glibc slabs.
+        let mut expert_staging = vec![0u8; 512 * (4096 * 768 / 2)];
         for prefix in slots()
             .filter(|s| s.2)
             .map(|(i, _, _)| format!("layers.{i}"))
@@ -721,7 +759,7 @@ impl Loader {
                 let mut gather_and_upload = |suffix: &str| -> Result<Handle> {
                     let tg = Instant::now();
                     let stride = n * k / if suffix == "weight" { 2 } else { 32 };
-                    let mut bytes = vec![0u8; 512 * stride];
+                    let bytes = &mut expert_staging[..512 * stride];
                     let experts_per_worker = 512usize.div_ceil(expert_threads);
                     let chunk_bytes = experts_per_worker * stride;
                     let results: Vec<Result<()>> = std::thread::scope(|s| {
@@ -750,7 +788,7 @@ impl Loader {
                     }
                     timing.expert_gather_s += tg.elapsed().as_secs_f64();
                     let tu = Instant::now();
-                    let h = g.upload(&bytes);
+                    let h = g.upload(bytes);
                     sync_upload_fence(&g)?;
                     timing.expert_upload_s += tu.elapsed().as_secs_f64();
                     Ok(h)
@@ -766,6 +804,7 @@ impl Loader {
                 );
             }
         }
+        drop(expert_staging);
         let t_drain = Instant::now();
         if drain_bounded_uploads {
             g.0.finish_bounded_host_uploads()
@@ -773,6 +812,7 @@ impl Loader {
         } else {
             sync_upload_fence(&g)?;
         }
+        g.0.memory_cleanup();
         timing.drain_s = t_drain.elapsed().as_secs_f64();
         Ok((
             DeviceModel {
@@ -781,6 +821,7 @@ impl Loader {
                 vectors,
                 matrices,
                 tokenizer: Arc::new(tokenizer),
+                _cleanup: upload_cleanup,
             },
             timing,
         ))
@@ -1537,6 +1578,7 @@ impl DeviceModel {
             priv_draft_rows: priv_rows,
             spec_ckpts: None,
             pending: None,
+            _cleanup: PoolCleanupGuard::new(&self.g),
         })
     }
     /// Create a session directly adopting an immutable [`SharedPrefix`] without
@@ -1574,6 +1616,7 @@ impl DeviceModel {
             priv_draft_rows,
             spec_ckpts: None,
             pending: None,
+            _cleanup: PoolCleanupGuard::new(&self.g),
         })
     }
     /// Create a `'static + Send` session backed by a shared `Arc<DeviceModel>`.
@@ -1595,6 +1638,7 @@ impl DeviceModel {
             priv_draft_rows: priv_rows,
             spec_ckpts: None,
             pending: None,
+            _cleanup: PoolCleanupGuard::new(&self.g),
         })
     }
     /// Create a `'static + Send` session directly adopting an immutable
@@ -1632,6 +1676,7 @@ impl DeviceModel {
             priv_draft_rows,
             spec_ckpts: None,
             pending: None,
+            _cleanup: PoolCleanupGuard::new(&self.g),
         })
     }
 }
@@ -1645,6 +1690,8 @@ struct SharedPrefixInner {
     draft: Option<[Handle; 3]>,
     /// Host-RAM snapshot of the 32 Product (GDP) states + `last` hidden row (`27.1 MiB`).
     rewind: RewindCheckpoint,
+    // Declared last so `sparse` and `draft` drop before reclaiming pool slabs.
+    _cleanup: PoolCleanupGuard,
 }
 
 /// Immutable, `Arc`-shared prefix snapshot of a Nano session at position `pos >= 1`:
@@ -1741,6 +1788,9 @@ pub struct Session<M: Deref<Target = DeviceModel>> {
     /// Lazily allocated 4-slot GDP checkpoints per Product layer (`108.375 MiB` total).
     spec_ckpts: Option<Vec<Option<[Handle; 4]>>>,
     pending: Option<PendingSpeculative>,
+    // Declared last so every session GPU handle (`state`, `draft_cache`, `prefix`,
+    // `spec_ckpts`, `last`, `pending`) drops before reclaiming pool slabs.
+    _cleanup: PoolCleanupGuard,
 }
 impl<M: Deref<Target = DeviceModel>> Session<M> {
     pub fn position(&self) -> usize {
@@ -1941,6 +1991,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             sparse,
             draft,
             rewind,
+            _cleanup: PoolCleanupGuard::new(&m.g),
         }));
         self.priv_sparse_rows = priv_sparse_rows;
         self.priv_draft_rows = priv_draft_rows;

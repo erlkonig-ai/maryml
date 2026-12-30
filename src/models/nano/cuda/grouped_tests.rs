@@ -103,12 +103,14 @@ fn fixture() -> DeviceModel {
     }
     let tokenizer =
         crate::tiktoken::Tiktoken::new((0..256).map(|i| (vec![i as u8], i)), [], ".").unwrap();
+    let cleanup = PoolCleanupGuard::new(&g);
     DeviceModel {
         g,
         instance_id: Arc::new(()),
         vectors,
         matrices,
         tokenizer: Arc::new(tokenizer),
+        _cleanup: cleanup,
     }
 }
 
@@ -3248,5 +3250,152 @@ fn bench_and_verify_decode_small_gb10() -> Result<()> {
         t_ww.sort_by(|a, b| a.total_cmp(b));
         eprintln!("OTHER_OPS rows=4: product(x32)={:.2}ms | write_wide(x101)={:.2}ms", t_prod[2], t_ww[2]);
     }
+    Ok(())
+}
+
+
+#[test]
+#[ignore = "GB10"]
+fn nano_drop_cross_thread_and_loader_pool_cleanup_exact_gb10() -> Result<()> {
+    let client = CudaRuntime::client(&CudaDevice::default());
+    client.memory_cleanup();
+    let stream_a = StreamId::current();
+    let usage_a = || -> (u64, u64) {
+        let u = client.memory_usage().unwrap();
+        (u.bytes_in_use, u.bytes_reserved)
+    };
+
+    // 1. Retain an unrelated live allocation on the same CubeCL client (simulating
+    //    co-resident WeMM / voice tensors inside erlkonig-owner) and verify it
+    //    survives every Nano cleanup intact.
+    let keep_pattern: Vec<u8> = (0u32..(4 << 20))
+        .map(|i| ((i.wrapping_mul(37).wrapping_add(13)) & 0xff) as u8)
+        .collect();
+    let keep_alive = client.create_from_slice(&keep_pattern);
+    client.memory_cleanup();
+    let (base_in, base_res) = usage_a();
+    assert!(base_in >= (4 << 20), "keep_alive expected >=4 MiB, got {base_in}");
+    eprintln!("DROP_TEST baseline_with_keep_alive (stream_a={stream_a:?}): in_use={base_in} reserved={base_res}");
+
+    // 2. Allocate DeviceModel + Session (grown KV + speculative checkpoints) + SharedPrefix
+    //    on Thread A, then send ALL THREE to a separate Thread B (distinct StreamId!)
+    //    for drop in reverse order (Session -> DeviceModel -> SharedPrefix) and measure
+    //    back on Thread A!
+    let m = Arc::new(fixture());
+    m.memory_cleanup();
+    let (m_in, m_res) = usage_a();
+    assert!(m_in > base_in + 500_000_000, "fixture model expected >500 MiB over baseline, got {m_in}");
+    eprintln!("DROP_TEST model_only: in_use={m_in} reserved={m_res}");
+
+    let mut s = m.owned_session(1 << 20)?;
+    let prompt: Vec<u32> = (0..64).map(|i| (i % 256) as u32).collect();
+    let _ = s.append(&prompt)?;
+    let d = s.draft_propose(5, 3)?;
+    let _ = s.speculative_verify(&[5, d[0], d[1], d[2]])?;
+    s.commit_speculative(4)?;
+    let shared = s.seal_prefix()?;
+    let prefix_bytes = shared.device_bytes() as u64;
+    let (with_all_in, with_all_res) = usage_a();
+    assert!(with_all_in > m_in + 100_000_000, "session + spec_ckpts expected >100 MiB over model");
+    eprintln!("DROP_TEST with_model_session_prefix: in_use={with_all_in} reserved={with_all_res}");
+
+    // Cross-thread drop witness: Thread B drops Session, then DeviceModel, then SharedPrefix!
+    let (tx_step, rx_step) = std::sync::mpsc::channel::<&'static str>();
+    let (tx_go, rx_go) = std::sync::mpsc::channel::<()>();
+    let drop_thread = std::thread::spawn(move || -> StreamId {
+        let stream_b = StreamId::current();
+        drop(s);
+        tx_step.send("session_dropped").unwrap();
+        rx_go.recv().unwrap();
+        drop(m);
+        tx_step.send("model_dropped").unwrap();
+        rx_go.recv().unwrap();
+        drop(shared);
+        tx_step.send("prefix_dropped").unwrap();
+        stream_b
+    });
+
+    assert_eq!(rx_step.recv().unwrap(), "session_dropped");
+    let (after_s_in, after_s_res) = usage_a();
+    eprintln!("DROP_TEST after_B_session_drop (measured on A): in_use={after_s_in} reserved={after_s_res}");
+    assert!(
+        after_s_res <= m_res + prefix_bytes + (32 << 20),
+        "cross-thread Session drop left stale slabs on A: after_s_res={after_s_res} vs m_res={m_res} + prefix={prefix_bytes}"
+    );
+    tx_go.send(()).unwrap();
+
+    assert_eq!(rx_step.recv().unwrap(), "model_dropped");
+    let (after_m_in, after_m_res) = usage_a();
+    eprintln!("DROP_TEST after_B_model_drop_before_prefix (measured on A): in_use={after_m_in} reserved={after_m_res}");
+    assert!(
+        after_m_res <= base_res + prefix_bytes + (32 << 20),
+        "cross-thread DeviceModel drop before SharedPrefix left model slabs on A: after_m_res={after_m_res} vs base_res={base_res} + prefix={prefix_bytes}"
+    );
+    tx_go.send(()).unwrap();
+
+    assert_eq!(rx_step.recv().unwrap(), "prefix_dropped");
+    let stream_b = drop_thread.join().unwrap();
+    assert_ne!(stream_a, stream_b, "cross-thread witness must observe distinct StreamIds");
+    let (after_all_in, after_all_res) = usage_a();
+    eprintln!("DROP_TEST after_B_prefix_drop (stream_b={stream_b:?}, measured on A): in_use={after_all_in} reserved={after_all_res}");
+    assert_eq!(after_all_in, base_in, "in_use on A did not return to keep_alive baseline");
+    assert_eq!(after_all_res, base_res, "reserved on A did not return to keep_alive baseline after cross-thread drops");
+
+    // Verify keep_alive bytes remain 100% intact after all Nano cross-thread drops!
+    let readback = client.read_one(keep_alive.clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    assert_eq!(&readback[..], keep_pattern.as_slice(), "keep_alive slab corrupted after Nano drops");
+    eprintln!("DROP_TEST keep_alive_readback 4 MiB BIT-EXACT OK");
+
+    // 3. Early Err path witness (matches Loader::upload_timed guard bound before vectors/matrices)
+    let err_res: Result<()> = (|| {
+        let g = Gpu(client.clone());
+        let _upload_cleanup = PoolCleanupGuard::new(&g);
+        let mut partial_vecs = Vec::new();
+        for _ in 0..4 {
+            partial_vecs.push(g.buf(32 << 20));
+        }
+        let (mid_in, _) = usage_a();
+        assert!(mid_in >= base_in + (128 << 20));
+        anyhow::bail!("simulated mid-upload error before DeviceModel exists");
+    })();
+    assert!(err_res.is_err());
+    let (after_err_in, after_err_res) = usage_a();
+    eprintln!("DROP_TEST after_early_err_cleanup: in_use={after_err_in} reserved={after_err_res}");
+    assert_eq!(after_err_in, base_in);
+    assert_eq!(after_err_res, base_res);
+
+    // 4. Scaled BF16->MXFP8 packing transient cleanup (matches Loader::upload_timed per-batch loop)
+    {
+        let g = Gpu(client.clone());
+        let _guard = PoolCleanupGuard::new(&g);
+        let bf_bytes = vec![0x3cu8; 4096 * 3072 * 2];
+        let sc_bytes = vec![0u8; 4096 * (3072 / 32) * 4];
+        let mut kept = Vec::new();
+        let mut peak_overshoot = 0u64;
+        for _ in 0..8 {
+            let h = g.upload(&bf_bytes);
+            let sc = g.upload(&sc_bytes);
+            let (w, s) = g.pack(&h, 4096 * 3072, Some(&sc));
+            drop(h);
+            drop(sc);
+            g.0.memory_cleanup();
+            kept.push((w, s));
+            let (ci, cr) = usage_a();
+            peak_overshoot = peak_overshoot.max(cr.saturating_sub(ci));
+        }
+        let (end_in, end_res) = usage_a();
+        let end_overshoot = end_res.saturating_sub(end_in);
+        eprintln!(
+            "DROP_TEST pack_cleanup_8x(4096x3072): end_in={end_in} end_res={end_res} end_overshoot={end_overshoot} peak_overshoot={peak_overshoot}"
+        );
+        assert!(end_overshoot <= (16 << 20), "per-batch memory_cleanup left >16 MiB overshoot: {end_overshoot}");
+    }
+    let (after_pack_in, after_pack_res) = usage_a();
+    assert_eq!(after_pack_in, base_in);
+    assert_eq!(after_pack_res, base_res);
+    let readback2 = client.read_one(keep_alive).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    assert_eq!(&readback2[..], keep_pattern.as_slice());
+    client.memory_cleanup();
+    eprintln!("DROP_TEST all_checks_clean OK");
     Ok(())
 }
