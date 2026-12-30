@@ -463,6 +463,11 @@ pub struct ImageSpan {
 pub struct RenderedPrompt {
     pub ids: Vec<u32>,
     pub images: Vec<ImageSpan>,
+    /// Token offset in `ids` where each `history.messages[i]` begins.
+    pub message_token_starts: Vec<usize>,
+    /// Exact token ranges in `ids` of incoming `User` and `ToolResult` text bodies
+    /// (excluding system prompts, protocol markers, images, and assistant turns).
+    pub incoming_text: Vec<std::ops::Range<usize>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -697,6 +702,8 @@ impl ChatCodec {
     ) -> Result<NanoRenderOutcome> {
         let mut ids = Vec::new();
         let mut images = Vec::new();
+        let mut message_token_starts = Vec::with_capacity(history.messages.len());
+        let mut incoming_text = Vec::new();
         let exceeded = |ids: &[u32]| -> Option<NanoRenderOutcome> {
             budget
                 .filter(|&limit| ids.len() > limit)
@@ -721,6 +728,7 @@ impl ChatCodec {
                     return Ok(over);
                 }
             }
+            message_token_starts.push(ids.len());
             match msg {
                 Message::System(text) => {
                     ids.push(self.marker_id(Marker::BeginSystem));
@@ -730,7 +738,7 @@ impl ChatCodec {
                 Message::User(parts) => {
                     ensure!(!parts.is_empty(), "Nano user message cannot have zero parts");
                     ids.push(self.marker_id(Marker::BeginInst));
-                    if let Some(over) = self.emit_parts(parts, &mut ids, &mut images, budget) {
+                    if let Some(over) = self.emit_parts(parts, &mut ids, &mut images, &mut incoming_text, budget) {
                         return Ok(over);
                     }
                     ids.push(self.marker_id(Marker::EndInst));
@@ -762,7 +770,7 @@ impl ChatCodec {
                         "Nano tool result message cannot have zero parts"
                     );
                     ids.push(self.marker_id(Marker::BeginToolResults));
-                    if let Some(over) = self.emit_parts(parts, &mut ids, &mut images, budget) {
+                    if let Some(over) = self.emit_parts(parts, &mut ids, &mut images, &mut incoming_text, budget) {
                         return Ok(over);
                     }
                     ids.push(self.marker_id(Marker::EndToolResults));
@@ -778,7 +786,7 @@ impl ChatCodec {
                 return Ok(over);
             }
         }
-        Ok(NanoRenderOutcome::Prompt(RenderedPrompt { ids, images }))
+        Ok(NanoRenderOutcome::Prompt(RenderedPrompt { ids, images, message_token_starts, incoming_text }))
     }
 
     fn emit_preamble(&self, history: &History, ids: &mut Vec<u32>) -> Result<()> {
@@ -803,6 +811,7 @@ impl ChatCodec {
         parts: &[Part],
         ids: &mut Vec<u32>,
         images: &mut Vec<ImageSpan>,
+        incoming_text: &mut Vec<std::ops::Range<usize>>,
         budget: Option<usize>,
     ) -> Option<NanoRenderOutcome> {
         let img = self.marker_id(Marker::Img);
@@ -810,7 +819,13 @@ impl ChatCodec {
         let img_end = self.marker_id(Marker::ImgEnd);
         for part in parts {
             match part {
-                Part::Text(text) => ids.extend(self.tokenizer.encode_ordinary(text)),
+                Part::Text(text) => {
+                    let start = ids.len();
+                    ids.extend(self.tokenizer.encode_ordinary(text));
+                    if ids.len() > start {
+                        incoming_text.push(start..ids.len());
+                    }
+                }
                 Part::Image(grid) => {
                     let count = grid.token_count();
                     if let Some(limit) = budget
@@ -1438,5 +1453,44 @@ mod tests {
             messages: vec![Message::User(Vec::new())],
         };
         assert!(codec.try_render_within(&bad, 4096).is_err());
+    }
+
+    #[test]
+    fn render_records_incoming_text_spans_and_message_starts() {
+        let codec = ChatCodec::new(test_tokenizer()).unwrap();
+        let history = History {
+            tools: Tools::default(),
+            reasoning_effort: ReasoningEffort::High,
+            messages: vec![
+                Message::System("sys prompt".to_owned()),
+                Message::User(vec![
+                    Part::Text("hello ".to_owned()),
+                    Part::Image(ImageGrid::new(1, 2).unwrap()),
+                    Part::Text("world".to_owned()),
+                ]),
+                Message::Assistant {
+                    reasoning: Some("thinking".to_owned()),
+                    text: "reply".to_owned(),
+                    tool_calls: Vec::new(),
+                },
+                Message::ToolResult(vec![Part::Text("tool output".to_owned())]),
+            ],
+        };
+        let rendered = codec.render(&history).unwrap();
+        assert_eq!(rendered.message_token_starts.len(), 4);
+        assert!(rendered.message_token_starts.windows(2).all(|w| w[0] < w[1]));
+        let decoded: Vec<String> = rendered
+            .incoming_text
+            .iter()
+            .map(|r| codec.tokenizer().decode(&rendered.ids[r.clone()]))
+            .collect();
+        assert_eq!(decoded, vec!["hello ", "world", "tool output"]);
+        // No incoming_text span overlaps any image span or precedes User message start.
+        for span in &rendered.incoming_text {
+            assert!(span.start >= rendered.message_token_starts[1]);
+            for img in &rendered.images {
+                assert!(span.end <= img.start || span.start >= img.start + img.len);
+            }
+        }
     }
 }

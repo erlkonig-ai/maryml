@@ -276,6 +276,7 @@ pub struct NanoLearnedE67 {
     pub(super) w1: Matrix,
     pub(super) w2: Matrix,
     pub step: u64,
+    pub loaded_overrides: usize,
     anchors: VecDeque<FrozenAnchor>,
     anchor_cursor: usize,
 }
@@ -295,6 +296,7 @@ impl NanoLearnedE67 {
             w1,
             w2,
             step: 0,
+            loaded_overrides: 0,
             anchors: VecDeque::new(),
             anchor_cursor: 0,
         })
@@ -312,6 +314,10 @@ impl NanoLearnedE67 {
 
     pub fn anchor_count(&self) -> usize {
         self.anchors.len()
+    }
+
+    pub fn is_mutated(&self) -> bool {
+        self.step > 0 || self.loaded_overrides > 0
     }
 
     /// Upload sparse per-expert MXFP4 overlays directly into this session's cloned `w1`/`w2`
@@ -362,6 +368,7 @@ impl NanoLearnedE67 {
                 applied += 1;
             }
         }
+        self.loaded_overrides = self.loaded_overrides.saturating_add(applied);
         Ok(applied)
     }
 

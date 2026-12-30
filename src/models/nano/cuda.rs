@@ -2272,7 +2272,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             "cannot seal shared prefix with uncommitted speculative batch"
         );
         ensure!(
-            self.learned_e67.as_ref().is_none_or(|l| l.step == 0),
+            !self.has_mutated_weights(),
             "cannot seal shared prefix from a mutated learning session"
         );
         ensure!(
@@ -2376,6 +2376,10 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         ensure!(
             self.pending.is_none(),
             "cannot adopt shared prefix with uncommitted speculative batch"
+        );
+        ensure!(
+            !self.has_mutated_weights(),
+            "cannot adopt frozen shared prefix into a mutated learning session"
         );
         ensure!(
             self.pos == 0,
@@ -2590,6 +2594,10 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
 
     pub fn learned_steps(&self) -> u64 {
         self.learned_e67.as_ref().map_or(0, |l| l.step)
+    }
+
+    pub fn has_mutated_weights(&self) -> bool {
+        self.learned_e67.as_ref().is_some_and(|l| l.is_mutated())
     }
 
     /// Upload sparse persisted `E67` expert overrides directly into this session (`< 20 ms`).
