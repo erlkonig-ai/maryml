@@ -174,6 +174,8 @@ silero-vad-import = ["silero-vad", "dep:clap", "dep:prost", "dep:sha2"]
 # Live closed-loop Inkling 2 Mini -> SmolVLA Frankenmodel reflex driven by Soma camera/state
 # and sparse TribleSpace `body intent` records (zero new crates; reuses existing deps).
 frankenmodel-reflex = ["inkling2-session", "smolvla", "dep:clap", "dep:reqwest", "dep:soma-client"]
+# Zero-Burn live closed-loop Mistral 5 Nano early-layer attention-to-gaze reflex.
+nano-reflex = ["nano-cuda", "dep:image", "dep:clap", "dep:reqwest", "dep:soma-client", "soma-client/http"]
 
 # Breeze-TTS-2 exact mixed-dtype native assets; runtime is explicitly opt-in.
 breeze = ["tokenizer", "dep:sha2"]
@@ -1493,3 +1495,7 @@ required-features = ["yunet-probe"]
 [[bin]]
 name = "frankenmodel_reflex"
 required-features = ["frankenmodel-reflex"]
+
+[[bin]]
+name = "nano_gaze_reflex"
+required-features = ["nano-reflex"]

@@ -78,6 +78,14 @@ pub struct NanoSparseAttentionMap {
     pub indexer_raw: Vec<Vec<f32>>,
 }
 
+/// Synthetic-frozen Mistral 5 Nano `*30` specialist MQA spatial pointer heads
+/// (selected purely on synthetic swap suites; verified blind on 10 desk photos + mirrors).
+pub const NANO_GAZE_LOC_HEADS_S30: &[(usize, usize)] = &[(30, 0), (30, 5), (30, 9), (30, 3)];
+
+/// Mistral 5 Nano `*21_h14` unnormalized causal image-mass presence head
+/// (ranked #1 by synthetic `MassAUC` at `*21`; disentangled from spatial pointing).
+pub const NANO_GAZE_PRESENCE_HEAD_S21: &[(usize, usize)] = &[(21, 14)];
+
 /// Shift a 2D patch grid 1 patch backward along row-major causal scan order
 /// (the causal lag-1 alignment discovered on Inkling 2 Mini), clamping the last cell.
 pub fn shift_causal_lag_1(scores: &[f32]) -> Vec<f32> {
@@ -755,6 +763,16 @@ impl DeviceModel {
 
         drop(gdp_work);
         Ok(results)
+    }
+
+    /// Download projected Pixtral visual features (`[n_tokens, HIDDEN]` BF16) to host `f32`
+    /// for CPU-side exposure-invariant `NoveltyGate` cosine-distance checks.
+    pub fn download_image_features_f32(
+        &self,
+        image_features: &Handle,
+        n_tokens: usize,
+    ) -> Result<Vec<f32>> {
+        read_bf16_vec(&self.g, image_features, n_tokens * super::super::visual_memory::NANO_VISUAL_HIDDEN, "image_features")
     }
 
     /// One-shot convenience wrapper around [`Self::capture_image_attention_prefix`]
