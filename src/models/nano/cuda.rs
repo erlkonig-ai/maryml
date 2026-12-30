@@ -18,6 +18,7 @@ use std::time::Instant;
 pub use cubecl::cuda::{BoundedDevicePool, CudaDevice, configure_bounded_host_uploads};
 
 pub mod immune_watcher;
+pub mod learn;
 mod vision;
 const SOURCE: &str = include_str!("decode.cu");
 
@@ -649,6 +650,12 @@ pub(super) enum LoadedScope {
     Full,
     Prefix(usize),
     VisionOnly,
+    Slice {
+        min_slot: usize,
+        max_slot: usize,
+        include_embed: bool,
+        include_output: bool,
+    },
 }
 
 pub struct DeviceModel {
@@ -805,6 +812,29 @@ impl Loader {
         self.upload_inner(source, LoadedScope::Prefix(max_slot))
     }
 
+    /// Upload a contiguous physical slot range `min_slot..=max_slot` (optionally
+    /// including `tok_embeddings` and/or final `wide_residual_readout` + `norm` + `output`),
+    /// enabling bounded-VRAM staged execution of full 95B-A7B Nano without holding all 28 MoE layers at once.
+    pub fn upload_slice_timed<S: triblespace::prelude::BlobStoreGet + Sync>(
+        self,
+        source: Nano<S>,
+        min_slot: usize,
+        max_slot: usize,
+        include_embed: bool,
+        include_output: bool,
+    ) -> Result<(DeviceModel, LoadTiming)> {
+        ensure!(min_slot <= max_slot, "invalid Nano slot slice");
+        self.upload_inner(
+            source,
+            LoadedScope::Slice {
+                min_slot,
+                max_slot,
+                include_embed,
+                include_output,
+            },
+        )
+    }
+
     /// Single-pass parallel streaming upload: each tensor blob is fetched,
     /// BLAKE3-verified, shape-checked, and uploaded to device exactly once.
     pub fn upload_timed<S: triblespace::prelude::BlobStoreGet + Sync>(
@@ -888,6 +918,23 @@ impl Loader {
                         continue;
                     }
                 }
+                LoadedScope::Slice {
+                    min_slot,
+                    max_slot,
+                    include_embed,
+                    include_output,
+                } => {
+                    let keep = (include_embed && name == "tok_embeddings.weight")
+                        || (include_output
+                            && (name == "output.weight"
+                                || name == "norm.weight"
+                                || name == "wide_residual_readout.read_logit"))
+                        || slot_from_layer_tensor(name)
+                            .is_some_and(|s| s >= min_slot && s <= max_slot);
+                    if !keep {
+                        continue;
+                    }
+                }
             }
             if name == "tok_embeddings.weight" || name == "output.weight" {
                 big_names.push(name.as_str());
@@ -967,11 +1014,6 @@ impl Loader {
             .unwrap_or(4);
         // Reuse a single 768 MiB host staging buffer across all 116 expert weight
         // and scale uploads instead of allocating/freeing 46.21875 GiB of glibc slabs.
-        let mut expert_staging = if scope == LoadedScope::VisionOnly {
-            Vec::new()
-        } else {
-            vec![0u8; 512 * (4096 * 768 / 2)]
-        };
         let mut expert_prefixes: Vec<String> = match scope {
             LoadedScope::Full => slots()
                 .filter(|&(_, _, e)| e)
@@ -982,10 +1024,21 @@ impl Loader {
                 .map(|(i, _, _)| format!("layers.{i}"))
                 .collect(),
             LoadedScope::VisionOnly => Vec::new(),
+            LoadedScope::Slice {
+                min_slot, max_slot, ..
+            } => slots()
+                .filter(|&(i, _, e)| e && i >= min_slot && i <= max_slot)
+                .map(|(i, _, _)| format!("layers.{i}"))
+                .collect(),
         };
         if scope == LoadedScope::Full {
             expert_prefixes.push("mtp_layers.0".to_owned());
         }
+        let mut expert_staging = if expert_prefixes.is_empty() {
+            Vec::new()
+        } else {
+            vec![0u8; 512 * (4096 * 768 / 2)]
+        };
         for prefix in expert_prefixes {
             for (name, n, k) in [("w1", 4096, 768), ("w2", 768, 4096)] {
                 let mut gather_and_upload = |suffix: &str| -> Result<Handle> {
@@ -1100,6 +1153,16 @@ impl DeviceModel {
         );
     }
     fn moe(&self, p: &str, shortcut: &Handle, ffn: &Handle, rows: usize) -> Handle {
+        self.moe_with_experts(p, shortcut, ffn, rows, None)
+    }
+    fn moe_with_experts(
+        &self,
+        p: &str,
+        shortcut: &Handle,
+        ffn: &Handle,
+        rows: usize,
+        custom_experts: Option<(&Matrix, &Matrix)>,
+    ) -> Handle {
         let g = &self.g;
         let logits = self.matrices[&format!("{p}.gate")].apply_rows(g, shortcut, rows);
         let routes = g.buf(rows * 80);
@@ -1121,7 +1184,7 @@ impl DeviceModel {
             rows,
             false,
         );
-        let routed_out = self.routed(p, &x, &routes, rows);
+        let routed_out = self.routed_with_experts(p, &x, &routes, rows, custom_experts);
         let sum = g.buf(rows * 1536);
         g.run("combine", 3, rows, 256, &[&routed_out, &routes, &sum], &[]);
         let sum = g.norm(
@@ -1141,6 +1204,16 @@ impl DeviceModel {
         )
     }
     fn routed(&self, p: &str, x: &Handle, routes: &Handle, rows: usize) -> Handle {
+        self.routed_with_experts(p, x, routes, rows, None)
+    }
+    fn routed_with_experts(
+        &self,
+        p: &str,
+        x: &Handle,
+        routes: &Handle,
+        rows: usize,
+        custom_experts: Option<(&Matrix, &Matrix)>,
+    ) -> Handle {
         let g = &self.g;
         let offsets = g.buf(1026 * 4);
         let pairs = g.buf(rows * 10 * 4);
@@ -1153,8 +1226,12 @@ impl DeviceModel {
             &[rows],
         );
         let max_active = (rows * 10).min(512);
-        let w1 = &self.matrices[&format!("{p}.experts.w1")];
-        let w2 = &self.matrices[&format!("{p}.experts.w2")];
+        let (w1, w2) = custom_experts.unwrap_or_else(|| {
+            (
+                &self.matrices[&format!("{p}.experts.w1")],
+                &self.matrices[&format!("{p}.experts.w2")],
+            )
+        });
         assert_eq!(w1.n % 32, 0);
         let (xq, xs) = g.pack(x, rows * w1.k, None);
         let mq = g.buf(rows * 10 * w1.n);
@@ -1859,6 +1936,7 @@ impl DeviceModel {
             priv_draft_rows: priv_rows,
             spec_ckpts: None,
             pending: None,
+            learned_e67: None,
             _cleanup: CudaPoolCleanupGuard::new(&self.g.0),
         })
     }
@@ -1898,6 +1976,7 @@ impl DeviceModel {
             priv_draft_rows,
             spec_ckpts: None,
             pending: None,
+            learned_e67: None,
             _cleanup: CudaPoolCleanupGuard::new(&self.g.0),
         })
     }
@@ -1921,6 +2000,7 @@ impl DeviceModel {
             priv_draft_rows: priv_rows,
             spec_ckpts: None,
             pending: None,
+            learned_e67: None,
             _cleanup: CudaPoolCleanupGuard::new(&self.g.0),
         })
     }
@@ -1960,6 +2040,7 @@ impl DeviceModel {
             priv_draft_rows,
             spec_ckpts: None,
             pending: None,
+            learned_e67: None,
             _cleanup: CudaPoolCleanupGuard::new(&self.g.0),
         })
     }
@@ -2072,6 +2153,7 @@ pub struct Session<M: Deref<Target = DeviceModel>> {
     /// Lazily allocated 4-slot GDP checkpoints per Product layer (`108.375 MiB` total).
     spec_ckpts: Option<Vec<Option<[Handle; 4]>>>,
     pending: Option<PendingSpeculative>,
+    learned_e67: Option<learn::NanoLearnedE67>,
     // Declared last so every session GPU handle (`state`, `draft_cache`, `prefix`,
     // `spec_ckpts`, `last`, `pending`) drops before reclaiming pool slabs.
     _cleanup: CudaPoolCleanupGuard,
@@ -2188,6 +2270,10 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         ensure!(
             self.pending.is_none(),
             "cannot seal shared prefix with uncommitted speculative batch"
+        );
+        ensure!(
+            self.learned_e67.as_ref().is_none_or(|l| l.step == 0),
+            "cannot seal shared prefix from a mutated learning session"
         );
         ensure!(
             self.pos > 0,
@@ -2488,6 +2574,153 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             .remove(0)
             .remove(0))
     }
+
+    /// Enable per-session native MXFP4 `E67` (`layers.66.experts.{w1, w2}`) online learning
+    /// (`1.50 GiB` D2D clone, sharing all frozen weights zero-copy). Idempotent.
+    pub fn enable_learning(&mut self) -> Result<()> {
+        if self.learned_e67.is_none() {
+            self.learned_e67 = Some(learn::NanoLearnedE67::new(&self.model)?);
+        }
+        Ok(())
+    }
+
+    pub fn learning_enabled(&self) -> bool {
+        self.learned_e67.is_some()
+    }
+
+    pub fn learned_steps(&self) -> u64 {
+        self.learned_e67.as_ref().map_or(0, |l| l.step)
+    }
+
+    /// Upload sparse persisted `E67` expert overrides directly into this session (`< 20 ms`).
+    pub fn load_learned_experts(&mut self, experts: &[learn::LearnedMxfp4Expert]) -> Result<usize> {
+        self.enable_learning()?;
+        let learned = self.learned_e67.as_mut().unwrap();
+        learned.load_expert_overrides(&self.model, experts)
+    }
+
+    /// Export only `E67` experts whose MXFP4 bytes differ from the frozen base `DeviceModel`.
+    pub fn export_changed_experts(&self) -> Result<Vec<learn::LearnedMxfp4Expert>> {
+        match self.learned_e67.as_ref() {
+            Some(learned) => learned.export_changed_experts(&self.model),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn snapshot_tail_gdn_states(&self) -> Result<([Vec<u8>; 4], [Vec<u8>; 4], [Vec<u8>; 4])> {
+        let g = &self.model.g;
+        let idx_of = |slot: usize| slots().position(|(i, _, _)| i == slot).unwrap();
+        let read4 = |slot: usize| -> Result<[Vec<u8>; 4]> {
+            let idx = idx_of(slot);
+            let mut out = learn::zero_gdn_state();
+            for k in 0..4 {
+                out[k] = g
+                    .0
+                    .read_one(self.state[idx][k].clone())
+                    .map_err(|e| anyhow::anyhow!("snapshot slot {slot} state[{k}]: {e:?}"))?
+                    .to_vec();
+            }
+            Ok(out)
+        };
+        Ok((read4(66)?, read4(68)?, read4(70)?))
+    }
+
+    /// Append outgoing tokens while recording a frozen outgoing KL anchor for `E67`
+    /// with zero extra full-model pass.
+    pub fn append_recording_anchor(
+        &mut self,
+        ids: &[u32],
+        scored_rows: &[usize],
+        max_anchors: usize,
+    ) -> Result<Vec<f32>> {
+        if self.learned_e67.is_none() || scored_rows.is_empty() || max_anchors == 0 {
+            return self.append(ids);
+        }
+        let (s66_in, s68_in, s70_in) = self.snapshot_tail_gdn_states()?;
+        let mut x64_bytes = Vec::with_capacity(ids.len() * 9216 * 2);
+        let g_ref = self.model.g.0.clone();
+        let logits = DeviceModel::forward_observed(
+            &mut [(self, ids)],
+            false,
+            &mut |slot, spans, x| {
+                if slot == 64 && let Some(sp) = spans.first() {
+                    let slice = sp.view(x, 9216 * 2);
+                    if let Ok(raw) = g_ref.read_one(slice) {
+                        x64_bytes.extend_from_slice(&raw);
+                    }
+                }
+            },
+        )?
+        .remove(0)
+        .remove(0);
+        if x64_bytes.len() == ids.len() * 9216 * 2 {
+            let input = learn::TailInput {
+                rows: ids.len(),
+                x64_bytes,
+                state66_in: s66_in,
+                state68_in: s68_in,
+                state70_in: s70_in,
+            };
+            let learned = self.learned_e67.as_mut().unwrap();
+            let anc = learned.capture_frozen_anchor(&self.model, input, scored_rows.to_vec())?;
+            learned.push_anchor(anc, max_anchors);
+        }
+        Ok(logits)
+    }
+
+    /// Append incoming tokens, update `E67` MXFP4 experts in place on `targets` (plus one
+    /// buffered outgoing KL anchor if available), and replay `66..=71` once so live GDP
+    /// states and returned logits reflect the updated weights cleanly.
+    pub fn append_and_learn_targets(
+        &mut self,
+        ids: &[u32],
+        targets: &[Option<u32>],
+        cfg: learn::LearnConfig,
+    ) -> Result<(Vec<f32>, learn::StepStats)> {
+        ensure!(ids.len() == targets.len(), "targets len != ids len");
+        if self.learned_e67.is_none() || !targets.iter().any(|t| t.is_some()) {
+            let logits = self.append(ids)?;
+            return Ok((logits, learn::StepStats::default()));
+        }
+        let (s66_in, s68_in, s70_in) = self.snapshot_tail_gdn_states()?;
+        let mut x64_bytes = Vec::with_capacity(ids.len() * 9216 * 2);
+        let g_ref = self.model.g.0.clone();
+        let _ = DeviceModel::forward_observed(
+            &mut [(self, ids)],
+            false,
+            &mut |slot, spans, x| {
+                if slot == 64 && let Some(sp) = spans.first() {
+                    let slice = sp.view(x, 9216 * 2);
+                    if let Ok(raw) = g_ref.read_one(slice) {
+                        x64_bytes.extend_from_slice(&raw);
+                    }
+                }
+            },
+        )?;
+        ensure!(
+            x64_bytes.len() == ids.len() * 9216 * 2,
+            "failed to capture x64 boundary during learning step"
+        );
+        let input = learn::TailInput {
+            rows: ids.len(),
+            x64_bytes,
+            state66_in: s66_in,
+            state68_in: s68_in,
+            state70_in: s70_in,
+        };
+        let learned = self.learned_e67.as_mut().unwrap();
+        let stats = learned.learn_step(&self.model, &input, targets, cfg)?;
+        let (last_row, logits, s66_out, s68_out, s70_out) =
+            learned.replay_updated_tail(&self.model, &input)?;
+        let idx66 = slots().position(|(i, _, _)| i == 66).unwrap();
+        let idx68 = slots().position(|(i, _, _)| i == 68).unwrap();
+        let idx70 = slots().position(|(i, _, _)| i == 70).unwrap();
+        self.state[idx66] = s66_out.to_vec();
+        self.state[idx68] = s68_out.to_vec();
+        self.state[idx70] = s70_out.to_vec();
+        self.last = Some(last_row);
+        Ok((logits, stats))
+    }
     fn ensure_spec_ckpts(&mut self) {
         if self.spec_ckpts.is_some() {
             return;
@@ -2745,7 +2978,10 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             if kind == Mixer::Dense || experts {
                 let h = read("ffn");
                 let y = if let Some(s) = shortcut {
-                    m.moe(&p, &s, &h, rows)
+                    let custom = (i == 66 && group.len() == 1)
+                        .then(|| group[0].0.learned_e67.as_ref().map(|l| (&l.w1, &l.w2)))
+                        .flatten();
+                    m.moe_with_experts(&p, &s, &h, rows, custom)
                 } else {
                     let h = m.project_rows(&format!("{p}.ffn.ffn.w1"), &h, rows, true);
                     m.project_rows(&format!("{p}.ffn.ffn.w2"), &h, rows, false)
@@ -2872,6 +3108,14 @@ impl DeviceModel {
                     .saturating_sub(s.draft_prefix_len());
                 s.ensure_private_draft_rows(needed_draft);
             }
+        }
+        if group.len() > 1 && group.iter().any(|(s, _)| s.learned_e67.is_some()) {
+            let mut results = Vec::with_capacity(group.len());
+            for (s, ids) in group.iter_mut() {
+                let mut single = Self::forward_observed(&mut [(&mut **s, *ids)], verify, after_ffn)?;
+                results.push(single.remove(0));
+            }
+            return Ok(results);
         }
         let mut results = Vec::with_capacity(group.len());
         // Keep the existing multi-session working-set bound. Never split a verification.
@@ -3088,6 +3332,7 @@ impl DeviceModel {
             LoadedScope::Full => None,
             LoadedScope::Prefix(ms) => Some(ms),
             LoadedScope::VisionOnly => None,
+            LoadedScope::Slice { max_slot, .. } => Some(max_slot),
         }
     }
 

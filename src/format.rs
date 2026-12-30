@@ -394,3 +394,31 @@ pub fn load_module<B: Backend, const DW: usize>(
         .map(|(b_id,)| load_tensor::<B, 1>(tribles, blobs, b_id, device));
     (weight, bias)
 }
+
+/// Learned model-version DAG annotations shared across Inkling, Mini, and Nano.
+pub mod version_attrs {
+    use triblespace::prelude::blobencodings::UTF8String;
+    use triblespace::prelude::inlineencodings::{F64, Handle, U256BE};
+    use triblespace::prelude::*;
+
+    pub use super::attrs::parent;
+
+    attributes! {
+        /// The learner's step size on the routed experts' codes.
+        "EA48C51D05FC180A5855106F0C0CCCAE" as learn_lr: F64;
+        /// How hard her own rows were held to the distribution that said
+        /// them (the anchor's weight). Absent when unanchored.
+        "8BF7CAB60E71E7186955ACDAF6EF3867" as learn_anchor: F64;
+        /// Where the stochastic rounding's step counter started.
+        "E8C7ED409F235DA6A787B0B094269DD8" as learn_seed: U256BE;
+        /// Scored passes learned from, parent to this version.
+        "361889279FA26F7AD22187DF37DC7EC7" as learn_steps: U256BE;
+        /// What was learned from, in words: a corpus and its lines, or a
+        /// span of the archive.
+        "9F65DE719752C3AB83F709B55567B247" as learned_span: Handle<UTF8String>;
+        /// Why this version exists, in its author's words.
+        "365C41C24AB9FF7DF2C78105DB1FDE97" as explanation: Handle<UTF8String>;
+        /// The code that learned it: a git revision.
+        "6CEEC82A5A1A1EC65A4609C025E42767" as code_revision: Handle<UTF8String>;
+    }
+}
