@@ -95,6 +95,7 @@ use crate::models::inkling::bf16gemm::Bf16W;
 use crate::models::inkling::burn::{linear_bf16, rms_norm};
 use crate::models::inkling::seam::Bk;
 use crate::models::inkling::seam::client_of;
+use crate::nn::cuda_pool_cleanup::CudaPoolCleanupGuard;
 use crate::models::inkling2_loop::attend::KvFormat;
 use crate::models::inkling2_loop::config::{AttnKind, Inkling2LoopConfig, Inkling2LoopTextConfig};
 use crate::models::inkling2_loop::full::FullLayer;
@@ -498,6 +499,9 @@ pub struct MiniModel {
     vision: Mutex<Option<Arc<VisionTower>>>,
     /// The shared-ear semi-orthogonal prosody projection, bound on first use.
     shared_ear: Mutex<Option<Arc<super::shared_ear::OrthoIsometry<Bk>>>>,
+    // Declared last so every Mini weight, lazy vision tower, and prosody tensor
+    // drops before reclaiming their CubeCL pool slabs across all tracked streams.
+    _cleanup: CudaPoolCleanupGuard,
 }
 
 /// The output head on the device: [`Head`]'s four steps in its order and at
@@ -737,6 +741,9 @@ impl MiniModel {
                     anyhow!("build the content-only tokenizer from the root's graph: {e:?}")
                 })?;
         let dev = Dev::default();
+        // Bound before uploading any weight tensor so early `Err` / panic paths
+        // reclaim partial uploads on this stream automatically.
+        let bind_cleanup = CudaPoolCleanupGuard::for_device(&dev);
         let t = &cfg.text_config;
         let l = &t.loop_config;
         let h = t.hidden_size;
@@ -775,6 +782,7 @@ impl MiniModel {
         };
         let vision = Mutex::new(None);
         let shared_ear = Mutex::new(None);
+        bind_cleanup.cleanup_now();
         Ok(MiniModel {
             root,
             cfg,
@@ -789,6 +797,7 @@ impl MiniModel {
             head,
             vision,
             shared_ear,
+            _cleanup: bind_cleanup,
         })
     }
 
@@ -813,6 +822,8 @@ impl MiniModel {
         if let Some(tower) = slot.as_ref() {
             return Ok(Arc::clone(tower));
         }
+        self._cleanup.track_current_stream();
+        let _vis_err_cleanup = CudaPoolCleanupGuard::for_device(&self.dev);
         let bound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             VisionTower::bind(&self.root, &self.cfg.vision_config, &self.dev)
         }))
@@ -1290,6 +1301,22 @@ impl MiniModel {
         &self.dev
     }
 
+    /// Release idle buffers held by CubeCL's exclusive pool back to CUDA across
+    /// this model's binding stream, any lazy-bound streams, and the calling stream.
+    pub fn memory_cleanup(&self) {
+        self._cleanup.cleanup_now();
+    }
+
+    /// Current CubeCL pool `(bytes_in_use, bytes_reserved)` on the calling
+    /// thread's stream (not a device-wide sum across unrelated streams).
+    pub fn memory_usage_bytes(&self) -> Result<(u64, u64)> {
+        use cubecl::Runtime;
+        let u = cubecl::cuda::CudaRuntime::client(&self.dev)
+            .memory_usage()
+            .map_err(|e| anyhow!("MiniModel memory_usage: {e:?}"))?;
+        Ok((u.bytes_in_use, u.bytes_reserved))
+    }
+
     /// [`Self::embed`] with each placeholder's row replaced by the next of
     /// `image_rows`, one assignment per run of consecutive placeholders.
     /// Without placeholders this is [`Self::embed`]. Input is checked by the
@@ -1377,6 +1404,8 @@ impl MiniModel {
         if let Some(iso) = slot.as_ref() {
             return Ok(Arc::clone(iso));
         }
+        self._cleanup.track_current_stream();
+        let _ear_err_cleanup = CudaPoolCleanupGuard::for_device(&self.dev);
         let iso = Arc::new(super::shared_ear::OrthoIsometry::new(
             super::shared_ear::VOXTRAL_ENC_DIM,
             self.config().hidden_size,
@@ -1895,6 +1924,9 @@ pub struct MiniSession {
     pending_anchor_x: Vec<Tensor<Bk, 2>>,
     pending_anchor_blocks: Vec<Vec<Tensor<Bk, 2>>>,
     pending_anchor_max: usize,
+    // Declared last so caches, steering, learned post-core weights, and anchors
+    // drop before reclaiming their CubeCL pool slabs.
+    _cleanup: CudaPoolCleanupGuard,
 }
 
 impl MiniSession {
@@ -1908,6 +1940,7 @@ impl MiniSession {
     /// global (full-attention) KV cache segments in `format` while keeping
     /// sliding-window KV caches in BF16.
     pub fn with_global_kv_format(model: Arc<MiniModel>, format: KvFormat) -> MiniSession {
+        let cleanup = CudaPoolCleanupGuard::for_device(&model.dev);
         let caches = model.fresh_with_global_kv_format(format);
         MiniSession {
             model,
@@ -1922,6 +1955,7 @@ impl MiniSession {
             pending_anchor_x: Vec::new(),
             pending_anchor_blocks: Vec::new(),
             pending_anchor_max: 0,
+            _cleanup: cleanup,
         }
     }
 
@@ -1930,6 +1964,7 @@ impl MiniSession {
     /// [`Self::decode`], and image appends. Uploads `[1, hidden]` once to the
     /// device; `None` has zero runtime cost and preserves bit-exact parity.
     pub fn set_steer(&mut self, steer: Option<&SteerSpec>) -> Result<()> {
+        self._cleanup.track_current_stream();
         self.steer = match steer {
             None => None,
             Some(s) => Some(DeviceSteer::from_spec(&self.model, s)?),
@@ -1957,6 +1992,7 @@ impl MiniSession {
             self.learned_post.is_none(),
             "cannot fork a MiniSession with an active mutable LearnedTail into a shared prefix cache"
         );
+        let cleanup = CudaPoolCleanupGuard::for_device(&self.model.dev);
         Ok(MiniSession {
             model: Arc::clone(&self.model),
             caches: self.caches.fork(&self.model.dev),
@@ -1970,6 +2006,7 @@ impl MiniSession {
             pending_anchor_x: Vec::new(),
             pending_anchor_blocks: Vec::new(),
             pending_anchor_max: 0,
+            _cleanup: cleanup,
         })
     }
 
@@ -1978,6 +2015,7 @@ impl MiniSession {
     /// `L0..L19` frozen zero-copy on `Arc<MiniModel>`).
     pub fn enable_learning(&mut self) -> Result<()> {
         if self.learned_post.is_none() {
+            self._cleanup.track_current_stream();
             self.learned_post = Some(super::multi_learn::PostMxfp8Stack::new_post_l20_l22(
                 &self.model,
             )?);
@@ -2232,8 +2270,10 @@ impl MiniSession {
         self.poisoned
     }
 
-    /// Drop every cache and return to position 0. The weights stay bound and
-    /// the configured [`Self::global_kv_format`] is preserved.
+    /// Drop every cache and pending anchor buffer and return to position 0,
+    /// immediately releasing the replaced cache slabs back to CUDA. Model
+    /// weights, `global_kv_format`, `steer`, `learned_post`, and sealed
+    /// `outgoing_anchors` are intentionally preserved.
     pub fn reset(&mut self) {
         self.caches = self
             .model
@@ -2243,6 +2283,8 @@ impl MiniSession {
         self.open = 0;
         self.pending_anchor_x.clear();
         self.pending_anchor_blocks.clear();
+        self._cleanup.track_current_stream();
+        self._cleanup.cleanup_now();
     }
 
     /// The state identities this session holds, in execution order.

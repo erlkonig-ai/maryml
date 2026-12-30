@@ -2,13 +2,13 @@
 //! shared across sequences. Mutable convolution, GDP and sparse attention state
 //! cannot.
 use super::*;
+use crate::nn::cuda_pool_cleanup::CudaPoolCleanupGuard;
 use crate::nn::raw_cuda::{RawArgs, RawCudaKernel};
 use cubecl::{
     client::ComputeClient,
     cuda::CudaRuntime,
     prelude::*,
     server::Handle,
-    stream_id::StreamId,
 };
 use std::num::NonZeroUsize;
 use std::ops::Deref;
@@ -90,31 +90,7 @@ fn nano_source() -> (Arc<str>, u64) {
 #[derive(Clone)]
 struct Gpu(ComputeClient<CudaRuntime>);
 
-/// RAII last-field / early-error guard that reclaims CubeCL pool slabs back to
-/// CUDA after all preceding `Handle` fields drop, pinning the allocating
-/// thread's `StreamId` so cross-thread drops (e.g. `Loader` thread -> `Worker`
-/// thread -> caller thread) clean the exact stream pool that holds the slabs.
-struct PoolCleanupGuard {
-    client: ComputeClient<CudaRuntime>,
-    alloc_stream: StreamId,
-}
-impl PoolCleanupGuard {
-    fn new(g: &Gpu) -> Self {
-        Self {
-            client: g.0.clone(),
-            alloc_stream: StreamId::current(),
-        }
-    }
-}
-impl Drop for PoolCleanupGuard {
-    fn drop(&mut self) {
-        let drop_stream = StreamId::current();
-        self.alloc_stream.executes(|| self.client.memory_cleanup());
-        if drop_stream != self.alloc_stream {
-            self.client.memory_cleanup();
-        }
-    }
-}
+
 impl Gpu {
     // All callers are private, with sizes determined by the verified layout.
     // Buffer order and scalar ABI match the same-named entry in decode.cu.
@@ -561,7 +537,7 @@ pub struct DeviceModel {
     pub tokenizer: Arc<crate::tiktoken::Tiktoken>,
     // Declared last so Rust drops `vectors` and `matrices` before reclaiming
     // their CubeCL pool slabs on the allocating stream.
-    _cleanup: PoolCleanupGuard,
+    _cleanup: CudaPoolCleanupGuard,
 }
 
 /// Configure before the first CubeCL CUDA client in a dedicated model host, or
@@ -642,7 +618,7 @@ impl Loader {
         };
         // Bound before `vectors` and `matrices` so any early `Err` or panic
         // drops uploaded GPU handles first and then reclaims their pool slabs.
-        let upload_cleanup = PoolCleanupGuard::new(&g);
+        let upload_cleanup = CudaPoolCleanupGuard::new(&g.0);
         let mut vectors = HashMap::new();
         let mut matrices = HashMap::new();
         let Nano {
@@ -1545,12 +1521,12 @@ impl DeviceModel {
             .collect()
     }
     /// Release any idle buffers held by CubeCL's exclusive memory pool back to CUDA
-    /// on this model's stream.
+    /// across this model's allocating stream and the calling stream.
     pub fn memory_cleanup(&self) {
-        self.g.0.memory_cleanup();
+        self._cleanup.cleanup_now();
     }
 
-    /// Current CubeCL pool `(bytes_in_use, bytes_reserved)` on this model's device.
+    /// Current CubeCL pool `(bytes_in_use, bytes_reserved)` on the calling thread's stream.
     pub fn memory_usage_bytes(&self) -> Result<(u64, u64)> {
         let u = self
             .g
@@ -1578,7 +1554,7 @@ impl DeviceModel {
             priv_draft_rows: priv_rows,
             spec_ckpts: None,
             pending: None,
-            _cleanup: PoolCleanupGuard::new(&self.g),
+            _cleanup: CudaPoolCleanupGuard::new(&self.g.0),
         })
     }
     /// Create a session directly adopting an immutable [`SharedPrefix`] without
@@ -1616,7 +1592,7 @@ impl DeviceModel {
             priv_draft_rows,
             spec_ckpts: None,
             pending: None,
-            _cleanup: PoolCleanupGuard::new(&self.g),
+            _cleanup: CudaPoolCleanupGuard::new(&self.g.0),
         })
     }
     /// Create a `'static + Send` session backed by a shared `Arc<DeviceModel>`.
@@ -1638,7 +1614,7 @@ impl DeviceModel {
             priv_draft_rows: priv_rows,
             spec_ckpts: None,
             pending: None,
-            _cleanup: PoolCleanupGuard::new(&self.g),
+            _cleanup: CudaPoolCleanupGuard::new(&self.g.0),
         })
     }
     /// Create a `'static + Send` session directly adopting an immutable
@@ -1676,7 +1652,7 @@ impl DeviceModel {
             priv_draft_rows,
             spec_ckpts: None,
             pending: None,
-            _cleanup: PoolCleanupGuard::new(&self.g),
+            _cleanup: CudaPoolCleanupGuard::new(&self.g.0),
         })
     }
 }
@@ -1691,7 +1667,7 @@ struct SharedPrefixInner {
     /// Host-RAM snapshot of the 32 Product (GDP) states + `last` hidden row (`27.1 MiB`).
     rewind: RewindCheckpoint,
     // Declared last so `sparse` and `draft` drop before reclaiming pool slabs.
-    _cleanup: PoolCleanupGuard,
+    _cleanup: CudaPoolCleanupGuard,
 }
 
 /// Immutable, `Arc`-shared prefix snapshot of a Nano session at position `pos >= 1`:
@@ -1790,7 +1766,7 @@ pub struct Session<M: Deref<Target = DeviceModel>> {
     pending: Option<PendingSpeculative>,
     // Declared last so every session GPU handle (`state`, `draft_cache`, `prefix`,
     // `spec_ckpts`, `last`, `pending`) drops before reclaiming pool slabs.
-    _cleanup: PoolCleanupGuard,
+    _cleanup: CudaPoolCleanupGuard,
 }
 impl<M: Deref<Target = DeviceModel>> Session<M> {
     pub fn position(&self) -> usize {
@@ -1991,7 +1967,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             sparse,
             draft,
             rewind,
-            _cleanup: PoolCleanupGuard::new(&m.g),
+            _cleanup: CudaPoolCleanupGuard::new(&m.g.0),
         }));
         self.priv_sparse_rows = priv_sparse_rows;
         self.priv_draft_rows = priv_draft_rows;

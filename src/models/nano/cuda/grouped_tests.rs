@@ -103,7 +103,7 @@ fn fixture() -> DeviceModel {
     }
     let tokenizer =
         crate::tiktoken::Tiktoken::new((0..256).map(|i| (vec![i as u8], i)), [], ".").unwrap();
-    let cleanup = PoolCleanupGuard::new(&g);
+    let cleanup = CudaPoolCleanupGuard::new(&g.0);
     DeviceModel {
         g,
         instance_id: Arc::new(()),
@@ -3259,6 +3259,7 @@ fn bench_and_verify_decode_small_gb10() -> Result<()> {
 fn nano_drop_cross_thread_and_loader_pool_cleanup_exact_gb10() -> Result<()> {
     let client = CudaRuntime::client(&CudaDevice::default());
     client.memory_cleanup();
+    use cubecl::stream_id::StreamId;
     let stream_a = StreamId::current();
     let usage_a = || -> (u64, u64) {
         let u = client.memory_usage().unwrap();
@@ -3349,7 +3350,7 @@ fn nano_drop_cross_thread_and_loader_pool_cleanup_exact_gb10() -> Result<()> {
     // 3. Early Err path witness (matches Loader::upload_timed guard bound before vectors/matrices)
     let err_res: Result<()> = (|| {
         let g = Gpu(client.clone());
-        let _upload_cleanup = PoolCleanupGuard::new(&g);
+        let _upload_cleanup = CudaPoolCleanupGuard::new(&g.0);
         let mut partial_vecs = Vec::new();
         for _ in 0..4 {
             partial_vecs.push(g.buf(32 << 20));
@@ -3367,7 +3368,7 @@ fn nano_drop_cross_thread_and_loader_pool_cleanup_exact_gb10() -> Result<()> {
     // 4. Scaled BF16->MXFP8 packing transient cleanup (matches Loader::upload_timed per-batch loop)
     {
         let g = Gpu(client.clone());
-        let _guard = PoolCleanupGuard::new(&g);
+        let _guard = CudaPoolCleanupGuard::new(&g.0);
         let bf_bytes = vec![0x3cu8; 4096 * 3072 * 2];
         let sc_bytes = vec![0u8; 4096 * (3072 / 32) * 4];
         let mut kept = Vec::new();

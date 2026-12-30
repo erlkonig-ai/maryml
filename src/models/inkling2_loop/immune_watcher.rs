@@ -223,6 +223,9 @@ mod runtime {
         gate_b: GateHead<Inner>,
         backbone_hidden: usize,
         device: CudaDevice,
+        // Declared last so `gate_a` and `gate_b` tensors drop before reclaiming
+        // their CubeCL pool slabs even when dropped after `MiniModel`.
+        _cleanup: std::sync::Arc<crate::nn::cuda_pool_cleanup::CudaPoolCleanupGuard>,
     }
 
     impl ImmuneWatcherHead {
@@ -241,6 +244,9 @@ mod runtime {
 
         /// Load a 2-fold Tier-1 watcher head from an already-opened [`WeightLoader`].
         pub fn load_from_loader(loader: &WeightLoader, device: &CudaDevice) -> Result<Self> {
+            let cleanup = std::sync::Arc::new(
+                crate::nn::cuda_pool_cleanup::CudaPoolCleanupGuard::for_device(device),
+            );
             let gate_a = GateHead::<Inner>::try_load(
                 loader,
                 "gate_a",
@@ -261,11 +267,13 @@ mod runtime {
                 device,
             )
             .context("load immune watcher gate_b")?;
+            cleanup.cleanup_now();
             Ok(Self {
                 gate_a,
                 gate_b,
                 backbone_hidden: DEFAULT_BACKBONE_HIDDEN,
                 device: device.clone(),
+                _cleanup: cleanup,
             })
         }
 

@@ -14,6 +14,8 @@ pub mod backend;
 pub(crate) mod bf16_extent;
 #[cfg(feature = "cuda-bf16-alias")]
 pub mod cuda_bf16_alias;
+#[cfg(any(feature = "nano-cuda", feature = "inkling2-session"))]
+pub(crate) mod cuda_pool_cleanup;
 /// Allocation at each buffer's own size, for model weights.
 #[cfg(any(feature = "breeze-cuda", feature = "voxtral-cuda", feature = "nemotron-cuda"))]
 pub(crate) mod exact_alloc;
