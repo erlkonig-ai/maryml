@@ -116,6 +116,118 @@ KERNEL void linear_mxfp8_bf(const unsigned *x,const byte *xs,const unsigned *w,c
 KERNEL void linear_mxfp8_act_bf(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
                                 bf *y,INFO(Linear)){ linear_mxfp8_impl<bf,1>(x,xs,w,ws,y,p); }
 
+__device__ inline float ue8m0_f(byte s){
+    return s==255u ? __uint_as_float(0x7fc00000u)
+         : (s ? __uint_as_float((unsigned)s<<23) : __uint_as_float(0x00400000u));
+}
+__device__ inline void unpack_e4m3x4(unsigned v,float &f0,float &f1,float &f2,float &f3){
+    unsigned p0, p1;
+    asm("cvt.rn.f16x2.e4m3x2 %0,%1;":"=r"(p0):"h"((bf)(v&0xffffu)));
+    asm("cvt.rn.f16x2.e4m3x2 %0,%1;":"=r"(p1):"h"((bf)(v>>16)));
+    asm("cvt.f32.f16 %0,%1;":"=f"(f0):"h"((bf)(p0&0xffffu)));
+    asm("cvt.f32.f16 %0,%1;":"=f"(f1):"h"((bf)(p0>>16)));
+    asm("cvt.f32.f16 %0,%1;":"=f"(f2):"h"((bf)(p1&0xffffu)));
+    asm("cvt.f32.f16 %0,%1;":"=f"(f3):"h"((bf)(p1>>16)));
+}
+__device__ inline float e4m3x4_dot_f(unsigned x4,float w0,float w1,float w2,float w3){
+    float f0, f1, f2, f3;
+    unpack_e4m3x4(x4,f0,f1,f2,f3);
+    return fmaf(w0,f0,fmaf(w1,f1,fmaf(w2,f2,w3*f3)));
+}
+__device__ inline unsigned e2m1x2_to_f16x2(unsigned two_nibs){
+    unsigned r;
+    asm("{\n\t"
+        ".reg .b8 q;\n\t"
+        ".reg .b8 unused;\n\t"
+        "mov.b16 {q, unused}, %1;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %0, q;\n\t"
+        "}" : "=r"(r) : "h"((bf)(two_nibs & 0xffu)));
+    return r;
+}
+__device__ inline float f16x2_mul_sum_f32(unsigned w_h2, unsigned x_h2){
+    unsigned prod;
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(prod) : "r"(w_h2), "r"(x_h2));
+    float a, b;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(a) : "h"((bf)(prod & 0xffffu)));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(b) : "h"((bf)(prod >> 16)));
+    return a + b;
+}
+__device__ inline float e2m1x4_e4m3x4_dot_f(unsigned w_h0, unsigned w_h1, unsigned x4){
+    unsigned x0, x1;
+    asm("cvt.rn.f16x2.e4m3x2 %0,%1;":"=r"(x0):"h"((bf)(x4&0xffffu)));
+    asm("cvt.rn.f16x2.e4m3x2 %0,%1;":"=r"(x1):"h"((bf)(x4>>16)));
+    return f16x2_mul_sum_f32(w_h0, x0) + f16x2_mul_sum_f32(w_h1, x1);
+}
+
+// Coalesced 128-bit K-vectorized MXFP8 x MXFP8 projection for small batches
+// (1 <= rows <= 4, k % 32 == 0): 1 warp per output column (4 warps/block = 128 threads)
+// reads 512 contiguous weight bytes per step via uint4 and reuses them across rows <= 4.
+template<typename Out, int Act>
+__device__ void linear_mxfp8_small_impl(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                        Out *y,Linear p){
+    unsigned w_id=threadIdx.x>>5, lane=threadIdx.x&31u;
+    unsigned col=blockIdx.x*4u+w_id;
+    if(col>=p.n)return;
+    unsigned steps=p.k>>4, nblk=p.k>>5;
+    const uint4 *w_row=(const uint4*)(w+(size_t)col*(p.k>>2));
+    const byte *ws_row=ws+(size_t)col*nblk;
+    const uint4 *x0=(const uint4*)x;
+    const uint4 *x1=x0+steps;
+    const uint4 *x2=x1+steps;
+    const uint4 *x3=x2+steps;
+    const byte *xs0=xs;
+    const byte *xs1=xs0+nblk;
+    const byte *xs2=xs1+nblk;
+    const byte *xs3=xs2+nblk;
+    float acc0=0.f, acc1=0.f, acc2=0.f, acc3=0.f;
+    for(unsigned i=lane;i<steps;i+=32u){
+        uint4 wv=w_row[i];
+        unsigned blk=i>>1;
+        float wsf=ue8m0_f(ws_row[blk]);
+        uint4 xv0=x0[i];
+        uint4 xv1=(p.mode>1u)?x1[i]:uint4{0,0,0,0};
+        uint4 xv2=(p.mode>2u)?x2[i]:uint4{0,0,0,0};
+        uint4 xv3=(p.mode>3u)?x3[i]:uint4{0,0,0,0};
+        float d0=0.f, d1=0.f, d2=0.f, d3=0.f;
+        float w0,w1,w2,w3;
+        unpack_e4m3x4(wv.x,w0,w1,w2,w3);
+        d0+=e4m3x4_dot_f(xv0.x,w0,w1,w2,w3);
+        if(p.mode>1u)d1+=e4m3x4_dot_f(xv1.x,w0,w1,w2,w3);
+        if(p.mode>2u)d2+=e4m3x4_dot_f(xv2.x,w0,w1,w2,w3);
+        if(p.mode>3u)d3+=e4m3x4_dot_f(xv3.x,w0,w1,w2,w3);
+        unpack_e4m3x4(wv.y,w0,w1,w2,w3);
+        d0+=e4m3x4_dot_f(xv0.y,w0,w1,w2,w3);
+        if(p.mode>1u)d1+=e4m3x4_dot_f(xv1.y,w0,w1,w2,w3);
+        if(p.mode>2u)d2+=e4m3x4_dot_f(xv2.y,w0,w1,w2,w3);
+        if(p.mode>3u)d3+=e4m3x4_dot_f(xv3.y,w0,w1,w2,w3);
+        unpack_e4m3x4(wv.z,w0,w1,w2,w3);
+        d0+=e4m3x4_dot_f(xv0.z,w0,w1,w2,w3);
+        if(p.mode>1u)d1+=e4m3x4_dot_f(xv1.z,w0,w1,w2,w3);
+        if(p.mode>2u)d2+=e4m3x4_dot_f(xv2.z,w0,w1,w2,w3);
+        if(p.mode>3u)d3+=e4m3x4_dot_f(xv3.z,w0,w1,w2,w3);
+        unpack_e4m3x4(wv.w,w0,w1,w2,w3);
+        d0+=e4m3x4_dot_f(xv0.w,w0,w1,w2,w3);
+        if(p.mode>1u)d1+=e4m3x4_dot_f(xv1.w,w0,w1,w2,w3);
+        if(p.mode>2u)d2+=e4m3x4_dot_f(xv2.w,w0,w1,w2,w3);
+        if(p.mode>3u)d3+=e4m3x4_dot_f(xv3.w,w0,w1,w2,w3);
+        acc0+=(d0*wsf)*ue8m0_f(xs0[blk]);
+        if(p.mode>1u)acc1+=(d1*wsf)*ue8m0_f(xs1[blk]);
+        if(p.mode>2u)acc2+=(d2*wsf)*ue8m0_f(xs2[blk]);
+        if(p.mode>3u)acc3+=(d3*wsf)*ue8m0_f(xs3[blk]);
+    }
+    acc0=warp_sum(acc0);
+    if(!lane)store_proj<Out, Act>(y,col,acc0);
+    if(p.mode>1u){acc1=warp_sum(acc1); if(!lane)store_proj<Out, Act>(y,p.n+col,acc1);}
+    if(p.mode>2u){acc2=warp_sum(acc2); if(!lane)store_proj<Out, Act>(y,2u*p.n+col,acc2);}
+    if(p.mode>3u){acc3=warp_sum(acc3); if(!lane)store_proj<Out, Act>(y,3u*p.n+col,acc3);}
+}
+KERNEL void linear_mxfp8_small(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                               float *y,INFO(Linear)){ linear_mxfp8_small_impl<float,0>(x,xs,w,ws,y,p); }
+KERNEL void linear_mxfp8_small_bf(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                  bf *y,INFO(Linear)){ linear_mxfp8_small_impl<bf,0>(x,xs,w,ws,y,p); }
+KERNEL void linear_mxfp8_small_act_bf(const unsigned *x,const byte *xs,const unsigned *w,const byte *ws,
+                                      bf *y,INFO(Linear)){ linear_mxfp8_small_impl<bf,1>(x,xs,w,ws,y,p); }
+
 // 4-M-tile (64-row) register-reusing MXFP8 x MXFP8 projection for prefill (rows > 16):
 // loads each weight tile once per K-step and reuses it across 4 stacked 16x8 MMA tiles,
 // cutting weight DRAM traffic 4x on PREFILL_BATCH = 128.
@@ -498,6 +610,181 @@ KERNEL void linear_moe_w2(const unsigned *x,const byte *xs,const bf *w,const byt
                 }
             }
         }
+    }
+}
+
+
+// Coalesced K-vectorized MXFP8 x MXFP4 MoE w1 + routed_act + MXFP8 pack for
+// small decode batches (rows <= 4, k % 32 == 0, n % 32 == 0).
+// Grid: (n / 32, max_active, 1), Block: 256 (8 warps x 4 sub-passes = 32 output cols).
+KERNEL void linear_moe_w1_pack_small(const unsigned *x,const byte *xs,const bf *w,const byte *ws,
+                                     const unsigned *offsets,const unsigned *pairs,
+                                     unsigned *mq,byte *ms,INFO(Pair)){
+    if(blockIdx.y>=offsets[513])return;
+    unsigned e=offsets[514+blockIdx.y];
+    unsigned start=offsets[e], end=offsets[e+1];
+    if(start==end)return;
+    __shared__ bf smem[4][32];
+    unsigned warp=threadIdx.x>>5, lane=threadIdx.x&31u;
+    unsigned k=p.n, n=p.m;
+    unsigned n_block=blockIdx.x*32u;
+    unsigned steps=k>>4, nblk=k>>5;
+    const uint4 *x_u4=(const uint4*)x;
+    for(unsigned base=start;base<end;base+=4u){
+        unsigned cnt=min(4u,end-base);
+        unsigned r0=pairs[base]>>4;
+        unsigned r1=(cnt>1u)?(pairs[base+1u]>>4):r0;
+        unsigned r2=(cnt>2u)?(pairs[base+2u]>>4):r0;
+        unsigned r3=(cnt>3u)?(pairs[base+3u]>>4):r0;
+        #pragma unroll
+        for(unsigned sub=0u;sub<4u;sub++){
+            unsigned c_local=sub*8u+warp;
+            unsigned w_row=e*n+n_block+c_local;
+            const uint2 *w_ptr=(const uint2*)((const byte*)w+(size_t)w_row*(k>>1));
+            const byte *ws_ptr=ws+(size_t)w_row*nblk;
+            float acc0=0.f, acc1=0.f, acc2=0.f, acc3=0.f;
+            for(unsigned h=lane;h<steps;h+=32u){
+                uint2 wv=w_ptr[h];
+                unsigned blk=h>>1;
+                float wsf=ue8m0_f(ws_ptr[blk]);
+                unsigned wh0=e2m1x2_to_f16x2(wv.x), wh1=e2m1x2_to_f16x2(wv.x>>8);
+                unsigned wh2=e2m1x2_to_f16x2(wv.x>>16), wh3=e2m1x2_to_f16x2(wv.x>>24);
+                unsigned wh4=e2m1x2_to_f16x2(wv.y), wh5=e2m1x2_to_f16x2(wv.y>>8);
+                unsigned wh6=e2m1x2_to_f16x2(wv.y>>16), wh7=e2m1x2_to_f16x2(wv.y>>24);
+                {
+                    uint4 xv=x_u4[(size_t)r0*steps+h];
+                    float d=e2m1x4_e4m3x4_dot_f(wh0,wh1,xv.x)+e2m1x4_e4m3x4_dot_f(wh2,wh3,xv.y)
+                           +e2m1x4_e4m3x4_dot_f(wh4,wh5,xv.z)+e2m1x4_e4m3x4_dot_f(wh6,wh7,xv.w);
+                    acc0+=(d*wsf)*ue8m0_f(xs[(size_t)r0*nblk+blk]);
+                }
+                if(cnt>1u){
+                    uint4 xv=x_u4[(size_t)r1*steps+h];
+                    float d=e2m1x4_e4m3x4_dot_f(wh0,wh1,xv.x)+e2m1x4_e4m3x4_dot_f(wh2,wh3,xv.y)
+                           +e2m1x4_e4m3x4_dot_f(wh4,wh5,xv.z)+e2m1x4_e4m3x4_dot_f(wh6,wh7,xv.w);
+                    acc1+=(d*wsf)*ue8m0_f(xs[(size_t)r1*nblk+blk]);
+                }
+                if(cnt>2u){
+                    uint4 xv=x_u4[(size_t)r2*steps+h];
+                    float d=e2m1x4_e4m3x4_dot_f(wh0,wh1,xv.x)+e2m1x4_e4m3x4_dot_f(wh2,wh3,xv.y)
+                           +e2m1x4_e4m3x4_dot_f(wh4,wh5,xv.z)+e2m1x4_e4m3x4_dot_f(wh6,wh7,xv.w);
+                    acc2+=(d*wsf)*ue8m0_f(xs[(size_t)r2*nblk+blk]);
+                }
+                if(cnt>3u){
+                    uint4 xv=x_u4[(size_t)r3*steps+h];
+                    float d=e2m1x4_e4m3x4_dot_f(wh0,wh1,xv.x)+e2m1x4_e4m3x4_dot_f(wh2,wh3,xv.y)
+                           +e2m1x4_e4m3x4_dot_f(wh4,wh5,xv.z)+e2m1x4_e4m3x4_dot_f(wh6,wh7,xv.w);
+                    acc3+=(d*wsf)*ue8m0_f(xs[(size_t)r3*nblk+blk]);
+                }
+            }
+            acc0=warp_sum(acc0); if(!lane)smem[0][c_local]=routed_act(acc0);
+            if(cnt>1u){acc1=warp_sum(acc1); if(!lane)smem[1][c_local]=routed_act(acc1);}
+            if(cnt>2u){acc2=warp_sum(acc2); if(!lane)smem[2][c_local]=routed_act(acc2);}
+            if(cnt>3u){acc3=warp_sum(acc3); if(!lane)smem[3][c_local]=routed_act(acc3);}
+        }
+        __syncthreads();
+        if(warp<cnt){
+            float a=fabsf(f(smem[warp][lane]));
+            for(int s_off=16;s_off;s_off/=2)
+                a=fmaxf(a,__shfl_xor_sync(0xffffffff,a,s_off));
+            float s=scale(a);
+            unsigned dst=base+warp;
+            if(!lane)ms[(dst*n+n_block)>>5]=s==0?127:(__float_as_uint(s)>>23);
+            if(!(lane&3u))mq[(dst*n+n_block+lane)>>2]=pack4(&smem[warp][lane],s);
+        }
+        if(base+4u<end)__syncthreads();
+    }
+}
+
+// Coalesced 128-bit K-vectorized MXFP8 x MXFP4 MoE w2 projection for small
+// decode batches (rows <= 4, k % 32 == 0).
+// Grid: (ceil(n / 8), max_active, 1), Block: 256 (8 warps/block, 1 warp/col, 512B/step).
+KERNEL void linear_moe_w2_small(const unsigned *x,const byte *xs,const bf *w,const byte *ws,
+                                const unsigned *offsets,const unsigned *pairs,
+                                float *y,INFO(Pair)){
+    if(blockIdx.y>=offsets[513])return;
+    unsigned e=offsets[514+blockIdx.y];
+    unsigned start=offsets[e], end=offsets[e+1];
+    if(start==end)return;
+    unsigned warp=threadIdx.x>>5, lane=threadIdx.x&31u;
+    unsigned k=p.n, n=p.m;
+    unsigned col=blockIdx.x*8u+warp;
+    if(col>=n)return;
+    unsigned nblk=k>>5, x_u4_stride=k>>4;
+    unsigned w_row=e*n+col;
+    const uint4 *w_u4=(const uint4*)((const byte*)w+(size_t)w_row*(k>>1));
+    const byte *ws_ptr=ws+(size_t)w_row*nblk;
+    const uint4 *x_u4=(const uint4*)x;
+    for(unsigned base=start;base<end;base+=4u){
+        unsigned cnt=min(4u,end-base);
+        float acc0=0.f, acc1=0.f, acc2=0.f, acc3=0.f;
+        for(unsigned blk=lane;blk<nblk;blk+=32u){
+            uint4 wv=w_u4[blk];
+            float wsf=ue8m0_f(ws_ptr[blk]);
+            float d0=0.f, d1=0.f, d2=0.f, d3=0.f;
+            {
+                unsigned wh0=e2m1x2_to_f16x2(wv.x), wh1=e2m1x2_to_f16x2(wv.x>>8);
+                unsigned wh2=e2m1x2_to_f16x2(wv.x>>16), wh3=e2m1x2_to_f16x2(wv.x>>24);
+                unsigned wh4=e2m1x2_to_f16x2(wv.y), wh5=e2m1x2_to_f16x2(wv.y>>8);
+                unsigned wh6=e2m1x2_to_f16x2(wv.y>>16), wh7=e2m1x2_to_f16x2(wv.y>>24);
+                unsigned h0=blk<<1;
+                {
+                    uint4 xv=x_u4[(size_t)base*x_u4_stride+h0];
+                    d0=e2m1x4_e4m3x4_dot_f(wh0,wh1,xv.x)+e2m1x4_e4m3x4_dot_f(wh2,wh3,xv.y)
+                      +e2m1x4_e4m3x4_dot_f(wh4,wh5,xv.z)+e2m1x4_e4m3x4_dot_f(wh6,wh7,xv.w);
+                }
+                if(cnt>1u){
+                    uint4 xv=x_u4[(size_t)(base+1u)*x_u4_stride+h0];
+                    d1=e2m1x4_e4m3x4_dot_f(wh0,wh1,xv.x)+e2m1x4_e4m3x4_dot_f(wh2,wh3,xv.y)
+                      +e2m1x4_e4m3x4_dot_f(wh4,wh5,xv.z)+e2m1x4_e4m3x4_dot_f(wh6,wh7,xv.w);
+                }
+                if(cnt>2u){
+                    uint4 xv=x_u4[(size_t)(base+2u)*x_u4_stride+h0];
+                    d2=e2m1x4_e4m3x4_dot_f(wh0,wh1,xv.x)+e2m1x4_e4m3x4_dot_f(wh2,wh3,xv.y)
+                      +e2m1x4_e4m3x4_dot_f(wh4,wh5,xv.z)+e2m1x4_e4m3x4_dot_f(wh6,wh7,xv.w);
+                }
+                if(cnt>3u){
+                    uint4 xv=x_u4[(size_t)(base+3u)*x_u4_stride+h0];
+                    d3=e2m1x4_e4m3x4_dot_f(wh0,wh1,xv.x)+e2m1x4_e4m3x4_dot_f(wh2,wh3,xv.y)
+                      +e2m1x4_e4m3x4_dot_f(wh4,wh5,xv.z)+e2m1x4_e4m3x4_dot_f(wh6,wh7,xv.w);
+                }
+            }
+            {
+                unsigned wh0=e2m1x2_to_f16x2(wv.z), wh1=e2m1x2_to_f16x2(wv.z>>8);
+                unsigned wh2=e2m1x2_to_f16x2(wv.z>>16), wh3=e2m1x2_to_f16x2(wv.z>>24);
+                unsigned wh4=e2m1x2_to_f16x2(wv.w), wh5=e2m1x2_to_f16x2(wv.w>>8);
+                unsigned wh6=e2m1x2_to_f16x2(wv.w>>16), wh7=e2m1x2_to_f16x2(wv.w>>24);
+                unsigned h1=(blk<<1)|1u;
+                {
+                    uint4 xv=x_u4[(size_t)base*x_u4_stride+h1];
+                    d0+=e2m1x4_e4m3x4_dot_f(wh0,wh1,xv.x)+e2m1x4_e4m3x4_dot_f(wh2,wh3,xv.y)
+                       +e2m1x4_e4m3x4_dot_f(wh4,wh5,xv.z)+e2m1x4_e4m3x4_dot_f(wh6,wh7,xv.w);
+                }
+                if(cnt>1u){
+                    uint4 xv=x_u4[(size_t)(base+1u)*x_u4_stride+h1];
+                    d1+=e2m1x4_e4m3x4_dot_f(wh0,wh1,xv.x)+e2m1x4_e4m3x4_dot_f(wh2,wh3,xv.y)
+                       +e2m1x4_e4m3x4_dot_f(wh4,wh5,xv.z)+e2m1x4_e4m3x4_dot_f(wh6,wh7,xv.w);
+                }
+                if(cnt>2u){
+                    uint4 xv=x_u4[(size_t)(base+2u)*x_u4_stride+h1];
+                    d2+=e2m1x4_e4m3x4_dot_f(wh0,wh1,xv.x)+e2m1x4_e4m3x4_dot_f(wh2,wh3,xv.y)
+                       +e2m1x4_e4m3x4_dot_f(wh4,wh5,xv.z)+e2m1x4_e4m3x4_dot_f(wh6,wh7,xv.w);
+                }
+                if(cnt>3u){
+                    uint4 xv=x_u4[(size_t)(base+3u)*x_u4_stride+h1];
+                    d3+=e2m1x4_e4m3x4_dot_f(wh0,wh1,xv.x)+e2m1x4_e4m3x4_dot_f(wh2,wh3,xv.y)
+                       +e2m1x4_e4m3x4_dot_f(wh4,wh5,xv.z)+e2m1x4_e4m3x4_dot_f(wh6,wh7,xv.w);
+                }
+            }
+            acc0+=(d0*wsf)*ue8m0_f(xs[(size_t)base*nblk+blk]);
+            if(cnt>1u)acc1+=(d1*wsf)*ue8m0_f(xs[(size_t)(base+1u)*nblk+blk]);
+            if(cnt>2u)acc2+=(d2*wsf)*ue8m0_f(xs[(size_t)(base+2u)*nblk+blk]);
+            if(cnt>3u)acc3+=(d3*wsf)*ue8m0_f(xs[(size_t)(base+3u)*nblk+blk]);
+        }
+        acc0=warp_sum(acc0);
+        if(!lane){unsigned pr=pairs[base]; y[(size_t)((pr>>4)*10u+(pr&15u))*n+col]=acc0;}
+        if(cnt>1u){acc1=warp_sum(acc1); if(!lane){unsigned pr=pairs[base+1u]; y[(size_t)((pr>>4)*10u+(pr&15u))*n+col]=acc1;}}
+        if(cnt>2u){acc2=warp_sum(acc2); if(!lane){unsigned pr=pairs[base+2u]; y[(size_t)((pr>>4)*10u+(pr&15u))*n+col]=acc2;}}
+        if(cnt>3u){acc3=warp_sum(acc3); if(!lane){unsigned pr=pairs[base+3u]; y[(size_t)((pr>>4)*10u+(pr&15u))*n+col]=acc3;}}
     }
 }
 

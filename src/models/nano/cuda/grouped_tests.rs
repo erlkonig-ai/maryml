@@ -532,12 +532,49 @@ fn dense_m256_and_moe_m64_match_reference_and_multichunk_append() -> Result<()> 
     }
     let routes = g.upload(&rbytes);
     let out_grp = g.0.read_one(m.routed(&moe_p, &x, &routes, rows)).unwrap();
-    for tok in [0usize, 15, 16, 18, 31, 63, 64, 66] {
+    // 2a. Verify small-batch routed (rows=4 vs rows=1) is 0-ULP bit-exact within the small regime,
+    //     and matches rows=67 MMA routed numerically (different FP32 K-reduction order).
+    let x4 = g.upload(&x_bytes[0..4 * 768 * 2]);
+    let r4 = g.upload(&rbytes[0..4 * 80]);
+    let out_4 = g.0.read_one(m.routed(&moe_p, &x4, &r4, 4)).unwrap();
+    for tok in [0usize, 1, 2, 3, 15, 16, 18, 31, 63, 64, 66] {
         let x1 = g.upload(&x_bytes[tok * 768 * 2..(tok + 1) * 768 * 2]);
         let r1 = g.upload(&rbytes[tok * 80..(tok + 1) * 80]);
         let out_1 = g.0.read_one(m.routed(&moe_p, &x1, &r1, 1)).unwrap();
+        if tok < 4 {
+            let slice_4 = &out_4[tok * 10 * 768 * 4..(tok + 1) * 10 * 768 * 4];
+            assert_eq!(slice_4, &out_1[..], "routed small-batch rows=4 vs rows=1 diverged at tok={tok}");
+        }
         let slice_grp = &out_grp[tok * 10 * 768 * 4..(tok + 1) * 10 * 768 * 4];
-        assert_eq!(slice_grp, &out_1[..], "linear_moe_w1_pack + linear_moe_w2 diverged at tok={tok}");
+        let grp_f: Vec<f32> = slice_grp.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let one_f: Vec<f32> = out_1.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let (cos, max_abs) = cosine_and_max_abs(&grp_f, &one_f);
+        let max_mag = grp_f.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+        assert!(
+            cos > 0.99999 && max_abs / max_mag < 5e-3,
+            "routed rows=67 MMA vs rows=1 small diverged at tok={tok}: cos={cos} max_abs={max_abs} max_mag={max_mag}"
+        );
+    }
+    // 2b. Preserve exact 0-ULP multi-tile MMA check: rows=67 vs rows=1 via MMA kernels directly.
+    {
+        let w1 = &m.matrices[&format!("{moe_p}.experts.w1")];
+        let w2 = &m.matrices[&format!("{moe_p}.experts.w2")];
+        let x1 = g.upload(&x_bytes[66 * 768 * 2..67 * 768 * 2]);
+        let r1 = g.upload(&rbytes[66 * 80..67 * 80]);
+        let offsets = g.buf(1026 * 4);
+        let pairs = g.buf(10 * 4);
+        g.run("bucket_routes", 1, 1, 256, &[&r1, &offsets, &pairs], &[1]);
+        let (xq, xs) = g.pack(&x1, w1.k, None);
+        let mq = g.buf(10 * w1.n);
+        let ms = g.buf(10 * w1.n / 32);
+        let out_mma1 = g.buf(10 * w2.n * 4);
+        g.run("linear_moe_w1_pack", w1.n.div_ceil(64), 10, 256,
+              &[&xq, &xs, &w1.w, w1.s.as_ref().unwrap(), &offsets, &pairs, &mq, &ms], &[w1.k, w1.n]);
+        g.run("linear_moe_w2", w2.n.div_ceil(64), 10, 256,
+              &[&mq, &ms, &w2.w, w2.s.as_ref().unwrap(), &offsets, &pairs, &out_mma1], &[w2.k, w2.n]);
+        let mma1_bytes = g.0.read_one(out_mma1).unwrap();
+        let slice_66 = &out_grp[66 * 10 * 768 * 4..67 * 10 * 768 * 4];
+        assert_eq!(slice_66, &mma1_bytes[..], "linear_moe_w1_pack + linear_moe_w2 MMA diverged at tok=66");
     }
 
     // 3. End-to-end 1171-token append (exercises 1024 + 128 + 19 chunk ladder across
@@ -2744,6 +2781,472 @@ fn read_wide_norm_exact_and_decode_bench_gb10() -> Result<()> {
         }
         ts.sort_by(|a, b| a.total_cmp(b));
         eprintln!("AFTER mtp_cycle_4tok (44L fixture): median={:.2} ms (all={:.2?})", ts[2], ts);
+    }
+    Ok(())
+}
+
+
+#[test]
+#[ignore = "GB10"]
+fn bench_and_verify_decode_small_gb10() -> Result<()> {
+    use std::time::Instant;
+    let m = fixture_with_vision();
+    let g = &m.g;
+    let sync_buf = g.buf(4);
+    let sync = || {
+        let _ = g.0.read_one(sync_buf.clone()).unwrap();
+    };
+
+    // Helper: make deterministic packed E4M3 bytes & nonperiodic UE8M0 scales
+    let make_mxfp8 = |seed: u32, rows: usize, k: usize, sc_bias: u8| -> (Handle, Handle) {
+        let mut q = vec![0u8; rows * k];
+        let mut s = vec![0u8; rows * (k / 32)];
+        let mut st = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        for v in &mut q {
+            st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+            // keep away from E4M3 NaN (0x7f, 0xff) and keep magnitudes moderate
+            let mag = ((st >> 24) & 0x3fu32) as u8;
+            let sgn = (((st >> 31) & 1) as u8) << 7;
+            *v = sgn | mag;
+        }
+        for r in 0..rows {
+            for kb in 0..(k / 32) {
+                s[r * (k / 32) + kb] = sc_bias + (((r * 11 + kb * 7 + (r / 8) * 5) % 13) as u8);
+            }
+        }
+        (g.upload(&q), g.upload(&s))
+    };
+
+    // 1. PARITY: linear_mxfp8_small vs linear_mxfp8 across rows=1..=4, odd n, all 3 ProjOut modes, + ue8m0=0 edge
+    for &(rows, n, k, sc_x, sc_w) in &[
+        (1usize, 257usize, 128usize, 118u8, 120u8),
+        (2, 257, 256, 120, 119),
+        (3, 513, 3072, 118, 118),
+        (4, 3072, 3072, 119, 118),
+        (4, 257, 128, 0u8, 240u8), // ue8m0=0 (2^-127) * 2^113 = 2^-14 nonzero edge!
+    ] {
+        let (xq, xs) = make_mxfp8(100 + rows as u32 + n as u32, rows, k, sc_x);
+        let (wq, ws) = make_mxfp8(200 + rows as u32 + n as u32, n, k, sc_w);
+        // F32
+        let y_old = g.buf(rows * n * 4);
+        let y_new = g.buf(rows * n * 4);
+        g.run("linear_mxfp8", n.div_ceil(64), rows.div_ceil(16), 256, &[&xq, &xs, &wq, &ws, &y_old], &[k, n, rows]);
+        g.run("linear_mxfp8_small", n.div_ceil(4), 1, 128, &[&xq, &xs, &wq, &ws, &y_new], &[k, n, rows]);
+        let old_f: Vec<f32> = g.0.read_one(y_old).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let new_f: Vec<f32> = g.0.read_one(y_new).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let (cos, max_abs) = cosine_and_max_abs(&old_f, &new_f);
+        let max_mag = old_f.iter().map(|v| v.abs()).fold(1.0f32, f32::max); assert!(cos > 0.9999999 && max_abs / max_mag < 1e-5, "mxfp8_small f32 mismatch ({rows},{n},{k}) sc=({sc_x},{sc_w}): cos={cos} max_abs={max_abs} max_mag={max_mag}");
+        // BF16 + Act
+        for (old_k, new_k, label) in [
+            ("linear_mxfp8_bf", "linear_mxfp8_small_bf", "bf"),
+            ("linear_mxfp8_act_bf", "linear_mxfp8_small_act_bf", "act_bf"),
+        ] {
+            let yo = g.buf(rows * n * 2);
+            let yn = g.buf(rows * n * 2);
+            g.run(old_k, n.div_ceil(64), rows.div_ceil(16), 256, &[&xq, &xs, &wq, &ws, &yo], &[k, n, rows]);
+            g.run(new_k, n.div_ceil(4), 1, 128, &[&xq, &xs, &wq, &ws, &yn], &[k, n, rows]);
+            let ob: Vec<f32> = g.0.read_one(yo).unwrap().chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
+            let nb: Vec<f32> = g.0.read_one(yn).unwrap().chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
+            let (cb, mab) = cosine_and_max_abs(&ob, &nb);
+            let mmb = ob.iter().map(|v| v.abs()).fold(1.0f32, f32::max); assert!(cb > 0.999999 && mab / mmb < 1e-2, "mxfp8_small {label} mismatch ({rows},{n},{k}): cos={cb} max_abs={mab} mmb={mmb}");
+        }
+        eprintln!("PARITY linear_mxfp8_small ({rows}x{n}x{k}) sc=({sc_x},{sc_w}): f32 cos={cos:.7} max_abs={max_abs:.2e} + bf/act OK");
+    }
+
+    // 2. PARITY: linear_moe_w1_pack_small & linear_moe_w2_small vs existing MMA kernels
+    // Test rows=1, rows=4 (10 shared permuted, 40 distinct permuted), and cnt=6 (>4 multi-tile stress)
+    {
+        let n_exp = 64usize;
+        let k1 = 768usize;
+        let n1 = 512usize; // multiple of 64 & 32
+        let k2 = 512usize;
+        let n2 = 768usize;
+        let mut w1_raw = vec![0u8; n_exp * n1 * (k1 / 2)];
+        let mut w1s_raw = vec![0u8; n_exp * n1 * (k1 / 32)];
+        let mut w2_raw = vec![0u8; n_exp * n2 * (k2 / 2)];
+        let mut w2s_raw = vec![0u8; n_exp * n2 * (k2 / 32)];
+        let mut st = 99991u32;
+        for b in &mut w1_raw { st = st.wrapping_mul(1664525).wrapping_add(1013904223); *b = (st >> 24) as u8; }
+        for (i, b) in w1s_raw.iter_mut().enumerate() { *b = 118 + (((i * 11 + (i / 24) * 7) % 11) as u8); }
+        for b in &mut w2_raw { st = st.wrapping_mul(1664525).wrapping_add(1013904223); *b = (st >> 24) as u8; }
+        for (i, b) in w2s_raw.iter_mut().enumerate() { *b = 118 + (((i * 13 + (i / 16) * 5) % 11) as u8); }
+        let w1_h = g.upload(&w1_raw);
+        let w1s_h = g.upload(&w1s_raw);
+        let w2_h = g.upload(&w2_raw);
+        let w2s_h = g.upload(&w2s_raw);
+
+        let build_routes = |rows: usize, pattern: &str| -> Handle {
+            let mut bytes = Vec::with_capacity(rows * 80);
+            for r in 0..rows {
+                let mut ids = [0u32; 10];
+                for s in 0..10 {
+                    let ps = (s + r * 3) % 10; // non-identity slot permutation!
+                    ids[ps] = match pattern {
+                        "shared10" => (s * 5 + 3) as u32,
+                        "distinct40" => (r * 10 + s) as u32,
+                        "stress6" => (s * 3) as u32, // all 6 rows hit same 10 experts -> cnt=6 > 4
+                        _ => unreachable!(),
+                    };
+                }
+                for id in ids { bytes.extend_from_slice(&id.to_le_bytes()); }
+                for s in 0..10 { bytes.extend_from_slice(&(0.1f32 + 0.01 * s as f32).to_le_bytes()); }
+            }
+            g.upload(&bytes)
+        };
+
+        for &(rows, pat) in &[(1usize, "shared10"), (4, "shared10"), (4, "distinct40"), (6, "stress6")] {
+            let routes = build_routes(rows, pat);
+            let (xq, xs) = make_mxfp8(500 + rows as u32, rows, k1, 119);
+            let offsets = g.buf(1026 * 4);
+            let pairs = g.buf(rows * 10 * 4);
+            g.run("bucket_routes", 1, 1, 256, &[&routes, &offsets, &pairs], &[rows]);
+            let max_active = (rows * 10).min(512);
+
+            let mq_old = g.buf(rows * 10 * n1);
+            let ms_old = g.buf(rows * 10 * n1 / 32);
+            let mq_new = g.buf(rows * 10 * n1);
+            let ms_new = g.buf(rows * 10 * n1 / 32);
+            g.run("linear_moe_w1_pack", n1.div_ceil(64), max_active, 256,
+                  &[&xq, &xs, &w1_h, &w1s_h, &offsets, &pairs, &mq_old, &ms_old], &[k1, n1]);
+            g.run("linear_moe_w1_pack_small", n1 / 32, max_active, 256,
+                  &[&xq, &xs, &w1_h, &w1s_h, &offsets, &pairs, &mq_new, &ms_new], &[k1, n1]);
+
+            let y_old = g.buf(rows * 10 * n2 * 4);
+            let y_new = g.buf(rows * 10 * n2 * 4);
+            let y_w2_only = g.buf(rows * 10 * n2 * 4);
+            g.run("linear_moe_w2", n2.div_ceil(64), max_active, 256,
+                  &[&mq_old, &ms_old, &w2_h, &w2s_h, &offsets, &pairs, &y_old], &[k2, n2]);
+            g.run("linear_moe_w2_small", n2.div_ceil(8), max_active, 256,
+                  &[&mq_old, &ms_old, &w2_h, &w2s_h, &offsets, &pairs, &y_w2_only], &[k2, n2]);
+            g.run("linear_moe_w2_small", n2.div_ceil(8), max_active, 256,
+                  &[&mq_new, &ms_new, &w2_h, &w2s_h, &offsets, &pairs, &y_new], &[k2, n2]);
+
+            let old_v: Vec<f32> = g.0.read_one(y_old).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            let w2_v: Vec<f32> = g.0.read_one(y_w2_only).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            let new_v: Vec<f32> = g.0.read_one(y_new).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            let (c_w2, m_w2) = cosine_and_max_abs(&old_v, &w2_v);
+            let (c_e2e, m_e2e) = cosine_and_max_abs(&old_v, &new_v);
+            let mm2 = old_v.iter().map(|v| v.abs()).fold(1.0f32, f32::max); assert!(c_w2 > 0.9999999 && m_w2 / mm2 < 1e-5, "moe_w2_small mismatch rows={rows} pat={pat}: cos={c_w2} max_abs={m_w2} mm2={mm2}");
+            let mme = old_v.iter().map(|v| v.abs()).fold(1.0f32, f32::max); assert!(c_e2e > 0.99999 && m_e2e / mme < 5e-3, "moe_e2e_small mismatch rows={rows} pat={pat}: cos={c_e2e} max_abs={m_e2e} mme={mme}");
+            eprintln!("PARITY moe_small rows={rows} pat={pat}: w2_only cos={c_w2:.7} max_abs={m_w2:.2e} | e2e cos={c_e2e:.7} max_abs={m_e2e:.2e} OK");
+        }
+    }
+    g.0.memory_cleanup();
+
+    // 3. PHASE A: DRAM-COLD MXFP8 BEFORE vs AFTER (distinct weights > 150 MB + distinct inputs)
+    {
+        let n_mats = 4usize;
+        let k = 3072usize;
+        let n = 12288usize;
+        let mats: Vec<(Handle, Handle)> = (0..n_mats).map(|i| make_mxfp8(1000 + i as u32, n, k, 118)).collect();
+        let xs_in: Vec<(Handle, Handle)> = (0..n_mats).map(|i| make_mxfp8(2000 + i as u32, 4, k, 119)).collect();
+        let y = g.buf(4 * n * 2);
+        let bytes_per_call = (n * k + n * (k / 32)) as f64;
+        for &rows in &[1usize, 4usize] {
+            // warmup
+            for i in 0..n_mats {
+                g.run("linear_mxfp8_bf", n.div_ceil(64), 1, 256, &[&xs_in[i].0, &xs_in[i].1, &mats[i].0, &mats[i].1, &y], &[k, n, rows]);
+                g.run("linear_mxfp8_small_bf", n.div_ceil(4), 1, 128, &[&xs_in[i].0, &xs_in[i].1, &mats[i].0, &mats[i].1, &y], &[k, n, rows]);
+            }
+            sync();
+            let mut t_old = Vec::new();
+            let mut t_new = Vec::new();
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                for i in 0..n_mats {
+                    g.run("linear_mxfp8_bf", n.div_ceil(64), 1, 256, &[&xs_in[i].0, &xs_in[i].1, &mats[i].0, &mats[i].1, &y], &[k, n, rows]);
+                }
+                sync();
+                t_old.push(t0.elapsed().as_secs_f64() * 1e3);
+                let t1 = Instant::now();
+                for i in 0..n_mats {
+                    g.run("linear_mxfp8_small_bf", n.div_ceil(4), 1, 128, &[&xs_in[i].0, &xs_in[i].1, &mats[i].0, &mats[i].1, &y], &[k, n, rows]);
+                }
+                sync();
+                t_new.push(t1.elapsed().as_secs_f64() * 1e3);
+            }
+            t_old.sort_by(|a, b| a.total_cmp(b));
+            t_new.sort_by(|a, b| a.total_cmp(b));
+            let tot_gb = (n_mats as f64 * bytes_per_call) / 1e9;
+            eprintln!(
+                "COLD_MXFP8 4x(12288x3072) rows={rows}: old={:.2}ms ({:.1} GB/s) -> new={:.2}ms ({:.1} GB/s) speedup={:.2}x",
+                t_old[2], tot_gb / (t_old[2] * 1e-3), t_new[2], tot_gb / (t_new[2] * 1e-3), t_old[2] / t_new[2]
+            );
+        }
+        // Also 8 distinct 4096x3072 (shared_w1, 104 MB cold) + 8 distinct 256x3072 (sparse_wk)
+        drop(mats);
+        drop(xs_in);
+        drop(y);
+        g.0.memory_cleanup();
+
+        let n_m8 = 8usize;
+        let n_sh = 4096usize;
+        let mats8: Vec<(Handle, Handle)> = (0..n_m8).map(|i| make_mxfp8(3000 + i as u32, n_sh, k, 118)).collect();
+        let xs8: Vec<(Handle, Handle)> = (0..n_m8).map(|i| make_mxfp8(4000 + i as u32, 4, k, 119)).collect();
+        let y8 = g.buf(4 * n_sh * 2);
+        let bytes8 = (n_m8 * (n_sh * k + n_sh * (k / 32))) as f64 / 1e9;
+        for &rows in &[1usize, 4usize] {
+            for i in 0..n_m8 {
+                g.run("linear_mxfp8_act_bf", n_sh.div_ceil(64), 1, 256, &[&xs8[i].0, &xs8[i].1, &mats8[i].0, &mats8[i].1, &y8], &[k, n_sh, rows]);
+                g.run("linear_mxfp8_small_act_bf", n_sh.div_ceil(4), 1, 128, &[&xs8[i].0, &xs8[i].1, &mats8[i].0, &mats8[i].1, &y8], &[k, n_sh, rows]);
+            }
+            sync();
+            let mut t_old = Vec::new();
+            let mut t_new = Vec::new();
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                for i in 0..n_m8 {
+                    g.run("linear_mxfp8_act_bf", n_sh.div_ceil(64), 1, 256, &[&xs8[i].0, &xs8[i].1, &mats8[i].0, &mats8[i].1, &y8], &[k, n_sh, rows]);
+                }
+                sync();
+                t_old.push(t0.elapsed().as_secs_f64() * 1e3);
+                let t1 = Instant::now();
+                for i in 0..n_m8 {
+                    g.run("linear_mxfp8_small_act_bf", n_sh.div_ceil(4), 1, 128, &[&xs8[i].0, &xs8[i].1, &mats8[i].0, &mats8[i].1, &y8], &[k, n_sh, rows]);
+                }
+                sync();
+                t_new.push(t1.elapsed().as_secs_f64() * 1e3);
+            }
+            t_old.sort_by(|a, b| a.total_cmp(b));
+            t_new.sort_by(|a, b| a.total_cmp(b));
+            eprintln!(
+                "COLD_MXFP8 8x(4096x3072) rows={rows}: old={:.2}ms ({:.1} GB/s) -> new={:.2}ms ({:.1} GB/s) speedup={:.2}x",
+                t_old[2], bytes8 / (t_old[2] * 1e-3), t_new[2], bytes8 / (t_new[2] * 1e-3), t_old[2] / t_new[2]
+            );
+        }
+        // Small-N occupancy: 8x sparse_wk (256x3072) at rows=4
+        let n_sk = 256usize;
+        let mats_sk: Vec<(Handle, Handle)> = (0..n_m8).map(|i| make_mxfp8(5000 + i as u32, n_sk, k, 118)).collect();
+        let y_sk = g.buf(4 * n_sk * 2);
+        sync();
+        let mut t_old = Vec::new();
+        let mut t_new = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            for i in 0..n_m8 {
+                g.run("linear_mxfp8_bf", n_sk.div_ceil(64), 1, 256, &[&xs8[i].0, &xs8[i].1, &mats_sk[i].0, &mats_sk[i].1, &y_sk], &[k, n_sk, 4]);
+            }
+            sync();
+            t_old.push(t0.elapsed().as_secs_f64() * 1e3);
+            let t1 = Instant::now();
+            for i in 0..n_m8 {
+                g.run("linear_mxfp8_small_bf", n_sk.div_ceil(4), 1, 128, &[&xs8[i].0, &xs8[i].1, &mats_sk[i].0, &mats_sk[i].1, &y_sk], &[k, n_sk, 4]);
+            }
+            sync();
+            t_new.push(t1.elapsed().as_secs_f64() * 1e3);
+        }
+        t_old.sort_by(|a, b| a.total_cmp(b));
+        t_new.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "COLD_MXFP8 8x(256x3072) rows=4: old={:.2}ms -> new={:.2}ms speedup={:.2}x",
+            t_old[2], t_new[2], t_old[2] / t_new[2]
+        );
+    }
+    g.0.memory_cleanup();
+
+    // 4. PHASE B: REAL 512-EXPERT DRAM-COLD MXFP4 MoE (1.594 GiB total, rotating disjoint expert windows)
+    {
+        let n_exp = 512usize;
+        let k1 = 768usize;
+        let n1 = 4096usize;
+        let k2 = 4096usize;
+        let n2 = 768usize;
+        // Allocate directly on GPU (0-filled/reused upload chunks keep host RAM low, GPU memory 1.594 GiB)
+        let w1_h = g.buf(n_exp * n1 * (k1 / 2));
+        let w1s_h = g.buf(n_exp * n1 * (k1 / 32));
+        let w2_h = g.buf(n_exp * n2 * (k2 / 2));
+        let w2s_h = g.buf(n_exp * n2 * (k2 / 32));
+        // Zero-init scales/weights via zero_u32 so GPU pages are backed & clean (UE8M0=0 is valid finite!)
+        g.run("zero_u32", (n_exp * n1 * (k1 / 2) / 4).div_ceil(256), 1, 256, &[&w1_h], &[n_exp * n1 * (k1 / 2) / 4]);
+        g.run("zero_u32", (n_exp * n1 * (k1 / 32) / 4).div_ceil(256), 1, 256, &[&w1s_h], &[n_exp * n1 * (k1 / 32) / 4]);
+        g.run("zero_u32", (n_exp * n2 * (k2 / 2) / 4).div_ceil(256), 1, 256, &[&w2_h], &[n_exp * n2 * (k2 / 2) / 4]);
+        g.run("zero_u32", (n_exp * n2 * (k2 / 32) / 4).div_ceil(256), 1, 256, &[&w2s_h], &[n_exp * n2 * (k2 / 32) / 4]);
+
+        let make_window_routes = |rows: usize, shared: bool, base_exp: usize| -> Handle {
+            let mut bytes = Vec::with_capacity(rows * 80);
+            for r in 0..rows {
+                let mut ids = [0u32; 10];
+                for s in 0..10 {
+                    let ps = (s + r * 3) % 10;
+                    ids[ps] = if shared { (base_exp + s) as u32 } else { (base_exp + r * 10 + s) as u32 };
+                }
+                for id in ids { bytes.extend_from_slice(&id.to_le_bytes()); }
+                for s in 0..10 { bytes.extend_from_slice(&(0.1f32).to_le_bytes()); }
+            }
+            g.upload(&bytes)
+        };
+
+        let n_win = 10usize; // 10 disjoint windows of 40 experts = 400 distinct experts (1.25 GiB unique -> 100% DRAM cold!)
+        let xs_win: Vec<(Handle, Handle)> = (0..n_win).map(|i| make_mxfp8(6000 + i as u32, 4, k1, 119)).collect();
+        let offsets = g.buf(1026 * 4);
+        let pairs = g.buf(4 * 10 * 4);
+        let mq = g.buf(4 * 10 * n1);
+        let ms = g.buf(4 * 10 * n1 / 32);
+        let y_out = g.buf(4 * 10 * n2 * 4);
+
+        for &(label, rows, shared, n_active) in &[
+            ("r1_10exp", 1usize, true, 10usize),
+            ("r4_10shared", 4usize, true, 10usize),
+            ("r4_40distinct", 4usize, false, 40usize),
+        ] {
+            let rts: Vec<Handle> = (0..n_win).map(|w| make_window_routes(rows, shared, w * 40)).collect();
+            let max_active = (rows * 10).min(512);
+            // bytes of 1 expert w1+w1s = 4096*768*(1/2 + 1/32) = 1,671,168 B; w2+w2s = 1,671,168 B
+            let exp_bytes_half = (n1 * k1 / 2 + n1 * k1 / 32) as f64;
+            let tot_gb_half = (n_win * n_active) as f64 * exp_bytes_half / 1e9;
+            // warmup
+            g.run("bucket_routes", 1, 1, 256, &[&rts[0], &offsets, &pairs], &[rows]);
+            g.run("linear_moe_w1_pack", n1.div_ceil(64), max_active, 256, &[&xs_win[0].0, &xs_win[0].1, &w1_h, &w1s_h, &offsets, &pairs, &mq, &ms], &[k1, n1]);
+            g.run("linear_moe_w2", n2.div_ceil(64), max_active, 256, &[&mq, &ms, &w2_h, &w2s_h, &offsets, &pairs, &y_out], &[k2, n2]);
+            g.run("linear_moe_w1_pack_small", n1 / 32, max_active, 256, &[&xs_win[0].0, &xs_win[0].1, &w1_h, &w1s_h, &offsets, &pairs, &mq, &ms], &[k1, n1]);
+            g.run("linear_moe_w2_small", n2.div_ceil(8), max_active, 256, &[&mq, &ms, &w2_h, &w2s_h, &offsets, &pairs, &y_out], &[k2, n2]);
+            sync();
+
+            let mut old_w1 = Vec::new();
+            let mut new_w1 = Vec::new();
+            let mut old_w2 = Vec::new();
+            let mut new_w2 = Vec::new();
+            for _ in 0..3 {
+                // old w1
+                let t0 = Instant::now();
+                for i in 0..n_win {
+                    g.run("bucket_routes", 1, 1, 256, &[&rts[i], &offsets, &pairs], &[rows]);
+                    g.run("linear_moe_w1_pack", n1.div_ceil(64), max_active, 256, &[&xs_win[i].0, &xs_win[i].1, &w1_h, &w1s_h, &offsets, &pairs, &mq, &ms], &[k1, n1]);
+                }
+                sync();
+                old_w1.push(t0.elapsed().as_secs_f64() * 1e3);
+                // new w1
+                let t1 = Instant::now();
+                for i in 0..n_win {
+                    g.run("bucket_routes", 1, 1, 256, &[&rts[i], &offsets, &pairs], &[rows]);
+                    g.run("linear_moe_w1_pack_small", n1 / 32, max_active, 256, &[&xs_win[i].0, &xs_win[i].1, &w1_h, &w1s_h, &offsets, &pairs, &mq, &ms], &[k1, n1]);
+                }
+                sync();
+                new_w1.push(t1.elapsed().as_secs_f64() * 1e3);
+                // old w2
+                let t2 = Instant::now();
+                for i in 0..n_win {
+                    g.run("bucket_routes", 1, 1, 256, &[&rts[i], &offsets, &pairs], &[rows]);
+                    g.run("linear_moe_w2", n2.div_ceil(64), max_active, 256, &[&mq, &ms, &w2_h, &w2s_h, &offsets, &pairs, &y_out], &[k2, n2]);
+                }
+                sync();
+                old_w2.push(t2.elapsed().as_secs_f64() * 1e3);
+                // new w2
+                let t3 = Instant::now();
+                for i in 0..n_win {
+                    g.run("bucket_routes", 1, 1, 256, &[&rts[i], &offsets, &pairs], &[rows]);
+                    g.run("linear_moe_w2_small", n2.div_ceil(8), max_active, 256, &[&mq, &ms, &w2_h, &w2s_h, &offsets, &pairs, &y_out], &[k2, n2]);
+                }
+                sync();
+                new_w2.push(t3.elapsed().as_secs_f64() * 1e3);
+            }
+            old_w1.sort_by(|a, b| a.total_cmp(b));
+            new_w1.sort_by(|a, b| a.total_cmp(b));
+            old_w2.sort_by(|a, b| a.total_cmp(b));
+            new_w2.sort_by(|a, b| a.total_cmp(b));
+            let ow1_l = old_w1[1] / n_win as f64;
+            let nw1_l = new_w1[1] / n_win as f64;
+            let ow2_l = old_w2[1] / n_win as f64;
+            let nw2_l = new_w2[1] / n_win as f64;
+            eprintln!(
+                "COLD_MOE_W1 {label}: old={:.2}ms/L ({:.1}ms/28L, {:.1} GB/s) -> new={:.2}ms/L ({:.1}ms/28L, {:.1} GB/s) speedup={:.2}x",
+                ow1_l, ow1_l * 28.0, tot_gb_half / (old_w1[1] * 1e-3),
+                nw1_l, nw1_l * 28.0, tot_gb_half / (new_w1[1] * 1e-3),
+                ow1_l / nw1_l
+            );
+            eprintln!(
+                "COLD_MOE_W2 {label}: old={:.2}ms/L ({:.1}ms/28L, {:.1} GB/s) -> new={:.2}ms/L ({:.1}ms/28L, {:.1} GB/s) speedup={:.2}x",
+                ow2_l, ow2_l * 28.0, tot_gb_half / (old_w2[1] * 1e-3),
+                nw2_l, nw2_l * 28.0, tot_gb_half / (new_w2[1] * 1e-3),
+                ow2_l / nw2_l
+            );
+        }
+    }
+    g.0.memory_cleanup();
+
+    // 5. PHASE C: REAL 262,144x3072 BF16 output (1.5 GiB cold) + D2H/check split + GDN product/write_wide
+    {
+        let vocab = VOCAB;
+        let k = 3072usize;
+        let w_out = g.buf(vocab * k * 2);
+        g.run("zero_u32", (vocab * k / 2).div_ceil(256), 1, 256, &[&w_out], &[vocab * k / 2]);
+        let x_in = g.upload(&vec![0u8; 4 * k * 2]);
+        let logits_h = g.buf(4 * vocab * 4);
+        let argmax_out = g.buf(4 * 4);
+        let bytes_gb = (vocab * k * 2) as f64 / 1e9;
+        for &rows in &[1usize, 4usize] {
+            g.run("dense_small", vocab.div_ceil(8), 1, 256, &[&x_in, &w_out, &logits_h], &[k, vocab, rows]);
+            sync();
+            let mut ts = Vec::new();
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                g.run("dense_small", vocab.div_ceil(8), 1, 256, &[&x_in, &w_out, &logits_h], &[k, vocab, rows]);
+                sync();
+                ts.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            ts.sort_by(|a, b| a.total_cmp(b));
+            eprintln!("COLD_OUTPUT dense_small ({rows}x{vocab}x{k}): median={:.2}ms ({:.1} GB/s)", ts[2], bytes_gb / (ts[2] * 1e-3));
+        }
+        // Separate timing of 4-row logits D2H + CPU f32 decode/is_finite check vs device argmax_row
+        let mut t_d2h = Vec::new();
+        let mut t_dev_am = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let bytes = g.0.read_one(logits_h.clone()).unwrap();
+            let ok = bytes.chunks_exact(4).all(|c| f32::from_le_bytes(c.try_into().unwrap()).is_finite());
+            assert!(ok);
+            t_d2h.push(t0.elapsed().as_secs_f64() * 1e3);
+
+            let t1 = Instant::now();
+            g.run("argmax_row", 1, 4, 256, &[&logits_h, &argmax_out], &[vocab]);
+            let _ = g.0.read_one(argmax_out.clone()).unwrap();
+            t_dev_am.push(t1.elapsed().as_secs_f64() * 1e3);
+        }
+        t_d2h.sort_by(|a, b| a.total_cmp(b));
+        t_dev_am.sort_by(|a, b| a.total_cmp(b));
+        eprintln!("OUTPUT_HOST_READBACK 4x262144 (4 MiB D2H + is_finite): median={:.2}ms | argmax_row(4x262k)+16B D2H: median={:.2}ms", t_d2h[2], t_dev_am[2]);
+    }
+    g.0.memory_cleanup();
+
+    // 6. PHASE D: GDN product (32L), conv_batch (96 calls), write_wide (101 calls) at rows=4
+    {
+        let cq = g.buf(4 * 3072 * 2);
+        let ck = g.buf(4 * 9216 * 2);
+        let cv = g.buf(4 * 4608 * 2);
+        let wd = g.buf(4 * 24 * 2);
+        let wb = g.buf(4 * 72 * 2);
+        let wg = g.buf(4 * 1536 * 2);
+        let alog = g.buf(24 * 2);
+        let bias = g.buf(24 * 2);
+        let state = g.buf(1536 * 128 * 4);
+        let y = g.buf(4 * 1536 * 2);
+        let xw = g.buf(4 * 9216 * 2);
+        let wlog = g.buf(3 * 2);
+        let rlog = g.buf(3 * 2);
+        let upd = g.buf(4 * 3072 * 2);
+        g.run("product", 192, 1, 256, &[&cq, &ck, &cv, &wd, &wb, &alog, &bias, &wg, &state, &y], &[4]);
+        g.run("write_wide", 36, 4, 256, &[&xw, &wlog, &rlog, &upd], &[]);
+        sync();
+        let mut t_prod = Vec::new();
+        let mut t_ww = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            for _ in 0..32 {
+                g.run("product", 192, 1, 256, &[&cq, &ck, &cv, &wd, &wb, &alog, &bias, &wg, &state, &y], &[4]);
+            }
+            sync();
+            t_prod.push(t0.elapsed().as_secs_f64() * 1e3);
+
+            let t1 = Instant::now();
+            for _ in 0..101 {
+                g.run("write_wide", 36, 4, 256, &[&xw, &wlog, &rlog, &upd], &[]);
+            }
+            sync();
+            t_ww.push(t1.elapsed().as_secs_f64() * 1e3);
+        }
+        t_prod.sort_by(|a, b| a.total_cmp(b));
+        t_ww.sort_by(|a, b| a.total_cmp(b));
+        eprintln!("OTHER_OPS rows=4: product(x32)={:.2}ms | write_wide(x101)={:.2}ms", t_prod[2], t_ww[2]);
     }
     Ok(())
 }

@@ -376,7 +376,21 @@ impl Matrix {
     ) -> Handle {
         let ws = self.s.as_ref().expect("MXFP8 matrix requires weight scales");
         let y = g.buf(rows * self.n * out.elem_bytes());
-        if rows >= 128 && self.n >= 128 && self.k % 64 == 0 {
+        if (1..=4).contains(&rows) && self.k % 32 == 0 {
+            let kernel = match out {
+                ProjOut::F32 => "linear_mxfp8_small",
+                ProjOut::Bf16 => "linear_mxfp8_small_bf",
+                ProjOut::Bf16Shared => "linear_mxfp8_small_act_bf",
+            };
+            g.run(
+                kernel,
+                self.n.div_ceil(4),
+                1,
+                128,
+                &[xq, xs, &self.w, ws, &y],
+                &[self.k, self.n, rows],
+            );
+        } else if rows >= 128 && self.n >= 128 && self.k % 64 == 0 {
             let kernel = match out {
                 ProjOut::F32 => "linear_mxfp8_m128n128",
                 ProjOut::Bf16 => "linear_mxfp8_m128n128_bf",
@@ -871,40 +885,76 @@ impl DeviceModel {
         let (xq, xs) = g.pack(x, rows * w1.k, None);
         let mq = g.buf(rows * 10 * w1.n);
         let ms = g.buf(rows * 10 * w1.n / 32);
-        g.run(
-            "linear_moe_w1_pack",
-            w1.n.div_ceil(64),
-            max_active,
-            256,
-            &[
-                &xq,
-                &xs,
-                &w1.w,
-                w1.s.as_ref().unwrap(),
-                &offsets,
-                &pairs,
-                &mq,
-                &ms,
-            ],
-            &[w1.k, w1.n],
-        );
         let out_fp32 = g.buf(rows * 10 * w2.n * 4);
-        g.run(
-            "linear_moe_w2",
-            w2.n.div_ceil(64),
-            max_active,
-            256,
-            &[
-                &mq,
-                &ms,
-                &w2.w,
-                w2.s.as_ref().unwrap(),
-                &offsets,
-                &pairs,
-                &out_fp32,
-            ],
-            &[w2.k, w2.n],
-        );
+        if (1..=4).contains(&rows) && w1.k % 32 == 0 && w2.k % 32 == 0 {
+            g.run(
+                "linear_moe_w1_pack_small",
+                w1.n / 32,
+                max_active,
+                256,
+                &[
+                    &xq,
+                    &xs,
+                    &w1.w,
+                    w1.s.as_ref().unwrap(),
+                    &offsets,
+                    &pairs,
+                    &mq,
+                    &ms,
+                ],
+                &[w1.k, w1.n],
+            );
+            g.run(
+                "linear_moe_w2_small",
+                w2.n.div_ceil(8),
+                max_active,
+                256,
+                &[
+                    &mq,
+                    &ms,
+                    &w2.w,
+                    w2.s.as_ref().unwrap(),
+                    &offsets,
+                    &pairs,
+                    &out_fp32,
+                ],
+                &[w2.k, w2.n],
+            );
+        } else {
+            g.run(
+                "linear_moe_w1_pack",
+                w1.n.div_ceil(64),
+                max_active,
+                256,
+                &[
+                    &xq,
+                    &xs,
+                    &w1.w,
+                    w1.s.as_ref().unwrap(),
+                    &offsets,
+                    &pairs,
+                    &mq,
+                    &ms,
+                ],
+                &[w1.k, w1.n],
+            );
+            g.run(
+                "linear_moe_w2",
+                w2.n.div_ceil(64),
+                max_active,
+                256,
+                &[
+                    &mq,
+                    &ms,
+                    &w2.w,
+                    w2.s.as_ref().unwrap(),
+                    &offsets,
+                    &pairs,
+                    &out_fp32,
+                ],
+                &[w2.k, w2.n],
+            );
+        }
         out_fp32
     }
     fn product(
