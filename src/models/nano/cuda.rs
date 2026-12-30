@@ -786,9 +786,15 @@ impl DeviceModel {
     }
     fn read(&self, x: &Handle, key: &str, norm: &str, rows: usize) -> Handle {
         let y = self.g.buf(rows * 6144);
-        self.g
-            .run("read_wide", 12, rows, 256, &[x, &self.vectors[key], &y], &[]);
-        self.g.norm(&y, &self.vectors[norm], None, 3072, 1, rows)
+        self.g.run(
+            "read_wide_norm",
+            1,
+            rows,
+            256,
+            &[x, &self.vectors[key], &self.vectors[norm], &y],
+            &[],
+        );
+        y
     }
     fn write(&self, x: &Handle, p: &str, y: &Handle, rows: usize) {
         self.g.run(
@@ -2882,8 +2888,9 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
     }
 
     /// Propose `count` (`1..=3`) greedy MTP continuation tokens after `first_id`
-    /// using on-device `argmax_row` (4-byte D2H per draft step). Leaves target
-    /// `pos` and `last` untouched; only the draft cache suffix is overwritten.
+    /// using on-device `argmax_row` (chained on device with one `count * 4`-byte
+    /// D2H readback). Leaves target `pos` and `last` untouched; only the draft
+    /// cache suffix is overwritten.
     pub fn draft_propose(&mut self, first_id: u32, count: usize) -> Result<Vec<u32>> {
         Ok(DeviceModel::draft_grouped(&mut [(self, first_id, count)])?.remove(0))
     }

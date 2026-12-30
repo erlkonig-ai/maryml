@@ -2565,7 +2565,7 @@ fn tiled_gemm_m128n128_exact_gb10() -> Result<()> {
         let mut xs_raw = Vec::with_capacity(rows * (k / 32));
         for r in 0..rows {
             for kb in 0..(k / 32) {
-                xs_raw.push(sc_bias + (((r * 13 + kb * 7 + (r / 8) * 5 + (r / 64) * 3) % 13) as u8));
+                xs_raw.push(sc_bias + (((r * 11 + kb * 7 + (r / 8) * 5 + (r / 64) * 3) % 13) as u8));
             }
         }
         let mut ws_raw = Vec::with_capacity(n * (k / 32));
@@ -2663,5 +2663,87 @@ fn bench_nano_prefill_1024_gb10() -> Result<()> {
     }
     ts.sort_by(|a, b| a.total_cmp(b));
     eprintln!("AFTER prefill_1024 (44L): median={:.2} ms ({:.1} tok/s, all={:.2?})", ts[1], 1024e3 / ts[1], ts);
+    Ok(())
+}
+
+#[test]
+#[ignore = "GB10"]
+fn read_wide_norm_exact_and_decode_bench_gb10() -> Result<()> {
+    use std::time::Instant;
+    let m = fixture_with_vision();
+    let g = &m.g;
+    let sync_buf = g.buf(4);
+    let sync = || {
+        let _ = g.0.read_one(sync_buf.clone()).unwrap();
+    };
+
+    // 1. CPU FP32 reference check for fused read_wide_norm across rows = 1, 4, 131, 1024
+    for &rows in &[1usize, 4, 131, 1024] {
+        let x_u16 = make_bf16_vec(7100 + rows as u32, rows * 9216, 1.2);
+        let r_u16 = make_bf16_vec(7200 + rows as u32, 3, 1.0);
+        let w_u16 = make_bf16_vec(7300 + rows as u32, 3072, 1.0);
+        let x = g.upload(&x_u16.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let r = g.upload(&r_u16.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let w = g.upload(&w_u16.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let y_h = g.buf(rows * 6144);
+        g.run("read_wide_norm", 1, rows, 256, &[&x, &r, &w, &y_h], &[]);
+        let raw = g.0.read_one(y_h).unwrap();
+        let got: Vec<f32> = raw[..rows * 6144]
+            .chunks_exact(2)
+            .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+
+        // Independent CPU reference preserving BF16 rounding of wide-read before RMSNorm
+        let sig = |z: f32| 1.0f32 / (1.0f32 + (-z).exp());
+        let r0 = sig(bf16_to_f32(r_u16[0]));
+        let r1 = sig(bf16_to_f32(r_u16[1]));
+        let r2 = sig(bf16_to_f32(r_u16[2]));
+        let mut expected = vec![0.0f32; rows * 3072];
+        for row in 0..rows {
+            let base = row * 9216;
+            let mut mid = [0.0f32; 3072];
+            let mut ss = 0.0f32;
+            for col in 0..3072 {
+                let sum = bf16_to_f32(x_u16[base + col]) * r0
+                    + bf16_to_f32(x_u16[base + 3072 + col]) * r1
+                    + bf16_to_f32(x_u16[base + 6144 + col]) * r2;
+                let v = bf16_to_f32(f32_to_bf16_rn(sum));
+                mid[col] = v;
+                ss += v * v;
+            }
+            let factor = 1.0f32 / (ss / 3072.0 + 1e-5).sqrt();
+            for col in 0..3072 {
+                expected[row * 3072 + col] =
+                    bf16_to_f32(f32_to_bf16_rn(mid[col] * factor * bf16_to_f32(w_u16[col])));
+            }
+        }
+        let (cos, max_abs) = cosine_and_max_abs(&got, &expected);
+        assert!(
+            cos > 0.9999999 && max_abs <= 0.02,
+            "read_wide_norm CPU ref mismatch rows={rows}: cos={cos} max_abs={max_abs}"
+        );
+        eprintln!("read_wide_norm CPU ref rows={rows}: cos={cos:.7} max_abs={max_abs:.2e} OK");
+    }
+
+    // 2. Matched AFTER mtp_cycle_4tok (draft_propose(3) + speculative_verify(4) + commit(4))
+    {
+        let mut s = m.session(4096)?;
+        s.append(&[1, 2, 3, 4, 5, 6, 7, 8])?;
+        let d0 = s.draft_propose(9, 3)?;
+        let _ = s.speculative_verify(&[9, d0[0], d0[1], d0[2]])?;
+        s.commit_speculative(4)?;
+        sync();
+        let mut ts = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let d = s.draft_propose(10, 3)?;
+            let _ = s.speculative_verify(&[10, d[0], d[1], d[2]])?;
+            s.commit_speculative(4)?;
+            sync();
+            ts.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        ts.sort_by(|a, b| a.total_cmp(b));
+        eprintln!("AFTER mtp_cycle_4tok (44L fixture): median={:.2} ms (all={:.2?})", ts[2], ts);
+    }
     Ok(())
 }

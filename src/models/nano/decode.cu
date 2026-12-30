@@ -537,11 +537,42 @@ KERNEL void image_grid_rows(const bf *features,const bf *tok_emb,bf *x,bf *emb,I
     x[r*9216+i]=v;
     if(i<3072)emb[r*3072+i]=v;
 }
-KERNEL void read_wide(const bf *x,const bf *r,bf *out){
-    unsigned row=blockIdx.y, i=IDX;
-    float v=0;
-    for(int j=0;j<3;j++)v+=f(x[row*9216+j*3072+i])*sig(f(r[j]));
-    out[row*3072+i]=b(v);
+// Fused 3-stream wide residual read + RMSNorm over 3072 elements.
+// Grid: (1, rows, 1), Block: 256 (8 warps x 12 elements/thread in registers).
+KERNEL void read_wide_norm(const bf *x,const bf *r,const bf *w,bf *out){
+    __shared__ float s_warp[8];
+    __shared__ float s_factor;
+    unsigned row=blockIdx.y, tid=threadIdx.x, wid=tid>>5, lane=tid&31u;
+    float r0=sig(f(r[0])), r1=sig(f(r[1])), r2=sig(f(r[2]));
+    const bf *x0=x+row*9216u;
+    const bf *x1=x0+3072u;
+    const bf *x2=x0+6144u;
+    float vals[12];
+    float ss=0.f;
+    #pragma unroll
+    for(unsigned s=0;s<12;s++){
+        unsigned col=tid+s*256u;
+        bf yb=b(f(x0[col])*r0+f(x1[col])*r1+f(x2[col])*r2);
+        float v=f(yb);
+        vals[s]=v;
+        ss+=v*v;
+    }
+    ss=warp_sum(ss);
+    if(!lane)s_warp[wid]=ss;
+    __syncthreads();
+    if(!wid){
+        float total=(lane<8u)?s_warp[lane]:0.f;
+        total=warp_sum(total);
+        if(!lane)s_factor=rsqrtf(total/3072.f+1e-5f);
+    }
+    __syncthreads();
+    float factor=s_factor;
+    bf *y=out+row*3072u;
+    #pragma unroll
+    for(unsigned s=0;s<12;s++){
+        unsigned col=tid+s*256u;
+        y[col]=b(vals[s]*factor*f(w[col]));
+    }
 }
 KERNEL void write_wide(bf *x,const bf *w,const bf *r,const bf *update){
     unsigned row=blockIdx.y, i=IDX, j=i/3072;
