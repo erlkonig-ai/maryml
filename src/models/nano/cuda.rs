@@ -447,6 +447,14 @@ impl Matrix {
 
 // Row offsets address packed activations. Cache positions are session-local.
 #[derive(Clone, Copy)]
+pub(super) struct ImageGridSlice<'a> {
+    pub(super) features: &'a Handle,
+    pub(super) start_tok: usize,
+    pub(super) cols: usize,
+    pub(super) rows: usize,
+}
+
+#[derive(Clone, Copy)]
 struct Span {
     offset: usize,
     len: usize,
@@ -2225,7 +2233,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         group: &mut [(&mut Self, &[u32])],
         verify: bool,
         score_cap: usize,
-        image: Option<(&Handle, usize)>,
+        image: Option<ImageGridSlice<'_>>,
         after_ffn: &mut impl FnMut(usize, &[Span], &Handle),
     ) -> Result<Handle> {
         let mut rows = 0;
@@ -2251,8 +2259,20 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         let g = &m.g;
         let x = g.buf(rows * 3 * 6144);
         let emb = g.buf(rows * 6144);
-        if let Some((features, start)) = image {
-            g.run("image_rows", 36, rows, 256, &[features, &x, &emb], &[start]);
+        if let Some(img) = image {
+            g.run(
+                "image_grid_rows",
+                36,
+                rows,
+                256,
+                &[
+                    img.features,
+                    &m.vectors["tok_embeddings.weight"],
+                    &x,
+                    &emb,
+                ],
+                &[img.start_tok, img.cols, img.rows],
+            );
         } else {
             let bytes: Vec<_> = group
                 .iter()

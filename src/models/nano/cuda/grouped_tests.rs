@@ -1675,33 +1675,29 @@ fn on_demand_growing_private_kv_1m_window_and_pool_cleanup_exact() -> Result<()>
             "p=0 at 16,382 private tokens must STILL FIT without growing Draft"
         );
 
-        // Pisib ee83b0d6: exercise vision.rs:111-116 direct forward_chunk path straddling 16,384
-        // (1 synthetic merged image row at pos=16,383 fills 16,384; IMG_END crosses 16,384 -> 16,385).
+        // Pisib ee83b0d6: exercise vision.rs direct ImageGridSlice forward_chunk path straddling 16,384
+        // (pos=16,383 + 2 image tokens [feature, IMG_END] -> 16,385 in one call).
         s_p0.append(&[42])?; // pos -> 16,383
         assert_eq!(s_p0.position(), INITIAL_PRIVATE_KV_ROWS - 1);
         assert_eq!(s_p0.private_kv_bytes(), init_kv);
         let fake_features = m.g.upload(&vec![0u8; 6144]); // 1 merged 2x2 patch (3072 BF16)
         Session::forward_chunk(
-            &mut [(&mut s_p0, &[10])],
+            &mut [(&mut s_p0, &[10, 13])],
             false,
             cap,
-            Some((&fake_features, 0)),
-            &mut |_, _, _| {},
-        )?;
-        assert_eq!(s_p0.position(), INITIAL_PRIVATE_KV_ROWS);
-        assert_eq!(s_p0.private_kv_bytes(), init_kv, "image row filling 16,384 fits without grow");
-        Session::forward_chunk(
-            &mut [(&mut s_p0, &[13])],
-            false,
-            cap,
-            None,
+            Some(ImageGridSlice {
+                features: &fake_features,
+                start_tok: 0,
+                cols: 1,
+                rows: 1,
+            }),
             &mut |_, _, _| {},
         )?;
         assert_eq!(s_p0.position(), INITIAL_PRIVATE_KV_ROWS + 1);
         assert_eq!(
             s_p0.private_kv_bytes(),
             sparse_only_grown_kv,
-            "IMG_END crossing 16,384 -> 16,385 via direct forward_chunk must grow Sparse cleanly"
+            "ImageGridSlice crossing 16,384 -> 16,385 via direct forward_chunk must grow Sparse cleanly"
         );
     }
     Ok(())
@@ -1964,4 +1960,556 @@ fn bench_shared_prefix_sparse_442k_gb10() {
             sh_ms * 8.0,
         );
     }
+}
+
+fn fixture_with_vision() -> DeviceModel {
+    let mut m = fixture();
+    let weights = m.vectors["tok_embeddings.weight"].clone();
+    let ones = m.vectors["layers.0.attention_norm.weight"].clone();
+    let shapes = expected_shapes();
+    for (name, (_, dims)) in &shapes {
+        if !(name.contains("vision") || name.contains("projector") || name.contains("merger")) {
+            continue;
+        }
+        if name == "vision_encoder.patch_conv.weight" {
+            assert!(2048 * 588 * 2 <= weights.size() as usize);
+            m.vectors.insert(name.clone(), weights.clone());
+        } else if let [n, k] = dims[..] {
+            let key = name.strip_suffix(".weight").unwrap();
+            let (n, k) = (n as usize, k as usize);
+            assert!(n * k * 2 <= weights.size() as usize, "{name}");
+            m.matrices.insert(
+                key.to_owned(),
+                Matrix {
+                    w: weights.clone(),
+                    s: None,
+                    n,
+                    k,
+                },
+            );
+        } else {
+            let h = if name.contains("norm") { &ones } else { &weights };
+            assert!(dims.iter().product::<u64>() * 2 <= h.size(), "{name}");
+            m.vectors.insert(name.clone(), h.clone());
+        }
+    }
+    m
+}
+
+fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+fn f32_to_bf16_rn(v: f32) -> u16 {
+    let u = v.to_bits();
+    let lsb = (u >> 16) & 1;
+    let rounding = 0x7fff + lsb;
+    ((u.wrapping_add(rounding)) >> 16) as u16
+}
+
+fn make_bf16_vec(seed: u32, len: usize, scale: f32) -> Vec<u16> {
+    let mut x = seed;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let u = ((x as f32) / (u32::MAX as f32)) * 2.0 - 1.0;
+            f32_to_bf16_rn(u * scale)
+        })
+        .collect()
+}
+
+fn vision_attn_cpu_ref(q: &[u16], k: &[u16], v: &[u16], n: usize) -> Vec<f32> {
+    let scale = 1.0f32 / (128.0f32).sqrt();
+    let mut out = vec![0.0f32; n * 2048];
+    for head in 0..16 {
+        let h_off = head * 128;
+        for qi in 0..n {
+            let q_base = qi * 2048 + h_off;
+            let mut scores = vec![0.0f32; n];
+            let mut mx = f32::NEG_INFINITY;
+            for ki in 0..n {
+                let k_base = ki * 2048 + h_off;
+                let mut dot = 0.0f32;
+                for d in 0..128 {
+                    dot += bf16_to_f32(q[q_base + d]) * bf16_to_f32(k[k_base + d]);
+                }
+                let s = dot * scale;
+                scores[ki] = s;
+                if s > mx {
+                    mx = s;
+                }
+            }
+            let mut den = 0.0f32;
+            let mut acc = [0.0f32; 128];
+            for ki in 0..n {
+                let w = (scores[ki] - mx).exp();
+                den += w;
+                let v_base = ki * 2048 + h_off;
+                for d in 0..128 {
+                    acc[d] += w * bf16_to_f32(v[v_base + d]);
+                }
+            }
+            for d in 0..128 {
+                out[q_base + d] = acc[d] / den;
+            }
+        }
+    }
+    out
+}
+
+fn cosine_and_max_abs(a: &[f32], b: &[f32]) -> (f64, f32) {
+    assert_eq!(a.len(), b.len());
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    let mut max_abs = 0.0f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        assert!(x.is_finite() && y.is_finite(), "non-finite value: {x} vs {y}");
+        let d = (x - y).abs();
+        if d > max_abs {
+            max_abs = d;
+        }
+        dot += (x as f64) * (y as f64);
+        na += (x as f64) * (x as f64);
+        nb += (y as f64) * (y as f64);
+    }
+    (dot / (na.sqrt() * nb.sqrt()).max(1e-30), max_abs)
+}
+
+fn append_image_row_by_row_ref<M: Deref<Target = DeviceModel>>(
+    s: &mut Session<M>,
+    features: &Handle,
+    cols: usize,
+    rows: usize,
+) -> Result<Vec<f32>> {
+    let score_cap = s.capacity;
+    let dummy_row = vec![10u32; cols];
+    for row in 0..rows {
+        Session::forward_chunk(
+            &mut [(s, &dummy_row)],
+            false,
+            score_cap,
+            Some(ImageGridSlice {
+                features,
+                start_tok: row * (cols + 1),
+                cols,
+                rows,
+            }),
+            &mut |_, _, _| {},
+        )?;
+        let marker = if row + 1 == rows { 13 } else { 12 };
+        Session::forward_chunk(&mut [(s, &[marker])], false, score_cap, None, &mut |_, _, _| {})?;
+    }
+    s.model.logits(s.last.as_ref().unwrap())
+}
+
+#[test]
+#[ignore = "GB10"]
+fn nano_vision_attn_and_chunked_append_image_exact() -> Result<()> {
+    let m = Arc::new(fixture_with_vision());
+    let g = &m.g;
+
+    // 1. Tiled m16n8k16 FlashAttention-2 vision_attn vs independent CPU FP32 reference:
+    //    n = 4 (sub-tile), 17 (odd < 64), 67 (crosses 64-block boundary), 256 (multi-block),
+    //    plus sharp-softmax high-magnitude stress (|dot| ~ 20..40).
+    for (label, n, qk_scale) in [
+        ("n4_small", 4usize, 0.8f32),
+        ("n17_odd", 17, 0.8),
+        ("n67_cross64", 67, 0.8),
+        ("n256_multi", 256, 0.8),
+        ("n67_sharp_softmax", 67, 3.0),
+    ] {
+        let q_u16 = make_bf16_vec(100 + n as u32, n * 2048, qk_scale);
+        let k_u16 = make_bf16_vec(200 + n as u32, n * 2048, qk_scale);
+        let v_u16 = make_bf16_vec(300 + n as u32, n * 2048, 1.0);
+        let q_h = g.upload(&q_u16.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+        let k_h = g.upload(&k_u16.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+        let v_h = g.upload(&v_u16.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+        let out_h = g.buf(n * 2048 * 2);
+        g.run("vision_attn", n.div_ceil(64), 16, 128, &[&q_h, &k_h, &v_h, &out_h], &[n]);
+        let raw = g.0.read_one(out_h).unwrap();
+        let got: Vec<f32> = raw
+            .chunks_exact(2)
+            .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+        let expected = vision_attn_cpu_ref(&q_u16, &k_u16, &v_u16, n);
+        let (cos, max_abs) = cosine_and_max_abs(&got, &expected);
+        eprintln!("vision_attn {label}: cos={cos:.6} max_abs={max_abs:.6}");
+        assert!(
+            cos > 0.9999 && max_abs < 0.025,
+            "vision_attn {label} mismatch: cos={cos} max_abs={max_abs}"
+        );
+    }
+
+    // 2. Direct 0-ULP bit-exact check of image_grid_rows on BOTH x (all 3 streams) AND emb
+    //    across Astra (7e23789f) & Pisib (67fcc832) 1024-offset boundary trio + 48x82/48x84!
+    let tok_emb_raw = g.0.read_one(m.vectors["tok_embeddings.weight"].clone()).unwrap();
+    let tok_emb_12 = &tok_emb_raw[12 * 6144..13 * 6144];
+    let tok_emb_13 = &tok_emb_raw[13 * 6144..14 * 6144];
+    for (label, w, h) in [
+        ("80x50_end_alone_at_1024", 80usize, 50usize),
+        ("80x52_break_at_1024", 80, 52),
+        ("62x66_break_1023_feat_1024", 62, 66),
+        ("48x82_end_alone_at_1024", 48, 82),
+        ("48x84_break_at_1024", 48, 84),
+    ] {
+        let cols = w / 2;
+        let rows = h / 2;
+        let total = rows * (cols + 1);
+        let num_feat = rows * cols;
+        // Distinct byte pattern per feature row so any off-by-one fails loudly.
+        let mut feat_bytes = vec![0u8; num_feat * 6144];
+        for fi in 0..num_feat {
+            let tag = ((fi as u16).wrapping_mul(37).wrapping_add(1)) | 0x3c00;
+            let b = tag.to_le_bytes();
+            let row_slice = &mut feat_bytes[fi * 6144..(fi + 1) * 6144];
+            for c in row_slice.chunks_exact_mut(2) {
+                c[0] = b[0];
+                c[1] = b[1];
+            }
+            // Stamp exact feature index into first 4 bytes
+            row_slice[0..4].copy_from_slice(&(fi as u32).to_le_bytes());
+        }
+        let feat_h = g.upload(&feat_bytes);
+        let mut off = 0;
+        while off < total {
+            let chunk = (total - off).min(PREFILL_BATCH);
+            let x_h = g.buf(chunk * 3 * 6144);
+            let emb_h = g.buf(chunk * 6144);
+            g.run(
+                "image_grid_rows",
+                36,
+                chunk,
+                256,
+                &[&feat_h, &m.vectors["tok_embeddings.weight"], &x_h, &emb_h],
+                &[off, cols, rows],
+            );
+            let x_bytes = g.0.read_one(x_h).unwrap();
+            let emb_bytes = g.0.read_one(emb_h).unwrap();
+            for r in 0..chunk {
+                let t = off + r;
+                let gr = t / (cols + 1);
+                let gc = t % (cols + 1);
+                let exp: &[u8] = if gc < cols {
+                    let fi = gr * cols + gc;
+                    &feat_bytes[fi * 6144..(fi + 1) * 6144]
+                } else if gr + 1 == rows {
+                    tok_emb_13
+                } else {
+                    tok_emb_12
+                };
+                assert_eq!(
+                    &emb_bytes[r * 6144..(r + 1) * 6144],
+                    exp,
+                    "{label} emb mismatch at t={t} (gr={gr}, gc={gc})"
+                );
+                for stream in 0..3 {
+                    let xs = r * 3 * 6144 + stream * 6144;
+                    assert_eq!(
+                        &x_bytes[xs..xs + 6144],
+                        exp,
+                        "{label} x stream={stream} mismatch at t={t} (gr={gr}, gc={gc})"
+                    );
+                }
+            }
+            off += chunk;
+        }
+        eprintln!("image_grid_rows {label}: total={total} x(3-stream)+emb BIT-EXACT OK");
+    }
+
+    // 3a. 0-ULP bit-exact append_image vs exact row-by-row reference when both paths stay in
+    //     dense_small (total <= 4: 2x2 has IMG_END; 2x4 has 2 rows = IMG_BREAK + IMG_END!).
+    for (label, prefix, w, h) in [
+        ("empty_2x2", &[][..], 2usize, 2usize),
+        ("empty_2x4_break_and_end", &[][..], 2, 4),
+        ("nonempty_2x4_break_and_end", &[1u32, 2, 3, 4][..], 2, 4),
+    ] {
+        let patches = make_bf16_vec(500 + (w * h) as u32, w * h * 588, 0.4);
+        let cols = w / 2;
+        let rows = h / 2;
+        let total = rows * (cols + 1);
+        let cap = prefix.len() + total + 16;
+        let mut s_fast = m.session(cap)?;
+        let mut s_ref = m.session(cap)?;
+        if !prefix.is_empty() {
+            s_fast.append(prefix)?;
+            s_ref.append(prefix)?;
+        }
+        let got_logits = s_fast.append_image(&patches, w, h)?;
+        let features = m.vision(&patches, w, h)?;
+        let exp_logits = append_image_row_by_row_ref(&mut s_ref, &features, cols, rows)?;
+        assert_eq!(s_fast.position(), prefix.len() + total);
+        assert_eq!(got_logits, exp_logits, "{label} target logits must match row-by-row 0-ULP");
+        assert_eq!(
+            s_fast.draft_logits([3, 4, 5])?,
+            s_ref.draft_logits([3, 4, 5])?,
+            "{label} draft_logits must match row-by-row 0-ULP"
+        );
+        eprintln!("append_image 0-ULP vs row-by-row {label} ({w}x{h}, {total} tok): BIT-EXACT OK");
+    }
+
+    // 3b. 0-ULP bit-exact chunking invariance across 1024-token splits (comparing append_image's
+    //     [1024, rem] chunks vs 50-token MMA chunks — both stay strictly in MMA > 4 so every
+    //     layer, causal Sparse KV, Product GDP, and draft_cache_fill must match 0-ULP!).
+    for (label, prefix, w, h) in [
+        ("empty_46x36_vga", &[][..], 46usize, 36usize),
+        ("nonempty_46x36_vga", &[1u32, 2, 3, 4][..], 46, 36),
+        ("nonempty_80x52_break_at_1024", &[1u32, 2, 3, 4][..], 80, 52),
+        ("nonempty_62x66_break_1023_feat_1024", &[1u32, 2, 3, 4][..], 62, 66),
+    ] {
+        let patches = make_bf16_vec(600 + (w * h) as u32, w * h * 588, 0.4);
+        let cols = w / 2;
+        let rows = h / 2;
+        let total = rows * (cols + 1);
+        let cap = prefix.len() + total + 16;
+        let mut s_fast = m.session(cap)?;
+        let mut s_mma = m.session(cap)?;
+        if !prefix.is_empty() {
+            s_fast.append(prefix)?;
+            s_mma.append(prefix)?;
+        }
+        let got_logits = s_fast.append_image(&patches, w, h)?;
+        let features = m.vision(&patches, w, h)?;
+        let dummy = vec![10u32; 50];
+        let mut off = 0;
+        while off < total {
+            let rem = total - off;
+            let ch = if rem > 50 && rem - 50 < 16 { rem } else { rem.min(50) };
+            let d = vec![10u32; ch];
+            Session::forward_chunk(
+                &mut [(&mut s_mma, if ch <= 50 { &dummy[..ch] } else { &d[..] })],
+                false,
+                cap,
+                Some(ImageGridSlice {
+                    features: &features,
+                    start_tok: off,
+                    cols,
+                    rows,
+                }),
+                &mut |_, _, _| {},
+            )?;
+            off += ch;
+        }
+        let exp_logits = m.logits(s_mma.last.as_ref().unwrap())?;
+        assert_eq!(s_fast.position(), prefix.len() + total);
+        assert_eq!(got_logits, exp_logits, "{label} target logits must match 50-tok MMA chunks 0-ULP");
+        assert_eq!(
+            s_fast.draft_logits([3, 4, 5])?,
+            s_mma.draft_logits([3, 4, 5])?,
+            "{label} draft_logits must match 50-tok MMA chunks 0-ULP"
+        );
+        eprintln!("append_image 0-ULP chunk-invariance {label} ({w}x{h}, {total} tok): BIT-EXACT OK");
+    }
+
+    // 3c. 0-ULP bit-exact check for IMG_END landing ALONE at offset 1024 (80x50 and 48x82,
+    //     total=1,025 = 1,024 + 1): reference runs the first 1,024 tokens in 50/24-tok MMA chunks
+    //     followed by an explicit text `embed_rows(&[13])` IMG_END call (exact same dense_small arm).
+    for (label, prefix, w, h) in [
+        ("empty_80x50_end_alone_at_1024", &[][..], 80usize, 50usize),
+        ("nonempty_80x50_end_alone_at_1024", &[1u32, 2, 3, 4][..], 80, 50),
+        ("nonempty_48x82_end_alone_at_1024", &[1u32, 2, 3, 4][..], 48, 82),
+    ] {
+        let patches = make_bf16_vec(700 + (w * h) as u32, w * h * 588, 0.4);
+        let cols = w / 2;
+        let rows = h / 2;
+        let total = rows * (cols + 1);
+        assert_eq!(total, PREFILL_BATCH + 1);
+        let cap = prefix.len() + total + 16;
+        let mut s_fast = m.session(cap)?;
+        let mut s_ref = m.session(cap)?;
+        if !prefix.is_empty() {
+            s_fast.append(prefix)?;
+            s_ref.append(prefix)?;
+        }
+        let got_logits = s_fast.append_image(&patches, w, h)?;
+        let features = m.vision(&patches, w, h)?;
+        let dummy = vec![10u32; 50];
+        let mut off = 0;
+        while off < PREFILL_BATCH {
+            let rem = PREFILL_BATCH - off;
+            let ch = if rem > 50 && rem - 50 < 16 { rem } else { rem.min(50) };
+            let d = vec![10u32; ch];
+            Session::forward_chunk(
+                &mut [(&mut s_ref, if ch <= 50 { &dummy[..ch] } else { &d[..] })],
+                false,
+                cap,
+                Some(ImageGridSlice {
+                    features: &features,
+                    start_tok: off,
+                    cols,
+                    rows,
+                }),
+                &mut |_, _, _| {},
+            )?;
+            off += ch;
+        }
+        // Final token 1024 via explicit embed_rows(&[13]) IMG_END!
+        Session::forward_chunk(&mut [(&mut s_ref, &[13u32])], false, cap, None, &mut |_, _, _| {})?;
+        let exp_logits = m.logits(s_ref.last.as_ref().unwrap())?;
+        assert_eq!(s_fast.position(), prefix.len() + total);
+        assert_eq!(got_logits, exp_logits, "{label} target logits must match 0-ULP");
+        assert_eq!(
+            s_fast.draft_logits([3, 4, 5])?,
+            s_ref.draft_logits([3, 4, 5])?,
+            "{label} draft_logits must match 0-ULP"
+        );
+        eprintln!("append_image 0-ULP end-alone-1024 {label} ({w}x{h}, {total} tok): BIT-EXACT OK");
+    }
+
+    // 4. Real append_image slab straddle across 16,384 (pos=16,383 + 6 tok -> 16,389),
+    //    sealed-prefix + RewindCheckpoint, and invalid-input zero-mutation preflight.
+    {
+        let cap = INITIAL_PRIVATE_KV_ROWS + 64;
+        let mut s_inv = m.session(16)?;
+        s_inv.append(&[1, 2])?;
+        let kv_before = s_inv.private_kv_bytes();
+        assert!(s_inv.append_image(&vec![0u16; 3 * 2 * 588], 3, 2).is_err());
+        assert!(s_inv.append_image(&vec![0u16; 4 * 588], 2, 2).is_ok()); // pos -> 4
+        assert!(s_inv.append_image(&vec![0u16; 8 * 8 * 588], 8, 8).is_err()); // 20 > 12 remaining
+        assert_eq!(s_inv.position(), 4);
+        assert_eq!(s_inv.private_kv_bytes(), kv_before);
+
+        let mut s_strad = m.owned_session(cap)?;
+        let mut r_strad = m.owned_session(cap)?;
+        r_strad.ensure_private_sparse_rows(cap);
+        r_strad.ensure_private_draft_rows(cap);
+        let fill: Vec<u32> = (0..INITIAL_PRIVATE_KV_ROWS - 1).map(|i| (i % 251) as u32).collect();
+        for ch in fill.chunks(1024) {
+            s_strad.append(ch)?;
+            r_strad.append(ch)?;
+        }
+        let ckpt = s_strad.capture_rewind()?;
+        let patches4 = make_bf16_vec(909, 4 * 4 * 588, 0.4);
+        let got_s = s_strad.append_image(&patches4, 4, 4)?;
+        let exp_s = r_strad.append_image(&patches4, 4, 4)?;
+        assert_eq!(s_strad.position(), INITIAL_PRIVATE_KV_ROWS + 5);
+        assert_eq!(got_s, exp_s, "straddling append_image must match eager pre-allocated session bit-exact");
+        assert_eq!(s_strad.draft_logits([3, 4, 5])?, r_strad.draft_logits([3, 4, 5])?);
+        s_strad.restore_rewind(&ckpt)?;
+        assert_eq!(s_strad.position(), INITIAL_PRIVATE_KV_ROWS - 1);
+        assert_eq!(s_strad.append_image(&patches4, 4, 4)?, exp_s);
+        eprintln!("append_image slab-straddle + rewind + preflight OK");
+    }
+
+    // 5. ExclusivePages mixed-size repeat sweep (Pisib 67fcc832 & Astra ba9cfba2):
+    //    1024 text -> 432 VGA (46x36) -> 700 mid (50x56) -> 1222 HD (92x52) -> 3080 max (110x110) -> repeat!
+    {
+        let mut s_pool = m.session(16_384)?;
+        let txt1024: Vec<u32> = (0..1024).map(|i| (i % 251) as u32).collect();
+        let p_vga = make_bf16_vec(11, 46 * 36 * 588, 0.3);
+        let p_mid = make_bf16_vec(12, 50 * 56 * 588, 0.3);
+        let p_hd = make_bf16_vec(13, 92 * 52 * 588, 0.3);
+        let p_max = make_bf16_vec(14, 110 * 110 * 588, 0.3);
+        let mut run_pass = |pass: usize| -> Result<(u64, u64)> {
+            s_pool.reset()?;
+            s_pool.append(&txt1024)?;
+            s_pool.append_image(&p_vga, 46, 36)?;
+            s_pool.append_image(&p_mid, 50, 56)?;
+            s_pool.append_image(&p_hd, 92, 52)?;
+            s_pool.append_image(&p_max, 110, 110)?;
+            let (in_use, reserved) = m.memory_usage_bytes()?;
+            eprintln!(
+                "ExclusivePages mixed-size pass {pass}: pos={} in_use={:.2} MiB reserved={:.2} MiB",
+                s_pool.position(),
+                in_use as f64 / (1024.0 * 1024.0),
+                reserved as f64 / (1024.0 * 1024.0),
+            );
+            Ok((in_use, reserved))
+        };
+        let (_, res1) = run_pass(1)?;
+        let (_, res2) = run_pass(2)?;
+        assert_eq!(res1, res2, "mixed-size repeat must reach flat steady-state reserved pool");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "GB10"]
+fn bench_nano_vision_gb10() -> Result<()> {
+    use std::time::Instant;
+    let m = fixture_with_vision();
+    let g = &m.g;
+    let sync_buf = g.buf(4);
+    let sync = || {
+        let _ = g.0.read_one(sync_buf.clone()).unwrap();
+    };
+    let make_patches = |w: usize, h: usize| -> Vec<u16> {
+        let total = w * h * 588;
+        let mut x = 0x1234_5678u32;
+        (0..total)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                let sign = (x & 1) << 15;
+                let exp = (124 + ((x >> 1) & 3)) << 7;
+                let mant = (x >> 3) & 0x7f;
+                (sign | exp | mant) as u16
+            })
+            .collect()
+    };
+
+    for (label, n) in [("46x36_vga", 46 * 36), ("92x52_hd", 92 * 52), ("110x110_max", 110 * 110)] {
+        let q = m.vectors["tok_embeddings.weight"].clone();
+        let q_buf = g.buf(n * 2048 * 2);
+        let k_buf = g.buf(n * 2048 * 2);
+        let v_buf = g.buf(n * 2048 * 2);
+        let out_buf = g.buf(n * 2048 * 2);
+        g.copy_bytes_range(&q, 0, &q_buf, 0, n * 2048 * 2);
+        g.copy_bytes_range(&q, 4096, &k_buf, 0, n * 2048 * 2);
+        g.copy_bytes_range(&q, 8192, &v_buf, 0, n * 2048 * 2);
+        g.run("vision_attn", n.div_ceil(64), 16, 128, &[&q_buf, &k_buf, &v_buf, &out_buf], &[n]);
+        sync();
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            for _ in 0..30 {
+                g.run("vision_attn", n.div_ceil(64), 16, 128, &[&q_buf, &k_buf, &v_buf, &out_buf], &[n]);
+            }
+            sync();
+            times.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        eprintln!("AFTER vision_attn_30L {label} n={n}: median={:.2} ms (all={:.2?})", times[1], times);
+    }
+
+    for (label, w, h) in [("46x36_vga", 46, 36), ("92x52_hd", 92, 52), ("110x110_max", 110, 110)] {
+        let patches = make_patches(w, h);
+        let _ = m.vision(&patches, w, h)?;
+        sync();
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let _ = m.vision(&patches, w, h)?;
+            sync();
+            times.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        eprintln!("AFTER full_vision {label} ({w}x{h}): median={:.2} ms (all={:.2?})", times[1], times);
+    }
+
+    for (label, w, h) in [
+        ("46x36_vga_432tok", 46, 36),
+        ("92x52_hd_1222tok", 92, 52),
+        ("110x110_max_3080tok", 110, 110),
+    ] {
+        let patches = make_patches(w, h);
+        let mut s = m.session(4096)?;
+        s.append(&[1, 2, 3, 4])?;
+        let _ = s.append_image(&patches, w, h)?;
+        sync();
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            s.reset()?;
+            s.append(&[1, 2, 3, 4])?;
+            sync();
+            let t0 = Instant::now();
+            let _ = s.append_image(&patches, w, h)?;
+            sync();
+            times.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        eprintln!("AFTER append_image {label} ({w}x{h}): median={:.2} ms (all={:.2?})", times[1], times);
+    }
+    Ok(())
 }

@@ -425,9 +425,18 @@ KERNEL void embed_rows(const bf *w,const unsigned *ids,bf *x,bf *emb){
     x[r*9216+i]=v;
     if(i<3072)emb[r*3072+i]=v;
 }
-KERNEL void image_rows(const bf *rows,bf *x,bf *emb,INFO(One)){
+// Build [chunk_rows, 3*3072] x and [chunk_rows, 3072] emb for slice
+// [p.a .. p.a + gridDim.y) of an image stream of length p.c * (p.b + 1),
+// where each merged row has p.b projected feature rows followed by IMG_BREAK
+// (12) or, on the final row (gr + 1 == p.c), IMG_END (13).
+KERNEL void image_grid_rows(const bf *features,const bf *tok_emb,bf *x,bf *emb,INFO(Triple)){
     unsigned r=blockIdx.y, i=IDX, col=i%3072;
-    bf v=rows[(p.n+r)*3072+col];
+    unsigned t=p.a+r;
+    unsigned stride=p.b+1;
+    unsigned gr=t/stride, gc=t%stride;
+    bf v=(gc<p.b)
+        ? features[(gr*p.b+gc)*3072+col]
+        : tok_emb[((gr+1==p.c)?13u:12u)*3072+col];
     x[r*9216+i]=v;
     if(i<3072)emb[r*3072+i]=v;
 }
@@ -1607,9 +1616,6 @@ KERNEL void concat_draft_pairs(const bf *ne,const bf *nlast,const bf *nh,bf *out
     out[r*6144+i]=ne[e_row*3072+i];
     out[r*6144+3072+i]=h_ptr[i];
 }
-KERNEL void image_row(const bf *rows,bf *out,INFO(One)){
-    out[IDX]=rows[p.n*3072+IDX%3072];
-}
 KERNEL void patch_norm(const bf *x,const bf *w,bf *out){
     unsigned i=threadIdx.x,base=blockIdx.x*2048;
     float ss=0;
@@ -1623,20 +1629,132 @@ KERNEL void rotate2d(bf *x,INFO(One)){
     float c=cosf(a),s=sinf(a),u=f(x[2*IDX]),v=f(x[2*IDX+1]);
     x[2*IDX]=b(c*u-s*v);x[2*IDX+1]=b(c*v+s*u);
 }
-// One warp per patch and head, online softmax across the full image.
+// Tiled m16n8k16 BF16 FlashAttention-2 over all p.n image patches (head_dim=128, 16 heads).
+// Grid: (ceil(n / 64), 16, 1), Block: 128 threads (4 warps x 16 query patches).
+// Shared memory: 16x136 BF16 for K + 16x136 BF16 for V (~8.7 KiB, 16B-aligned, conflict-free).
 KERNEL void vision_attn(const bf *q,const bf *k,const bf *v,bf *out,INFO(One)){
-    unsigned lane=IDX%32,base=(IDX/32)*128,head=(IDX/32)%16;
-    float mx=-1.f/0.f,den=0,y[4]={};
-    for(unsigned t=0;t<p.n;t++){
-        float dot=0;
-        unsigned r=t*2048+head*128;
-        for(int j=lane;j<128;j+=32)dot+=f(q[base+j])*f(k[r+j]);
-        float score=warp_sum(dot)*rsqrtf(128.f),m=fmaxf(mx,score);
-        float a=expf(mx-m),d=expf(score-m);
-        for(int j=0;j<4;j++)y[j]=a*y[j]+d*f(v[r+lane+j*32]);
-        den=a*den+d;mx=m;
+    if(p.n==0)return;
+    __shared__ bf sk[16][136];
+    __shared__ bf sv[16][136];
+    unsigned w_id=threadIdx.x/32, lane=threadIdx.x%32, group=lane/4, j=lane%4;
+    unsigned head=blockIdx.y;
+    unsigned q_base=blockIdx.x*64+w_id*16;
+    unsigned q0=q_base+group, q1=q0+8;
+    const bf *q_head=q+head*128;
+    const bf *k_head=k+head*128;
+    const bf *v_head=v+head*128;
+    unsigned qa[8][4];
+    #pragma unroll
+    for(unsigned ks=0;ks<8;ks++){
+        unsigned col0=ks*16+2*j, col1=col0+8;
+        qa[ks][0]=(q0<p.n)?*(const unsigned*)(q_head+q0*2048+col0):0u;
+        qa[ks][1]=(q1<p.n)?*(const unsigned*)(q_head+q1*2048+col0):0u;
+        qa[ks][2]=(q0<p.n)?*(const unsigned*)(q_head+q0*2048+col1):0u;
+        qa[ks][3]=(q1<p.n)?*(const unsigned*)(q_head+q1*2048+col1):0u;
     }
-    for(int j=0;j<4;j++)out[base+lane+j*32]=b(y[j]/den);
+    float o[16][4];
+    #pragma unroll
+    for(unsigned nt=0;nt<16;nt++){o[nt][0]=0.f;o[nt][1]=0.f;o[nt][2]=0.f;o[nt][3]=0.f;}
+    float mx0=-1.f/0.f, mx1=-1.f/0.f, den0=0.f, den1=0.f;
+    const float inv_sqrt_d=0.08838834764831845f;
+    const float neg_inf=-1.f/0.f;
+    for(unsigned kv=0;kv<p.n;kv+=16){
+        #pragma unroll
+        for(unsigned step=0;step<2;step++){
+            unsigned idx=threadIdx.x+step*128;
+            unsigned r=idx/16, c=(idx%16)*8;
+            unsigned row=kv+r;
+            uint4 kv4={0,0,0,0}, vv4={0,0,0,0};
+            if(row<p.n){
+                kv4=*(const uint4*)(k_head+row*2048+c);
+                vv4=*(const uint4*)(v_head+row*2048+c);
+            }
+            *(uint4*)(&sk[r][c])=kv4;
+            *(uint4*)(&sv[r][c])=vv4;
+        }
+        __syncthreads();
+        float s0=0.f,s1=0.f,s2=0.f,s3=0.f,s4=0.f,s5=0.f,s6=0.f,s7=0.f;
+        #pragma unroll
+        for(unsigned ks=0;ks<8;ks++){
+            unsigned col0=ks*16+2*j, col1=col0+8;
+            unsigned kb0=*(const unsigned*)(&sk[group][col0]);
+            unsigned kb1=*(const unsigned*)(&sk[group][col1]);
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                         :"+f"(s0),"+f"(s1),"+f"(s2),"+f"(s3)
+                         :"r"(qa[ks][0]),"r"(qa[ks][1]),"r"(qa[ks][2]),"r"(qa[ks][3]),"r"(kb0),"r"(kb1));
+            unsigned kb2=*(const unsigned*)(&sk[group+8][col0]);
+            unsigned kb3=*(const unsigned*)(&sk[group+8][col1]);
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                         :"+f"(s4),"+f"(s5),"+f"(s6),"+f"(s7)
+                         :"r"(qa[ks][0]),"r"(qa[ks][1]),"r"(qa[ks][2]),"r"(qa[ks][3]),"r"(kb2),"r"(kb3));
+        }
+        unsigned cl0=kv+2*j, cl1=cl0+1, cr0=kv+8+2*j, cr1=cr0+1;
+        s0=(cl0<p.n)?s0*inv_sqrt_d:neg_inf;
+        s1=(cl1<p.n)?s1*inv_sqrt_d:neg_inf;
+        s2=(cl0<p.n)?s2*inv_sqrt_d:neg_inf;
+        s3=(cl1<p.n)?s3*inv_sqrt_d:neg_inf;
+        s4=(cr0<p.n)?s4*inv_sqrt_d:neg_inf;
+        s5=(cr1<p.n)?s5*inv_sqrt_d:neg_inf;
+        s6=(cr0<p.n)?s6*inv_sqrt_d:neg_inf;
+        s7=(cr1<p.n)?s7*inv_sqrt_d:neg_inf;
+        float rm0=fmaxf(fmaxf(s0,s1),fmaxf(s4,s5));
+        rm0=fmaxf(rm0,__shfl_xor_sync(0xffffffff,rm0,1));
+        rm0=fmaxf(rm0,__shfl_xor_sync(0xffffffff,rm0,2));
+        float rm1=fmaxf(fmaxf(s2,s3),fmaxf(s6,s7));
+        rm1=fmaxf(rm1,__shfl_xor_sync(0xffffffff,rm1,1));
+        rm1=fmaxf(rm1,__shfl_xor_sync(0xffffffff,rm1,2));
+        float nm0=fmaxf(mx0,rm0), nm1=fmaxf(mx1,rm1);
+        float a0=(kv==0)?0.f:expf(mx0-nm0);
+        float a1=(kv==0)?0.f:expf(mx1-nm1);
+        mx0=nm0; mx1=nm1;
+        den0*=a0; den1*=a1;
+        #pragma unroll
+        for(unsigned nt=0;nt<16;nt++){
+            o[nt][0]*=a0; o[nt][1]*=a0;
+            o[nt][2]*=a1; o[nt][3]*=a1;
+        }
+        float p0=expf(s0-nm0), p1=expf(s1-nm0), p4=expf(s4-nm0), p5=expf(s5-nm0);
+        float p2=expf(s2-nm1), p3=expf(s3-nm1), p6=expf(s6-nm1), p7=expf(s7-nm1);
+        float rs0=(p0+p1)+(p4+p5);
+        rs0+=__shfl_xor_sync(0xffffffff,rs0,1);
+        rs0+=__shfl_xor_sync(0xffffffff,rs0,2);
+        den0+=rs0;
+        float rs1=(p2+p3)+(p6+p7);
+        rs1+=__shfl_xor_sync(0xffffffff,rs1,1);
+        rs1+=__shfl_xor_sync(0xffffffff,rs1,2);
+        den1+=rs1;
+        unsigned pa0=unsigned(b(p0))|(unsigned(b(p1))<<16);
+        unsigned pa1=unsigned(b(p2))|(unsigned(b(p3))<<16);
+        unsigned pa2=unsigned(b(p4))|(unsigned(b(p5))<<16);
+        unsigned pa3=unsigned(b(p6))|(unsigned(b(p7))<<16);
+        #pragma unroll
+        for(unsigned nt=0;nt<16;nt++){
+            unsigned vc=nt*8+group;
+            unsigned vb0=unsigned(sv[2*j][vc])|(unsigned(sv[2*j+1][vc])<<16);
+            unsigned vb1=unsigned(sv[8+2*j][vc])|(unsigned(sv[8+2*j+1][vc])<<16);
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                         :"+f"(o[nt][0]),"+f"(o[nt][1]),"+f"(o[nt][2]),"+f"(o[nt][3])
+                         :"r"(pa0),"r"(pa1),"r"(pa2),"r"(pa3),"r"(vb0),"r"(vb1));
+        }
+        __syncthreads();
+    }
+    bf *out_head=out+head*128;
+    float inv_den0=1.f/den0, inv_den1=1.f/den1;
+    #pragma unroll
+    for(unsigned nt=0;nt<16;nt++){
+        unsigned col=nt*8+2*j;
+        if(q0<p.n){
+            unsigned packed=unsigned(b(o[nt][0]*inv_den0))|(unsigned(b(o[nt][1]*inv_den0))<<16);
+            *(unsigned*)(out_head+q0*2048+col)=packed;
+        }
+        if(q1<p.n){
+            unsigned packed=unsigned(b(o[nt][2]*inv_den1))|(unsigned(b(o[nt][3]*inv_den1))<<16);
+            *(unsigned*)(out_head+q1*2048+col)=packed;
+        }
+    }
 }
 KERNEL void swiglu(bf *gate,const bf *up){
     float z=f(gate[IDX]);gate[IDX]=b(z*sig(z)*f(up[IDX]));
