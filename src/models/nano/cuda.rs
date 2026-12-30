@@ -17,6 +17,7 @@ use std::time::Instant;
 
 pub use cubecl::cuda::{BoundedDevicePool, CudaDevice, configure_bounded_host_uploads};
 
+pub mod attn_probe;
 pub mod immune_watcher;
 pub mod learn;
 mod vision;
@@ -648,7 +649,10 @@ impl<'a> SparseCacheRef<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LoadedScope {
     Full,
-    Prefix(usize),
+    Prefix {
+        max_slot: usize,
+        include_vision: bool,
+    },
     VisionOnly,
     Slice {
         min_slot: usize,
@@ -809,7 +813,44 @@ impl Loader {
             slots().any(|(i, _, _)| i == max_slot),
             "invalid Nano prefix max_slot {max_slot}"
         );
-        self.upload_inner(source, LoadedScope::Prefix(max_slot))
+        self.upload_inner(
+            source,
+            LoadedScope::Prefix {
+                max_slot,
+                include_vision: false,
+            },
+        )
+    }
+
+    /// Upload the early prefix `0..=max_slot` PLUS the Pixtral vision encoder
+    /// (`vision_encoder.*`, `patch_merger.*`, `vision_language_adapter.*`) for
+    /// stateless early-layer multimodal attention probing (`~0.85 GiB` above text prefix).
+    pub fn upload_prefix_with_vision<S: triblespace::prelude::BlobStoreGet + Sync>(
+        self,
+        source: Nano<S>,
+        max_slot: usize,
+    ) -> Result<DeviceModel> {
+        self.upload_prefix_with_vision_timed(source, max_slot)
+            .map(|(m, _)| m)
+    }
+
+    /// Timed variant of [`Self::upload_prefix_with_vision`].
+    pub fn upload_prefix_with_vision_timed<S: triblespace::prelude::BlobStoreGet + Sync>(
+        self,
+        source: Nano<S>,
+        max_slot: usize,
+    ) -> Result<(DeviceModel, LoadTiming)> {
+        ensure!(
+            slots().any(|(i, _, _)| i == max_slot),
+            "invalid Nano prefix max_slot {max_slot}"
+        );
+        self.upload_inner(
+            source,
+            LoadedScope::Prefix {
+                max_slot,
+                include_vision: true,
+            },
+        )
     }
 
     /// Upload a contiguous physical slot range `min_slot..=max_slot` (optionally
@@ -853,7 +894,7 @@ impl Loader {
         let t0 = Instant::now();
         validate_handles(&source.handles)?;
         let extra_readout = match scope {
-            LoadedScope::Prefix(ms) => Some(next_readout_keys(ms)),
+            LoadedScope::Prefix { max_slot: ms, .. } => Some(next_readout_keys(ms)),
             _ => None,
         };
         let shapes = expected_shapes();
@@ -907,9 +948,14 @@ impl Loader {
             }
             match scope {
                 LoadedScope::Full => {}
-                LoadedScope::Prefix(ms) => {
+                LoadedScope::Prefix {
+                    max_slot: ms,
+                    include_vision,
+                } => {
                     let (er, en) = extra_readout.as_ref().unwrap();
-                    if !tensor_needed_for_prefix(name, ms, er, en) {
+                    let keep = tensor_needed_for_prefix(name, ms, er, en)
+                        || (include_vision && tensor_needed_for_vision(name));
+                    if !keep {
                         continue;
                     }
                 }
@@ -1019,7 +1065,7 @@ impl Loader {
                 .filter(|&(_, _, e)| e)
                 .map(|(i, _, _)| format!("layers.{i}"))
                 .collect(),
-            LoadedScope::Prefix(ms) => slots()
+            LoadedScope::Prefix { max_slot: ms, .. } => slots()
                 .filter(|&(i, _, e)| e && i <= ms)
                 .map(|(i, _, _)| format!("layers.{i}"))
                 .collect(),
@@ -3338,14 +3384,43 @@ impl DeviceModel {
     pub fn max_loaded_slot(&self) -> Option<usize> {
         match self.loaded_scope {
             LoadedScope::Full => None,
-            LoadedScope::Prefix(ms) => Some(ms),
+            LoadedScope::Prefix { max_slot: ms, .. } => Some(ms),
             LoadedScope::VisionOnly => None,
             LoadedScope::Slice { max_slot, .. } => Some(max_slot),
         }
     }
 
     pub fn has_vision(&self) -> bool {
-        matches!(self.loaded_scope, LoadedScope::Full | LoadedScope::VisionOnly)
+        matches!(
+            self.loaded_scope,
+            LoadedScope::Full
+                | LoadedScope::VisionOnly
+                | LoadedScope::Prefix {
+                    include_vision: true,
+                    ..
+                }
+        )
+    }
+
+    /// Encode one Pixtral patch-major BF16 image (`width x height` 14x14 patches,
+    /// `width * height * 588` BF16 values) into `[(height/2) * (width/2), 3072]`
+    /// GPU-resident visual token embeddings reusable across multiple cue probes.
+    pub fn project_image_patches(
+        &self,
+        patches: &[u16],
+        width: usize,
+        height: usize,
+    ) -> Result<Handle> {
+        ensure!(
+            (2..=110).contains(&width)
+                && (2..=110).contains(&height)
+                && width % 2 == 0
+                && height % 2 == 0
+                && patches.len() == width * height * 588,
+            "invalid Nano image patches: {width}x{height}, {} values",
+            patches.len()
+        );
+        self.vision(patches, width, height)
     }
 
     /// Stateless early-layer prefix tap over frozen weights: runs only
@@ -3367,7 +3442,7 @@ impl DeviceModel {
         ensure!(!tap_slots.is_empty(), "tap_slots must not be empty");
         ensure!(max_chunk > 0, "max_chunk must be positive");
         ensure!(
-            matches!(self.loaded_scope, LoadedScope::Full | LoadedScope::Prefix(_)),
+            matches!(self.loaded_scope, LoadedScope::Full | LoadedScope::Prefix { .. }),
             "vision-only Nano DeviceModel cannot run LLM prefix taps"
         );
         let loaded_limit = self.max_loaded_slot().unwrap_or(usize::MAX);
@@ -3525,7 +3600,7 @@ impl DeviceModel {
             "token id out of Nano vocab range"
         );
         ensure!(
-            matches!(self.loaded_scope, LoadedScope::Full | LoadedScope::Prefix(_)),
+            matches!(self.loaded_scope, LoadedScope::Full | LoadedScope::Prefix { .. }),
             "vision-only Nano DeviceModel cannot run LLM prefix taps"
         );
         let loaded_limit = self.max_loaded_slot().unwrap_or(usize::MAX);
