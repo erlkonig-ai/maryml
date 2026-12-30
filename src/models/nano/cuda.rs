@@ -644,15 +644,20 @@ impl<'a> SparseCacheRef<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LoadedScope {
+    Full,
+    Prefix(usize),
+    VisionOnly,
+}
+
 pub struct DeviceModel {
     g: Gpu,
     instance_id: Arc<()>,
     vectors: HashMap<String, Handle>,
     matrices: HashMap<String, Matrix>,
     pub tokenizer: Arc<crate::tiktoken::Tiktoken>,
-    /// `None` for a full 44-slot model; `Some(slot)` for a prefix-only model
-    /// uploaded via [`Loader::upload_prefix_timed`].
-    max_loaded_slot: Option<usize>,
+    loaded_scope: LoadedScope,
     // Declared last so Rust drops `vectors` and `matrices` before reclaiming
     // their CubeCL pool slabs on the allocating stream.
     _cleanup: CudaPoolCleanupGuard,
@@ -686,6 +691,13 @@ fn slot_from_layer_tensor(name: &str) -> Option<usize> {
     let rest = name.strip_prefix("layers.")?;
     let dot = rest.find('.')?;
     rest[..dot].parse::<usize>().ok()
+}
+
+fn tensor_needed_for_vision(name: &str) -> bool {
+    name.starts_with("vision_encoder.")
+        || name.starts_with("patch_merger.")
+        || name.starts_with("pre_mm_projector_norm.")
+        || name.starts_with("vision_language_adapter.")
 }
 
 fn tensor_needed_for_prefix(name: &str, max_slot: usize, extra_r: &str, extra_n: &str) -> bool {
@@ -752,6 +764,23 @@ impl Loader {
     ) -> Result<DeviceModel> {
         self.upload_timed(source).map(|(model, _)| model)
     }
+    /// Upload only the 30-layer Pixtral vision encoder, patch merger, and
+    /// vision-language adapter (`~3.27 GiB` VRAM), skipping all LLM weights.
+    pub fn upload_vision_only<S: triblespace::prelude::BlobStoreGet + Sync>(
+        self,
+        source: Nano<S>,
+    ) -> Result<DeviceModel> {
+        self.upload_vision_only_timed(source).map(|(m, _)| m)
+    }
+
+    /// Timed variant of [`Self::upload_vision_only`].
+    pub fn upload_vision_only_timed<S: triblespace::prelude::BlobStoreGet + Sync>(
+        self,
+        source: Nano<S>,
+    ) -> Result<(DeviceModel, LoadTiming)> {
+        self.upload_inner(source, LoadedScope::VisionOnly)
+    }
+
     /// Upload only the prefix `0..=max_slot` (plus `tok_embeddings` and the
     /// readout norms needed to tap up to `max_slot`), skipping `output.weight`,
     /// `vision_encoder.*`, `mtp_layers.*`, and later layers.
@@ -773,7 +802,7 @@ impl Loader {
             slots().any(|(i, _, _)| i == max_slot),
             "invalid Nano prefix max_slot {max_slot}"
         );
-        self.upload_inner(source, Some(max_slot))
+        self.upload_inner(source, LoadedScope::Prefix(max_slot))
     }
 
     /// Single-pass parallel streaming upload: each tensor blob is fetched,
@@ -782,18 +811,21 @@ impl Loader {
         self,
         source: Nano<S>,
     ) -> Result<(DeviceModel, LoadTiming)> {
-        self.upload_inner(source, None)
+        self.upload_inner(source, LoadedScope::Full)
     }
 
     fn upload_inner<S: triblespace::prelude::BlobStoreGet + Sync>(
         self,
         source: Nano<S>,
-        max_slot: Option<usize>,
+        scope: LoadedScope,
     ) -> Result<(DeviceModel, LoadTiming)> {
         let mut timing = LoadTiming::default();
         let t0 = Instant::now();
         validate_handles(&source.handles)?;
-        let extra_readout = max_slot.map(next_readout_keys);
+        let extra_readout = match scope {
+            LoadedScope::Prefix(ms) => Some(next_readout_keys(ms)),
+            _ => None,
+        };
         let shapes = expected_shapes();
         timing.validate_s = t0.elapsed().as_secs_f64();
         let g = self.gpu;
@@ -843,10 +875,18 @@ impl Loader {
             if name.contains(".experts.") || name.ends_with("qscale_weight") {
                 continue;
             }
-            if let Some(ms) = max_slot {
-                let (er, en) = extra_readout.as_ref().unwrap();
-                if !tensor_needed_for_prefix(name, ms, er, en) {
-                    continue;
+            match scope {
+                LoadedScope::Full => {}
+                LoadedScope::Prefix(ms) => {
+                    let (er, en) = extra_readout.as_ref().unwrap();
+                    if !tensor_needed_for_prefix(name, ms, er, en) {
+                        continue;
+                    }
+                }
+                LoadedScope::VisionOnly => {
+                    if !tensor_needed_for_vision(name) {
+                        continue;
+                    }
                 }
             }
             if name == "tok_embeddings.weight" || name == "output.weight" {
@@ -927,12 +967,23 @@ impl Loader {
             .unwrap_or(4);
         // Reuse a single 768 MiB host staging buffer across all 116 expert weight
         // and scale uploads instead of allocating/freeing 46.21875 GiB of glibc slabs.
-        let mut expert_staging = vec![0u8; 512 * (4096 * 768 / 2)];
-        let mut expert_prefixes: Vec<String> = slots()
-            .filter(|&(i, _, e)| e && max_slot.is_none_or(|ms| i <= ms))
-            .map(|(i, _, _)| format!("layers.{i}"))
-            .collect();
-        if max_slot.is_none() {
+        let mut expert_staging = if scope == LoadedScope::VisionOnly {
+            Vec::new()
+        } else {
+            vec![0u8; 512 * (4096 * 768 / 2)]
+        };
+        let mut expert_prefixes: Vec<String> = match scope {
+            LoadedScope::Full => slots()
+                .filter(|&(_, _, e)| e)
+                .map(|(i, _, _)| format!("layers.{i}"))
+                .collect(),
+            LoadedScope::Prefix(ms) => slots()
+                .filter(|&(i, _, e)| e && i <= ms)
+                .map(|(i, _, _)| format!("layers.{i}"))
+                .collect(),
+            LoadedScope::VisionOnly => Vec::new(),
+        };
+        if scope == LoadedScope::Full {
             expert_prefixes.push("mtp_layers.0".to_owned());
         }
         for prefix in expert_prefixes {
@@ -1002,7 +1053,7 @@ impl Loader {
                 vectors,
                 matrices,
                 tokenizer: Arc::new(tokenizer),
-                max_loaded_slot: max_slot,
+                loaded_scope: scope,
                 _cleanup: upload_cleanup,
             },
             timing,
@@ -1790,7 +1841,7 @@ impl DeviceModel {
     }
 
     pub fn session(&self, capacity: usize) -> Result<Session<&Self>> {
-        ensure!(self.max_loaded_slot.is_none(), "prefix-only Nano DeviceModel does not support full sessions");
+        ensure!(self.loaded_scope == LoadedScope::Full, "partial Nano DeviceModel ({:?}) does not support full sessions", self.loaded_scope);
         ensure!(
             (1..=CONTEXT).contains(&capacity),
             "invalid sequence capacity"
@@ -1818,7 +1869,7 @@ impl DeviceModel {
         capacity: usize,
         prefix: &SharedPrefix,
     ) -> Result<Session<&Self>> {
-        ensure!(self.max_loaded_slot.is_none(), "prefix-only Nano DeviceModel does not support full sessions");
+        ensure!(self.loaded_scope == LoadedScope::Full, "partial Nano DeviceModel ({:?}) does not support full sessions", self.loaded_scope);
         ensure!(
             (1..=CONTEXT).contains(&capacity),
             "invalid sequence capacity"
@@ -1852,7 +1903,7 @@ impl DeviceModel {
     }
     /// Create a `'static + Send` session backed by a shared `Arc<DeviceModel>`.
     pub fn owned_session(self: &Arc<Self>, capacity: usize) -> Result<Session<Arc<Self>>> {
-        ensure!(self.max_loaded_slot.is_none(), "prefix-only Nano DeviceModel does not support full sessions");
+        ensure!(self.loaded_scope == LoadedScope::Full, "partial Nano DeviceModel ({:?}) does not support full sessions", self.loaded_scope);
         ensure!(
             (1..=CONTEXT).contains(&capacity),
             "invalid sequence capacity"
@@ -1880,7 +1931,7 @@ impl DeviceModel {
         capacity: usize,
         prefix: &SharedPrefix,
     ) -> Result<Session<Arc<Self>>> {
-        ensure!(self.max_loaded_slot.is_none(), "prefix-only Nano DeviceModel does not support full sessions");
+        ensure!(self.loaded_scope == LoadedScope::Full, "partial Nano DeviceModel ({:?}) does not support full sessions", self.loaded_scope);
         ensure!(
             (1..=CONTEXT).contains(&capacity),
             "invalid sequence capacity"
@@ -2758,7 +2809,7 @@ impl DeviceModel {
         ids: &[u32],
         position: usize,
     ) -> Result<(Vec<f32>, CapturedRow)> {
-        ensure!(self.max_loaded_slot.is_none(), "prefix-only Nano DeviceModel does not support full sessions");
+        ensure!(self.loaded_scope == LoadedScope::Full, "partial Nano DeviceModel ({:?}) does not support full sessions", self.loaded_scope);
         pilot::check_position(ids.len(), position)?;
         let mut session = self.session(ids.len())?;
         let mut captured = None;
@@ -3033,7 +3084,15 @@ impl DeviceModel {
     /// Maximum loaded physical slot if this model was uploaded as a prefix,
     /// or `None` for a full 44-slot model.
     pub fn max_loaded_slot(&self) -> Option<usize> {
-        self.max_loaded_slot
+        match self.loaded_scope {
+            LoadedScope::Full => None,
+            LoadedScope::Prefix(ms) => Some(ms),
+            LoadedScope::VisionOnly => None,
+        }
+    }
+
+    pub fn has_vision(&self) -> bool {
+        matches!(self.loaded_scope, LoadedScope::Full | LoadedScope::VisionOnly)
     }
 
     /// Stateless early-layer prefix tap over frozen weights: runs only
@@ -3054,7 +3113,11 @@ impl DeviceModel {
         );
         ensure!(!tap_slots.is_empty(), "tap_slots must not be empty");
         ensure!(max_chunk > 0, "max_chunk must be positive");
-        let loaded_limit = self.max_loaded_slot.unwrap_or(usize::MAX);
+        ensure!(
+            matches!(self.loaded_scope, LoadedScope::Full | LoadedScope::Prefix(_)),
+            "vision-only Nano DeviceModel cannot run LLM prefix taps"
+        );
+        let loaded_limit = self.max_loaded_slot().unwrap_or(usize::MAX);
         for &ts in tap_slots {
             ensure!(
                 slots().any(|(i, _, _)| i == ts),
@@ -3208,7 +3271,11 @@ impl DeviceModel {
             ids.iter().all(|&id| (id as usize) < VOCAB),
             "token id out of Nano vocab range"
         );
-        let loaded_limit = self.max_loaded_slot.unwrap_or(usize::MAX);
+        ensure!(
+            matches!(self.loaded_scope, LoadedScope::Full | LoadedScope::Prefix(_)),
+            "vision-only Nano DeviceModel cannot run LLM prefix taps"
+        );
+        let loaded_limit = self.max_loaded_slot().unwrap_or(usize::MAX);
         ensure!(
             slots().any(|(i, _, _)| i == tap_slot),
             "invalid Nano physical tap slot {tap_slot}"
@@ -4391,7 +4458,7 @@ mod tests {
 fn checkpoint_forward() -> Result<()> {
     let path = std::env::var("NANO_PILE")?;
     let t_total = Instant::now();
-    let loader = Loader::new(CudaDevice::default())?;
+    let loader = Loader::from_existing_client(CudaDevice::default(), false)?;
     eprintln!("CUDA context ready ({:.2}s)", t_total.elapsed().as_secs_f64());
 
     let t0 = Instant::now();
@@ -5404,5 +5471,103 @@ mod prefix_tap_tests {
         assert!(!tensor_needed_for_prefix("mtp_layers.0.attention.wq.weight", 21, &er, &en));
         assert!(!tensor_needed_for_prefix("vision_encoder.ln_pre.weight", 21, &er, &en));
         assert!(!tensor_needed_for_prefix("layers.23.attention.wq.weight", 21, &er, &en));
+    }
+
+    #[test]
+    #[ignore = "GB10 and NANO_PILE: validates upload_vision_only (~3.1 GiB) and NVFP4 visual impression extraction latency/cosine on real 30L Pixtral"]
+    fn real_pixtral_vision_only_upload_and_nvfp4_visual_impression_check() {
+        use crate::models::nano::visual_memory::{
+            ImpressionConfig, NANO_VISUAL_HIDDEN, decode_visual_impression_bf16,
+        };
+        use std::path::Path;
+
+        let pile_path = std::env::var("NANO_PILE")
+            .expect("NANO_PILE env var must point to a Nano model pile");
+        let store = crate::persist::read_model_pile_snapshot_read_only(Path::new(&pile_path))
+            .unwrap();
+        let snap = crate::model_collection::snapshot_model_collection_in(&store).unwrap();
+        let root_id = crate::selection::select_model_root(
+            snap.facts(),
+            snap.store(),
+            crate::selection::ModelSelector::Only,
+        )
+        .unwrap();
+        let nano = crate::models::nano::Nano::from_snapshot(&snap, root_id).unwrap();
+        let t0 = Instant::now();
+        let (model, lt) = Loader::from_existing_client(CudaDevice::default(), false)
+            .unwrap()
+            .upload_vision_only_timed(nano)
+            .unwrap();
+        let (in_use, reserved) = model.memory_usage_bytes().unwrap();
+        eprintln!(
+            "Pixtral vision-only uploaded in {:.2}s (dense={:.2}s) | CubeCL in_use={:.2} GiB reserved={:.2} GiB",
+            t0.elapsed().as_secs_f64(),
+            lt.dense_upload_s,
+            in_use as f64 / (1024.0 * 1024.0 * 1024.0),
+            reserved as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+        // Vision-only must refuse full sessions and prefix taps cleanly!
+        assert!(model.session(64).is_err());
+        assert!(model.tap_prefix_layers(&[1, 2], &[3]).is_err());
+
+        for (w, h, want_tok) in [(2usize, 2usize, 1usize), (4, 4, 4), (16, 16, 16), (48, 36, 16)] {
+            let mut x = (w as u64 * 1000 + h as u64) ^ 0x5EED_CAFEu64;
+            let patches: Vec<u16> = (0..w * h * 588)
+                .map(|_| {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let u = ((x >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+                    half::bf16::from_f32(u).to_bits()
+                })
+                .collect();
+            let raw_h = model.vision(&patches, w, h).unwrap();
+            let raw_bytes = model.g.0.read_one(raw_h).unwrap();
+            let feats_f32: Vec<f32> = raw_bytes
+                .chunks_exact(2)
+                .map(|b| half::bf16::from_le_bytes([b[0], b[1]]).to_f32())
+                .collect();
+            let (ref_rows, ref_cnt) = crate::models::nano::visual_memory::select_wordless_rows(
+                &feats_f32,
+                (h / 2, w / 2),
+                NANO_VISUAL_HIDDEN,
+                ImpressionConfig::default(),
+            )
+            .unwrap();
+            assert_eq!(ref_cnt, want_tok);
+
+            let t_ex = Instant::now();
+            let imp = model
+                .extract_visual_impression(&patches, w, h, ImpressionConfig::default())
+                .unwrap();
+            let ms = t_ex.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(imp.tokens, want_tok);
+            assert_eq!(imp.as_bytes().len(), want_tok * 1728);
+            let (dec_bf16, dec_tok) =
+                decode_visual_impression_bf16(imp.as_bytes(), NANO_VISUAL_HIDDEN).unwrap();
+            assert_eq!(dec_tok, want_tok);
+
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&a, &b_bits) in ref_rows.iter().zip(&dec_bf16) {
+                let b = half::bf16::from_bits(b_bits).to_f32() as f64;
+                let af = a as f64;
+                dot += af * b;
+                na += af * af;
+                nb += b * b;
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt());
+            eprintln!(
+                "  grid={}x{} (merged {}x{}) -> {} tok ({} B) in {:.2} ms | NVFP4 cos={:.5}",
+                w,
+                h,
+                h / 2,
+                w / 2,
+                imp.tokens,
+                imp.as_bytes().len(),
+                ms,
+                cos
+            );
+            assert!(cos > 0.99, "Pixtral NVFP4 cosine too low: {cos}");
+        }
     }
 }

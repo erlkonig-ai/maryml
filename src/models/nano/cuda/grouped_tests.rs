@@ -110,7 +110,7 @@ fn fixture() -> DeviceModel {
         vectors,
         matrices,
         tokenizer: Arc::new(tokenizer),
-        max_loaded_slot: None,
+        loaded_scope: LoadedScope::Full,
         _cleanup: cleanup,
     }
 }
@@ -4153,4 +4153,47 @@ fn grouped_medium_smem_exact_and_sentinel_gb10() -> Result<()> {
         assert_eq!(tail_m, SENTINEL_U32, "{mk} overwrote odd-N sentinel");
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "reserved CUDA: verifies append_visual_features matches append_image bit-exact and append_visual_impression advances position"]
+fn append_visual_features_matches_append_image_and_impression_advances_position() {
+    let model = fixture_with_vision();
+    let patches = make_bf16_vec(0xA11CE, 4 * 4 * 588, 0.25);
+
+    // 1. Run append_image on session A
+    let mut s_img = model.session(128).unwrap();
+    let logits_img = s_img.append_image(&patches, 4, 4).unwrap();
+    assert_eq!(s_img.position(), 2 * (2 + 1)); // rows=2, cols=2 -> 6 tokens
+
+    // 2. Run model.vision -> read BF16 -> append_visual_features on session B
+    let feat_h = model.vision(&patches, 4, 4).unwrap();
+    let raw = model.g.0.read_one(feat_h).unwrap();
+    let feats_bf16: Vec<u16> = raw
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    assert_eq!(feats_bf16.len(), 4 * 3072);
+
+    let mut s_feat = model.session(128).unwrap();
+    let logits_feat = s_feat.append_visual_features(&feats_bf16, 2, 2).unwrap();
+    assert_eq!(s_feat.position(), s_img.position());
+    let max_diff = logits_img
+        .iter()
+        .zip(&logits_feat)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(max_diff, 0.0, "append_visual_features must match append_image bit-exact");
+
+    // 3. Extract NVFP4 visual impression and attend via append_visual_impression
+    let imp = model
+        .extract_visual_impression(&patches, 4, 4, crate::models::nano::visual_memory::ImpressionConfig::default())
+        .unwrap();
+    assert_eq!(imp.tokens, 4); // 2x2 <= 16 retained verbatim
+    assert_eq!(imp.as_bytes().len(), 4 * 1728);
+
+    let mut s_imp = model.session(128).unwrap();
+    let logits_imp = s_imp.append_visual_impression(imp.as_bytes()).unwrap();
+    assert_eq!(s_imp.position(), 4 + 1); // 1x4 grid -> 4 [IMG] + 1 [IMG_END]
+    assert!(logits_imp.iter().all(|x| x.is_finite()));
 }
