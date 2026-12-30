@@ -1048,6 +1048,26 @@ impl DeviceModel {
                     ],
                     &[rows],
                 );
+            } else if rows >= 16 {
+                g.run(
+                    "product_prefill",
+                    48,
+                    1,
+                    512,
+                    &[
+                        &cq,
+                        &ck,
+                        &cv,
+                        &wd,
+                        &wb,
+                        w("decay.A_log"),
+                        w("decay.dt_bias"),
+                        &wg,
+                        &state[3],
+                        &y,
+                    ],
+                    &[rows],
+                );
             } else {
                 g.run(
                     "product",
