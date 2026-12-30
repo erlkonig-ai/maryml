@@ -884,6 +884,56 @@ impl ChatCodec {
         Self::new(whole, content, tools, effort)
     }
 
+    /// Pure-CPU byte-level synthetic Mini codec with exact protocol markers,
+    /// intended for fast deterministic preview unit tests.
+    #[doc(hidden)]
+    pub fn synthetic_byte_codec(tools: Tools, effort: Effort) -> Result<Self> {
+        use tokenizers::decoders::byte_level::ByteLevel as ByteLevelDecoder;
+        use tokenizers::models::bpe::BPE;
+        use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+        use tokenizers::{AddedToken, Tokenizer};
+        let mut bs: Vec<u8> = (b'!'..=b'~')
+            .chain(0xA1u8..=0xACu8)
+            .chain(0xAEu8..=0xFFu8)
+            .collect();
+        let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+        let mut n = 0u32;
+        for b in 0u8..=255 {
+            if !bs.contains(&b) {
+                bs.push(b);
+                cs.push(256 + n);
+                n += 1;
+            }
+        }
+        let bytes: tokenizers::models::bpe::Vocab = bs
+            .into_iter()
+            .zip(cs)
+            .map(|(b, c)| (char::from_u32(c).unwrap().to_string(), b as u32))
+            .collect();
+        let build = |with_markers: bool| -> Result<Tokenizer> {
+            let mut vocab = bytes.clone();
+            if with_markers {
+                for marker in Marker::ALL {
+                    vocab.insert(marker.spelling().into(), marker.id());
+                }
+            }
+            let model = BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .map_err(|e| anyhow::anyhow!("synthetic Mini BPE: {e}"))?;
+            let mut tok = Tokenizer::new(model);
+            tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, false)));
+            tok.with_decoder(Some(ByteLevelDecoder::default()));
+            if with_markers {
+                tok.add_special_tokens(
+                    &Marker::ALL.map(|m| AddedToken::from(m.spelling(), true)),
+                );
+            }
+            Ok(tok)
+        };
+        Self::new(build(true)?, build(false)?, tools, effort)
+    }
+
     pub fn tools(&self) -> &Tools {
         &self.tools
     }

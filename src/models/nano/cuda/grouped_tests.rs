@@ -1530,14 +1530,19 @@ fn on_demand_growing_private_kv_1m_window_and_pool_cleanup_exact() -> Result<()>
     let delta_in_use = three_in_use.saturating_sub(base_in_use);
     let delta_reserved = three_reserved.saturating_sub(base_reserved);
     // Theoretical per-layer old+new overlap at 16K->32K is 1 Sparse layer = 16K*660 + 32K*660 = 30.9 MiB.
+    let derived_eager_kv_gdp_mib =
+        (3usize * (6_436 * cap + 32 * GDP_STATE_BYTES.iter().sum::<usize>())) as f64
+            / (1024.0 * 1024.0);
     eprintln!(
-        "on-demand 1M KV: grow_delta in_use={:.1}->{:.1} MiB reserved={:.1}->{:.1} MiB | 3x 1M-window shared above weights: in_use={:.1} MiB reserved={:.1} MiB (vs 19,716 MiB unshared eager)",
+        "on-demand 1M KV: grow_delta in_use={:.1}->{:.1} MiB reserved={:.1}->{:.1} MiB | 3x 1M-window shared (p={}) above weights: in_use={:.1} MiB reserved={:.1} MiB (derived eager logical KV+Product={:.1} MiB)",
         before_grow_in_use.saturating_sub(base_in_use) as f64 / (1024.0 * 1024.0),
         after_grow_in_use.saturating_sub(base_in_use) as f64 / (1024.0 * 1024.0),
         before_grow_reserved.saturating_sub(base_reserved) as f64 / (1024.0 * 1024.0),
         after_grow_reserved.saturating_sub(base_reserved) as f64 / (1024.0 * 1024.0),
+        pref.position(),
         delta_in_use as f64 / (1024.0 * 1024.0),
         delta_reserved as f64 / (1024.0 * 1024.0),
+        derived_eager_kv_gdp_mib,
     );
     assert!(
         delta_in_use < 600 * 1024 * 1024,

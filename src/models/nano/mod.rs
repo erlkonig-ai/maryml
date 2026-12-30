@@ -277,6 +277,49 @@ pub struct Nano<S = triblespace::core::repo::pile::PileSnapshot> {
 }
 
 #[cfg(feature = "k3tok")]
+fn load_tokenizer_parts<B: triblespace::prelude::BlobStoreGet + Sync>(
+    facts: &triblespace::prelude::TribleSet,
+    store: &B,
+    root: triblespace::prelude::Id,
+) -> Result<(String, Vec<(Vec<u8>, u64)>, Vec<(String, u64)>)> {
+    use crate::tokenizer::*;
+    let parts = crate::selection::model_root_parts(facts, root)?;
+    let id = parts.tokenizer.context("missing tokenizer")?;
+    let pattern =
+        load_pre_tokenizer_pattern(facts, store, id).context("missing Tekken pattern")?;
+    let ranks = load_tiktoken_ranks_par(facts, store, id);
+    let special = load_added(facts, store, id);
+    ensure!(
+        special.len() == 1000 && special.iter().enumerate().all(|(i, (_, n))| *n == i as u64),
+        "invalid specials"
+    );
+    ensure!(
+        ranks.iter().all(|(_, n)| (1000..VOCAB as u64).contains(n)),
+        "invalid rank"
+    );
+    Ok((pattern, ranks, special))
+}
+
+/// Load only the Mistral 5 Nano Tekken tokenizer from a model graph without
+/// indexing or loading any weight tensors.
+#[cfg(feature = "k3tok")]
+pub fn load_tokenizer_from_graph<B: triblespace::prelude::BlobStoreGet + Sync>(
+    facts: &triblespace::prelude::TribleSet,
+    store: &B,
+    root: triblespace::prelude::Id,
+) -> Result<crate::tiktoken::Tiktoken> {
+    let (pattern, ranks, special) = load_tokenizer_parts(facts, store, root)?;
+    let tokenizer = crate::tiktoken::Tiktoken::new(
+        ranks.into_iter().map(|(b, n)| (b, n as u32)),
+        special.into_iter().map(|(s, n)| (s, n as u32)),
+        &pattern,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    ensure!(tokenizer.n_vocab() == VOCAB, "incomplete tokenizer");
+    Ok(tokenizer)
+}
+
+#[cfg(feature = "k3tok")]
 impl<S: triblespace::prelude::BlobStoreGet + Clone + Sync> Nano<S> {
     pub fn from_snapshot(
         snapshot: &crate::model_collection::ModelSnapshot<S>,
@@ -303,19 +346,7 @@ impl<S: triblespace::prelude::BlobStoreGet + Clone + Sync> Nano<S> {
         timing.config_s = t0.elapsed().as_secs_f64();
 
         let t1 = Instant::now();
-        let id = parts.tokenizer.context("missing tokenizer")?;
-        let pattern =
-            load_pre_tokenizer_pattern(facts, store, id).context("missing Tekken pattern")?;
-        let ranks = load_tiktoken_ranks_par(facts, store, id);
-        let special = load_added(facts, store, id);
-        ensure!(
-            special.len() == 1000 && special.iter().enumerate().all(|(i, (_, n))| *n == i as u64),
-            "invalid specials"
-        );
-        ensure!(
-            ranks.iter().all(|(_, n)| (1000..VOCAB as u64).contains(n)),
-            "invalid rank"
-        );
+        let (pattern, ranks, special) = load_tokenizer_parts(facts, store, root)?;
         let tokenizer_load = t1.elapsed();
 
         let t2 = Instant::now();

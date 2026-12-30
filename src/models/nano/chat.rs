@@ -623,6 +623,17 @@ impl ChatCodec {
         })
     }
 
+    /// Load a Nano Tekken v15 chat codec directly from a model graph's
+    /// tokenizer entity without indexing or touching model weights.
+    pub fn from_graph<B: triblespace::prelude::BlobStoreGet + Sync>(
+        facts: &triblespace::prelude::TribleSet,
+        store: &B,
+        root: triblespace::prelude::Id,
+    ) -> Result<Self> {
+        let tokenizer = super::load_tokenizer_from_graph(facts, store, root)?;
+        Self::new(tokenizer)
+    }
+
     pub fn with_prompt_budget(mut self, max_tokens: usize) -> Self {
         self.prompt_budget = Some(max_tokens);
         self
