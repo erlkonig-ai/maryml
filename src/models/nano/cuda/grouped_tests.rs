@@ -3931,6 +3931,19 @@ fn split_plane_sparse_crossing_and_long_prefill_gb10() -> Result<()> {
             let stride = valid_len.next_multiple_of(8);
             g.index_scores(&q_code, &qw, &ik_code, &ik_scale, &scores_hi, &scores_lo, start_pos + off, stride, s, off, 0, valid_len);
             g.choose(&scores_hi, &scores_lo, &ids_a, start_pos + off, stride, s);
+            let n_bytes = s * stride * 2;
+            let hi_view = scores_hi.clone().offset_end(scores_hi.size_in_used() - n_bytes as u64);
+            let lo_view = scores_lo.clone().offset_end(scores_lo.size_in_used() - n_bytes as u64);
+            let ref_hi = g.0.read_one(hi_view.clone()).unwrap();
+            let ref_lo = g.0.read_one(lo_view.clone()).unwrap();
+            let poison_hi: Vec<u8> = ref_hi.iter().map(|&b| !b).collect();
+            let poison_lo: Vec<u8> = ref_lo.iter().map(|&b| !b).collect();
+            let p_hi = g.upload(&poison_hi);
+            let p_lo = g.upload(&poison_lo);
+            g.run("copy_u32_range", 256, 1, 256, &[&p_hi, &scores_hi], &[n_bytes / 4, 0, 0]);
+            g.run("copy_u32_range", 256, 1, 256, &[&p_lo, &scores_lo], &[n_bytes / 4, 0, 0]);
+            drop(p_hi);
+            drop(p_lo);
             let pref_c = ik_code.clone().offset_end(ik_code.size_in_used() - (prefix_len * 128) as u64);
             let pref_s = ik_scale.clone().offset_end(ik_scale.size_in_used() - (prefix_len * 4) as u64);
             let priv_c = ik_code.clone().offset_start((prefix_len * 128) as u64);
@@ -3938,16 +3951,22 @@ fn split_plane_sparse_crossing_and_long_prefill_gb10() -> Result<()> {
             g.index_scores(&q_code, &qw, &pref_c, &pref_s, &scores_hi, &scores_lo, prefix_len, stride, s, off, 0, prefix_len);
             g.index_scores(&q_code, &qw, &priv_c, &priv_s, &scores_hi, &scores_lo, start_pos + off, stride, s, off, prefix_len, valid_len - prefix_len);
             g.choose(&scores_hi, &scores_lo, &ids_b, start_pos + off, stride, s);
+            let got_hi = g.0.read_one(hi_view).unwrap();
+            let got_lo = g.0.read_one(lo_view).unwrap();
             let ba = g.0.read_one(ids_a.clone()).unwrap();
             let bb = g.0.read_one(ids_b.clone()).unwrap();
             for r in 0..s {
-                let n_r = (start_pos + off + r + 1).min(2048);
+                let valid_r = start_pos + off + r + 1;
+                let s0 = r * stride * 2;
+                assert_eq!(ref_hi[s0..s0 + valid_r * 2], got_hi[s0..s0 + valid_r * 2], "split-prefix hi16 mismatch {label} off={off} r={r}");
+                assert_eq!(ref_lo[s0..s0 + valid_r * 2], got_lo[s0..s0 + valid_r * 2], "split-prefix lo16 mismatch {label} off={off} r={r}");
+                let n_r = valid_r.min(2048);
                 let b0 = r * 2048 * 4;
-                assert_eq!(ba[b0..b0 + n_r * 4], bb[b0..b0 + n_r * 4], "split-prefix mismatch {label} off={off} r={r}");
+                assert_eq!(ba[b0..b0 + n_r * 4], bb[b0..b0 + n_r * 4], "split-prefix ids mismatch {label} off={off} r={r}");
             }
             off += s;
         }
-        eprintln!("SPLIT_PREFIX_CROSSING {label}: 0-ULP bit-exact OK");
+        eprintln!("SPLIT_PREFIX_CROSSING {label}: poisoned hi16/lo16 + ids 0-ULP bit-exact OK");
     }
 
     for &pos in &[131_072usize, 393_216usize, 786_432usize] {
