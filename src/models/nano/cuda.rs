@@ -649,6 +649,12 @@ impl<'a> SparseCacheRef<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LoadedScope {
     Full,
+    /// Full 72-slot LLM (`tok_embeddings`, `layers.0..=71`, `norm`, `output`,
+    /// `wide_residual_readout`) without Pixtral vision (`~3.1 GiB`) or MTP
+    /// speculative draft weights (`~1.9 GiB`). Supports all text `Session`
+    /// operations (`append`, rewind, prefix sharing, E67 learning) while
+    /// skipping `draft_cache_fill` and rejecting vision/draft calls cleanly.
+    TextOnly,
     Prefix {
         max_slot: usize,
         include_vision: bool,
@@ -709,6 +715,10 @@ fn tensor_needed_for_vision(name: &str) -> bool {
         || name.starts_with("patch_merger.")
         || name.starts_with("pre_mm_projector_norm.")
         || name.starts_with("vision_language_adapter.")
+}
+
+fn tensor_needed_for_text_only(name: &str) -> bool {
+    !tensor_needed_for_vision(name) && !name.starts_with("mtp_")
 }
 
 fn tensor_needed_for_prefix(name: &str, max_slot: usize, extra_r: &str, extra_n: &str) -> bool {
@@ -885,6 +895,24 @@ impl Loader {
         self.upload_inner(source, LoadedScope::Full)
     }
 
+    /// Upload the full 72-slot text LLM (`tok_embeddings`, `layers.0..=71`,
+    /// readout/norm/`output`), skipping Pixtral vision (`~3.1 GiB`) and MTP
+    /// draft (`~1.9 GiB`) weights for bounded-VRAM text-only inference/eval.
+    pub fn upload_text_only<S: triblespace::prelude::BlobStoreGet + Sync>(
+        self,
+        source: Nano<S>,
+    ) -> Result<DeviceModel> {
+        self.upload_text_only_timed(source).map(|(m, _)| m)
+    }
+
+    /// Timed variant of [`Self::upload_text_only`].
+    pub fn upload_text_only_timed<S: triblespace::prelude::BlobStoreGet + Sync>(
+        self,
+        source: Nano<S>,
+    ) -> Result<(DeviceModel, LoadTiming)> {
+        self.upload_inner(source, LoadedScope::TextOnly)
+    }
+
     fn upload_inner<S: triblespace::prelude::BlobStoreGet + Sync>(
         self,
         source: Nano<S>,
@@ -948,6 +976,11 @@ impl Loader {
             }
             match scope {
                 LoadedScope::Full => {}
+                LoadedScope::TextOnly => {
+                    if !tensor_needed_for_text_only(name) {
+                        continue;
+                    }
+                }
                 LoadedScope::Prefix {
                     max_slot: ms,
                     include_vision,
@@ -1061,7 +1094,7 @@ impl Loader {
         // Reuse a single 768 MiB host staging buffer across all 116 expert weight
         // and scale uploads instead of allocating/freeing 46.21875 GiB of glibc slabs.
         let mut expert_prefixes: Vec<String> = match scope {
-            LoadedScope::Full => slots()
+            LoadedScope::Full | LoadedScope::TextOnly => slots()
                 .filter(|&(_, _, e)| e)
                 .map(|(i, _, _)| format!("layers.{i}"))
                 .collect(),
@@ -1964,7 +1997,7 @@ impl DeviceModel {
     }
 
     pub fn session(&self, capacity: usize) -> Result<Session<&Self>> {
-        ensure!(self.loaded_scope == LoadedScope::Full, "partial Nano DeviceModel ({:?}) does not support full sessions", self.loaded_scope);
+        ensure!(self.supports_text_session(), "partial Nano DeviceModel ({:?}) does not support full sessions", self.loaded_scope);
         ensure!(
             (1..=CONTEXT).contains(&capacity),
             "invalid sequence capacity"
@@ -1993,7 +2026,7 @@ impl DeviceModel {
         capacity: usize,
         prefix: &SharedPrefix,
     ) -> Result<Session<&Self>> {
-        ensure!(self.loaded_scope == LoadedScope::Full, "partial Nano DeviceModel ({:?}) does not support full sessions", self.loaded_scope);
+        ensure!(self.supports_text_session(), "partial Nano DeviceModel ({:?}) does not support full sessions", self.loaded_scope);
         ensure!(
             (1..=CONTEXT).contains(&capacity),
             "invalid sequence capacity"
@@ -2028,7 +2061,7 @@ impl DeviceModel {
     }
     /// Create a `'static + Send` session backed by a shared `Arc<DeviceModel>`.
     pub fn owned_session(self: &Arc<Self>, capacity: usize) -> Result<Session<Arc<Self>>> {
-        ensure!(self.loaded_scope == LoadedScope::Full, "partial Nano DeviceModel ({:?}) does not support full sessions", self.loaded_scope);
+        ensure!(self.supports_text_session(), "partial Nano DeviceModel ({:?}) does not support full sessions", self.loaded_scope);
         ensure!(
             (1..=CONTEXT).contains(&capacity),
             "invalid sequence capacity"
@@ -2057,7 +2090,7 @@ impl DeviceModel {
         capacity: usize,
         prefix: &SharedPrefix,
     ) -> Result<Session<Arc<Self>>> {
-        ensure!(self.loaded_scope == LoadedScope::Full, "partial Nano DeviceModel ({:?}) does not support full sessions", self.loaded_scope);
+        ensure!(self.supports_text_session(), "partial Nano DeviceModel ({:?}) does not support full sessions", self.loaded_scope);
         ensure!(
             (1..=CONTEXT).contains(&capacity),
             "invalid sequence capacity"
@@ -2825,7 +2858,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             .iter()
             .map(|(s, n)| n - usize::from(s.last.is_none()))
             .sum();
-        if rows > 0 {
+        if rows > 0 && group[0].0.model.has_mtp() {
             for (s, n) in group.iter_mut() {
                 let len = *n - usize::from(s.last.is_none());
                 if len > 0 {
@@ -3099,7 +3132,7 @@ impl DeviceModel {
         ids: &[u32],
         position: usize,
     ) -> Result<(Vec<f32>, CapturedRow)> {
-        ensure!(self.loaded_scope == LoadedScope::Full, "partial Nano DeviceModel ({:?}) does not support full sessions", self.loaded_scope);
+        ensure!(self.supports_text_session(), "partial Nano DeviceModel ({:?}) does not support full sessions", self.loaded_scope);
         pilot::check_position(ids.len(), position)?;
         let mut session = self.session(ids.len())?;
         let mut captured = None;
@@ -3383,11 +3416,22 @@ impl DeviceModel {
     /// or `None` for a full 44-slot model.
     pub fn max_loaded_slot(&self) -> Option<usize> {
         match self.loaded_scope {
-            LoadedScope::Full => None,
+            LoadedScope::Full | LoadedScope::TextOnly => None,
             LoadedScope::Prefix { max_slot: ms, .. } => Some(ms),
             LoadedScope::VisionOnly => None,
             LoadedScope::Slice { max_slot, .. } => Some(max_slot),
         }
+    }
+
+    /// Whether this loaded `DeviceModel` holds MTP speculative draft weights.
+    pub fn has_mtp(&self) -> bool {
+        self.loaded_scope == LoadedScope::Full
+    }
+
+    /// Whether this loaded `DeviceModel` holds the complete 72-slot text LLM
+    /// (`Full` or `TextOnly`) required for full `Session` evaluation.
+    pub fn supports_text_session(&self) -> bool {
+        matches!(self.loaded_scope, LoadedScope::Full | LoadedScope::TextOnly)
     }
 
     pub fn has_vision(&self) -> bool {
@@ -3442,7 +3486,7 @@ impl DeviceModel {
         ensure!(!tap_slots.is_empty(), "tap_slots must not be empty");
         ensure!(max_chunk > 0, "max_chunk must be positive");
         ensure!(
-            matches!(self.loaded_scope, LoadedScope::Full | LoadedScope::Prefix { .. }),
+            matches!(self.loaded_scope, LoadedScope::Full | LoadedScope::TextOnly | LoadedScope::Prefix { .. }),
             "vision-only Nano DeviceModel cannot run LLM prefix taps"
         );
         let loaded_limit = self.max_loaded_slot().unwrap_or(usize::MAX);
@@ -3600,7 +3644,7 @@ impl DeviceModel {
             "token id out of Nano vocab range"
         );
         ensure!(
-            matches!(self.loaded_scope, LoadedScope::Full | LoadedScope::Prefix { .. }),
+            matches!(self.loaded_scope, LoadedScope::Full | LoadedScope::TextOnly | LoadedScope::Prefix { .. }),
             "vision-only Nano DeviceModel cannot run LLM prefix taps"
         );
         let loaded_limit = self.max_loaded_slot().unwrap_or(usize::MAX);
@@ -3908,6 +3952,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
     /// Score three supplied continuations. Only the draft cache suffix is
     /// overwritten. The next accepted token replaces its first speculative row.
     pub fn draft_logits(&mut self, ids: [u32; 3]) -> Result<Vec<Vec<f32>>> {
+        ensure!(self.model.has_mtp(), "Nano DeviceModel ({:?}) has no MTP draft weights", self.model.loaded_scope);
         ensure!(
             self.pending.is_none(),
             "uncommitted speculative verification batch"
@@ -3941,6 +3986,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
     }
 
     pub fn check_draft(&self, id: u32, count: usize) -> Result<()> {
+        ensure!(self.model.has_mtp(), "Nano DeviceModel ({:?}) has no MTP draft weights", self.model.loaded_scope);
         ensure!(
             self.pending.is_none()
                 && (1..=3).contains(&count)
@@ -5799,6 +5845,16 @@ mod prefix_tap_tests {
         assert!(!tensor_needed_for_prefix("mtp_layers.0.attention.wq.weight", 21, &er, &en));
         assert!(!tensor_needed_for_prefix("vision_encoder.ln_pre.weight", 21, &er, &en));
         assert!(!tensor_needed_for_prefix("layers.23.attention.wq.weight", 21, &er, &en));
+        assert!(tensor_needed_for_text_only("tok_embeddings.weight"));
+        assert!(tensor_needed_for_text_only("layers.71.feed_forward.w2.weight"));
+        assert!(tensor_needed_for_text_only("output.weight"));
+        assert!(tensor_needed_for_text_only("wide_residual_readout.read_logit"));
+        assert!(!tensor_needed_for_text_only("vision_encoder.ln_pre.weight"));
+        assert!(!tensor_needed_for_text_only("patch_merger.merging_layer.weight"));
+        assert!(!tensor_needed_for_text_only("pre_mm_projector_norm.weight"));
+        assert!(!tensor_needed_for_text_only("vision_language_adapter.w_in.weight"));
+        assert!(!tensor_needed_for_text_only("mtp_linear.weight"));
+        assert!(!tensor_needed_for_text_only("mtp_layers.0.attention.wq.weight"));
     }
 
     #[test]
