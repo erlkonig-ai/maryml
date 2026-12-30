@@ -828,6 +828,19 @@ pub fn box3x3_mass(map: &[f32], gh: usize, gw: usize) -> f32 {
     sum
 }
 
+/// Sum of the `k` largest finite patch attention weights anywhere in `map`.
+///
+/// Unlike [`box3x3_mass`], which clips to 4 cells at a corner and 6 cells at an edge,
+/// `top_k_mass(map, 9)` always sums 9 patches with zero border clipping.
+pub fn top_k_mass(map: &[f32], k: usize) -> f32 {
+    if k == 0 || map.is_empty() {
+        return 0.0;
+    }
+    let mut vals: Vec<f32> = map.iter().copied().filter(|v| v.is_finite()).collect();
+    vals.sort_by(|a, b| b.total_cmp(a));
+    vals.into_iter().take(k).sum()
+}
+
 /// Average unnormalized causal MQA patch maps and total image-patch probability mass
 /// across a named list of `(physical_slot, mqa_head)` pairs for `query_idx`.
 ///
@@ -907,6 +920,17 @@ mod tests {
         assert_eq!(shifted[4], 0.8);
         assert_eq!(shifted[5], 0.4);
         assert!((box3x3_mass(&grid, 3, 4) - 1.2).abs() < 1e-6);
+        assert!((top_k_mass(&grid, 9) - 1.2).abs() < 1e-6);
+        assert!((top_k_mass(&grid, 1) - 0.8).abs() < 1e-6);
+        assert_eq!(top_k_mass(&grid, 0), 0.0);
+        // Corner target: box3x3 clips to 4 cells while top_k_mass(9) keeps all 9
+        let mut mc = vec![0.0f32; 4 * 5];
+        for i in 0..9 {
+            mc[i] = 0.05;
+        }
+        mc[0] = 0.20;
+        assert!((box3x3_mass(&mc, 4, 5) - (0.20 + 3.0 * 0.05)).abs() < 1e-6);
+        assert!((top_k_mass(&mc, 9) - (0.20 + 8.0 * 0.05)).abs() < 1e-6);
     }
 
     #[test]

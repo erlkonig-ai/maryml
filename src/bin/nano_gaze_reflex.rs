@@ -29,7 +29,7 @@ use control::{
 use half::bf16;
 use mary::models::nano::cuda::attn_probe::{
     NANO_GAZE_LOC_HEADS_S30, NANO_GAZE_PRESENCE_HEAD_S21, NanoSparseAttentionMap, box3x3_mass,
-    centroid3x3_uv, mean_head_cluster,
+    centroid3x3_uv, mean_head_cluster, top_k_mass,
 };
 use mary::models::nano::cuda::{
     BoundedDevicePool, CudaDevice, DeviceModel, Loader,
@@ -78,6 +78,15 @@ struct Args {
     /// Below this threshold, enters zero-motion `HOLD_ATTN` and sends zero gotos.
     #[arg(long)]
     attn_min_mass: Option<f32>,
+    /// Optional minimum `3x3` peak box mass on the localization MQA cluster.
+    /// Below this threshold, enters zero-motion `HOLD_ATTN` and sends zero gotos.
+    #[arg(long)]
+    attn_min_box3: Option<f32>,
+    /// Optional minimum top-9 patch mass (`top_k_mass(map, 9)`) on the localization MQA cluster.
+    /// Border-invariant concentration gate calibrated via 8-view LOVO to reject real-room absent
+    /// scenes where total image mass stays ~0.50 diffused across background patches.
+    #[arg(long)]
+    attn_min_top9: Option<f32>,
     /// Optional minimum unnormalized causal image-patch mass on the `*21_h14` presence head.
     /// Below this threshold, enters zero-motion `HOLD_ATTN` and sends zero gotos.
     #[arg(long)]
@@ -311,18 +320,22 @@ struct NanoGazeReadout {
     v: f32,
     loc_img_mass: f32,
     loc_box3_mass: f32,
+    loc_top9_mass: f32,
     presence_img_mass: Option<f32>,
     should_hold: bool,
 }
 
 /// Evaluate specialist localization heads (`loc_heads`) and optional presence head
-/// (`presence_heads`) on `maps` for `query_idx`, applying unnormalized causal mass gates.
+/// (`presence_heads`) on `maps` for `query_idx`, applying unnormalized causal mass
+/// and spatial concentration (`box3`, `top9`) gates.
 fn evaluate_nano_gaze(
     maps: &[NanoSparseAttentionMap],
     loc_heads: &[(usize, usize)],
     presence_heads: Option<&[(usize, usize)]>,
     query_idx: usize,
     attn_min_mass: Option<f32>,
+    attn_min_box3: Option<f32>,
+    attn_min_top9: Option<f32>,
     presence_min_mass: Option<f32>,
 ) -> Result<NanoGazeReadout> {
     let (loc_map, loc_img_mass) = mean_head_cluster(maps, loc_heads, query_idx)?;
@@ -330,11 +343,14 @@ fn evaluate_nano_gaze(
     let gw = maps[0].gw;
     let (u, v) = centroid3x3_uv(&loc_map, gh, gw);
     let loc_box3_mass = box3x3_mass(&loc_map, gh, gw);
+    let loc_top9_mass = top_k_mass(&loc_map, 9);
     let presence_img_mass = match presence_heads {
         Some(ph) => Some(mean_head_cluster(maps, ph, query_idx)?.1),
         None => None,
     };
     let fail_loc = attn_min_mass.is_some_and(|thr| !loc_img_mass.is_finite() || loc_img_mass < thr);
+    let fail_box3 = attn_min_box3.is_some_and(|thr| !loc_box3_mass.is_finite() || loc_box3_mass < thr);
+    let fail_top9 = attn_min_top9.is_some_and(|thr| !loc_top9_mass.is_finite() || loc_top9_mass < thr);
     let fail_pres = presence_min_mass.is_some_and(|thr| {
         presence_img_mass.is_none_or(|m| !m.is_finite() || m < thr)
     });
@@ -343,8 +359,9 @@ fn evaluate_nano_gaze(
         v,
         loc_img_mass,
         loc_box3_mass,
+        loc_top9_mass,
         presence_img_mass,
-        should_hold: fail_loc || fail_pres,
+        should_hold: fail_loc || fail_box3 || fail_top9 || fail_pres,
     })
 }
 
@@ -451,12 +468,14 @@ fn main() -> Result<()> {
     let loader = Loader::new(CudaDevice::new(0))?;
     let (model, timing) = loader.upload_prefix_with_vision_timed(source, a.max_slot)?;
     eprintln!(
-        "nano_gaze_reflex ready ({:.2}s load, {}x{}, max_slot={}, min_mass={:?}, presence_min_mass={:?}, novelty_max_cos={:?}, novelty_max_hold_ticks={:?}, dry_run={})",
+        "nano_gaze_reflex ready ({:.2}s load, {}x{}, max_slot={}, min_mass={:?}, min_box3={:?}, min_top9={:?}, presence_min_mass={:?}, novelty_max_cos={:?}, novelty_max_hold_ticks={:?}, dry_run={})",
         (timing.dense_upload_s + timing.expert_upload_s),
         a.attn_width,
         a.attn_height,
         a.max_slot,
         a.attn_min_mass,
+        a.attn_min_box3,
+        a.attn_min_top9,
         a.presence_min_mass,
         a.novelty_max_cos,
         novelty.as_ref().and_then(|ng| ng.max_hold_ticks()),
@@ -815,6 +834,8 @@ fn main() -> Result<()> {
             presence_heads,
             0,
             a.attn_min_mass,
+            a.attn_min_box3,
+            a.attn_min_top9,
             a.presence_min_mass,
         )?;
         let llm_ms = t_llm.elapsed().as_secs_f64() * 1000.0;
@@ -841,6 +862,7 @@ fn main() -> Result<()> {
                     "mode": "HOLD_ATTN",
                     "loc_mass": readout.loc_img_mass,
                     "loc_box3": readout.loc_box3_mass,
+                    "loc_top9": readout.loc_top9_mass,
                     "presence_mass": readout.presence_img_mass,
                     "u": readout.u,
                     "v": readout.v,
@@ -923,6 +945,8 @@ fn main() -> Result<()> {
                     "seq": stamp.1,
                     "mode": if a.dry_run { "ACT_DRY" } else { "ACT_STALE" },
                     "loc_mass": readout.loc_img_mass,
+                    "loc_box3": readout.loc_box3_mass,
+                    "loc_top9": readout.loc_top9_mass,
                     "presence_mass": readout.presence_img_mass,
                     "u": readout.u,
                     "v": readout.v,
@@ -1066,15 +1090,15 @@ mod tests {
             synthetic_map(30, &[0.60, 0.64], 3), // heads 0,1 = loc -> mean 0.62
         ];
         // Both pass
-        let ok = evaluate_nano_gaze(&maps, &[(30, 0), (30, 1)], Some(&[(21, 1)]), 0, Some(0.55), Some(0.30)).unwrap();
+        let ok = evaluate_nano_gaze(&maps, &[(30, 0), (30, 1)], Some(&[(21, 1)]), 0, Some(0.55), None, None, Some(0.30)).unwrap();
         assert!(!ok.should_hold);
         assert!((ok.loc_img_mass - 0.62).abs() < 1e-6);
         assert!((ok.presence_img_mass.unwrap() - 0.35).abs() < 1e-6);
         // Presence head below threshold -> HOLD_ATTN even though loc mass passes
-        let hold_pres = evaluate_nano_gaze(&maps, &[(30, 0), (30, 1)], Some(&[(21, 1)]), 0, Some(0.55), Some(0.40)).unwrap();
+        let hold_pres = evaluate_nano_gaze(&maps, &[(30, 0), (30, 1)], Some(&[(21, 1)]), 0, Some(0.55), None, None, Some(0.40)).unwrap();
         assert!(hold_pres.should_hold);
         // Loc head below threshold -> HOLD_ATTN even though presence head passes
-        let hold_loc = evaluate_nano_gaze(&maps, &[(30, 0), (30, 1)], Some(&[(21, 1)]), 0, Some(0.65), Some(0.30)).unwrap();
+        let hold_loc = evaluate_nano_gaze(&maps, &[(30, 0), (30, 1)], Some(&[(21, 1)]), 0, Some(0.65), None, None, Some(0.30)).unwrap();
         assert!(hold_loc.should_hold);
     }
 
@@ -1095,5 +1119,45 @@ mod tests {
             ng.check(&f0, (2, 2), HIDDEN, 1, "Look at the mug.").unwrap(),
             NoveltyCheck::RunPass0 { reason: "hold_expired", .. }
         ));
+    }
+
+    #[test]
+    fn evaluate_nano_gaze_gates_on_box3_and_top9_independently_of_total_mass() {
+        let diffuse = vec![0.55f32 / 112.0; 112];
+        let map_absent = NanoSparseAttentionMap {
+            slot: 30,
+            gh: 8,
+            gw: 14,
+            mqa_per_head: vec![vec![diffuse]],
+            mqa_head_img_mass: vec![vec![0.55]],
+            mqa_head_full_sum: vec![vec![1.0]],
+            indexer_softmax: vec![vec![1.0 / 112.0; 112]],
+            indexer_raw: vec![vec![0.0; 112]],
+        };
+        let r_mass = evaluate_nano_gaze(&[map_absent.clone()], &[(30, 0)], None, 0, Some(0.35), None, None, None).unwrap();
+        assert!(!r_mass.should_hold);
+        let r_top9 = evaluate_nano_gaze(&[map_absent.clone()], &[(30, 0)], None, 0, None, None, Some(0.35), None).unwrap();
+        assert!(r_top9.should_hold);
+        let r_box3 = evaluate_nano_gaze(&[map_absent], &[(30, 0)], None, 0, None, Some(0.20), None, None).unwrap();
+        assert!(r_box3.should_hold);
+
+        let mut corner = vec![0.0f32; 112];
+        for i in 0..9 {
+            corner[i] = 0.05;
+        }
+        let map_corner = NanoSparseAttentionMap {
+            slot: 30,
+            gh: 8,
+            gw: 14,
+            mqa_per_head: vec![vec![corner]],
+            mqa_head_img_mass: vec![vec![0.45]],
+            mqa_head_full_sum: vec![vec![1.0]],
+            indexer_softmax: vec![vec![1.0 / 112.0; 112]],
+            indexer_raw: vec![vec![0.0; 112]],
+        };
+        let r_c_box3 = evaluate_nano_gaze(&[map_corner.clone()], &[(30, 0)], None, 0, None, Some(0.25), None, None).unwrap();
+        assert!(r_c_box3.should_hold);
+        let r_c_top9 = evaluate_nano_gaze(&[map_corner], &[(30, 0)], None, 0, None, None, Some(0.35), None).unwrap();
+        assert!(!r_c_top9.should_hold);
     }
 }
