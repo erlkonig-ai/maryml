@@ -4197,3 +4197,393 @@ fn append_visual_features_matches_append_image_and_impression_advances_position(
     assert_eq!(s_imp.position(), 4 + 1); // 1x4 grid -> 4 [IMG] + 1 [IMG_END]
     assert!(logits_imp.iter().all(|x| x.is_finite()));
 }
+
+
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+#[test]
+fn steering_gated_kernel_dot_product_last_warp_and_row_offset() {
+    // Pisib 9bb2fa2b direct kernel control on `DeviceSteer::apply_rows` (`add_steer_gated_wide`):
+    // - zero bias, narrow 3072 gate weight = 3.0 ONLY at col 255 (exercises last warp tid=255
+    //   and narrow 1/3 averaging across all 3 residual streams -> dot = +3.0 on row 1, -3.0 on row 2),
+    // - narrow 3072 delta = 1.0 ONLY at col 0 (broadcast across all 3 streams), strength = 1.0,
+    // - row_start = 1, row_count = 2 so row 0 is an untouched sibling outside the steered row span.
+    let model = fixture();
+    let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+    let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits((h as u32) << 16) };
+
+    let mut host_bf16 = vec![0u16; 3 * NANO_WIDE_DIM];
+    for s in 0..3 {
+        // Row 0: untouched sibling outside [1..3)
+        host_bf16[s * NANO_HIDDEN] = f32_to_bf16(0.5);
+        host_bf16[s * NANO_HIDDEN + 255] = f32_to_bf16(1.0);
+        // Row 1: +1.0 at col 255 in each of the 3 streams -> dot = +3.0 -> sigmoid(+3) ~= 0.953125
+        host_bf16[NANO_WIDE_DIM + s * NANO_HIDDEN + 255] = f32_to_bf16(1.0);
+        // Row 2: -1.0 at col 255 in each of the 3 streams -> dot = -3.0 -> sigmoid(-3) ~= 0.04736328
+        host_bf16[2 * NANO_WIDE_DIM + s * NANO_HIDDEN + 255] = f32_to_bf16(-1.0);
+    }
+    let bytes: Vec<u8> = host_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let x_dev = model.g.upload(&bytes);
+
+    let mut weight = vec![0.0f32; NANO_HIDDEN];
+    weight[255] = 3.0;
+    let mut delta = vec![0.0f32; NANO_HIDDEN];
+    delta[0] = 1.0;
+    let spec = NanoSteerSpec {
+        target_slot: 30,
+        delta,
+        strength: 1.0,
+        last_token_only: false,
+        gate: Some(NanoSteerGate { weight, bias: 0.0 }),
+    };
+    let dev_steer = steer::DeviceSteer::from_spec(&model, &spec).unwrap();
+    assert!(dev_steer.has_device_buffers());
+    dev_steer.apply_rows(&model, &x_dev, 1, 2);
+
+    let out_bytes = model.g.0.read_one(x_dev).unwrap();
+    let out_bf16: Vec<u16> = out_bytes
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .collect();
+
+    // Row 0 must remain bit-exact untouched.
+    assert_eq!(
+        &out_bf16[..NANO_WIDE_DIM],
+        &host_bf16[..NANO_WIDE_DIM],
+        "row 0 outside [row_start=1, row_count=2) must be bit-exact untouched"
+    );
+
+    // Row 1 col 0 across all 3 streams: BF16(sigmoid(+3.0)) == 0.953125
+    let expected_pos = 1.0f32 / (1.0f32 + (-3.0f32).exp());
+    let expected_neg = 1.0f32 / (1.0f32 + (3.0f32).exp());
+    for s in 0..3 {
+        let got_r1 = bf16_to_f32(out_bf16[NANO_WIDE_DIM + s * NANO_HIDDEN]);
+        let got_r2 = bf16_to_f32(out_bf16[2 * NANO_WIDE_DIM + s * NANO_HIDDEN]);
+        assert!(
+            (got_r1 - expected_pos).abs() < 0.005,
+            "row 1 stream {s} col 0 expected ~{expected_pos:.6} (BF16 0.953125), got {got_r1:.6}"
+        );
+        assert!(
+            (got_r2 - expected_neg).abs() < 0.001,
+            "row 2 stream {s} col 0 expected ~{expected_neg:.6} (BF16 0.04736), got {got_r2:.6}"
+        );
+        // Col 255 must remain unchanged (+1.0 / -1.0)
+        assert_eq!(bf16_to_f32(out_bf16[NANO_WIDE_DIM + s * NANO_HIDDEN + 255]), 1.0);
+        assert_eq!(bf16_to_f32(out_bf16[2 * NANO_WIDE_DIM + s * NANO_HIDDEN + 255]), -1.0);
+    }
+
+    // Verify strength == 0.0 sham allocates zero device buffers (true zero overhead).
+    let mut sham = spec;
+    sham.strength = 0.0;
+    let dev_sham = steer::DeviceSteer::from_spec(&model, &sham).unwrap();
+    assert!(
+        !dev_sham.has_device_buffers(),
+        "strength == 0.0 sham must allocate zero GPU buffers"
+    );
+}
+
+#[test]
+fn grouped_steering_zero_bleed_sham_and_gated_shift() {
+    let model = fixture();
+    // 5-token prompts keep both solo and grouped arms on the MMA path (avoiding the <=4
+    // dense_small warp-reduction threshold), while 2-token prompts keep both on dense_small.
+    let prompt_a = [3u32, 11, 29, 7, 15];
+    let prompt_b = [5u32, 19, 41, 13, 23];
+    let short_a = [3u32, 11];
+    let short_b = [5u32, 19];
+
+    let delta_3072: Vec<f32> = (0..NANO_HIDDEN)
+        .map(|i| if i % 2 == 0 { 0.35 } else { -0.25 })
+        .collect();
+    let delta_9216: Vec<f32> = (0..NANO_WIDE_DIM)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.04)
+        .collect();
+
+    // Unsteered solo baselines for A and B (both MMA 5-tok and dense_small 2-tok).
+    let mut base_a = model.session(64).unwrap();
+    let mut base_b = model.session(64).unwrap();
+    let base_a_logits = base_a.append(&prompt_a).unwrap();
+    let base_b_logits = base_b.append(&prompt_b).unwrap();
+
+    let mut base_sb = model.session(64).unwrap();
+    let base_sb_logits = base_sb.append(&short_b).unwrap();
+
+    // 1. Sham steering (strength == 0.0) must be bit-identical and leave no steered history.
+    let sham_spec = NanoSteerSpec {
+        target_slot: 30,
+        delta: delta_3072.clone(),
+        strength: 0.0,
+        last_token_only: false,
+        gate: None,
+    };
+    let mut s_sham = model.session(64).unwrap();
+    s_sham.set_steer(Some(&sham_spec)).unwrap();
+    assert!(!s_sham.has_active_steer());
+    let sham_logits = s_sham.append(&prompt_a).unwrap();
+    assert_eq!(max_abs_diff(&sham_logits, &base_a_logits), 0.0);
+    assert!(!s_sham.has_steered_history());
+    assert!(s_sham.seal_prefix().is_ok());
+
+    // 2a. Concurrent grouped forward on MMA path (5 + 5 = 10 rows): steered A + unsteered B -> 0.0e0 bleed.
+    let additive_spec = NanoSteerSpec {
+        target_slot: 30,
+        delta: delta_3072.clone(),
+        strength: 0.8,
+        last_token_only: false,
+        gate: None,
+    };
+    let mut sa = model.session(64).unwrap();
+    let mut sb = model.session(64).unwrap();
+    sa.set_steer(Some(&additive_spec)).unwrap();
+    let mut out = DeviceModel::forward_grouped(
+        &mut [(&mut sa, &prompt_a[..]), (&mut sb, &prompt_b[..])],
+        false,
+    )
+    .unwrap();
+    let sa_logits = out.remove(0).remove(0);
+    let sb_logits = out.remove(0).remove(0);
+    assert_eq!(
+        max_abs_diff(&sb_logits, &base_b_logits),
+        0.0,
+        "unsteered sibling in MMA forward_grouped must have bit-exact zero bleed"
+    );
+    let shift_a = max_abs_diff(&sa_logits, &base_a_logits);
+    assert!(
+        shift_a > 1e-3,
+        "nonzero steering must perturb steered session logits (got {shift_a})"
+    );
+    assert_eq!(sa.first_steered_position(), Some(0));
+    assert!(!sb.has_steered_history());
+
+    // 2b. Concurrent grouped forward on dense_small decode path (2 + 2 = 4 rows): 0.0e0 bleed.
+    let mut dsa = model.session(64).unwrap();
+    let mut dsb = model.session(64).unwrap();
+    dsa.set_steer(Some(&additive_spec)).unwrap();
+    let mut dout = DeviceModel::forward_grouped(
+        &mut [(&mut dsa, &short_a[..]), (&mut dsb, &short_b[..])],
+        false,
+    )
+    .unwrap();
+    let dsb_logits = dout.remove(1).remove(0);
+    assert_eq!(
+        max_abs_diff(&dsb_logits, &base_sb_logits),
+        0.0,
+        "unsteered sibling in dense_small forward_grouped must have bit-exact zero bleed"
+    );
+
+    // 3. Closed-loop gated steering (add_steer_gated_wide): wide 9216 vector with nonzero
+    //    gate weights, saturated off (~0) vs saturated on (~1), plus concurrent unsteered sibling.
+    let ungated_wide = NanoSteerSpec {
+        target_slot: 21,
+        delta: delta_9216.clone(),
+        strength: 0.75,
+        last_token_only: false,
+        gate: None,
+    };
+    let gate_w: Vec<f32> = (0..NANO_WIDE_DIM)
+        .map(|i| if i % 256 == 255 { 0.05 } else { 0.0 })
+        .collect();
+    let gated_off = NanoSteerSpec {
+        target_slot: 21,
+        delta: delta_9216.clone(),
+        strength: 0.75,
+        last_token_only: false,
+        gate: Some(NanoSteerGate {
+            weight: gate_w.clone(),
+            bias: -40.0,
+        }),
+    };
+    let gated_on = NanoSteerSpec {
+        target_slot: 21,
+        delta: delta_9216,
+        strength: 0.75,
+        last_token_only: false,
+        gate: Some(NanoSteerGate {
+            weight: gate_w,
+            bias: 40.0,
+        }),
+    };
+    let mut s_ungated = model.session(64).unwrap();
+    s_ungated.set_steer(Some(&ungated_wide)).unwrap();
+    let l_ungated = s_ungated.append(&prompt_a).unwrap();
+
+    let mut s_goff = model.session(64).unwrap();
+    let mut s_gon = model.session(64).unwrap();
+    let mut s_sib = model.session(64).unwrap();
+    s_goff.set_steer(Some(&gated_off)).unwrap();
+    s_gon.set_steer(Some(&gated_on)).unwrap();
+    let mut gout = DeviceModel::forward_grouped(
+        &mut [
+            (&mut s_goff, &prompt_a[..]),
+            (&mut s_gon, &prompt_a[..]),
+            (&mut s_sib, &prompt_b[..]),
+        ],
+        false,
+    )
+    .unwrap();
+    let l_goff = gout.remove(0).remove(0);
+    let l_gon = gout.remove(0).remove(0);
+    let l_sib = gout.remove(0).remove(0);
+    assert_eq!(max_abs_diff(&l_sib, &base_b_logits), 0.0, "gated sibling zero bleed");
+    assert_eq!(max_abs_diff(&l_goff, &base_a_logits), 0.0, "gate bias -40 must yield 0 shift");
+    assert!(
+        max_abs_diff(&l_gon, &l_ungated) < 1e-4,
+        "gate bias +40 must match ungated additive steering (diff={})",
+        max_abs_diff(&l_gon, &l_ungated)
+    );
+}
+
+#[test]
+fn steering_speculative_verify_partial_commit_matches_serial_append() {
+    // Pisib 2c79a7c7 control: with last_token_only = true, speculative_verify([a, b, c])
+    // followed by commit_speculative(1) must steer row `a` identically to serial append([a])
+    // and match both first-row logits and the next clean append([d]) bit-for-bit.
+    let model = fixture();
+    let prefix = [4u32, 9, 17];
+    let spec = NanoSteerSpec {
+        target_slot: 30,
+        delta: (0..NANO_HIDDEN)
+            .map(|i| if i % 3 == 0 { 0.4 } else { -0.2 })
+            .collect(),
+        strength: 0.9,
+        last_token_only: true,
+        gate: None,
+    };
+
+    let mut s_clean = model.session(64).unwrap();
+    s_clean.append(&prefix).unwrap();
+    let clean_a = s_clean.append(&[21]).unwrap();
+    let clean_d = s_clean.append(&[55]).unwrap();
+
+    let mut s_serial = model.session(64).unwrap();
+    s_serial.append(&prefix).unwrap();
+    s_serial.set_steer(Some(&spec)).unwrap();
+    let serial_a = s_serial.append(&[21]).unwrap();
+    assert!(
+        max_abs_diff(&serial_a, &clean_a) > 1e-3,
+        "sanity: steering must actually change row `a`"
+    );
+    assert_eq!(s_serial.first_steered_position(), Some(prefix.len()));
+    s_serial.set_steer(None).unwrap();
+    let serial_d = s_serial.append(&[55]).unwrap();
+    assert!(
+        max_abs_diff(&serial_d, &clean_d) > 1e-3,
+        "sanity: steered row `a` must carry into subsequent clean token `d`"
+    );
+
+    let mut s_spec = model.session(64).unwrap();
+    s_spec.append(&prefix).unwrap();
+    s_spec.set_steer(Some(&spec)).unwrap();
+    let ver_rows = s_spec.speculative_verify(&[21, 33, 44]).unwrap();
+    assert_eq!(ver_rows.len(), 3);
+    assert_eq!(s_spec.first_steered_position(), None);
+    s_spec.commit_speculative(1).unwrap();
+    assert_eq!(s_spec.position(), prefix.len() + 1);
+    assert_eq!(s_spec.first_steered_position(), Some(prefix.len()));
+    assert_eq!(
+        max_abs_diff(&ver_rows[0], &serial_a),
+        0.0,
+        "speculative_verify row 0 must match serial append([a]) under last_token_only steering"
+    );
+    s_spec.set_steer(None).unwrap();
+    let spec_d = s_spec.append(&[55]).unwrap();
+    assert_eq!(
+        max_abs_diff(&spec_d, &serial_d),
+        0.0,
+        "post-partial-commit clean append([d]) must match serial append([a]) -> append([d])"
+    );
+
+    let mut s_ser2 = model.session(64).unwrap();
+    s_ser2.append(&prefix).unwrap();
+    s_ser2.set_steer(Some(&spec)).unwrap();
+    let _ = s_ser2.append(&[21]).unwrap();
+    let ser2_b = s_ser2.append(&[33]).unwrap();
+    s_ser2.set_steer(None).unwrap();
+    let ser2_d = s_ser2.append(&[55]).unwrap();
+
+    let mut s_sp2 = model.session(64).unwrap();
+    s_sp2.append(&prefix).unwrap();
+    s_sp2.set_steer(Some(&spec)).unwrap();
+    let ver2 = s_sp2.speculative_verify(&[21, 33, 44]).unwrap();
+    s_sp2.commit_speculative(2).unwrap();
+    assert_eq!(max_abs_diff(&ver2[1], &ser2_b), 0.0);
+    s_sp2.set_steer(None).unwrap();
+    let sp2_d = s_sp2.append(&[55]).unwrap();
+    assert_eq!(max_abs_diff(&sp2_d, &ser2_d), 0.0);
+}
+
+#[test]
+fn steering_prefix_seal_history_rewind_and_reset_invariants() {
+    // Astra 42675db3 controls:
+    let model = fixture();
+    let spec = NanoSteerSpec {
+        target_slot: 30,
+        delta: vec![0.25; NANO_HIDDEN],
+        strength: 0.5,
+        last_token_only: false,
+        gate: None,
+    };
+
+    let mut s = model.session(64).unwrap();
+    s.set_steer(Some(&spec)).unwrap();
+    s.append(&[1, 2, 3]).unwrap();
+    assert_eq!(s.first_steered_position(), Some(0));
+    s.set_steer(None).unwrap();
+    assert!(!s.has_active_steer());
+    assert!(s.has_steered_history());
+    assert!(
+        s.seal_prefix().is_err(),
+        "cleared steering must NOT allow sealing historical steered state"
+    );
+
+    let mut zero_spec = spec.clone();
+    zero_spec.strength = 0.0;
+    s.set_steer(Some(&zero_spec)).unwrap();
+    assert!(s.seal_prefix().is_err());
+
+    s.set_steer(None).unwrap();
+    let ckpt_steered = s.capture_rewind().unwrap();
+    s.append(&[4, 5]).unwrap();
+    s.restore_rewind(&ckpt_steered).unwrap();
+    assert_eq!(s.first_steered_position(), Some(0));
+    assert!(
+        s.seal_prefix().is_err(),
+        "restored steered checkpoint must remain ineligible for seal_prefix"
+    );
+
+    s.reset().unwrap();
+    assert!(!s.has_steered_history());
+    s.append(&[1, 2, 3]).unwrap();
+    let clean_prefix = s.seal_prefix().expect("clean replay after reset must seal");
+
+    let mut s_adopt = model.session(64).unwrap();
+    s_adopt.set_steer(Some(&spec)).unwrap();
+    assert!(
+        s_adopt.adopt_prefix(&clean_prefix).is_err(),
+        "adopt_prefix must refuse while active steering is enabled"
+    );
+    s_adopt.set_steer(None).unwrap();
+    s_adopt.adopt_prefix(&clean_prefix).unwrap();
+
+    let mut s_rw = model.session(64).unwrap();
+    s_rw.append(&[10, 11, 12]).unwrap();
+    let ckpt_clean = s_rw.capture_rewind().unwrap();
+    s_rw.set_steer(Some(&spec)).unwrap();
+    s_rw.append(&[13, 14]).unwrap();
+    assert_eq!(s_rw.first_steered_position(), Some(3));
+    s_rw.set_steer(None).unwrap();
+    assert!(s_rw.seal_prefix().is_err());
+    s_rw.restore_rewind(&ckpt_clean).unwrap();
+    assert_eq!(s_rw.first_steered_position(), None);
+    assert!(
+        s_rw.seal_prefix().is_ok(),
+        "rewinding strictly before first_steered_pos onto a clean checkpoint restores eligibility"
+    );
+}

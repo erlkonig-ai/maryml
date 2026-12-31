@@ -239,7 +239,7 @@ impl<M: std::ops::Deref<Target = DeviceModel>> Session<M> {
         let mut off = 0;
         while off < total {
             let chunk = (total - off).min(PREFILL_BATCH);
-            Self::forward_chunk(
+            Self::forward_chunk_with_final(
                 &mut [(self, &dummy_ids[..chunk])],
                 false,
                 score_cap,
@@ -249,6 +249,7 @@ impl<M: std::ops::Deref<Target = DeviceModel>> Session<M> {
                     cols,
                     rows,
                 }),
+                &[off + chunk >= total],
                 &mut |_, _, _| {},
             )?;
             off += chunk;

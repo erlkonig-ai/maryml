@@ -13,6 +13,7 @@ pub use cuda::immune_watcher;
 #[cfg(feature = "nano-import")]
 pub mod import;
 pub mod pilot;
+pub mod steer;
 pub mod visual_memory;
 
 pub const REVISION: &str = "001e8a39c5a0559a4da5683056bcc5547f0a2a18";

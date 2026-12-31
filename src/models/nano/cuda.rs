@@ -21,7 +21,9 @@ pub mod attn_probe;
 pub mod gaze;
 pub mod immune_watcher;
 pub mod learn;
+pub mod steer;
 mod vision;
+pub use steer::{NANO_HIDDEN, NANO_WIDE_DIM, NanoSteerGate, NanoSteerSpec};
 const SOURCE: &str = include_str!("decode.cu");
 
 /// Maximum tokens verified in one depth-3 MTP speculative batch (`t0 + 3 drafts`).
@@ -2017,6 +2019,8 @@ impl DeviceModel {
             spec_ckpts: None,
             pending: None,
             learned_e67: None,
+            steer: None,
+            first_steered_pos: None,
             _cleanup: CudaPoolCleanupGuard::new(&self.g.0),
         })
     }
@@ -2057,6 +2061,8 @@ impl DeviceModel {
             spec_ckpts: None,
             pending: None,
             learned_e67: None,
+            steer: None,
+            first_steered_pos: None,
             _cleanup: CudaPoolCleanupGuard::new(&self.g.0),
         })
     }
@@ -2081,6 +2087,8 @@ impl DeviceModel {
             spec_ckpts: None,
             pending: None,
             learned_e67: None,
+            steer: None,
+            first_steered_pos: None,
             _cleanup: CudaPoolCleanupGuard::new(&self.g.0),
         })
     }
@@ -2121,6 +2129,8 @@ impl DeviceModel {
             spec_ckpts: None,
             pending: None,
             learned_e67: None,
+            steer: None,
+            first_steered_pos: None,
             _cleanup: CudaPoolCleanupGuard::new(&self.g.0),
         })
     }
@@ -2193,6 +2203,7 @@ struct PendingSpeculative {
     emb: Handle,
     target_h: Handle,
     len: usize,
+    first_steered_rel: Option<usize>,
 }
 
 /// Host-side snapshot of Mistral 5 Nano's recurrent state at position `pos`:
@@ -2208,6 +2219,7 @@ pub struct RewindCheckpoint {
     pos: usize,
     gdp: Vec<Vec<u8>>,
     last: Vec<u8>,
+    first_steered_pos: Option<usize>,
 }
 
 impl RewindCheckpoint {
@@ -2234,6 +2246,8 @@ pub struct Session<M: Deref<Target = DeviceModel>> {
     spec_ckpts: Option<Vec<Option<[Handle; 4]>>>,
     pending: Option<PendingSpeculative>,
     learned_e67: Option<learn::NanoLearnedE67>,
+    steer: Option<steer::DeviceSteer>,
+    first_steered_pos: Option<usize>,
     // Declared last so every session GPU handle (`state`, `draft_cache`, `prefix`,
     // `spec_ckpts`, `last`, `pending`) drops before reclaiming pool slabs.
     _cleanup: CudaPoolCleanupGuard,
@@ -2356,6 +2370,12 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             "cannot seal shared prefix from a mutated learning session"
         );
         ensure!(
+            !self.has_steered_history() && !self.has_active_steer(),
+            "cannot seal shared prefix from a steered session (active={}, first_steered_pos={:?})",
+            self.has_active_steer(),
+            self.first_steered_pos
+        );
+        ensure!(
             self.pos > 0,
             "cannot seal shared prefix at position 0"
         );
@@ -2462,6 +2482,10 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             "cannot adopt frozen shared prefix into a mutated learning session"
         );
         ensure!(
+            !self.has_active_steer(),
+            "cannot adopt frozen shared prefix while active steering is enabled"
+        );
+        ensure!(
             self.pos == 0,
             "cannot adopt shared prefix into non-empty session at position {}",
             self.pos
@@ -2558,6 +2582,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             pos: self.pos,
             gdp,
             last: last.to_vec(),
+            first_steered_pos: self.first_steered_pos,
         })
     }
     /// Restore all 32 Product (GDP) recurrent states, `Session.last`, and `self.pos`
@@ -2611,6 +2636,12 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         }
         self.last = Some(g.upload(&ckpt.last));
         self.pos = ckpt.pos;
+        let retained_kv_steer = self.first_steered_pos.filter(|&p| p < ckpt.pos);
+        self.first_steered_pos = match (ckpt.first_steered_pos, retained_kv_steer) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
         Ok(())
     }
     /// Reset position, hidden state, and all 32 GDP conv+state buffers on device,
@@ -2650,6 +2681,7 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         self.pos = 0;
         self.last = None;
         self.pending = None;
+        self.first_steered_pos = None;
         Ok(())
     }
     /// Teacher-forced input only. Read back the last row of logits, never sample.
@@ -2678,6 +2710,44 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
 
     pub fn has_mutated_weights(&self) -> bool {
         self.learned_e67.as_ref().is_some_and(|l| l.is_mutated())
+    }
+
+    /// Configure or clear live per-session residual activation steering (`6064dc82`).
+    /// Passing `None` stops future steering without clearing `first_steered_pos`
+    /// (earlier steered recurrent/KV rows stay ineligible for shared `seal_prefix`).
+    pub fn set_steer(&mut self, spec: Option<&NanoSteerSpec>) -> Result<()> {
+        ensure!(
+            self.pending.is_none(),
+            "cannot change steering with uncommitted speculative batch"
+        );
+        self.steer = match spec {
+            Some(sp) => Some(steer::DeviceSteer::from_spec(&self.model, sp)?),
+            None => None,
+        };
+        Ok(())
+    }
+
+    pub fn steer(&self) -> Option<&NanoSteerSpec> {
+        self.steer.as_ref().map(|st| &st.spec)
+    }
+
+    /// True iff a nonzero steering specification (`strength > 0.0`) is currently armed.
+    pub fn has_active_steer(&self) -> bool {
+        self.steer.as_ref().is_some_and(|st| st.spec.is_nonzero())
+    }
+
+    /// True iff any committed token in `[0..self.pos)` was modified by nonzero steering.
+    pub fn has_steered_history(&self) -> bool {
+        self.first_steered_pos.is_some()
+    }
+
+    pub fn first_steered_position(&self) -> Option<usize> {
+        self.first_steered_pos
+    }
+
+    /// True iff this session cannot publish into the unsteered shared `PrefixStore`.
+    pub fn is_prefix_cache_ineligible(&self) -> bool {
+        self.has_mutated_weights() || self.has_steered_history() || self.has_active_steer()
     }
 
     /// Upload sparse persisted `E67` expert overrides directly into this session (`< 20 ms`).
@@ -2766,6 +2836,13 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         cfg: learn::LearnConfig,
     ) -> Result<(Vec<f32>, learn::StepStats)> {
         ensure!(ids.len() == targets.len(), "targets len != ids len");
+        ensure!(
+            !self
+                .steer
+                .as_ref()
+                .is_some_and(|st| st.spec.is_nonzero() && st.spec.target_slot >= 66),
+            "append_and_learn_targets does not replay steering at slots >= 66"
+        );
         if self.learned_e67.is_none() || !targets.iter().any(|t| t.is_some()) {
             let logits = self.append(ids)?;
             return Ok((logits, learn::StepStats::default()));
@@ -2938,6 +3015,13 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
             );
             last_row
         });
+        if let Some(rel) = pending.first_steered_rel {
+            if rel < accepted {
+                let abs_pos = self.pos + rel;
+                self.first_steered_pos =
+                    Some(self.first_steered_pos.map_or(abs_pos, |old| old.min(abs_pos)));
+            }
+        }
         self.pos += accepted;
     }
     pub fn check_input(&self, ids: &[u32], verify: bool) -> Result<()> {
@@ -2962,6 +3046,19 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
         image: Option<ImageGridSlice<'_>>,
         after_ffn: &mut impl FnMut(usize, &[Span], &Handle),
     ) -> Result<Handle> {
+        let all_final = vec![true; group.len()];
+        Self::forward_chunk_with_final(group, verify, score_cap, image, &all_final, after_ffn)
+    }
+
+    fn forward_chunk_with_final(
+        group: &mut [(&mut Self, &[u32])],
+        verify: bool,
+        score_cap: usize,
+        image: Option<ImageGridSlice<'_>>,
+        is_final_chunk: &[bool],
+        after_ffn: &mut impl FnMut(usize, &[Span], &Handle),
+    ) -> Result<Handle> {
+        debug_assert_eq!(group.len(), is_final_chunk.len());
         let mut rows = 0;
         let spans: Vec<_> = group
             .iter_mut()
@@ -2979,6 +3076,26 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                 };
                 rows += ids.len();
                 span
+            })
+            .collect();
+        // Per-session `(rel_start, count)` within `span` for active steering.
+        // During `speculative_verify`, every candidate decode row is steered even when
+        // `last_token_only = true`, so partial acceptance (`commit_speculative(k)`)
+        // matches serial `append([tok])` bit-for-bit (`2c79a7c7`).
+        let steer_slices: Vec<(usize, usize)> = group
+            .iter()
+            .zip(spans.iter().zip(is_final_chunk.iter().copied()))
+            .map(|((s, _), (&span, is_final))| match &s.steer {
+                Some(st) if st.spec.is_nonzero() && span.len > 0 => {
+                    if !st.spec.last_token_only || verify {
+                        (0, span.len)
+                    } else if is_final {
+                        (span.len - 1, 1)
+                    } else {
+                        (0, 0)
+                    }
+                }
+                _ => (0, 0),
             })
             .collect();
         let m = &*group[0].0.model;
@@ -3075,17 +3192,33 @@ impl<M: Deref<Target = DeviceModel>> Session<M> {
                     m.project_rows(&format!("{p}.ffn.ffn.w2"), &h, rows, false)
                 };
                 m.write(&x, &format!("{p}.ffn_connection.writer"), &y, rows);
+            }
+            for ((s, _), (&span, &(rel_start, steer_count))) in
+                group.iter().zip(spans.iter().zip(&steer_slices))
+            {
+                if steer_count > 0 {
+                    if let Some(st) = &s.steer {
+                        if st.spec.target_slot == i {
+                            st.apply_rows(m, &x, span.offset + rel_start, steer_count);
+                        }
+                    }
+                }
+            }
+            if kind == Mixer::Dense || experts {
                 after_ffn(i, &spans, &x);
             }
         }
 
         let target_h = m.read(&x, "wide_residual_readout.read_logit", "norm.weight", rows);
 
-        for ((s, _), span) in group.iter_mut().zip(spans) {
+        for ((s, _), (span, &(rel_start, steer_count))) in
+            group.iter_mut().zip(spans.into_iter().zip(&steer_slices))
+        {
             s.pending = Some(PendingSpeculative {
                 emb: span.view(&emb, 6144),
                 target_h: span.view(&target_h, 6144),
                 len: span.len,
+                first_steered_rel: (steer_count > 0).then_some(rel_start),
             });
         }
         if !verify {
@@ -3235,13 +3368,22 @@ impl DeviceModel {
                 } else {
                     PREFILL_SMALL_BATCH / active_count
                 };
+                let mut active_final: Vec<bool> = Vec::new();
                 let mut active: Vec<_> = group
                     .iter_mut()
                     .filter(|(_, ids)| ids.len() > off)
-                    .map(|(s, ids)| (&mut **s, &ids[off..ids.len().min(off + chunk)]))
+                    .map(|(s, ids)| {
+                        active_final.push(off + chunk >= ids.len());
+                        (&mut **s, &ids[off..ids.len().min(off + chunk)])
+                    })
                     .collect();
-                hidden = Some(Session::forward_chunk(
-                    &mut active, verify, score_cap, None, after_ffn,
+                hidden = Some(Session::forward_chunk_with_final(
+                    &mut active,
+                    verify,
+                    score_cap,
+                    None,
+                    &active_final,
+                    after_ffn,
                 )?);
                 off += chunk;
                 if group.iter().any(|(_, ids)| ids.len() > off) {

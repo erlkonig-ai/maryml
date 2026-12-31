@@ -2717,3 +2717,45 @@ KERNEL void merge_patches(const bf *x,bf *out,INFO(One)){
 KERNEL void gelu(bf *x){
     float z=f(x[IDX]); x[IDX]=b(.5f*z*(1.f+tanhf(.7978845608f*(z+.044715f*z*z*z))));
 }
+
+// Per-session residual steering over x[row_start .. row_start + row_count, 9216].
+// Touches strictly the addressed session's row slice; sibling sessions stay bit-identical.
+KERNEL void add_steer_wide(bf *x,const float *delta,INFO(Triple)){
+    unsigned idx=IDX;
+    unsigned total=p.b*9216u;
+    if(idx>=total)return;
+    unsigned r=p.a+idx/9216u;
+    unsigned c=idx%9216u;
+    float alpha=__uint_as_float(p.c);
+    x[r*9216u+c]=b(f(x[r*9216u+c])+alpha*delta[c]);
+}
+KERNEL void add_steer_gated_wide(bf *x,const float *delta,const float *gate_w,INFO(Quad)){
+    unsigned r_local=blockIdx.x;
+    if(r_local>=p.b)return;
+    unsigned r=p.a+r_local;
+    unsigned tid=threadIdx.x;
+    bf *row=x+r*9216u;
+    float sum=0.f;
+    for(unsigned c=tid;c<9216u;c+=256u){
+        sum+=f(row[c])*gate_w[c];
+    }
+    sum=warp_sum(sum);
+    __shared__ float wsums[8];
+    if((tid&31u)==0u)wsums[tid>>5]=sum;
+    __syncthreads();
+    __shared__ float scale_out;
+    if(tid<8u){
+        float v=wsums[tid];
+        for(int s=4;s;s/=2)v+=__shfl_xor_sync(0xff,v,s);
+        if(tid==0u){
+            float alpha=__uint_as_float(p.c);
+            float bias=__uint_as_float(p.d);
+            scale_out=alpha*sig(v+bias);
+        }
+    }
+    __syncthreads();
+    float g=scale_out;
+    for(unsigned c=tid;c<9216u;c+=256u){
+        row[c]=b(f(row[c])+g*delta[c]);
+    }
+}
