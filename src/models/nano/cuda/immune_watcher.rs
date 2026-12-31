@@ -33,6 +33,13 @@ use crate::models::inkling2_loop::immune_watcher::{
 /// measured OOD instruction-vs-data phase-transition depth).
 pub const DEFAULT_NANO_WATCH_SLOT: usize = 21;
 
+/// Optional 1-element scalar tensor recording the exact physical Nano slot
+/// a persisted Tier-1 watcher head pile was trained on. When present in a pile,
+/// [`NanoImmuneWatcherHead::load_from_pile`] enforces an exact match against
+/// the requested `tap_slot` so a head trained for one depth cannot silently
+/// score another depth's 3072-wide residual stream.
+pub const NANO_WATCHER_TAP_SLOT_TENSOR: &str = "meta.tap_slot";
+
 /// Mistral 5 Nano backbone hidden width.
 pub const NANO_BACKBONE_HIDDEN: usize = 3072;
 
@@ -266,6 +273,36 @@ pub struct NanoImmuneWatcherHead {
     model_id: Arc<()>,
 }
 
+
+fn check_pile_tap_slot(loader: &WeightLoader, requested_slot: usize, head_pile: &Path) -> Result<()> {
+    if !loader.has_weight(NANO_WATCHER_TAP_SLOT_TENSOR) {
+        return Ok(());
+    }
+    let (vals, shape) = loader.load_f32(NANO_WATCHER_TAP_SLOT_TENSOR);
+    ensure!(
+        vals.len() == 1
+            && shape.as_slice() == [1]
+            && vals[0].is_finite()
+            && vals[0] >= 0.0
+            && vals[0] <= 65535.0,
+        "malformed {NANO_WATCHER_TAP_SLOT_TENSOR} tensor in {} (shape={shape:?})",
+        head_pile.display()
+    );
+    let trained_slot = vals[0].round() as usize;
+    ensure!(
+        (vals[0] - trained_slot as f32).abs() < 1e-3,
+        "non-integer {NANO_WATCHER_TAP_SLOT_TENSOR} value {} in {}",
+        vals[0],
+        head_pile.display()
+    );
+    ensure!(
+        trained_slot == requested_slot,
+        "Nano immune watcher head pile {} was trained for tap_slot {trained_slot}, refusing mismatched tap_slot {requested_slot}",
+        head_pile.display()
+    );
+    Ok(())
+}
+
 impl NanoImmuneWatcherHead {
     /// Physical Nano slot tapped by this watcher head (default `21`).
     pub fn tap_slot(&self) -> usize {
@@ -297,6 +334,7 @@ impl NanoImmuneWatcherHead {
                 head_pile.display()
             )
         })?;
+        check_pile_tap_slot(&loader, tap_slot, head_pile)?;
         let gate_a = NanoGateHead::load(&loader, model, "gate_a")?;
         let gate_b = NanoGateHead::load(&loader, model, "gate_b")?;
         let ones_bytes: Vec<u8> =
@@ -389,5 +427,58 @@ impl NanoImmuneWatcherHead {
             truncated,
             latency_ms,
         })
+    }
+}
+
+#[cfg(all(test, feature = "smolvla"))]
+mod tap_slot_meta_tests {
+    use super::*;
+    use crate::models::smolvla::graft::persist_bf16_tensors_to_pile;
+    use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn check_pile_tap_slot_enforces_exact_match_and_allows_legacy_piles() {
+        let dir = std::env::temp_dir().join(format!(
+            "mary-nano-iw-tapslot-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = SigningKey::from_bytes(&[0x42u8; 32]);
+
+        // 1. Stamped pile (slot 30): accepts 30, rejects 21 and 39
+        let p_stamped = dir.join("stamped.pile");
+        let _ = std::fs::remove_file(&p_stamped);
+        let t = vec![(
+            NANO_WATCHER_TAP_SLOT_TENSOR.to_owned(),
+            vec![30.0f32],
+            vec![1usize],
+        )];
+        persist_bf16_tensors_to_pile(&t, &p_stamped, &key, "test/stamped", "stamped.pile").unwrap();
+        let l_stamped = WeightLoader::from_pile(&p_stamped).unwrap();
+        assert!(check_pile_tap_slot(&l_stamped, 30, &p_stamped).is_ok());
+        assert!(check_pile_tap_slot(&l_stamped, 21, &p_stamped).is_err());
+        assert!(check_pile_tap_slot(&l_stamped, 39, &p_stamped).is_err());
+
+        // 2. Legacy pile (no meta.tap_slot): stays backward-compatible
+        let p_legacy = dir.join("legacy.pile");
+        let _ = std::fs::remove_file(&p_legacy);
+        let t2 = vec![("dummy.weight".to_owned(), vec![1.0f32], vec![1usize])];
+        persist_bf16_tensors_to_pile(&t2, &p_legacy, &key, "test/legacy", "legacy.pile").unwrap();
+        let l_legacy = WeightLoader::from_pile(&p_legacy).unwrap();
+        assert!(check_pile_tap_slot(&l_legacy, 21, &p_legacy).is_ok());
+
+        // 3. Fractional meta.tap_slot (30.5): rejected as malformed
+        let p_bad = dir.join("bad.pile");
+        let _ = std::fs::remove_file(&p_bad);
+        let t3 = vec![(
+            NANO_WATCHER_TAP_SLOT_TENSOR.to_owned(),
+            vec![30.5f32],
+            vec![1usize],
+        )];
+        persist_bf16_tensors_to_pile(&t3, &p_bad, &key, "test/bad", "bad.pile").unwrap();
+        let l_bad = WeightLoader::from_pile(&p_bad).unwrap();
+        assert!(check_pile_tap_slot(&l_bad, 30, &p_bad).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
