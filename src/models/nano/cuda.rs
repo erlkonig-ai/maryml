@@ -18,6 +18,7 @@ use std::time::Instant;
 pub use cubecl::cuda::{BoundedDevicePool, CudaDevice, configure_bounded_host_uploads};
 
 pub mod attn_probe;
+pub mod gaze;
 pub mod immune_watcher;
 pub mod learn;
 mod vision;

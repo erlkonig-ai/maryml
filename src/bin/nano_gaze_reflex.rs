@@ -24,20 +24,20 @@ use clap::Parser;
 use control::{
     ActiveIntent, IntentSource, IntentWatcher, Lens, NoveltyCheck, NoveltyGate, OwnerIntentWatcher, Pose, TickPrecheck,
     apply_delta_clamped, classify_intent, classify_literal_intent, is_visually_settled,
-    precheck_tick, ray_to_head_delta, split_attention_cue, tai_ns_from_unix_s,
+    precheck_tick, ray_to_head_delta, tai_ns_from_unix_s,
 };
-use half::bf16;
-use mary::models::nano::cuda::attn_probe::{
-    NANO_GAZE_LOC_HEADS_S30, NANO_GAZE_PRESENCE_HEAD_S21, NanoSparseAttentionMap, box3x3_mass,
-    centroid3x3_uv, mean_head_cluster, top_k_mass,
+use mary::models::nano::cuda::attn_probe::NANO_GAZE_PRESENCE_HEAD_S21;
+#[cfg(test)]
+use mary::models::nano::cuda::attn_probe::NanoSparseAttentionMap;
+use mary::models::nano::cuda::gaze::{
+    PIXTRAL_TILE_PX, build_nano_cue_suffix, default_loc_heads, encode_rgb_to_pixtral,
+    evaluate_nano_gaze, resize_rgb_bilinear,
 };
 use mary::models::nano::cuda::{
     BoundedDevicePool, CudaDevice, DeviceModel, Loader,
 };
 use mary::models::nano::visual_memory::NANO_VISUAL_HIDDEN as HIDDEN;
 use mary::models::nano::Nano;
-const PATCH_SIZE: usize = 14;
-const SPATIAL_MERGE: usize = 2;
 use serde::Deserialize;
 use soma_client::camera::{CameraDecoder, CameraRecord};
 use soma_client::motion::{GotoBasis, Rejection};
@@ -49,9 +49,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const PIXTRAL_TILE_PX: usize = PATCH_SIZE * SPATIAL_MERGE; // 28 px per visual token
-const CLIP_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
-const CLIP_STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
 
 const TOK_BOS: u32 = 1;
 const TOK_BEGIN_INST: u32 = 3;
@@ -246,148 +243,6 @@ fn fetch_lens(a: &Args, base: &str) -> Result<Lens> {
         return Ok(Lens::Calibrated(cal));
     }
     Ok(Lens::Linear([a.horizontal_fov.to_radians(), a.vertical_fov.to_radians()]))
-}
-
-fn resize_rgb_bilinear(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
-    let mut dst = vec![0u8; dw * dh * 3];
-    let sx_scale = sw as f32 / dw as f32;
-    let sy_scale = sh as f32 / dh as f32;
-    for dy in 0..dh {
-        let fy = ((dy as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, (sh - 1) as f32);
-        let y0 = fy.floor() as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let wy = fy - y0 as f32;
-        for dx in 0..dw {
-            let fx = ((dx as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, (sw - 1) as f32);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let wx = fx - x0 as f32;
-            let o = (dy * dw + dx) * 3;
-            for c in 0..3 {
-                let p00 = src[(y0 * sw + x0) * 3 + c] as f32;
-                let p10 = src[(y0 * sw + x1) * 3 + c] as f32;
-                let p01 = src[(y1 * sw + x0) * 3 + c] as f32;
-                let p11 = src[(y1 * sw + x1) * 3 + c] as f32;
-                let top = p00 * (1.0 - wx) + p10 * wx;
-                let bot = p01 * (1.0 - wx) + p11 * wx;
-                dst[o + c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-    dst
-}
-
-/// Validate Pixtral frame dimensions and encode RGB8 pixels into BF16 `[py, px, c, dy, dx]`.
-fn encode_rgb_to_pixtral(rgb: &[u8], w: usize, h: usize) -> Result<(Vec<u16>, usize, usize, usize, usize)> {
-    ensure!(
-        w > 0 && h > 0 && w % PIXTRAL_TILE_PX == 0 && h % PIXTRAL_TILE_PX == 0,
-        "Pixtral dimensions {w}x{h} must be positive multiples of {PIXTRAL_TILE_PX}"
-    );
-    ensure!(
-        rgb.len() == w * h * 3,
-        "RGB buffer len {} != {}*{}*3",
-        rgb.len(),
-        w,
-        h
-    );
-    let pw = w / PATCH_SIZE;
-    let ph = h / PATCH_SIZE;
-    let gw = pw / SPATIAL_MERGE;
-    let gh = ph / SPATIAL_MERGE;
-    let mut patches = Vec::with_capacity(ph * pw * 3 * PATCH_SIZE * PATCH_SIZE);
-    for py in 0..ph {
-        for px in 0..pw {
-            for c in 0..3 {
-                let mean = CLIP_MEAN[c];
-                let inv_std = 1.0 / CLIP_STD[c];
-                for dy in 0..PATCH_SIZE {
-                    let y = py * PATCH_SIZE + dy;
-                    for dx in 0..PATCH_SIZE {
-                        let x = px * PATCH_SIZE + dx;
-                        let v = rgb[(y * w + x) * 3 + c] as f32 / 255.0;
-                        patches.push(bf16::from_f32((v - mean) * inv_std).to_bits());
-                    }
-                }
-            }
-        }
-    }
-    Ok((patches, pw, ph, gh, gw))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct NanoGazeReadout {
-    u: f32,
-    v: f32,
-    loc_img_mass: f32,
-    loc_box3_mass: f32,
-    loc_top9_mass: f32,
-    presence_img_mass: Option<f32>,
-    should_hold: bool,
-}
-
-/// Evaluate specialist localization heads (`loc_heads`) and optional presence head
-/// (`presence_heads`) on `maps` for `query_idx`, applying unnormalized causal mass
-/// and spatial concentration (`box3`, `top9`) gates.
-fn evaluate_nano_gaze(
-    maps: &[NanoSparseAttentionMap],
-    loc_heads: &[(usize, usize)],
-    presence_heads: Option<&[(usize, usize)]>,
-    query_idx: usize,
-    attn_min_mass: Option<f32>,
-    attn_min_box3: Option<f32>,
-    attn_min_top9: Option<f32>,
-    presence_min_mass: Option<f32>,
-) -> Result<NanoGazeReadout> {
-    let (loc_map, loc_img_mass) = mean_head_cluster(maps, loc_heads, query_idx)?;
-    let gh = maps[0].gh;
-    let gw = maps[0].gw;
-    let (u, v) = centroid3x3_uv(&loc_map, gh, gw);
-    let loc_box3_mass = box3x3_mass(&loc_map, gh, gw);
-    let loc_top9_mass = top_k_mass(&loc_map, 9);
-    let presence_img_mass = match presence_heads {
-        Some(ph) => Some(mean_head_cluster(maps, ph, query_idx)?.1),
-        None => None,
-    };
-    let fail_loc = attn_min_mass.is_some_and(|thr| !loc_img_mass.is_finite() || loc_img_mass < thr);
-    let fail_box3 = attn_min_box3.is_some_and(|thr| !loc_box3_mass.is_finite() || loc_box3_mass < thr);
-    let fail_top9 = attn_min_top9.is_some_and(|thr| !loc_top9_mass.is_finite() || loc_top9_mass < thr);
-    let fail_pres = presence_min_mass.is_some_and(|thr| {
-        presence_img_mass.is_none_or(|m| !m.is_finite() || m < thr)
-    });
-    Ok(NanoGazeReadout {
-        u,
-        v,
-        loc_img_mass,
-        loc_box3_mass,
-        loc_top9_mass,
-        presence_img_mass,
-        should_hold: fail_loc || fail_box3 || fail_top9 || fail_pres,
-    })
-}
-
-fn build_nano_cue_suffix(model: &DeviceModel, cue_text: &str) -> Result<(Vec<u32>, std::ops::Range<usize>)> {
-    let (p_txt, n_txt, s_txt) = split_attention_cue(cue_text);
-    let p_str = format!("\n{p_txt}");
-    let pn_str = format!("\n{p_txt}{n_txt}");
-    let full_str = format!("\n{p_txt}{n_txt}{s_txt}");
-    let p_ids = model.tokenizer.encode(&p_str, false);
-    let pn_ids = model.tokenizer.encode(&pn_str, false);
-    let mut full_ids = model.tokenizer.encode(&full_str, false);
-    let ns = p_ids.len().min(pn_ids.len());
-    let ne = pn_ids.len().max(ns + 1).min(full_ids.len());
-    full_ids.push(TOK_END_INST);
-    Ok((full_ids, ns..ne))
-}
-
-fn default_loc_heads(max_slot: usize) -> Result<&'static [(usize, usize)]> {
-    const S21_LOC_HEADS: &[(usize, usize)] = &[(21, 15), (21, 10), (21, 8), (21, 3)];
-    if max_slot >= 30 {
-        Ok(NANO_GAZE_LOC_HEADS_S30)
-    } else if max_slot >= 21 {
-        Ok(S21_LOC_HEADS)
-    } else {
-        anyhow::bail!("--max-slot must be >= 21 for semantic Nano gaze pointing (got {max_slot})")
-    }
 }
 
 fn main() -> Result<()> {
