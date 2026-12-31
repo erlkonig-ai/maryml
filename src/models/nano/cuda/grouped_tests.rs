@@ -4586,4 +4586,46 @@ fn steering_prefix_seal_history_rewind_and_reset_invariants() {
         s_rw.seal_prefix().is_ok(),
         "rewinding strictly before first_steered_pos onto a clean checkpoint restores eligibility"
     );
+
+}
+
+#[test]
+fn project_image_patches_f32_and_top4_cosine_on_synthetic_pixtral() {
+    let model = fixture_with_vision();
+    for (pw, ph) in [(4usize, 4usize), (8usize, 4usize)] {
+        let n_tok = (pw / 2) * (ph / 2);
+        let n_vals = pw * ph * 588;
+        let mut p_a = vec![0u16; n_vals];
+        let mut p_b = vec![0u16; n_vals];
+        for i in 0..n_vals {
+            let v = ((i % 29) as f32 - 14.0) * 0.05;
+            p_a[i] = half::bf16::from_f32(v).to_bits();
+            p_b[i] = half::bf16::from_f32(-v + 0.15).to_bits();
+        }
+        let fa1 = model.project_image_patches_f32(&p_a, pw, ph).unwrap();
+        let fa2 = model.project_image_patches_f32(&p_a, pw, ph).unwrap();
+        let fb = model.project_image_patches_f32(&p_b, pw, ph).unwrap();
+        assert_eq!(fa1.len(), n_tok * crate::models::nano::visual_memory::NANO_VISUAL_HIDDEN);
+        assert_eq!(fa1, fa2, "deterministic Pixtral projection at {pw}x{ph}");
+        assert!(
+            fa1.iter().any(|&v| v.abs() > 1e-3),
+            "synthetic Pixtral projection at {pw}x{ph} must be non-trivial"
+        );
+        let d_same = crate::models::inkling2_loop::video_stream::top_k_patch_cosine_distance(
+            &fa1,
+            &fa2,
+            crate::models::nano::visual_memory::NANO_VISUAL_HIDDEN,
+            4,
+        )
+        .unwrap();
+        let d_diff = crate::models::inkling2_loop::video_stream::top_k_patch_cosine_distance(
+            &fa1,
+            &fb,
+            crate::models::nano::visual_memory::NANO_VISUAL_HIDDEN,
+            4,
+        )
+        .unwrap();
+        assert!(d_same.abs() < 1e-5, "identical frames at {pw}x{ph} must have ~0 distance, got {d_same}");
+        assert!(d_diff > 1e-3 && d_diff.is_finite(), "distinct frames at {pw}x{ph} must separate, got {d_diff}");
+    }
 }

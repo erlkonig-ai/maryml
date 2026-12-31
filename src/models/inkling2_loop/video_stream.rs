@@ -167,9 +167,13 @@ pub fn patch_cosine_distances(
             na += x * x;
             nb += y * y;
         }
-        let denom = (na.sqrt() * nb.sqrt()).max(1e-12);
-        let cos = (dot / denom).clamp(-1.0, 1.0);
-        let dist = (1.0 - cos) as f32;
+        let dist = if na == 0.0 && nb == 0.0 {
+            0.0f32
+        } else {
+            let denom = (na.sqrt() * nb.sqrt()).max(1e-12);
+            let cos = (dot / denom).clamp(-1.0, 1.0);
+            (1.0 - cos) as f32
+        };
         dists.push(dist);
         sum += dist as f64;
         if dist > max_d {
@@ -177,6 +181,26 @@ pub fn patch_cosine_distances(
         }
     }
     Ok((dists, (sum / n as f64) as f32, max_d))
+}
+
+/// Mean of the `k` largest per-patch cosine distances `1 - cos(reference[p], current[p])`.
+///
+/// Clamps `k` to the number of patches when `k > n_patches`, and fails loudly on
+/// `k == 0`, mismatched dimensions, or non-finite inputs. Calibrated on Mistral 5 Nano's
+/// 30-layer Pixtral ViT (`392×224`, `8×14 = 112` patches, `k = 4`; Knowledge `03c029d6`),
+/// where `Top4Cos` (`0.9805` AUROC) rejects single-patch lighting outliers better than `MaxCos`.
+pub fn top_k_patch_cosine_distance(
+    reference: &[f32],
+    current: &[f32],
+    hidden: usize,
+    k: usize,
+) -> Result<f32> {
+    ensure!(k > 0, "top_k_patch_cosine_distance requires k > 0");
+    let (mut dists, _, _) = patch_cosine_distances(reference, current, hidden)?;
+    dists.sort_by(|a, b| b.total_cmp(a));
+    let eff_k = k.min(dists.len());
+    let sum: f64 = dists.iter().take(eff_k).map(|&v| v as f64).sum();
+    Ok((sum / eff_k as f64) as f32)
 }
 
 /// Compress a `[gh, gw, hidden]` projected ViT grid into at most `max_tokens`
@@ -587,5 +611,49 @@ mod tests {
                 VideoFrameDecision::Dropped { max_cos_dist, .. } if max_cos_dist < 1e-5
             ));
         }
+    }
+
+    #[test]
+    fn top_k_patch_cosine_distance_averages_largest_k_and_validates() {
+        let h = 4;
+        // 6 patches: patch 0 orthogonal (dist 1.0), patch 2 opposite (dist 2.0),
+        // patch 4 orthogonal (dist 1.0), patch 5 opposite (dist 2.0), patches 1 & 3 identical (0.0).
+        let mut a = vec![0.0f32; 6 * h];
+        let mut b = vec![0.0f32; 6 * h];
+        for p in 0..6 {
+            a[p * h] = 1.0;
+            b[p * h] = 1.0;
+        }
+        // patch 0: orthogonal
+        b[0 * h] = 0.0;
+        b[0 * h + 1] = 1.0;
+        // patch 2: opposite
+        b[2 * h] = -1.0;
+        // patch 4: orthogonal
+        b[4 * h] = 0.0;
+        b[4 * h + 1] = 1.0;
+        // patch 5: opposite
+        b[5 * h] = -1.0;
+
+        assert!(top_k_patch_cosine_distance(&a, &b, h, 0).is_err());
+        let d1 = top_k_patch_cosine_distance(&a, &b, h, 1).unwrap();
+        let d2 = top_k_patch_cosine_distance(&a, &b, h, 2).unwrap();
+        let d4 = top_k_patch_cosine_distance(&a, &b, h, 4).unwrap();
+        let d99 = top_k_patch_cosine_distance(&a, &b, h, 99).unwrap();
+        assert!((d1 - 2.0).abs() < 1e-6, "d1={d1}");
+        assert!((d2 - 2.0).abs() < 1e-6, "d2={d2}");
+        assert!((d4 - 1.5).abs() < 1e-6, "d4={d4}");
+        assert!((d99 - 1.0).abs() < 1e-6, "d99={d99}");
+        assert!((top_k_patch_cosine_distance(&a, &a, h, 4).unwrap()).abs() < 1e-6);
+        // Two identical zero patches have distance 0.0; zero vs non-zero has distance 1.0.
+        let zeros = vec![0.0f32; 2 * h];
+        assert_eq!(top_k_patch_cosine_distance(&zeros, &zeros, h, 2).unwrap(), 0.0);
+        let mut one_nz = zeros.clone();
+        one_nz[0] = 1.0;
+        assert!((top_k_patch_cosine_distance(&zeros, &one_nz, h, 1).unwrap() - 1.0).abs() < 1e-6);
+
+        let mut bad = b.clone();
+        bad[0] = f32::NAN;
+        assert!(top_k_patch_cosine_distance(&a, &bad, h, 4).is_err());
     }
 }

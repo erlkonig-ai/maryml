@@ -101,6 +101,40 @@ impl DeviceModel {
         Ok(linear("vision_language_adapter.w_out", &h, n / 4))
     }
 
+    /// Project one Pixtral patch-major BF16 image (`patch_width` and `patch_height`
+    /// even, `patches.len() == patch_width * patch_height * 588`) through the 30-layer
+    /// Pixtral ViT + 2×2 patch merger + vision-language adapter and return the
+    /// `[(patch_height / 2) * (patch_width / 2) * 3072]` `f32` visual token grid on host.
+    ///
+    /// Runs strictly on the already-resident Pixtral weights without allocating a
+    /// resident KV session slot or running any LLM layer.
+    pub fn project_image_patches_f32(
+        &self,
+        patches: &[u16],
+        patch_width: usize,
+        patch_height: usize,
+    ) -> Result<Vec<f32>> {
+        let h = self.project_image_patches(patches, patch_width, patch_height)?;
+        let raw = self.g.0.read_one(h).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let expected_vals =
+            (patch_height / 2) * (patch_width / 2) * crate::models::nano::visual_memory::NANO_VISUAL_HIDDEN;
+        ensure!(
+            raw.len() == expected_vals * 2,
+            "projected Pixtral visual byte count {} != {}",
+            raw.len(),
+            expected_vals * 2
+        );
+        let out: Vec<f32> = raw
+            .chunks_exact(2)
+            .map(|b| half::bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+            .collect();
+        ensure!(
+            out.iter().all(|v| v.is_finite()),
+            "projected Pixtral visual features contained non-finite values"
+        );
+        Ok(out)
+    }
+
     /// Whether this loaded `DeviceModel` holds the early Sparse Attention layers
     /// (`0..=30`) needed for cue-guided attention-picked visual impressions.
     pub fn can_extract_cued_visual_impression(&self) -> bool {
@@ -333,3 +367,4 @@ impl<M: std::ops::Deref<Target = DeviceModel>> Session<M> {
         self.append_visual_features(&features_bf16, 1, tokens)
     }
 }
+
