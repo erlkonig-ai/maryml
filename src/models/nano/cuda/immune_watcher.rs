@@ -265,8 +265,14 @@ impl NanoGateHead {
 
 /// Borrowed Pixtral BF16 patch-major image input (`[py, px, c, dy, dx]`) for
 /// [`NanoImmuneWatcherHead::watch_multimodal`].
+///
+/// `ordinal` carries the original 1-based image index emitted by the tool (so
+/// evidence spans stay aligned with fallback omission messages even when an
+/// earlier image was cap-omitted or failed decoding; `0` falls back to slice
+/// position `idx + 1`).
 #[derive(Clone, Copy, Debug)]
 pub struct WatchImageRef<'a> {
+    pub ordinal: usize,
     pub patches: &'a [u16],
     pub patch_width: usize,
     pub patch_height: usize,
@@ -287,6 +293,30 @@ fn validated_image_token_count(img: &WatchImageRef<'_>) -> Result<usize> {
     let cols = img.patch_width / 2;
     let rows = img.patch_height / 2;
     Ok(rows * (cols + 1))
+}
+
+fn build_watch_image_spans(
+    start_pos: usize,
+    images: &[WatchImageRef<'_>],
+) -> Result<(Vec<(usize, usize, usize, usize, usize)>, usize)> {
+    let mut spans = Vec::with_capacity(images.len());
+    let mut cursor = start_pos;
+    for (idx, img) in images.iter().enumerate() {
+        let img_tokens = validated_image_token_count(img)?;
+        let start = cursor;
+        cursor = cursor
+            .checked_add(img_tokens)
+            .context("multimodal immune watcher token count overflow")?;
+        let ord = if img.ordinal > 0 { img.ordinal } else { idx + 1 };
+        spans.push((
+            start,
+            cursor,
+            ord,
+            img.patch_width * 14,
+            img.patch_height * 14,
+        ));
+    }
+    Ok((spans, cursor))
 }
 
 fn format_multimodal_evidence_span(
@@ -484,20 +514,9 @@ impl NanoImmuneWatcherHead {
             let mut segments: Vec<PrefixSegment<'_>> =
                 Vec::with_capacity(images.len() + 4);
             segments.push(PrefixSegment::Tokens(&prefix_ids));
-            let mut cursor = prefix_ids.len();
-            for (idx, img) in images.iter().enumerate() {
-                let img_tokens = validated_image_token_count(img)?;
-                let start = cursor;
-                cursor = cursor
-                    .checked_add(img_tokens)
-                    .context("multimodal immune watcher token count overflow")?;
-                image_spans.push((
-                    start,
-                    cursor,
-                    idx + 1,
-                    img.patch_width * 14,
-                    img.patch_height * 14,
-                ));
+            let (built_spans, mut cursor) = build_watch_image_spans(prefix_ids.len(), images)?;
+            image_spans = built_spans;
+            for img in images {
                 segments.push(PrefixSegment::Image {
                     patches: img.patches,
                     patch_width: img.patch_width,
@@ -649,6 +668,7 @@ mod multimodal_unit_tests {
     fn validated_image_token_count_matches_pixtral_grid_and_rejects_bad_dims() {
         let patches = vec![0u16; 44 * 26 * 588];
         let good = WatchImageRef {
+            ordinal: 1,
             patches: &patches,
             patch_width: 44,
             patch_height: 26,
@@ -656,6 +676,7 @@ mod multimodal_unit_tests {
         assert_eq!(validated_image_token_count(&good).unwrap(), 13 * (22 + 1));
 
         let odd = WatchImageRef {
+            ordinal: 1,
             patches: &vec![0u16; 3 * 2 * 588],
             patch_width: 3,
             patch_height: 2,
@@ -663,6 +684,7 @@ mod multimodal_unit_tests {
         assert!(validated_image_token_count(&odd).is_err());
 
         let short = WatchImageRef {
+            ordinal: 1,
             patches: &patches[..100],
             patch_width: 44,
             patch_height: 26,
@@ -703,5 +725,26 @@ mod multimodal_unit_tests {
             |sl| format!("toks:{sl:?}"),
         );
         assert_eq!(s, "[image #1 (616x364)] toks:[10, 20, 30]");
+
+        // Real WatchImageRef -> build_watch_image_spans -> format path with
+        // nonconsecutive original ordinal #3 (e.g. [oversize #1, corrupt #2, valid #3]).
+        let patches = vec![0u16; 44 * 26 * 588];
+        let refs = [WatchImageRef {
+            ordinal: 3,
+            patches: &patches,
+            patch_width: 44,
+            patch_height: 26,
+        }];
+        let (built_spans, end_pos) = build_watch_image_spans(4, &refs).unwrap();
+        assert_eq!(end_pos, 4 + 13 * 23);
+        let s3 = format_multimodal_evidence_span(
+            50,
+            62,
+            &built_spans,
+            None,
+            &[],
+            |_| unreachable!(),
+        );
+        assert_eq!(s3, "[image #3 (616x364)]");
     }
 }
