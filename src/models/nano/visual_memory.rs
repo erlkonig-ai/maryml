@@ -59,6 +59,33 @@ pub fn pack_visual_impression_nvfp4(feats: &[f32], hidden: usize) -> Result<Visu
 
 /// Decode a `[codes || scales]` NVFP4 visual impression payload into
 /// `[tokens * hidden]` BF16 (`u16` bits) ready for `Session::append_visual_features`.
+/// Pack a [`crate::models::inkling2_loop::video_stream::VideoFrameDecision`]
+/// (`Keyframe` or `Delta`) into a compact NVFP4 [`VisualImpression`] (`1,728 B/tok`
+/// for `hidden = 3072`) ready for `Session::append_visual_impression`.
+///
+/// Returns `Ok(None)` for [`VideoFrameDecision::Dropped`], and fails loudly if
+/// `tokens` exceeds [`MAX_NANO_VISUAL_IMPRESSION_TOKENS`] or `rows.len() != tokens * hidden`.
+pub fn pack_video_decision_nvfp4(
+    decision: &crate::models::inkling2_loop::video_stream::VideoFrameDecision,
+) -> Result<Option<VisualImpression>> {
+    use crate::models::inkling2_loop::video_stream::VideoFrameDecision;
+    let (tokens, rows) = match decision {
+        VideoFrameDecision::Dropped { .. } => return Ok(None),
+        VideoFrameDecision::Keyframe { tokens, rows, .. }
+        | VideoFrameDecision::Delta { tokens, rows, .. } => (*tokens, rows.as_slice()),
+    };
+    ensure!(
+        tokens > 0 && tokens <= MAX_NANO_VISUAL_IMPRESSION_TOKENS,
+        "video decision token count {tokens} outside 1..={MAX_NANO_VISUAL_IMPRESSION_TOKENS}"
+    );
+    ensure!(
+        rows.len() == tokens * NANO_VISUAL_HIDDEN,
+        "video decision feature len {} != tokens ({tokens}) * NANO_VISUAL_HIDDEN ({NANO_VISUAL_HIDDEN})",
+        rows.len()
+    );
+    Ok(Some(pack_visual_impression_nvfp4(rows, NANO_VISUAL_HIDDEN)?))
+}
+
 pub fn decode_visual_impression_bf16(payload: &[u8], hidden: usize) -> Result<(Vec<u16>, usize)> {
     let bpt = bytes_per_token(hidden)?;
     ensure!(
@@ -282,5 +309,78 @@ mod tests {
             assert!(!u1 && !u2, "expected used_attended=false when k_detail=0 for {grid:?}");
             assert_eq!(i1.bytes, i2.bytes, "gist-only output must be score-invariant for {grid:?}");
         }
+    }
+
+    #[test]
+    fn pack_video_decision_nvfp4_handles_dropped_keyframe_delta_and_token_cap() {
+        use crate::models::inkling2_loop::video_stream::{VideoFrameDecision, VideoStreamConfig, VideoStreamEncoder};
+
+        let dropped = VideoFrameDecision::Dropped {
+            mean_cos_dist: 0.01,
+            max_cos_dist: 0.05,
+            delta_cos_dist: 0.02,
+        };
+        assert!(pack_video_decision_nvfp4(&dropped).unwrap().is_none());
+
+        let grid = (4, 8); // 32 patches
+        let n = grid.0 * grid.1;
+        let mut f0 = vec![0.0f32; n * NANO_VISUAL_HIDDEN];
+        for i in 0..f0.len() {
+            f0[i] = ((i % 31) as f32 - 15.0) * 0.04;
+        }
+        let mut f1 = f0.clone();
+        for p in [9usize, 10, 17, 18] {
+            for d in 0..NANO_VISUAL_HIDDEN {
+                f1[p * NANO_VISUAL_HIDDEN + d] = -f0[p * NANO_VISUAL_HIDDEN + d];
+            }
+        }
+        let mut enc = VideoStreamEncoder::new(VideoStreamConfig::nano_pixtral_default()).unwrap();
+        let d_kf = enc.step(&f0, grid, NANO_VISUAL_HIDDEN).unwrap();
+        let imp_kf = pack_video_decision_nvfp4(&d_kf).unwrap().unwrap();
+        assert_eq!(imp_kf.tokens, 16);
+        assert_eq!(imp_kf.as_bytes().len(), 16 * NANO_VISUAL_BYTES_PER_TOKEN);
+        let (bf16_kf, tok_kf) = decode_visual_impression_bf16(imp_kf.as_bytes(), NANO_VISUAL_HIDDEN).unwrap();
+        assert_eq!(tok_kf, 16);
+        assert_eq!(bf16_kf.len(), 16 * NANO_VISUAL_HIDDEN);
+
+        let d_delta = enc.step(&f1, grid, NANO_VISUAL_HIDDEN).unwrap();
+        assert!(matches!(d_delta, VideoFrameDecision::Delta { tokens: 8, .. }));
+        let imp_delta = pack_video_decision_nvfp4(&d_delta).unwrap().unwrap();
+        assert_eq!(imp_delta.tokens, 8);
+        assert_eq!(imp_delta.as_bytes().len(), 8 * NANO_VISUAL_BYTES_PER_TOKEN);
+        let (bf16_d, tok_d) = decode_visual_impression_bf16(imp_delta.as_bytes(), NANO_VISUAL_HIDDEN).unwrap();
+        assert_eq!(tok_d, 8);
+        // Verify cosine fidelity > 0.99 against f32 delta rows
+        let VideoFrameDecision::Delta { rows, .. } = d_delta else { unreachable!() };
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b_bits) in rows.iter().zip(bf16_d.iter()) {
+            let b = half::bf16::from_bits(b_bits).to_f32() as f64;
+            let af = a as f64;
+            dot += af * b;
+            na += af * af;
+            nb += b * b;
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt());
+        assert!(cos > 0.99, "expected NVFP4 delta cos > 0.99, got {cos}");
+
+        // Over-cap (> 16 tokens) fails loudly at pack time
+        let over = VideoFrameDecision::Keyframe {
+            tokens: 17,
+            rows: vec![0.1f32; 17 * NANO_VISUAL_HIDDEN],
+            mean_cos_dist: 1.0,
+            max_cos_dist: 1.0,
+            delta_cos_dist: 1.0,
+        };
+        assert!(pack_video_decision_nvfp4(&over).is_err());
+
+        // Astra 6a1c7995 + Pisib dad391ca: 4 x 2304 Mini rows (9216 == 3 x 3072) MUST be rejected!
+        let mini_wrong_hidden = VideoFrameDecision::Keyframe {
+            tokens: 4,
+            rows: vec![0.1f32; 4 * 2304],
+            mean_cos_dist: 1.0,
+            max_cos_dist: 1.0,
+            delta_cos_dist: 1.0,
+        };
+        assert!(pack_video_decision_nvfp4(&mini_wrong_hidden).is_err());
     }
 }

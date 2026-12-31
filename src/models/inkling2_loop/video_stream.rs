@@ -42,6 +42,20 @@ pub const DEFAULT_KEYFRAME_TOKENS: usize = 16;
 /// Default sparse changed-patch count per within-shot delta frame.
 pub const DEFAULT_DELTA_TOKENS: usize = 4;
 
+/// Default `delta_top_k` (`1` = `MaxCos`, backward-compatible Mini default).
+pub const DEFAULT_DELTA_TOP_K: usize = 1;
+
+/// Calibrated Mistral 5 Nano Pixtral (`392×224`, `8×14 = 112` patches) `Top4Cos`
+/// within-shot delta threshold (`0.9805` AUROC, Knowledge `fc3b713a`).
+pub const DEFAULT_NANO_TAU_DELTA_TOP4_COS: f32 = 0.84;
+
+/// Calibrated Mistral 5 Nano Pixtral `MeanCos` shot-cut threshold (`1.0000` AUROC,
+/// Knowledge `fc3b713a`).
+pub const DEFAULT_NANO_TAU_CUT_MEAN_COS: f32 = 0.44;
+
+/// Calibrated Mistral 5 Nano Pixtral `Top4Cos` top-k patch count.
+pub const DEFAULT_NANO_DELTA_TOP_K: usize = 4;
+
 /// Configuration for [`VideoStreamEncoder`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoStreamConfig {
@@ -63,6 +77,9 @@ pub struct VideoStreamConfig {
     /// When `true`, prepend a bounded `gist_grid` spatial pool to each delta
     /// frame ahead of its `delta_tokens` changed patches.
     pub delta_include_gist: bool,
+    /// Number of largest per-patch cosine distances averaged to compute
+    /// `delta_cos_dist` against `tau_delta` (`1` = `MaxCos`, `4` = `Top4Cos`).
+    pub delta_top_k: usize,
 }
 
 impl Default for VideoStreamConfig {
@@ -74,11 +91,27 @@ impl Default for VideoStreamConfig {
             gist_grid: (2, 2),
             delta_tokens: DEFAULT_DELTA_TOKENS,
             delta_include_gist: true,
+            delta_top_k: DEFAULT_DELTA_TOP_K,
         }
     }
 }
 
 impl VideoStreamConfig {
+    /// Calibrated default for Mistral 5 Nano's 30-layer Pixtral ViT
+    /// (`392×224`, `8×14 = 112` patches; `Top4Cos` gating + `16`-token keyframes
+    /// + `4+4`-token NVFP4 deltas; Knowledge `fc3b713a`).
+    pub fn nano_pixtral_default() -> Self {
+        Self {
+            tau_delta: DEFAULT_NANO_TAU_DELTA_TOP4_COS,
+            tau_cut: DEFAULT_NANO_TAU_CUT_MEAN_COS,
+            keyframe_tokens: DEFAULT_KEYFRAME_TOKENS,
+            gist_grid: (2, 2),
+            delta_tokens: DEFAULT_DELTA_TOKENS,
+            delta_include_gist: true,
+            delta_top_k: DEFAULT_NANO_DELTA_TOP_K,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.tau_delta.is_finite() && (0.0..=2.0).contains(&self.tau_delta),
@@ -99,6 +132,10 @@ impl VideoStreamConfig {
             "VideoStreamConfig::gist_grid {:?} must have positive dimensions",
             self.gist_grid
         );
+        ensure!(
+            self.delta_top_k > 0,
+            "VideoStreamConfig::delta_top_k must be > 0"
+        );
         Ok(())
     }
 }
@@ -112,6 +149,7 @@ pub enum VideoFrameDecision {
         rows: Vec<f32>,
         mean_cos_dist: f32,
         max_cos_dist: f32,
+        delta_cos_dist: f32,
     },
     /// Emit sparse changed ViT patches (plus optional room gist) for a localized
     /// within-shot event, along with the change-weighted normalized centroid
@@ -123,12 +161,14 @@ pub enum VideoFrameDecision {
         changed_indices: Vec<usize>,
         mean_cos_dist: f32,
         max_cos_dist: f32,
+        delta_cos_dist: f32,
     },
     /// Static or nuisance-only frame (e.g., exposure/lighting drift): emit zero
     /// tokens and keep the previous reference grid intact.
     Dropped {
         mean_cos_dist: f32,
         max_cos_dist: f32,
+        delta_cos_dist: f32,
     },
 }
 
@@ -189,6 +229,15 @@ pub fn patch_cosine_distances(
 /// `k == 0`, mismatched dimensions, or non-finite inputs. Calibrated on Mistral 5 Nano's
 /// 30-layer Pixtral ViT (`392×224`, `8×14 = 112` patches, `k = 4`; Knowledge `03c029d6`),
 /// where `Top4Cos` (`0.9805` AUROC) rejects single-patch lighting outliers better than `MaxCos`.
+fn top_k_mean_distance(dists: &[f32], k: usize) -> f32 {
+    debug_assert!(k > 0 && !dists.is_empty());
+    let mut sorted = dists.to_vec();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    let eff_k = k.min(sorted.len());
+    let sum: f64 = sorted.iter().take(eff_k).map(|&v| v as f64).sum();
+    (sum / eff_k as f64) as f32
+}
+
 pub fn top_k_patch_cosine_distance(
     reference: &[f32],
     current: &[f32],
@@ -196,11 +245,8 @@ pub fn top_k_patch_cosine_distance(
     k: usize,
 ) -> Result<f32> {
     ensure!(k > 0, "top_k_patch_cosine_distance requires k > 0");
-    let (mut dists, _, _) = patch_cosine_distances(reference, current, hidden)?;
-    dists.sort_by(|a, b| b.total_cmp(a));
-    let eff_k = k.min(dists.len());
-    let sum: f64 = dists.iter().take(eff_k).map(|&v| v as f64).sum();
-    Ok((sum / eff_k as f64) as f32)
+    let (dists, _, _) = patch_cosine_distances(reference, current, hidden)?;
+    Ok(top_k_mean_distance(&dists, k))
 }
 
 /// Compress a `[gh, gw, hidden]` projected ViT grid into at most `max_tokens`
@@ -348,12 +394,14 @@ impl VideoStreamEncoder {
                 rows,
                 mean_cos_dist: 1.0,
                 max_cos_dist: 1.0,
+                delta_cos_dist: 1.0,
             });
         }
 
         let (prev_feats, _, _) = self.prev_ref.as_ref().unwrap();
         let (dists, mean_cos_dist, max_cos_dist) =
             patch_cosine_distances(prev_feats, feats, hidden)?;
+        let delta_cos_dist = top_k_mean_distance(&dists, self.config.delta_top_k);
 
         if mean_cos_dist >= self.config.tau_cut {
             let (rows, tokens) = hybrid_vit_salient_rows(
@@ -369,10 +417,11 @@ impl VideoStreamEncoder {
                 rows,
                 mean_cos_dist,
                 max_cos_dist,
+                delta_cos_dist,
             });
         }
 
-        if self.config.delta_tokens > 0 && max_cos_dist >= self.config.tau_delta {
+        if self.config.delta_tokens > 0 && delta_cos_dist >= self.config.tau_delta {
             let k_sel = self.config.delta_tokens.min(n);
             let (sel_rows, changed_indices) = select_top_k_raster(feats, &dists, hidden, k_sel)?;
 
@@ -409,12 +458,14 @@ impl VideoStreamEncoder {
                 changed_indices,
                 mean_cos_dist,
                 max_cos_dist,
+                delta_cos_dist,
             });
         }
 
         Ok(VideoFrameDecision::Dropped {
             mean_cos_dist,
             max_cos_dist,
+            delta_cos_dist,
         })
     }
 }
@@ -473,7 +524,9 @@ mod tests {
             VideoFrameDecision::Dropped {
                 mean_cos_dist,
                 max_cos_dist,
+                delta_cos_dist,
             } => {
+                assert!((delta_cos_dist - max_cos_dist).abs() < 1e-6);
                 assert!(mean_cos_dist < 1e-5, "mean_cos_dist={mean_cos_dist}");
                 assert!(max_cos_dist < 1e-5, "max_cos_dist={max_cos_dist}");
             }
@@ -504,7 +557,9 @@ mod tests {
                 changed_indices,
                 mean_cos_dist,
                 max_cos_dist,
+                delta_cos_dist,
             } => {
+                assert!((delta_cos_dist - max_cos_dist).abs() < 1e-6);
                 assert_eq!(tokens, 8);
                 assert_eq!(rows.len(), 8 * h);
                 assert!(mean_cos_dist < 0.12);
@@ -655,5 +710,127 @@ mod tests {
         let mut bad = b.clone();
         bad[0] = f32::NAN;
         assert!(top_k_patch_cosine_distance(&a, &bad, h, 4).is_err());
+    }
+
+    #[test]
+    fn top_k_gating_rejects_single_patch_outlier_and_accepts_four_patch_event() {
+        let nano_cfg = VideoStreamConfig::nano_pixtral_default();
+        assert!(nano_cfg.validate().is_ok());
+        assert_eq!(nano_cfg.delta_top_k, DEFAULT_NANO_DELTA_TOP_K);
+        assert!(
+            VideoStreamConfig {
+                delta_top_k: 0,
+                ..nano_cfg
+            }
+            .validate()
+            .is_err()
+        );
+
+        let grid = (4, 4); // 16 patches
+        let h = 4;
+        let mut base = vec![0.0f32; 16 * h];
+        for p in 0..16 {
+            base[p * h] = 1.0;
+        }
+        let mut enc = VideoStreamEncoder::new(VideoStreamConfig {
+            tau_delta: 0.84,
+            tau_cut: 0.44,
+            delta_top_k: 4,
+            keyframe_tokens: 8,
+            gist_grid: (2, 2),
+            delta_tokens: 4,
+            delta_include_gist: true,
+        })
+        .unwrap();
+
+        assert!(matches!(
+            enc.step(&base, grid, h).unwrap(),
+            VideoFrameDecision::Keyframe { .. }
+        ));
+
+        // 1-patch lighting outlier (opposite vector -> max_cos = 2.0, top4_cos = 0.50 < 0.84): MUST Drop!
+        let mut outlier = base.clone();
+        outlier[0] = -1.0;
+        match enc.step(&outlier, grid, h).unwrap() {
+            VideoFrameDecision::Dropped {
+                max_cos_dist,
+                delta_cos_dist,
+                ..
+            } => {
+                assert!((max_cos_dist - 2.0).abs() < 1e-5);
+                assert!((delta_cos_dist - 0.5).abs() < 1e-5);
+            }
+            other => panic!("expected Dropped on single-patch outlier, got {other:?}"),
+        }
+
+        // 4-patch local event (4 orthogonal patches -> mean = 0.25 < 0.44, top4 = 1.0 >= 0.84): MUST emit Delta!
+        let mut local = base.clone();
+        for p in [5usize, 6, 9, 10] {
+            local[p * h] = 0.0;
+            local[p * h + 1] = 1.0;
+        }
+        match enc.step(&local, grid, h).unwrap() {
+            VideoFrameDecision::Delta {
+                tokens,
+                changed_indices,
+                delta_cos_dist,
+                max_cos_dist,
+                mean_cos_dist,
+                ..
+            } => {
+                assert_eq!(tokens, 8); // 2x2 gist + 4 changed
+                assert_eq!(changed_indices, vec![5, 6, 9, 10]);
+                assert!((delta_cos_dist - 1.0).abs() < 1e-5);
+                assert!((max_cos_dist - 1.0).abs() < 1e-5);
+                assert!((mean_cos_dist - 0.25).abs() < 1e-5);
+            }
+            other => panic!("expected Delta on 4-patch event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn top4_preserves_raster_indices_centroid_and_promotes_delta_ref_for_departure() {
+        // Exact 8x14 = 112 patch Pixtral grid (Astra 6a1c7995 + Pisib c8128e65)
+        let grid = (8usize, 14usize);
+        let n = grid.0 * grid.1;
+        let h = 4usize;
+        let mut frame_a = vec![0.0f32; n * h];
+        for p in 0..n {
+            frame_a[p * h] = 1.0; // e0
+        }
+        // Bottom-right 2x2 block on 8x14: rows 6,7 x cols 12,13 -> indices [96, 97, 110, 111]
+        let mut frame_b = frame_a.clone();
+        for p in [96usize, 97, 110, 111] {
+            frame_b[p * h] = 0.0;
+            frame_b[p * h + 1] = 1.0; // e1 (cos dist 1.0, mean = 4/112 < 0.44, top4 = 1.0 >= 0.84)
+        }
+
+        let mut enc = VideoStreamEncoder::new(VideoStreamConfig::nano_pixtral_default()).unwrap();
+        let seq = [&frame_a, &frame_a, &frame_b, &frame_b, &frame_a, &frame_a];
+        let mut kinds = Vec::with_capacity(6);
+        for (idx, frame) in seq.iter().enumerate() {
+            let dec = enc.step(frame, grid, h).unwrap();
+            match &dec {
+                VideoFrameDecision::Keyframe { .. } => kinds.push("K"),
+                VideoFrameDecision::Dropped { .. } => kinds.push("drop"),
+                VideoFrameDecision::Delta {
+                    changed_indices,
+                    centroid_uv,
+                    delta_cos_dist,
+                    mean_cos_dist,
+                    ..
+                } => {
+                    kinds.push("D");
+                    // Astra 6a1c7995: bottom-right indices & exact centroid (13/14, 7/8) must survive Top4 sorting!
+                    assert_eq!(changed_indices, &vec![96, 97, 110, 111], "frame {idx} indices");
+                    assert!((centroid_uv.0 - 13.0 / 14.0).abs() < 1e-5, "u={}", centroid_uv.0);
+                    assert!((centroid_uv.1 - 7.0 / 8.0).abs() < 1e-5, "v={}", centroid_uv.1);
+                    assert!((delta_cos_dist - 1.0).abs() < 1e-5);
+                    assert!((mean_cos_dist - 4.0 / 112.0).abs() < 1e-5);
+                }
+            }
+        }
+        // Pisib c8128e65: Delta promotes prev_ref so 2nd B drops and return to A emits departure Delta!
+        assert_eq!(kinds, vec!["K", "drop", "D", "drop", "D", "drop"]);
     }
 }

@@ -4629,3 +4629,63 @@ fn project_image_patches_f32_and_top4_cosine_on_synthetic_pixtral() {
         assert!(d_diff > 1e-3 && d_diff.is_finite(), "distinct frames at {pw}x{ph} must separate, got {d_diff}");
     }
 }
+
+#[test]
+fn video_stream_top4_nvfp4_feeds_nano_gpu_session_end_to_end() {
+    use crate::models::inkling2_loop::video_stream::{VideoFrameDecision, VideoStreamConfig, VideoStreamEncoder};
+    use crate::models::nano::visual_memory::{NANO_VISUAL_HIDDEN, pack_video_decision_nvfp4};
+
+    let model = fixture_with_vision();
+    let (pw, ph) = (8usize, 4usize); // 4x2 = 8 merged tokens
+    let grid = (ph / 2, pw / 2);
+    let n_vals = pw * ph * 588;
+    let mut p0 = vec![0u16; n_vals];
+    let mut p1 = vec![0u16; n_vals];
+    for i in 0..n_vals {
+        let v = ((i % 29) as f32 - 14.0) * 0.05;
+        p0[i] = half::bf16::from_f32(v).to_bits();
+        p1[i] = half::bf16::from_f32(-v + 0.15).to_bits();
+    }
+    let f0 = model.project_image_patches_f32(&p0, pw, ph).unwrap();
+    let f1 = model.project_image_patches_f32(&p1, pw, ph).unwrap();
+
+    let mut enc = VideoStreamEncoder::new(VideoStreamConfig {
+        tau_delta: 0.001,
+        tau_cut: 1.99,
+        delta_top_k: 4,
+        keyframe_tokens: 8,
+        gist_grid: (2, 2),
+        delta_tokens: 4,
+        delta_include_gist: true,
+    })
+    .unwrap();
+
+    // Frame 0 -> Keyframe (8 tok), duplicate Frame 0 -> Dropped (0 tok), Frame 1 -> Delta (8 tok)
+    let d0 = enc.step(&f0, grid, NANO_VISUAL_HIDDEN).unwrap();
+    assert!(matches!(d0, VideoFrameDecision::Keyframe { tokens: 8, .. }));
+    let d0_dup = enc.step(&f0, grid, NANO_VISUAL_HIDDEN).unwrap();
+    assert!(matches!(d0_dup, VideoFrameDecision::Dropped { .. }));
+    assert!(pack_video_decision_nvfp4(&d0_dup).unwrap().is_none());
+    let d1 = enc.step(&f1, grid, NANO_VISUAL_HIDDEN).unwrap();
+    assert!(matches!(d1, VideoFrameDecision::Delta { tokens: 8, .. }));
+
+    let imp0 = pack_video_decision_nvfp4(&d0).unwrap().unwrap();
+    let imp1 = pack_video_decision_nvfp4(&d1).unwrap().unwrap();
+
+    // Pisib dad391ca: assert exact +9 advance (8 tokens + 1 [IMG_END]) and same-prefix A->A vs A->B comparison!
+    let mut sess_aa = model.session(64).unwrap();
+    let _ = sess_aa.append(&[1, 3]).unwrap();
+    let pos0 = sess_aa.position();
+    let lg0 = sess_aa.append_visual_impression(imp0.as_bytes()).unwrap();
+    assert_eq!(sess_aa.position() - pos0, 9, "K=8 keyframe must advance by 8 + IMG_END = 9");
+    let lg_aa = sess_aa.append_visual_impression(imp0.as_bytes()).unwrap();
+    assert_eq!(sess_aa.position() - pos0, 18, "second K=8 impression must advance to +18");
+
+    let mut sess_ab = model.session(64).unwrap();
+    let _ = sess_ab.append(&[1, 3]).unwrap();
+    let _ = sess_ab.append_visual_impression(imp0.as_bytes()).unwrap();
+    let lg_ab = sess_ab.append_visual_impression(imp1.as_bytes()).unwrap();
+    assert_eq!(sess_aa.position(), sess_ab.position());
+    assert!(lg0.iter().all(|v| v.is_finite()) && lg_aa.iter().all(|v| v.is_finite()) && lg_ab.iter().all(|v| v.is_finite()));
+    assert_ne!(lg_aa, lg_ab, "same-prefix A->A vs A->B at identical position must produce distinct logits");
+}
