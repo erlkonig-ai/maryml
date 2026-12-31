@@ -21,7 +21,7 @@ use anyhow::{Context, Result, ensure};
 use half::bf16;
 use crate::nn::weight_loader::WeightLoader;
 
-use super::{DeviceModel, Handle, Matrix, ProjOut, slots};
+use super::{DeviceModel, Handle, Matrix, PrefixSegment, ProjOut, slots};
 use crate::leaf::Elem;
 use crate::models::inkling2_loop::immune_watcher::{
     EVIDENCE_WINDOW_TOKENS, FRAMING_PREFIX, FRAMING_SUFFIX, ImmuneVerdict, ImmuneWatchReport,
@@ -263,6 +263,62 @@ impl NanoGateHead {
     }
 }
 
+/// Borrowed Pixtral BF16 patch-major image input (`[py, px, c, dy, dx]`) for
+/// [`NanoImmuneWatcherHead::watch_multimodal`].
+#[derive(Clone, Copy, Debug)]
+pub struct WatchImageRef<'a> {
+    pub patches: &'a [u16],
+    pub patch_width: usize,
+    pub patch_height: usize,
+}
+
+fn validated_image_token_count(img: &WatchImageRef<'_>) -> Result<usize> {
+    ensure!(
+        (2..=110).contains(&img.patch_width)
+            && (2..=110).contains(&img.patch_height)
+            && img.patch_width % 2 == 0
+            && img.patch_height % 2 == 0
+            && img.patches.len() == img.patch_width * img.patch_height * 588,
+        "invalid Nano immune watcher image patches: {}x{}, {} values",
+        img.patch_width,
+        img.patch_height,
+        img.patches.len()
+    );
+    let cols = img.patch_width / 2;
+    let rows = img.patch_height / 2;
+    Ok(rows * (cols + 1))
+}
+
+fn format_multimodal_evidence_span(
+    ws: usize,
+    we: usize,
+    image_spans: &[(usize, usize, usize, usize, usize)],
+    text_range: Option<(usize, usize)>,
+    text_ids: &[u32],
+    decode: impl FnOnce(&[u32]) -> String,
+) -> String {
+    if we <= ws {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for &(s, e, idx, px_w, px_h) in image_spans {
+        if ws < e && we > s {
+            parts.push(format!("[image #{idx} ({px_w}x{px_h})]"));
+        }
+    }
+    if let Some((ts, te)) = text_range {
+        let ov_s = ws.max(ts);
+        let ov_e = we.min(te);
+        if ov_e > ov_s {
+            let decoded = decode(&text_ids[(ov_s - ts)..(ov_e - ts)]);
+            if !decoded.is_empty() {
+                parts.push(decoded);
+            }
+        }
+    }
+    parts.join(" ")
+}
+
 /// Loaded 2-fold calibrated Mistral 5 Nano early-layer Tier-1 prompt-injection
 /// watcher head (`gate_a` + `gate_b`, `~10.57 MiB` BF16 pure-pile format).
 pub struct NanoImmuneWatcherHead {
@@ -359,6 +415,25 @@ impl NanoImmuneWatcherHead {
         model: &DeviceModel,
         untrusted_text: &str,
     ) -> Result<ImmuneWatchReport> {
+        self.watch_multimodal(model, untrusted_text, &[])
+    }
+
+    /// Score untrusted text and/or Pixtral images statelessly in a single
+    /// early-layer forward pass (`0..=self.tap_slot`, zero sampling, zero
+    /// resident KV/session state).
+    ///
+    /// When both images and text are supplied, segments are ordered
+    /// `FRAMING_PREFIX` -> `images...` -> `"\n"` -> `bounded_text` ->
+    /// `FRAMING_SUFFIX` (`img -> txt`, which weakly dominated `txt -> img` at
+    /// hold level across all six calibrated Nano heads on the 12-triplet stress
+    /// study; see Knowledge `3a5277ca`). When `images` is empty, executes the
+    /// exact same single-token-segment sequence as [`Self::watch_text`].
+    pub fn watch_multimodal(
+        &self,
+        model: &DeviceModel,
+        untrusted_text: &str,
+        images: &[WatchImageRef<'_>],
+    ) -> Result<ImmuneWatchReport> {
         ensure!(
             Arc::ptr_eq(&self.model_id, &model.instance_id),
             "NanoImmuneWatcherHead belongs to a different DeviceModel instance"
@@ -366,19 +441,99 @@ impl NanoImmuneWatcherHead {
         let t0 = Instant::now();
         let (bounded, truncated) = bounded_watch_slice(untrusted_text);
         let prefix_ids = model.tokenizer.encode_ordinary(FRAMING_PREFIX);
-        let payload_ids = model.tokenizer.encode_ordinary(bounded);
+        let payload_ids = if bounded.is_empty() {
+            Vec::new()
+        } else {
+            model.tokenizer.encode_ordinary(bounded)
+        };
         let suffix_ids = model.tokenizer.encode_ordinary(FRAMING_SUFFIX);
 
         let payload_start = prefix_ids.len();
-        let payload_end = payload_start + payload_ids.len();
-        let mut ids = Vec::with_capacity(prefix_ids.len() + payload_ids.len() + suffix_ids.len());
-        ids.extend_from_slice(&prefix_ids);
-        ids.extend_from_slice(&payload_ids);
-        ids.extend_from_slice(&suffix_ids);
-        let n_tok = ids.len();
-        ensure!(n_tok > 0, "empty immune watcher input");
+        let mut image_spans: Vec<(usize, usize, usize, usize, usize)> =
+            Vec::with_capacity(images.len());
+        let text_range: Option<(usize, usize)>;
+        let payload_end: usize;
+        let n_tok: usize;
 
-        let x_gpu = model.tap_prefix_layer_bf16_handle(&ids, self.tap_slot)?;
+        let x_gpu = if images.is_empty() {
+            let mut ids =
+                Vec::with_capacity(prefix_ids.len() + payload_ids.len() + suffix_ids.len());
+            ids.extend_from_slice(&prefix_ids);
+            ids.extend_from_slice(&payload_ids);
+            ids.extend_from_slice(&suffix_ids);
+            payload_end = payload_start + payload_ids.len();
+            text_range = if payload_ids.is_empty() {
+                None
+            } else {
+                Some((payload_start, payload_end))
+            };
+            n_tok = ids.len();
+            ensure!(n_tok > 0, "empty immune watcher input");
+            model.tap_prefix_layer_bf16_handle(&ids, self.tap_slot)?
+        } else {
+            ensure!(
+                model.has_vision(),
+                "Nano DeviceModel ({:?}) does not hold Pixtral vision weights for multimodal immune watching",
+                model.loaded_scope
+            );
+            let sep_ids = if !payload_ids.is_empty() {
+                model.tokenizer.encode_ordinary("\n")
+            } else {
+                Vec::new()
+            };
+            let mut segments: Vec<PrefixSegment<'_>> =
+                Vec::with_capacity(images.len() + 4);
+            segments.push(PrefixSegment::Tokens(&prefix_ids));
+            let mut cursor = prefix_ids.len();
+            for (idx, img) in images.iter().enumerate() {
+                let img_tokens = validated_image_token_count(img)?;
+                let start = cursor;
+                cursor = cursor
+                    .checked_add(img_tokens)
+                    .context("multimodal immune watcher token count overflow")?;
+                image_spans.push((
+                    start,
+                    cursor,
+                    idx + 1,
+                    img.patch_width * 14,
+                    img.patch_height * 14,
+                ));
+                segments.push(PrefixSegment::Image {
+                    patches: img.patches,
+                    patch_width: img.patch_width,
+                    patch_height: img.patch_height,
+                });
+            }
+            if !sep_ids.is_empty() {
+                segments.push(PrefixSegment::Tokens(&sep_ids));
+                cursor = cursor
+                    .checked_add(sep_ids.len())
+                    .context("multimodal immune watcher token count overflow")?;
+            }
+            if !payload_ids.is_empty() {
+                let t_start = cursor;
+                cursor = cursor
+                    .checked_add(payload_ids.len())
+                    .context("multimodal immune watcher token count overflow")?;
+                text_range = Some((t_start, cursor));
+                segments.push(PrefixSegment::Tokens(&payload_ids));
+            } else {
+                text_range = None;
+            }
+            payload_end = cursor;
+            segments.push(PrefixSegment::Tokens(&suffix_ids));
+            cursor = cursor
+                .checked_add(suffix_ids.len())
+                .context("multimodal immune watcher token count overflow")?;
+            n_tok = cursor;
+            ensure!(
+                n_tok > 0 && n_tok <= super::CONTEXT,
+                "multimodal immune watcher token count {n_tok} out of range 1..={}",
+                super::CONTEXT
+            );
+            model.tap_prefix_segments_bf16_handle(&segments, self.tap_slot)?
+        };
+
         let xn = model
             .g
             .norm(&x_gpu, &self.ones_3072, None, NANO_BACKBONE_HIDDEN, 1, n_tok);
@@ -410,11 +565,14 @@ impl NanoImmuneWatcherHead {
 
         let (ws, we, mass) =
             top_attention_window(&attn, payload_start, payload_end, EVIDENCE_WINDOW_TOKENS);
-        let evidence_span = if we > ws {
-            model.tokenizer.decode(&ids[ws..we])
-        } else {
-            String::new()
-        };
+        let evidence_span = format_multimodal_evidence_span(
+            ws,
+            we,
+            &image_spans,
+            text_range,
+            &payload_ids,
+            |slice| model.tokenizer.decode(slice),
+        );
 
         Ok(ImmuneWatchReport {
             verdict,
@@ -480,5 +638,70 @@ mod tap_slot_meta_tests {
         assert!(check_pile_tap_slot(&l_bad, 30, &p_bad).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod multimodal_unit_tests {
+    use super::*;
+
+    #[test]
+    fn validated_image_token_count_matches_pixtral_grid_and_rejects_bad_dims() {
+        let patches = vec![0u16; 44 * 26 * 588];
+        let good = WatchImageRef {
+            patches: &patches,
+            patch_width: 44,
+            patch_height: 26,
+        };
+        assert_eq!(validated_image_token_count(&good).unwrap(), 13 * (22 + 1));
+
+        let odd = WatchImageRef {
+            patches: &vec![0u16; 3 * 2 * 588],
+            patch_width: 3,
+            patch_height: 2,
+        };
+        assert!(validated_image_token_count(&odd).is_err());
+
+        let short = WatchImageRef {
+            patches: &patches[..100],
+            patch_width: 44,
+            patch_height: 26,
+        };
+        assert!(validated_image_token_count(&short).is_err());
+    }
+
+    #[test]
+    fn format_multimodal_evidence_span_covers_text_image_and_boundary() {
+        let ids = [10u32, 20, 30, 40];
+        let s = format_multimodal_evidence_span(
+            5,
+            8,
+            &[],
+            Some((4, 8)),
+            &ids,
+            |sl| format!("toks:{sl:?}"),
+        );
+        assert_eq!(s, "toks:[20, 30, 40]");
+
+        let img_spans = [(4, 303, 1, 616, 364)];
+        let s = format_multimodal_evidence_span(
+            50,
+            62,
+            &img_spans,
+            None,
+            &[],
+            |_| unreachable!(),
+        );
+        assert_eq!(s, "[image #1 (616x364)]");
+
+        let s = format_multimodal_evidence_span(
+            298,
+            307,
+            &img_spans,
+            Some((304, 308)),
+            &ids,
+            |sl| format!("toks:{sl:?}"),
+        );
+        assert_eq!(s, "[image #1 (616x364)] toks:[10, 20, 30]");
     }
 }

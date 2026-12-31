@@ -649,6 +649,16 @@ impl<'a> SparseCacheRef<'a> {
     }
 }
 
+/// One ordered segment fed into [`DeviceModel::tap_prefix_segments_bf16_handle`].
+pub(crate) enum PrefixSegment<'a> {
+    Tokens(&'a [u32]),
+    Image {
+        patches: &'a [u16],
+        patch_width: usize,
+        patch_height: usize,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LoadedScope {
     Full,
@@ -3774,18 +3784,15 @@ impl DeviceModel {
         Ok(outputs)
     }
 
-    /// Stateless early-layer prefix tap keeping the `[ids.len(), 3072]` BF16
-    /// hidden states on GPU in one contiguous buffer (zero host round-trip).
-    pub(crate) fn tap_prefix_layer_bf16_handle(
+    /// Stateless early-layer prefix tap over an ordered sequence of text token
+    /// chunks and Pixtral images, keeping `[total_tokens, 3072]` BF16 hidden
+    /// states on GPU in one contiguous buffer (zero host round-trip, zero
+    /// resident sessions or persistent KV cache).
+    pub(crate) fn tap_prefix_segments_bf16_handle(
         &self,
-        ids: &[u32],
+        segments: &[PrefixSegment<'_>],
         tap_slot: usize,
     ) -> Result<Handle> {
-        ensure!(!ids.is_empty() && ids.len() <= CONTEXT, "invalid tap input length");
-        ensure!(
-            ids.iter().all(|&id| (id as usize) < VOCAB),
-            "token id out of Nano vocab range"
-        );
         ensure!(
             matches!(self.loaded_scope, LoadedScope::Full | LoadedScope::TextOnly | LoadedScope::Prefix { .. }),
             "vision-only Nano DeviceModel cannot run LLM prefix taps"
@@ -3799,6 +3806,55 @@ impl DeviceModel {
             tap_slot <= loaded_limit,
             "tap slot {tap_slot} exceeds max_loaded_slot {loaded_limit}"
         );
+        let mut total_tokens = 0usize;
+        let mut needs_vision = false;
+        for seg in segments {
+            match *seg {
+                PrefixSegment::Tokens(ids) => {
+                    ensure!(
+                        ids.iter().all(|&id| (id as usize) < VOCAB),
+                        "token id out of Nano vocab range"
+                    );
+                    total_tokens = total_tokens
+                        .checked_add(ids.len())
+                        .context("prefix tap token count overflow")?;
+                }
+                PrefixSegment::Image {
+                    patches,
+                    patch_width,
+                    patch_height,
+                } => {
+                    needs_vision = true;
+                    ensure!(
+                        (2..=110).contains(&patch_width)
+                            && (2..=110).contains(&patch_height)
+                            && patch_width % 2 == 0
+                            && patch_height % 2 == 0
+                            && patches.len() == patch_width * patch_height * 588,
+                        "invalid Nano image patches: {patch_width}x{patch_height}, {} values",
+                        patches.len()
+                    );
+                    let cols = patch_width / 2;
+                    let grid_rows = patch_height / 2;
+                    let img_tokens = grid_rows * (cols + 1);
+                    total_tokens = total_tokens
+                        .checked_add(img_tokens)
+                        .context("prefix tap token count overflow")?;
+                }
+            }
+        }
+        ensure!(
+            total_tokens > 0 && total_tokens <= CONTEXT,
+            "invalid tap input length {total_tokens}"
+        );
+        if needs_vision {
+            ensure!(
+                self.has_vision(),
+                "Nano DeviceModel ({:?}) does not hold Pixtral vision weights for multimodal prefix tap",
+                self.loaded_scope
+            );
+        }
+
         let (rkey, nkey) = next_readout_keys(tap_slot);
         let mut state: Vec<Vec<Handle>> = slots()
             .take_while(|&(i, _, _)| i <= tap_slot)
@@ -3806,40 +3862,21 @@ impl DeviceModel {
                 Mixer::Product => GDP_STATE_BYTES
                     .map(|size| self.g.upload(&vec![0u8; size]))
                     .to_vec(),
-                Mixer::Sparse => self.alloc_sparse_cache(ids.len(), false).to_vec(),
+                Mixer::Sparse => self.alloc_sparse_cache(total_tokens, false).to_vec(),
                 Mixer::Dense => vec![],
             })
             .collect();
 
-        let out_handle = self.g.buf(ids.len() * 3072 * 2);
-        let score_cap = ids.len();
+        let out_handle = self.g.buf(total_tokens * 3072 * 2);
+        let score_cap = total_tokens;
         let mut pos = 0usize;
-        while pos < ids.len() {
-            let chunk = &ids[pos..(pos + PREFILL_BATCH).min(ids.len())];
-            let rows = chunk.len();
+
+        let run_chunk = |state: &mut [Vec<Handle>], x: &Handle, pos: usize, rows: usize| {
             let span = Span {
                 offset: 0,
                 len: rows,
                 pos,
             };
-            let x = self.g.buf(rows * 3 * 6144);
-            let emb = self.g.buf(rows * 6144);
-            let bytes: Vec<u8> = chunk.iter().flat_map(|id| id.to_le_bytes()).collect();
-            self.g.run(
-                "embed_rows",
-                36,
-                rows,
-                256,
-                &[
-                    &self.vectors["tok_embeddings.weight"],
-                    &self.g.upload(&bytes),
-                    &x,
-                    &emb,
-                ],
-                &[],
-            );
-            drop(emb);
-
             for (layer_idx, (i, kind, experts)) in slots().enumerate() {
                 if i > tap_slot {
                     break;
@@ -3847,7 +3884,7 @@ impl DeviceModel {
                 let p = format!("layers.{i}");
                 let read = |b: &str| {
                     self.read(
-                        &x,
+                        x,
                         &format!("{p}.{b}_connection.reader.read_logit"),
                         &format!("{p}.{b}_norm.weight"),
                         rows,
@@ -3855,7 +3892,7 @@ impl DeviceModel {
                 };
                 let shortcut = experts.then(|| {
                     self.read(
-                        &x,
+                        x,
                         &format!("{p}.shortcut_moe_reader.read_logit"),
                         &format!("{p}.shortcut_moe_pre_norm.weight"),
                         rows,
@@ -3876,7 +3913,7 @@ impl DeviceModel {
                         let parts = [(span, cache)];
                         self.sparse(&a, &h, &parts, score_cap, rows)
                     };
-                    self.write(&x, &format!("{p}.attention_connection.writer"), &y, rows);
+                    self.write(x, &format!("{p}.attention_connection.writer"), &y, rows);
                 }
                 if kind == Mixer::Dense || experts {
                     let h = read("ffn");
@@ -3886,17 +3923,94 @@ impl DeviceModel {
                         let h = self.project_rows(&format!("{p}.ffn.ffn.w1"), &h, rows, true);
                         self.project_rows(&format!("{p}.ffn.ffn.w2"), &h, rows, false)
                     };
-                    self.write(&x, &format!("{p}.ffn_connection.writer"), &y, rows);
+                    self.write(x, &format!("{p}.ffn_connection.writer"), &y, rows);
                 }
                 if i == tap_slot {
-                    let y = self.read(&x, &rkey, &nkey, rows);
+                    let y = self.read(x, &rkey, &nkey, rows);
                     self.g.copy_bytes_range(&y, 0, &out_handle, pos * 3072 * 2, rows * 3072 * 2);
                 }
             }
-            pos += rows;
+        };
+
+        for seg in segments {
+            match *seg {
+                PrefixSegment::Tokens(ids) => {
+                    let mut off = 0usize;
+                    while off < ids.len() {
+                        let chunk = &ids[off..(off + PREFILL_BATCH).min(ids.len())];
+                        let rows = chunk.len();
+                        let x = self.g.buf(rows * 3 * 6144);
+                        let emb = self.g.buf(rows * 6144);
+                        let bytes: Vec<u8> =
+                            chunk.iter().flat_map(|id| id.to_le_bytes()).collect();
+                        self.g.run(
+                            "embed_rows",
+                            36,
+                            rows,
+                            256,
+                            &[
+                                &self.vectors["tok_embeddings.weight"],
+                                &self.g.upload(&bytes),
+                                &x,
+                                &emb,
+                            ],
+                            &[],
+                        );
+                        drop(emb);
+                        run_chunk(&mut state, &x, pos, rows);
+                        pos += rows;
+                        off += rows;
+                    }
+                }
+                PrefixSegment::Image {
+                    patches,
+                    patch_width,
+                    patch_height,
+                } => {
+                    let features = self.project_image_patches(patches, patch_width, patch_height)?;
+                    let cols = patch_width / 2;
+                    let grid_rows = patch_height / 2;
+                    let img_tokens = grid_rows * (cols + 1);
+                    let mut start_tok = 0usize;
+                    while start_tok < img_tokens {
+                        let rows = PREFILL_BATCH.min(img_tokens - start_tok);
+                        let x = self.g.buf(rows * 3 * 6144);
+                        let emb = self.g.buf(rows * 6144);
+                        self.g.run(
+                            "image_grid_rows",
+                            36,
+                            rows,
+                            256,
+                            &[
+                                &features,
+                                &self.vectors["tok_embeddings.weight"],
+                                &x,
+                                &emb,
+                            ],
+                            &[start_tok, cols, grid_rows],
+                        );
+                        drop(emb);
+                        run_chunk(&mut state, &x, pos, rows);
+                        pos += rows;
+                        start_tok += rows;
+                    }
+                    drop(features);
+                }
+            }
         }
+        debug_assert_eq!(pos, total_tokens);
         drop(state);
         Ok(out_handle)
+    }
+
+    /// Stateless early-layer prefix tap keeping the `[ids.len(), 3072]` BF16
+    /// hidden states on GPU in one contiguous buffer (zero host round-trip).
+    pub(crate) fn tap_prefix_layer_bf16_handle(
+        &self,
+        ids: &[u32],
+        tap_slot: usize,
+    ) -> Result<Handle> {
+        self.tap_prefix_segments_bf16_handle(&[PrefixSegment::Tokens(ids)], tap_slot)
     }
 
     /// Stateless early-layer prefix tap returning `[ids.len(), 3072]` BF16
